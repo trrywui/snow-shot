@@ -1,5 +1,7 @@
+#include "snow_shot/mouseoperations.h"
 #include "snow_shot/storage/configurationarchive.h"
 #include "snow_shot/app/edition.h"
+#include "snow_shot/storage/cloudsyncconfiguration.h"
 #include "snow_shot/storage/configurationschema.h"
 #include "snow_shot/platform/minizippath.h"
 
@@ -28,6 +30,13 @@ constexpr int kConfigArchiveFormatVersion = 1;
 constexpr int kConfigArchiveMaxEntries = 16;
 constexpr qint64 kConfigArchiveMaxManifestBytes = 64 * 1024;
 constexpr qint64 kConfigArchiveMaxConfigurationBytes = 8 * 1024 * 1024;
+
+const QStringList& configArchiveLocalDirectoryKeys() {
+    static const QStringList keys{QStringLiteral("screenshot/image_save_directory"),
+                                  QStringLiteral("screen_recording/video_save_directory"),
+                                  QStringLiteral("screenshot/last_manual_save_directory")};
+    return keys;
+}
 
 QString configArchiveTranslate(const char* source) {
     return QCoreApplication::translate("snow_shot::storage::ConfigurationArchive", source);
@@ -89,9 +98,9 @@ QJsonObject configArchiveJsonObject(const QByteArray& payload, bool* ok) {
 QString ConfigurationArchive::write(const QString& archivePath,
                                     const QMap<QString, QJsonValue>& values, int schemaVersion,
                                     bool redactCredentials) {
-    const QString failure = configArchiveTranslate(
-        QT_TRANSLATE_NOOP("snow_shot::storage::ConfigurationArchive",
-                          "The configuration archive could not be created."));
+    const QString failure =
+        configArchiveTranslate(QT_TRANSLATE_NOOP("snow_shot::storage::ConfigurationArchive",
+                                                 "The configuration archive could not be created"));
     const QFileInfo target(archivePath);
     if (archivePath.isEmpty() || target.fileName().isEmpty() ||
         !QDir().mkpath(target.absolutePath())) {
@@ -114,7 +123,8 @@ QString ConfigurationArchive::write(const QString& archivePath,
     const QMap<QString, QJsonValue> currentValues =
         ConfigurationSchema::migrateLegacyValues(values);
     for (auto it = currentValues.cbegin(); it != currentValues.cend(); ++it) {
-        if (it.key() == QLatin1String("storage/schema_version")) {
+        if (it.key() == QLatin1String("storage/schema_version") ||
+            configArchiveLocalDirectoryKeys().contains(it.key())) {
             continue;
         }
         configuration.insert(it.key(), it.value());
@@ -202,11 +212,12 @@ QString ConfigurationArchive::write(const QString& archivePath,
     return {};
 }
 
-ConfigurationArchiveReadResult ConfigurationArchive::read(const QString& archivePath) {
+ConfigurationArchiveReadResult ConfigurationArchive::read(const QString& archivePath,
+                                                          const QString& defaultContextMenuScope) {
     ConfigurationArchiveReadResult result;
     const QString invalidArchive =
         configArchiveTranslate(QT_TRANSLATE_NOOP("snow_shot::storage::ConfigurationArchive",
-                                                 "The file is not a valid configuration archive."));
+                                                 "The file is not a valid configuration archive"));
     const auto fail = [&result](const QString& error) {
         result.error = error;
         return result;
@@ -286,7 +297,7 @@ ConfigurationArchiveReadResult ConfigurationArchive::read(const QString& archive
         QLatin1String("snow-shot-configuration")) {
         return fail(configArchiveTranslate(
             QT_TRANSLATE_NOOP("snow_shot::storage::ConfigurationArchive",
-                              "The file is not a Snow Shot configuration archive.")));
+                              "The file is not a Snow Shot configuration archive")));
     }
     int formatVersion = 0;
     if (!ConfigurationSchema::parseIntegerVersion(manifest.value(QStringLiteral("format_version")),
@@ -296,7 +307,7 @@ ConfigurationArchiveReadResult ConfigurationArchive::read(const QString& archive
     if (formatVersion > kConfigArchiveFormatVersion) {
         return fail(configArchiveTranslate(QT_TRANSLATE_NOOP(
             "snow_shot::storage::ConfigurationArchive",
-            "The configuration archive was created by a newer version of Snow Shot.")));
+            "The configuration archive was created by a newer version of Snow Shot")));
     }
     if (formatVersion != kConfigArchiveFormatVersion) {
         return fail(invalidArchive);
@@ -309,7 +320,7 @@ ConfigurationArchiveReadResult ConfigurationArchive::read(const QString& archive
     if (schemaVersion > ConfigurationSchema::currentVersion()) {
         return fail(configArchiveTranslate(QT_TRANSLATE_NOOP(
             "snow_shot::storage::ConfigurationArchive",
-            "The configuration archive was created by a newer version of Snow Shot.")));
+            "The configuration archive was created by a newer version of Snow Shot")));
     }
     result.schemaVersion = schemaVersion;
     for (const auto& id : manifest.value(QStringLiteral("redacted_credentials")).toArray()) {
@@ -327,7 +338,19 @@ ConfigurationArchiveReadResult ConfigurationArchive::read(const QString& archive
     for (auto it = configuration.begin(); it != configuration.end(); ++it) {
         values.insert(it.key(), it.value());
     }
-    values = ConfigurationSchema::migrateLegacyValues(std::move(values));
+    const auto menuScopeKey = QStringLiteral("system/context_menu_mode");
+    const bool legacyMenuScope =
+        ConfigurationSchema::normalize(menuScopeKey, configuration.value(menuScopeKey)).valid;
+    const bool legacyAnnotation =
+        configuration.value(QStringLiteral("system/annotation_mode_when_opening_for_editing"))
+            .isBool();
+    const bool legacyAccessKey =
+        configuration.contains(QStringLiteral("context_menu_shortcuts/edit_with_snow_shot"));
+    values = ConfigurationSchema::migrateLegacyValues(std::move(values), schemaVersion,
+                                                      defaultContextMenuScope);
+    const auto menuOptionsKey = QStringLiteral("system/context_menu_options");
+    const bool inferredMenuOptions =
+        !configuration.contains(menuOptionsKey) && !legacyMenuScope && !legacyAnnotation;
     for (auto it = values.cbegin(); it != values.cend(); ++it) {
         if (it.key() == QLatin1String("storage/schema_version") ||
             !ConfigurationSchema::contains(it.key())) {
@@ -337,14 +360,43 @@ ConfigurationArchiveReadResult ConfigurationArchive::read(const QString& archive
             ConfigurationSchema::normalize(it.key(), it.value());
         if (normalized.valid) {
             result.values.insert(it.key(), normalized.value);
+            const auto raw = configuration.value(it.key());
+            if (raw.isUndefined() &&
+                (mouse::isKey(it.key()) ||
+                 (schemaVersion < 12 &&
+                  (((legacyMenuScope || legacyAnnotation) &&
+                    it.key() == u"system/context_menu_options") ||
+                   (legacyAccessKey && it.key().startsWith(u"context_menu_shortcuts/")))))) {
+                // Migration materializes a whole category only when its legacy settings
+                // were supplied. Include every resulting transfer in the import journal.
+                result.explicitlyImported.insert(it.key());
+            } else if (!raw.isUndefined()) {
+                const auto supplied = ConfigurationSchema::normalize(it.key(), raw);
+                const bool listIntact = !raw.isArray() || !supplied.value.isArray() ||
+                                        raw.toArray().size() == supplied.value.toArray().size();
+                if (supplied.valid && supplied.value == normalized.value && listIntact &&
+                    cloudSettingLayoutComplete(it.key(), raw))
+                    result.explicitlyImported.insert(it.key());
+            }
         }
     }
-    if (result.values.isEmpty()) {
+    // An inferred default cannot make an otherwise incompatible legacy archive importable.
+    if (result.values.isEmpty() || (inferredMenuOptions && result.values.size() == 1 &&
+                                    result.values.contains(menuOptionsKey))) {
         return fail(configArchiveTranslate(
             QT_TRANSLATE_NOOP("snow_shot::storage::ConfigurationArchive",
-                              "The configuration archive contains no compatible settings.")));
+                              "The configuration archive contains no compatible settings")));
     }
     return result;
+}
+
+void ConfigurationArchiveReadResult::preserveOmittedDirectories(
+    const QMap<QString, QJsonValue>& current) {
+    for (const auto& key : configArchiveLocalDirectoryKeys()) {
+        if (!values.contains(key) && current.contains(key)) {
+            values.insert(key, current.value(key));
+        }
+    }
 }
 
 void ConfigurationArchiveReadResult::preserveOmittedCredentials(

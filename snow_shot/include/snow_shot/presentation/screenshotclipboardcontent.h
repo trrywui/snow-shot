@@ -40,6 +40,8 @@ struct ScreenshotClipboardOriginalContent final {
 
     snow_shot::storage::PinnedTextFormat textFormat =
         snow_shot::storage::PinnedTextFormat::PlainText;
+    // Compact static file data captured during import for handoff to persistence.
+    QByteArray localFileBytes{};
 
     [[nodiscard]] bool isEmpty() const {
         return html.isEmpty() && text.isEmpty() && localFilePath.isEmpty();
@@ -105,6 +107,8 @@ struct ScreenshotClipboardContentSnapshot final {
     std::optional<PinnedColorSwatchStyle> colorSwatchStyle;
     QList<ScreenshotClipboardEncodedImage> encodedImages;
     std::optional<ScreenshotClipboardNativeDib> nativeDib;
+    // Native encoded bytes stay intact until the decode worker can use ImageIO.
+    QByteArray nativeTiff;
     QImage detachedImage;
     std::optional<ScreenshotClipboardLocalImage> localImage;
     QString html;
@@ -113,14 +117,15 @@ struct ScreenshotClipboardContentSnapshot final {
     qreal devicePixelRatio = 1.0;
     std::optional<ScreenshotClipboardPlacement> placement = std::nullopt;
     std::optional<ScreenshotClipboardAppearance> appearance = std::nullopt;
+    bool nativePngFallback = false;
 
     snow_shot::storage::PinnedTextFormat textFormat =
         snow_shot::storage::PinnedTextFormat::PlainText;
 
     [[nodiscard]] bool isValid() const {
         return !encodedImages.isEmpty() || (nativeDib.has_value() && nativeDib->isValid()) ||
-               !detachedImage.isNull() || localImage.has_value() || !html.isEmpty() ||
-               !text.isEmpty();
+               !nativeTiff.isEmpty() || !detachedImage.isNull() || localImage.has_value() ||
+               !html.isEmpty() || !text.isEmpty();
     }
 };
 
@@ -132,12 +137,18 @@ class ScreenshotClipboardContentReader final {
     // Optional admission for automation. The callback reserves total retained
     // and transient bytes before image copies, decoding, and rasterization.
     using AllocationCheck = std::function<bool(qint64)>;
+    // Called on the decode worker after image/file/color-card precedence is resolved.
+    // Return true to retain a text snapshot in the caller instead of rasterizing it;
+    // decode() then returns nullopt. HTML-only sources supply their decoded plain text.
+    using TextDeferral =
+        std::function<bool(const ScreenshotClipboardContentSnapshot&, const QString&)>;
     // Editors admit files against their raster budget; clipboard pins retain their own limits.
     enum class FilePurpose { Clipboard, ImageImport };
 
     [[nodiscard]] static QStringList supportedImageFileExtensions();
     [[nodiscard]] static QStringList supportedFileExtensions();
     [[nodiscard]] static QStringList localFilePaths(const QMimeData* mimeData);
+    [[nodiscard]] static bool hasSupportedInlineImage(const QMimeData* mimeData);
     // Match decode() precedence without fetching image bytes: inline images take priority
     // over accompanying file URLs. File-only publications keep their batch import path.
     [[nodiscard]] static QStringList filePathsForImport(const QMimeData* mimeData);
@@ -163,11 +174,14 @@ class ScreenshotClipboardContentReader final {
     [[nodiscard]] static std::optional<ScreenshotClipboardContentSnapshot>
     snapshotImage(QClipboard* clipboard, qreal devicePixelRatio, AllocationCheck allocate = {});
     [[nodiscard]] static std::optional<ScreenshotClipboardContentSnapshot>
+    snapshotImageMimeData(const QMimeData* mimeData, qreal devicePixelRatio,
+                          AllocationCheck allocate = {});
+    [[nodiscard]] static std::optional<ScreenshotClipboardContentSnapshot>
     snapshotMimeData(const QMimeData* mimeData, qreal devicePixelRatio, const QColor& baseColor,
                      AllocationCheck allocate = {});
     [[nodiscard]] static std::optional<ScreenshotClipboardContent>
     decode(ScreenshotClipboardContentSnapshot snapshot, CancellationCheck cancelled = {},
-           AllocationCheck allocate = {});
+           AllocationCheck allocate = {}, TextDeferral deferText = {});
 
     // Prepare animation pixels on the import worker before the GUI commits a
     // replacement. The fingerprint normalizes translation to the source bounds.
@@ -187,6 +201,20 @@ class ScreenshotClipboardContentReader final {
     renderOriginalText(const ScreenshotClipboardOriginalContent& original, qreal devicePixelRatio,
                        const QColor& baseColor = {}, AllocationCheck allocate = {},
                        std::optional<PinnedColorSwatchStyle> colorSwatchStyle = {});
+    // Keeps the original text layout but rasterizes directly into a bounded thumbnail.
+    [[nodiscard]] static std::optional<ScreenshotClipboardContent>
+    renderOriginalTextThumbnail(const ScreenshotClipboardOriginalContent& original,
+                                qreal devicePixelRatio, QSize targetSize, QSize* naturalSize,
+                                CancellationCheck cancelled = {},
+                                std::optional<PinnedColorSwatchStyle> colorSwatchStyle = {});
+
+  private:
+    [[nodiscard]] static std::optional<ScreenshotClipboardContent>
+    renderOriginalTextImpl(const ScreenshotClipboardOriginalContent& original,
+                           qreal devicePixelRatio, const QColor& baseColor,
+                           AllocationCheck allocate,
+                           std::optional<PinnedColorSwatchStyle> colorSwatchStyle, QSize targetSize,
+                           QSize* naturalSize, CancellationCheck cancelled);
 };
 
 #endif // SNOW_SHOT_PRESENTATION_SCREENSHOTCLIPBOARDCONTENT_H

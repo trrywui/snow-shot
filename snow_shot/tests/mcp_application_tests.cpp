@@ -1,3 +1,5 @@
+#include "login_item_test_support.h"
+#include <QSemaphore>
 #include "snow_shot/app/mcp/mcpapplicationservice.h"
 #include "snow_shot/app/mcp/mcpjobregistry.h"
 #include "snow_shot/presentation/globalshortcutmanager.h"
@@ -12,6 +14,7 @@
 #include "translation_test_support.h"
 #include "snow_shot/translation/translationservice.h"
 #include "snow_shot/update/updateservice.h"
+#include "../src/update/macosupdatedriver_p.h"
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QFileInfo>
@@ -27,11 +30,32 @@
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
+#ifdef Q_OS_WIN
+#include "shell_context_menu_test_registry.h"
+#include "snow_shot/app/distribution.h"
+#include "snow_shot/platform/windows/packagedcontextmenupreference.h"
+#endif
 
 namespace {
 using namespace snow_shot;
 using namespace snow_shot::app::mcp;
 namespace settings = presentation::settings;
+#ifdef Q_OS_MACOS
+class UnavailableUpdateDriver final : public update::detail::MacOSUpdateDriver {
+  public:
+    void start(const QString&) override {
+        changed({update::UpdateState::Idle, {}, {}, 0, 0}, true, false, false);
+    }
+    void setMode(const QString&) override {}
+    void check(bool) override {
+        finished(QStringLiteral("check"), QStringLiteral("failed"));
+    }
+    void download() override {}
+    void cancel() override {}
+    void install() override {}
+    void retranslate() override {}
+};
+#endif
 void require(bool value, const char* message) {
     if (!value) {
         std::cerr << message << '\n';
@@ -42,7 +66,18 @@ template <typename Call>
 void translationRetries(Call&& call, translation::TranslationService& translation,
                         McpJobRegistry& jobs, translation_tests::Server& provider,
                         int& selectionCaptures) {
-    require(call(QStringLiteral("translation_catalog")).ok, "translation catalog available");
+    const auto catalog = call(QStringLiteral("translation_catalog"));
+    require(catalog.ok, "translation catalog available");
+    const auto languages = catalog.result.value(QStringLiteral("languages")).toArray();
+    for (const auto& code : {QStringLiteral("hi"), QStringLiteral("th"), QStringLiteral("vi")})
+        require(
+            std::count_if(languages.cbegin(), languages.cend(),
+                          [&](const auto& value) {
+                              const auto language = value.toObject();
+                              return language.value(QStringLiteral("code")) == code &&
+                                     !language.value(QStringLiteral("name")).toString().isEmpty();
+                          }) == 1,
+            "MCP exposes each additional translation language with its name");
     translation_tests::waitUntil([&] { return !translation.loadingModels(); },
                                  "deterministic provider catalog completes");
     auto capturedPreferences = translation.preferences();
@@ -248,7 +283,17 @@ void runMcpApplicationTests() {
     const auto suspended = shortcuts.suspendRegistrations();
     Q_UNUSED(suspended);
     const auto registry = settings::buildBuiltInSettingsRegistry();
+#ifdef Q_OS_WIN
+    shell_context_menu_tests::Registry menuRegistry;
+    QTemporaryDir menuDirectory;
+    auto menuOptions = menuRegistry.options();
+    menuOptions.packagedPreferencePath = menuDirectory.filePath(QStringLiteral("menu-state"));
+    platform::windows::ShellContextMenuRegistration shellMenu(menuOptions);
+    settings::BuiltInSettingsBackend backend(shortcuts, nullptr, nullptr, nullptr, nullptr,
+                                             &shellMenu);
+#else
     settings::BuiltInSettingsBackend backend(shortcuts);
+#endif
     settings::SettingsRuntimeSession session(registry, backend);
     McpJobRegistry jobs;
     QTemporaryDir updateDirectory;
@@ -259,8 +304,14 @@ void runMcpApplicationTests() {
     updateOptions.githubApiUrl = QUrl(QStringLiteral("http://127.0.0.1/releases"));
     updateOptions.giteeApiUrl = QUrl(QStringLiteral("http://127.0.0.1/releases"));
     updateOptions.storeManaged = false;
-    // macOS rejects non-HTTPS before network access; Windows lacks its packaged helper here.
+    // macOS uses a deterministic failing driver; Windows lacks its packaged helper here.
+#ifdef Q_OS_MACOS
+    updateOptions.macOSDriverFactory = [] { return std::make_unique<UnavailableUpdateDriver>(); };
+#endif
     update::UpdateService updates(std::move(updateOptions));
+#ifdef Q_OS_MACOS
+    updates.start();
+#endif
     translation_tests::Server provider;
     SnowShotApiClient api(provider.url());
     auto& translation = translation::TranslationService::forClient(
@@ -457,6 +508,41 @@ void runMcpApplicationTests() {
             "reused token with different arguments rejected");
     require(jobs.list(71).isEmpty(), "synchronous settings patches release reserved job capacity");
 
+#ifdef Q_OS_WIN
+    const auto pinId = QStringLiteral("pin_to_screen");
+    const auto editId = QStringLiteral("edit_images");
+    require(backend.applyMultiSelectValue(settings::SettingsMultiSelectBinding::ContextMenuOptions,
+                                          {pinId, editId}) &&
+                backend.applySelectValue(settings::SettingsSelectBinding::ContextMenuMode,
+                                         QStringLiteral("images_only")),
+            "enable two actions in the isolated Explorer menu");
+    constexpr auto menuScope = settings::SettingsLocalShortcutScope::WindowsContextMenu;
+    const auto* pinField = registry.fieldForLocalShortcut(menuScope, pinId);
+    const auto* editField = registry.fieldForLocalShortcut(menuScope, editId);
+    require(pinField && editField, "both Explorer shortcuts are discoverable through MCP");
+    const QJsonObject menuPatch{{pinField->id, QJsonArray{QStringLiteral("P")}},
+                                {editField->id, QJsonArray{QStringLiteral("E")}}};
+    const auto menuWrite = call(QStringLiteral("settings_update"),
+                                {{QStringLiteral("values"), menuPatch}}, configuration.revision());
+    const auto menu = shellMenu.preferences(configuration.snapshot());
+    require(menuWrite.ok && menu.actions[0] == 'P' && menu.actions[4] == 'E',
+            "the MCP shortcut batch commits both access keys");
+    if (app::distribution::isStoreManaged()) {
+        require(platform::windows::packaged_context_menu::readPreference(
+                    menuOptions.packagedPreferencePath.toStdWString()) == menu,
+                "the MCP batch publishes both access keys to the Store projection");
+    } else {
+        const auto label = [&](const QString& action) {
+            const auto verb = app::edition::registryName() + QStringLiteral(".File.") + action;
+            const auto path = shell_context_menu_tests::Registry::path(QStringLiteral("png"), verb);
+            return shell_context_menu_tests::stringText(
+                menuRegistry.keys.value(path).values.value({}));
+        };
+        require(label(pinId).endsWith(u" (&P)") && label(editId).endsWith(u" (&E)"),
+                "the MCP batch publishes both access keys to the Explorer registry");
+    }
+#endif
+
     const auto* autoHideField =
         registry.field(QStringLiteral("screen-recording.auto-hide-toolbar"));
     require(autoHideField != nullptr && autoHideField->kind == settings::SettingsFieldKind::Switch,
@@ -484,6 +570,23 @@ void runMcpApplicationTests() {
                 true,
         "MCP toolbar auto-hide updates persist and publish the same boolean as the UI");
     const auto autoHideRevision = configuration.revision();
+    int explicitAssignments = 0;
+    const auto watchAssignment = QObject::connect(
+        &configuration, &storage::ConfigurationStore::valuesCommitted, &session,
+        [&](storage::ConfigurationWriteOrigin origin, const auto& previous, const auto& values) {
+            const auto key = autoHideField->configurationKey;
+            if (origin == storage::ConfigurationWriteOrigin::Explicit && values.contains(key) &&
+                previous.value(key) == values.value(key))
+                ++explicitAssignments;
+        });
+    const auto sameValueAssignment = call(
+        QStringLiteral("settings_update"),
+        {{QStringLiteral("values"), QJsonObject{{autoHideField->id, true}}}}, autoHideRevision);
+    QObject::disconnect(watchAssignment);
+    require(
+        sameValueAssignment.ok && explicitAssignments == 1 &&
+            configuration.revision() == autoHideRevision,
+        "same-value MCP assignment records one explicit sync operation at the existing revision");
     require(
         call(QStringLiteral("settings_update"),
              {{QStringLiteral("values"), QJsonObject{{autoHideField->id, QStringLiteral("true")}}}},
@@ -614,14 +717,13 @@ void runMcpApplicationTests() {
     }
     const auto historyField =
         std::find_if(registry.fields().cbegin(), registry.fields().cend(), [](const auto& item) {
-            return item.configurationKey == u"capture_history/enabled";
+            return item.configurationKey == u"capture_history/retention_mode";
         });
     require(historyField != registry.fields().cend(), "history runtime setting exists");
     const auto policyWrite =
         call(QStringLiteral("settings_update"),
              {{QStringLiteral("values"),
-               QJsonObject{
-                   {historyField->id, !session.state(historyField->id).acceptedValue.toBool()}}}},
+               QJsonObject{{historyField->id, QStringLiteral("results_only")}}}},
              configuration.revision());
     const auto policyJob = policyWrite.result.value(QStringLiteral("job_id")).toString();
     require(policyWrite.ok && !policyJob.isEmpty() &&
@@ -642,6 +744,9 @@ void runMcpApplicationTests() {
                     QStringLiteral("completed") &&
                 !session.state(historyField->id).busy,
             "history policy job reports the committed runtime value");
+    require(!session.state(QStringLiteral("history.compression-level")).enabled &&
+                session.state(historyField->id).acceptedValue == QStringLiteral("results_only"),
+            "results-only history disables original display compression");
     const auto policyReset = call(QStringLiteral("settings_reset"),
                                   {{QStringLiteral("page_id"), historyField->pageId},
                                    {QStringLiteral("section_id"), historyField->sectionId}},
@@ -716,21 +821,39 @@ void runMcpApplicationTests() {
             "shutdown replay never repeats accepted action");
     QTemporaryDir temporary;
     const auto path = temporary.filePath(QStringLiteral("redacted.zip"));
+    const QMap<QString, QJsonValue> sourceDirectories{
+        {QStringLiteral("screenshot/image_save_directory"),
+         temporary.filePath(QStringLiteral("source-images"))},
+        {QStringLiteral("screen_recording/video_save_directory"),
+         temporary.filePath(QStringLiteral("source-videos"))},
+        {QStringLiteral("screenshot/last_manual_save_directory"),
+         temporary.filePath(QStringLiteral("source-manual"))}};
+    require(configuration.setValues(sourceDirectories), "seed MCP export directories");
     require(call(QStringLiteral("configuration_export"), {{QStringLiteral("path"), path}}).ok,
             "configuration export uses bounded worker");
     const auto archive = storage::ConfigurationArchive::read(path);
     require(archive.isValid() && archive.redactedCredentialIds.contains(model.id),
             "configuration archive records redacted provider identities");
+    auto receivingDirectories = sourceDirectories;
+    for (auto it = receivingDirectories.begin(); it != receivingDirectories.end(); ++it) {
+        require(!archive.values.contains(it.key()) &&
+                    configuration.value(it.key()) == sourceDirectories.value(it.key()),
+                "MCP exports must omit local directories without changing their stored values");
+        it.value() =
+            temporary.filePath(QStringLiteral("receiving-%1").arg(it.key().section(u'/', 1)));
+    }
+    require(configuration.setValues(receivingDirectories), "seed receiving MCP directories");
     const auto archivedTheme =
         archive.values.value(QStringLiteral("interface/theme_mode")).toString();
     require(session.applySelectValue(settings::SettingsSelectBinding::Theme,
                                      archivedTheme == u"dark" ? QStringLiteral("light")
                                                               : QStringLiteral("dark")),
             "set a different runtime theme before import");
-    const bool archivedHistoryEnabled =
-        archive.values.value(QStringLiteral("capture_history/enabled")).toBool();
-    require(session.applySwitchValue(settings::SettingsSwitchBinding::HistoryEnabled,
-                                     !archivedHistoryEnabled),
+    const QString archivedHistoryMode =
+        archive.values.value(QStringLiteral("capture_history/retention_mode")).toString();
+    require(session.applySelectValue(settings::SettingsSelectBinding::HistoryRetentionMode,
+                                     archivedHistoryMode == u"full" ? QStringLiteral("disabled")
+                                                                    : QStringLiteral("full")),
             "set a different asynchronous history policy before import");
     translation_tests::waitUntil([&] { return !storage.status().historyPolicyUpdating; },
                                  "pre-import history policy commits");
@@ -746,13 +869,18 @@ void runMcpApplicationTests() {
         QCoreApplication::processEvents();
         QThread::msleep(1);
     }
-    require(jobs.get(71, jobId)->value(QStringLiteral("status")) == QStringLiteral("completed") &&
-                session.selectValue(settings::SettingsSelectBinding::Theme).toString() ==
-                    archivedTheme &&
-                !storage.status().historyPolicyUpdating &&
-                session.switchValue(settings::SettingsSwitchBinding::HistoryEnabled) ==
-                    archivedHistoryEnabled,
-            "configuration import waits for runtime theme and asynchronous history policy");
+    require(
+        jobs.get(71, jobId)->value(QStringLiteral("status")) == QStringLiteral("completed") &&
+            session.selectValue(settings::SettingsSelectBinding::Theme).toString() ==
+                archivedTheme &&
+            !storage.status().historyPolicyUpdating &&
+            session.selectValue(settings::SettingsSelectBinding::HistoryRetentionMode).toString() ==
+                archivedHistoryMode,
+        "configuration import waits for runtime theme and asynchronous history policy");
+    for (auto it = receivingDirectories.cbegin(); it != receivingDirectories.cend(); ++it) {
+        require(configuration.value(it.key()) == it.value(),
+                "MCP imports must preserve receiving directories omitted from the archive");
+    }
     require(call(QStringLiteral("history_list"), {{QStringLiteral("limit"), 0}}).errorCode ==
                 QStringLiteral("invalid_parameters"),
             "history page limits enforced");
@@ -761,7 +889,7 @@ void runMcpApplicationTests() {
                 .errorCode == QStringLiteral("invalid_cursor"),
         "history cursor validated");
     auto historyPolicy = storage.captureHistory().policy();
-    historyPolicy.enabled = true;
+    historyPolicy.mode = storage::CaptureHistoryMode::Full;
     require(storage.captureHistory().updatePolicy(historyPolicy).get().success,
             "enable history image fixture publication");
     QImage historyImage(23, 17, QImage::Format_RGBA8888);
@@ -844,12 +972,7 @@ void runMcpApplicationTests() {
     translationRetries(call, translation, jobs, provider, selectionCaptures);
     require(call(QStringLiteral("updates_action"),
                  {{QStringLiteral("action"), QStringLiteral("download")}})
-                    .errorCode ==
-#ifdef Q_OS_MACOS
-                QStringLiteral("unsupported"),
-#else
-                QStringLiteral("invalid_state"),
-#endif
+                    .errorCode == QStringLiteral("invalid_state"),
             "download requires an available update");
     ScreenshotMcpRequest updateRequest;
     updateRequest.connectionId = 71;
@@ -923,7 +1046,7 @@ void runMcpApplicationTests() {
         translation_tests::waitUntil([&] { return !storage.status().pinnedClearing; },
                                      "cleanup finishes independently of its retired observer");
     }
-    for (int variant = 0; variant < 3; ++variant) {
+    for (int variant = 0; variant < 4; ++variant) {
         McpJobRegistry lifetimeJobs;
         auto lifetimePorts = ports;
         lifetimePorts.jobs = &lifetimeJobs;
@@ -941,10 +1064,8 @@ void runMcpApplicationTests() {
             request.params = {{QStringLiteral("action"), QStringLiteral("check")}};
         } else if (variant == 1) {
             request.method = QStringLiteral("snow_shot_settings_update");
-            request.params = {
-                {QStringLiteral("values"),
-                 QJsonObject{
-                     {historyField->id, !session.state(historyField->id).acceptedValue.toBool()}}}};
+            request.params = {{QStringLiteral("values"),
+                               QJsonObject{{historyField->id, QStringLiteral("results_only")}}}};
             request.expectedRevision = configuration.revision();
         } else {
             const QString directory =
@@ -970,9 +1091,13 @@ void runMcpApplicationTests() {
                            storage.status().appUsage.thumbnailCacheBytes >= 64;
                 },
                 "thumbnail cleanup is admitted after the seeded cache usage scan finishes");
-            request.method = QStringLiteral("snow_shot_settings_action");
-            request.params = {
-                {QStringLiteral("field_id"), QStringLiteral("storage.clear-thumbnails")}};
+            request.method = variant == 2 ? QStringLiteral("snow_shot_settings_action")
+                                          : QStringLiteral("snow_shot_storage_cleanup");
+            request.params =
+                variant == 2
+                    ? QJsonObject{{QStringLiteral("field_id"),
+                                   QStringLiteral("storage.clear-thumbnails")}}
+                    : QJsonObject{{QStringLiteral("kind"), QStringLiteral("thumbnail_cache")}};
             request.expectedRevision = configuration.revision();
         }
         QString terminalStatus;
@@ -1005,7 +1130,7 @@ void runMcpApplicationTests() {
         translation_tests::waitUntil([&] { return !ownedService; },
                                      "terminal job observers can retire owned observations");
         require(responses == 1, "terminal observers retire their service after its accepted reply");
-        if (variant == 2) {
+        if (variant >= 2) {
             const auto message =
                 QStringLiteral("thumbnail cleanup completes after observer retirement: "
                                "status=%1 error=%2 file_exists=%3 cache_clearing=%4")
@@ -1121,4 +1246,84 @@ void runMcpTranslationTests() {
     };
     translationRetries(call, translation, jobs, provider, selectionCaptures);
     service.shutdown();
+}
+
+void runMcpLoginItemImportTests() {
+#ifdef Q_OS_MACOS
+    using namespace platform::macos;
+    auto& storage = storage::ApplicationStorage::instance();
+    auto& configuration = storage.configuration();
+    presentation::GlobalShortcutManager shortcuts;
+    static_cast<void>(shortcuts.suspendRegistrations());
+    const auto registry = settings::buildBuiltInSettingsRegistry();
+    const QString enabledKey = QStringLiteral("system/auto_start_at_boot");
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        require(configuration.setValue(enabledKey, false), "MCP login import baseline");
+        bool enabled = false;
+        std::atomic_bool blockQuery{false};
+        QSemaphore entered;
+        QSemaphore release;
+        LoginItemService login(
+            {[&] {
+                 if (blockQuery.exchange(false)) {
+                     entered.release();
+                     release.acquire();
+                 }
+                 return LoginItemSnapshot{
+                     enabled ? LoginItemStatus::Enabled : LoginItemStatus::Unregistered, {}};
+             },
+             [&](bool value) {
+                 if (scenario == 1)
+                     return LoginItemResult{false, QStringLiteral("native failure")};
+                 enabled = value;
+                 return LoginItemResult{};
+             },
+             [&](bool value) { return configuration.setValue(enabledKey, value); }});
+        login_item_test::idle(login);
+        settings::BuiltInSettingsBackend backend(shortcuts, nullptr, nullptr, nullptr, &login);
+        settings::SettingsRuntimeSession session(registry, backend);
+        McpJobRegistry jobs;
+        McpApplicationService::Ports ports;
+        ports.storage = &storage;
+        ports.settings = &session;
+        ports.jobs = &jobs;
+        auto service = std::make_unique<McpApplicationService>(ports);
+        QTemporaryDir directory;
+        const QString path = directory.filePath(QStringLiteral("import.zip"));
+        auto values = configuration.snapshot();
+        values.insert(enabledKey, true);
+        require(storage::ConfigurationArchive::write(
+                    path, values, storage::ConfigurationStore::currentSchemaVersion())
+                    .isEmpty(),
+                "MCP import fixture");
+        blockQuery = true;
+        ScreenshotMcpRequest request;
+        request.connectionId = 71;
+        request.requestId = QStringLiteral("login-import");
+        request.method = QStringLiteral("snow_shot_configuration_import");
+        request.params = {{QStringLiteral("path"), path}};
+        request.expectedRevision = configuration.revision();
+        std::optional<ScreenshotMcpResponse> response;
+        service->request(request, [&](auto result) { response = std::move(result); });
+        login_item_test::waitFor([&] { return entered.tryAcquire(); });
+        require(response && response->ok, "MCP responds with job while native query is blocked");
+        const auto id = response->result.value(QStringLiteral("job_id")).toString();
+        require(jobs.get(71, id)->value(QStringLiteral("status")).toString() == u"running",
+                "MCP does not report native import success before completion");
+        if (scenario == 2) {
+            service.reset();
+            require(login.pending(), "MCP destruction never waits for blocked native completion");
+        }
+        release.release();
+        login_item_test::idle(login);
+        if (scenario != 2) {
+            login_item_test::waitFor([&] {
+                return jobs.get(71, id)->value(QStringLiteral("status")).toString() != u"running";
+            });
+            require(jobs.get(71, id)->value(QStringLiteral("status")).toString() ==
+                        (scenario == 1 ? u"failed" : u"completed"),
+                    "MCP reports the actual asynchronous native outcome");
+        }
+    }
+#endif
 }

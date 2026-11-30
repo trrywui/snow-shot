@@ -11,6 +11,7 @@
 #include "widgets/input_line_edit.h"
 #include "widgets/popover.h"
 #include "widgets/select.h"
+#include "widgets/slider.h"
 
 #include <QApplication>
 #include <QContextMenuEvent>
@@ -43,7 +44,7 @@ void require(bool condition, const char* message) {
 ScreenshotToolPalette::Options options() {
     ScreenshotToolPalette::Options result;
     result.showTextTool = true;
-    result.showSerialNumberTool = true;
+    result.showSequenceNumberTool = true;
     result.showFilterTool = true;
     result.showWatermarkTool = true;
     result.showSpotlightTool = true;
@@ -124,6 +125,93 @@ QJsonArray documentSlots(const SnowCanvasRuntime& runtime) {
         .value(QStringLiteral("slots"))
         .toArray();
 }
+void boundDraftEditsReachOtherEditorsAndPreserveUneditedFields() {
+    namespace storage = snow_shot::storage;
+    auto& config = storage::ApplicationStorage::instance().configuration();
+    const auto saved = config.snapshot();
+    const auto restore =
+        qScopeGuard([&] { require(config.applySnapshot(saved), "restore styles"); });
+    require(storage::DrawingSettings().setSyncToolColors(false), "set independent tool colors");
+    const auto serial = QStringLiteral("drawing/serial_number_text_style");
+    const auto shape = QStringLiteral("drawing/shape_text_style");
+    const auto plainArrow = QStringLiteral("drawing/arrow_style");
+    const auto seqArrow = QStringLiteral("drawing/serial_number_arrow_style");
+    const auto size = QStringLiteral("font_size");
+    const auto width = QStringLiteral("stroke_width");
+    const auto marker = QStringLiteral("future_field");
+    const QJsonObject serialStyle{{size, 47}, {QStringLiteral("bold"), true}, {marker, 5}};
+    const QJsonObject shapeStyle{{size, 32}, {QStringLiteral("italic"), true}, {marker, 8}};
+    require(config.setValues({{serial, serialStyle},
+                              {shape, shapeStyle},
+                              {plainArrow, QJsonObject{{width, 2}, {marker, 1}}},
+                              {seqArrow, QJsonObject{{width, 9}, {marker, 2}}}}),
+            "seed independent styles with unknown future properties");
+    const auto initial = screenshotCanvasToolStyleDefaults();
+    SnowCanvasWidget canvas;
+    SnowCanvasWidget peer;
+    ScreenshotToolPalette palette(options());
+    ScreenshotToolPalette peerPalette(options());
+    ScreenshotStyleBinding binding(palette, canvas, &palette);
+    ScreenshotStyleBinding peerBinding(peerPalette, peer, &peerPalette);
+    const auto start = [](SnowCanvasWidget& editor) {
+        editor.resize(500, 310);
+        editor.show();
+        require(editor.setCanvasTool(SnowCanvasTool::SerialNumber), "start sequence label");
+        mouse(editor, QEvent::MouseButtonPress, {80, 80});
+        mouse(editor, QEvent::MouseMove, {220, 120});
+        mouse(editor, QEvent::MouseButtonRelease, {220, 120});
+        require(editor.hasActiveTextEditing(), "drag starts a new sequence label draft");
+    };
+    start(peer);
+    start(canvas);
+    auto patch = initial.text;
+    patch.fontSize = 38;
+    require(canvas.canvasStyleToolbarState().textStyle ==
+                    initial.resolvedBoundStyles().serialNumberText &&
+                canvas.commitStyleEdit(SnowCanvasTextEdit{patch, SnowCanvasTextStyleMixedFontSize}),
+            "a sequence draft accepts a font-size-only edit");
+    auto expected = serialStyle;
+    expected.insert(size, 38);
+    require(
+        config.value(serial) == expected && config.value(shape) == shapeStyle &&
+            screenshotCanvasToolStyleDefaults().text == initial.text &&
+            peer.canvasStyleToolbarState().textStyle.fontSize == 47 &&
+            peerPalette.creationStyleDefaults().resolvedBoundStyles().serialNumberText.fontSize ==
+                38,
+        "only the scenario and field change while a peer draft keeps its own appearance");
+    QKeyEvent cancel(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+    QApplication::sendEvent(&canvas, &cancel);
+    require(!canvas.hasActiveTextEditing() && canvas.undo() && config.value(serial) == expected,
+            "cancelling a draft and undoing its canvas gesture preserve its style preference");
+    require(canvas.setCanvasTool(SnowCanvasTool::SerialNumber), "activate sequence numbers");
+    mouse(canvas, QEvent::MouseButtonPress, {350, 200});
+    mouse(canvas, QEvent::MouseButtonRelease, {350, 200});
+    require(canvas.setCanvasTool(SnowCanvasTool::Select), "select the new badge");
+    mouse(canvas, QEvent::MouseButtonPress, {350, 200});
+    mouse(canvas, QEvent::MouseButtonRelease, {350, 200});
+    require(canvas.createSerialNumberText() && canvas.canvasStyleToolbarState().textStyle.bold &&
+                canvas.canvasStyleToolbarState().textStyle.fontSize == 38,
+            "Create Text uses the preference edited while dragging a sequence label");
+    patch.fontSize = 51;
+    require(persistScreenshotCanvasStyleEdit(
+                SnowCanvasTextEdit{patch, SnowCanvasTextStyleMixedFontSize,
+                                   SnowCanvasSerialNumberText | SnowCanvasShapeText}),
+            "apply one text edit across two scenarios");
+    auto expectedShape = shapeStyle;
+    expected.insert(size, 51);
+    expectedShape.insert(size, 51);
+    require(config.value(serial) == expected && config.value(shape) == expectedShape,
+            "bulk edits preserve the remaining properties of each label style");
+    auto arrow = initial.arrow;
+    arrow.strokeWidth = 6;
+    require(persistScreenshotCanvasStyleEdit(SnowCanvasShapeEdit{
+                arrow, SnowCanvasShapeStylePropertyStrokeWidth, SnowCanvasShapeKind::Arrow,
+                SnowCanvasStandaloneArrow | SnowCanvasSerialNumberArrow}) &&
+                config.value(plainArrow).toObject() == QJsonObject{{width, 6}, {marker, 1}} &&
+                config.value(seqArrow).toObject() == QJsonObject{{width, 6}, {marker, 2}},
+            "bulk arrow edits preserve each profile's other settings");
+}
+
 void arrowCreationDefaultsRestoreShaftAndRatio() {
     SnowCanvasWidget canvas;
     auto defaults = screenshotCanvasToolStyleDefaults();
@@ -231,7 +319,7 @@ void creationDefaultsPreserveDocumentAndEditingCleanup() {
                 !observedTools.contains(SnowCanvasTool::PenFilter),
             "restoring a non-filter tool must not transiently activate either filter");
 }
-void serialNumberAppearanceDefaultsPreserveSessionSequences() {
+void sequenceNumberAppearanceDefaultsPreserveSessionSequences() {
     const SnowCanvasSerialNumberNumericType types[] = {
         SnowCanvasSerialNumberNumericType::Arabic,
         SnowCanvasSerialNumberNumericType::Roman,
@@ -307,7 +395,7 @@ void serialNumberAppearanceDefaultsPreserveSessionSequences() {
         }
     }
 }
-void selectedSerialNumberToolbarEditsContinueCreationSequence() {
+void selectedSequenceNumberToolbarEditsContinueCreationSequence() {
     for (int editPath = 0; editPath < 3; ++editPath) {
         SnowCanvasRuntime runtime;
         SnowCanvasWidget canvas(runtime);
@@ -325,7 +413,7 @@ void selectedSerialNumberToolbarEditsContinueCreationSequence() {
                     canvas.setCanvasTool(SnowCanvasTool::SerialNumber),
                 "prepare sequence toolbar fixture");
         const auto creationStyle = canvas.canvasStyleToolbarState().serialNumberStyle;
-        palette.setActiveTool(ScreenshotToolPalette::Tool::SerialNumber);
+        palette.setActiveTool(ScreenshotToolPalette::Tool::SequenceNumber);
         palette.show();
         QApplication::processEvents();
         for (const QPointF point : {QPointF(80, 80), QPointF(250, 80), QPointF(420, 80)}) {
@@ -391,7 +479,7 @@ void selectedSerialNumberToolbarEditsContinueCreationSequence() {
     }
 }
 
-void selectedSerialNumberSizeEditsUpdateCreationAppearance() {
+void selectedSequenceNumberSizeEditsUpdateCreationAppearance() {
     const auto original = screenshotCanvasToolStyleDefaults();
     const auto restore =
         qScopeGuard([&] { static_cast<void>(persistScreenshotCanvasToolStyles(original)); });
@@ -425,7 +513,7 @@ void selectedSerialNumberSizeEditsUpdateCreationAppearance() {
         require(canvas.setViewportCamera(200, 150, 1) &&
                     canvas.setCanvasTool(SnowCanvasTool::SerialNumber),
                 "prepare selected sequence size fixture");
-        palette.setActiveTool(ScreenshotToolPalette::Tool::SerialNumber);
+        palette.setActiveTool(ScreenshotToolPalette::Tool::SequenceNumber);
         mouse(canvas, QEvent::MouseButtonPress, {80, 80});
         mouse(canvas, QEvent::MouseButtonRelease, {80, 80});
         applyScreenshotCanvasToolStyles(canvas, defaults);
@@ -495,7 +583,7 @@ void selectedSerialNumberSizeEditsUpdateCreationAppearance() {
     }
 }
 
-void selectedSerialNumberEditsUpdateCreationAppearance() {
+void selectedSequenceNumberEditsUpdateCreationAppearance() {
     constexpr quint32 properties =
         SnowCanvasSerialNumberStyleMixedNumber | SnowCanvasSerialNumberStyleMixedColor |
         SnowCanvasSerialNumberStyleMixedFill | SnowCanvasSerialNumberStyleMixedFillStyle |
@@ -529,7 +617,7 @@ void selectedSerialNumberEditsUpdateCreationAppearance() {
     require(canvas.setViewportCamera(200, 150, 1) &&
                 canvas.setCanvasTool(SnowCanvasTool::SerialNumber),
             "prepare selected serial number style fixture");
-    palette.setActiveTool(ScreenshotToolPalette::Tool::SerialNumber);
+    palette.setActiveTool(ScreenshotToolPalette::Tool::SequenceNumber);
     palette.show();
     QApplication::processEvents();
     mouse(canvas, QEvent::MouseButtonPress, {80, 80});
@@ -637,7 +725,7 @@ void selectedSerialNumberEditsUpdateCreationAppearance() {
                 screenshotCanvasToolStyleDefaults().serialNumber.fontSize == 32,
             "editing creation styles still remembers and saves future preferences");
 }
-void newScreenshotDocumentRestartsSerialNumberSequences() {
+void newScreenshotDocumentRestartsSequenceNumberSequences() {
     const SnowCanvasSerialNumberNumericType types[] = {
         SnowCanvasSerialNumberNumericType::Arabic,
         SnowCanvasSerialNumberNumericType::Roman,
@@ -659,7 +747,7 @@ void newScreenshotDocumentRestartsSerialNumberSequences() {
         applyScreenshotCanvasToolStyles(canvas, defaults);
         require(canvas.setCanvasTool(SnowCanvasTool::SerialNumber),
                 "activate screenshot numbering");
-        palette.setActiveTool(ScreenshotToolPalette::Tool::SerialNumber);
+        palette.setActiveTool(ScreenshotToolPalette::Tool::SequenceNumber);
         const auto viewport = canvas.viewportId();
         for (int capture = 0; capture < 3; ++capture) {
             if (capture > 0) {
@@ -1342,18 +1430,19 @@ void runScreenshotStyleBindingTests() {
     textEmphasisButtonsPersistDefaultsWithoutEndingDrafts();
     propertyPatchesPreserveOtherEditorsAndProgrammaticState();
     allStyleFamiliesPersistOnlyTheirPatch();
+    boundDraftEditsReachOtherEditorsAndPreserveUneditedFields();
     toolbarAndCanvasShareFontCommit();
     sharedScreenshotRuntimeKeepsDraftEditsTransient();
     runScreenshotSelectedFilterStyleTests();
     runWatermarkPersistenceTests();
 }
 
-void runScreenshotSerialNumberRestartTests() {
-    selectedSerialNumberToolbarEditsContinueCreationSequence();
-    selectedSerialNumberSizeEditsUpdateCreationAppearance();
-    selectedSerialNumberEditsUpdateCreationAppearance();
-    serialNumberAppearanceDefaultsPreserveSessionSequences();
-    newScreenshotDocumentRestartsSerialNumberSequences();
+void runScreenshotSequenceNumberRestartTests() {
+    selectedSequenceNumberToolbarEditsContinueCreationSequence();
+    selectedSequenceNumberSizeEditsUpdateCreationAppearance();
+    selectedSequenceNumberEditsUpdateCreationAppearance();
+    sequenceNumberAppearanceDefaultsPreserveSessionSequences();
+    newScreenshotDocumentRestartsSequenceNumberSequences();
     const auto original = screenshotCanvasToolStyleDefaults();
     const auto restore =
         qScopeGuard([&] { static_cast<void>(persistScreenshotCanvasToolStyles(original)); });
@@ -1387,7 +1476,7 @@ void runScreenshotSerialNumberRestartTests() {
             .toLongLong();
     };
     require(create({40, 150}) == 50, "create the existing high sequence number");
-    palette.setActiveTool(ScreenshotToolPalette::Tool::SerialNumber);
+    palette.setActiveTool(ScreenshotToolPalette::Tool::SequenceNumber);
     palette.setStyleToolbarState(canvas.canvasStyleToolbarState());
     palette.show();
     QApplication::processEvents();
@@ -1678,4 +1767,103 @@ void runAngleStyleBindingTests() {
     palettePixelWheel();
     require(runtime.serializeDocumentHistory() != secondSelection,
             "changing selected angle resets the palette's fractional wheel remainder");
+}
+
+void runBracketStyleBindingTests() {
+    SnowCanvasRuntime runtime;
+    SnowCanvasWidget canvas(runtime);
+    canvas.resize(400, 300);
+    canvas.setWheelZoomEnabled(false);
+    auto defaults = screenshotCanvasToolStyleDefaults();
+    defaults.bracket.strokeWidth = 5;
+    auto settings = options();
+    settings.styleDefaults = defaults;
+    ScreenshotToolPalette palette(settings);
+    QObject::connect(&canvas, &SnowCanvasWidget::styleToolbarStateChanged, &palette,
+                     [&]() { palette.setStyleToolbarState(canvas.canvasStyleToolbarState()); });
+    QObject::connect(&palette, &ScreenshotToolPalette::selectionOpacityChanged, &canvas,
+                     [&](qreal opacity) {
+                         require(canvas.setSelectedOpacity(opacity), "apply bracket opacity");
+                     });
+    int saves = 0;
+    ScreenshotStyleBinding binding(palette, canvas, &palette, {}, [&](const SnowCanvasStyleEdit&) {
+        ++saves;
+        return true;
+    });
+    applyScreenshotCanvasToolStyles(canvas, defaults);
+    require(canvas.setCanvasTool(SnowCanvasTool::Bracket), "activate shared bracket style binding");
+    palette.setActiveTool(ScreenshotToolPalette::Tool::Bracket);
+    auto changed = defaults.bracket;
+    changed.strokeWidth = 7;
+    require(canvas.commitStyleEdit(SnowCanvasBracketStyleEdit{changed, 2}) && saves == 1 &&
+                palette.creationStyleDefaults().bracket == changed &&
+                canvas.canvasBracketStyle() == changed,
+            "shared host binding applies and persists bracket style patches once");
+    require(palette.creationStyleDefaults() != defaults,
+            "style default equality detects independent bracket appearance changes");
+
+    WheelStepAccumulator accumulator;
+    const auto hostWheel = [&](int pixels, int angle,
+                               Qt::KeyboardModifiers modifiers = Qt::NoModifier) {
+        QWheelEvent event({200, 150}, {200, 150}, {0, pixels}, {0, angle}, Qt::NoButton, modifiers,
+                          Qt::ScrollUpdate, false);
+        return handleScreenshotStyleWheel(palette, canvas, event, accumulator);
+    };
+    const auto camera = canvas.canvasToViewTransform();
+    const auto beforeWidth = canvas.canvasStyleToolbarState();
+    require(hostWheel(0, 120) && canvas.canvasBracketStyle().strokeWidth == 8 && saves == 2,
+            "canvas wheel routes bracket width through the shared style binding once");
+    require(canvas.canvasStyleToolbarState() != beforeWidth,
+            "toolbar state equality detects bracket appearance changes");
+    auto mixedWidth = beforeWidth;
+    mixedWidth.bracketStyleMixed =
+        static_cast<quint32>(SnowCanvasBracketStyleProperty::StrokeWidth);
+    require(mixedWidth != beforeWidth, "toolbar state equality detects mixed bracket properties");
+    require(hostWheel(-1, 120) && canvas.canvasBracketStyle().strokeWidth == 7 && saves == 3,
+            "precise bracket wheel direction takes precedence over angle delta");
+    for (const auto modifiers : {Qt::ControlModifier, Qt::ShiftModifier, Qt::AltModifier})
+        require(!hostWheel(0, 120, modifiers) && canvas.canvasBracketStyle().strokeWidth == 7 &&
+                    saves == 3,
+                "modified host wheels leave bracket style unchanged");
+    require(canvas.canvasToViewTransform() == camera,
+            "bracket style wheels leave the camera unchanged");
+
+    require(runtime.setAutomaticallySelectNewlyCreatedElements(true), "select new bracket");
+    mouse(canvas, QEvent::MouseButtonPress, {100, 50});
+    mouse(canvas, QEvent::MouseMove, {180, 250});
+    require(hostWheel(0, 120), "bracket width wheel updates the active creation preview");
+    mouse(canvas, QEvent::MouseButtonRelease, {180, 250});
+    require(canvas.canvasStyleToolbarState().source ==
+                    SnowCanvasStyleToolbarSource::SelectedBracket &&
+                canvas.canvasBracketStyle().strokeWidth == 8,
+            "bracket commits with the preview's updated width");
+    require(hostWheel(0, -120) && canvas.canvasBracketStyle().strokeWidth == 7,
+            "shared host wheel edits the selected bracket");
+    require(canvas.undo() && canvas.canvasBracketStyle().strokeWidth == 8 && canvas.redo() &&
+                canvas.canvasBracketStyle().strokeWidth == 7,
+            "selected bracket wheel styling undoes and redoes atomically");
+    for (const double limit : {1.0, 72.0}) {
+        auto style = canvas.canvasBracketStyle();
+        style.strokeWidth = limit;
+        require(canvas.commitStyleEdit(
+                    SnowCanvasBracketStyleEdit{style, 2, SnowCanvasStyleEditTarget::Selection}),
+                "prepare selected bracket width boundary");
+        const int before = saves;
+        require(hostWheel(0, limit == 1 ? -120 : 120) && saves == before &&
+                    canvas.canvasBracketStyle().strokeWidth == limit,
+                "bracket boundary wheel is consumed without duplicate edits or saves");
+    }
+
+    require(canvas.setCanvasTool(SnowCanvasTool::Select), "select bracket opacity");
+    palette.setActiveTool(ScreenshotToolPalette::Tool::Select);
+    require(canvas.setSelectedOpacity(0.25), "change bracket opacity independently of stroke");
+    auto* opacity = palette.findChild<adqt::widgets::AdSlider*>(
+        QStringLiteral("screenshotSelectionOpacitySlider"));
+    require(opacity != nullptr && opacity->value() == 25,
+            "selected bracket opacity is published to the selection toolbar");
+    require(hostWheel(0, -120) && opacity->value() == 20 &&
+                canvas.canvasStyleToolbarState().shapeStyle.opacity == 0.2,
+            "Select-tool wheels adjust bracket opacity rather than stroke width");
+    require(canvas.undo() && opacity->value() == 25 && canvas.redo() && opacity->value() == 20,
+            "bracket opacity undo and redo update the selection toolbar");
 }

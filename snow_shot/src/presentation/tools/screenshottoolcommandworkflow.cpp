@@ -39,86 +39,6 @@ void ScreenshotToolCommandWorkflow::setMoveTool() {
     m_context.actions.startSelectorRefresh();
 }
 
-void ScreenshotToolCommandWorkflow::setSelectTool() {
-    setCanvasTool(SnowCanvasTool::Select);
-}
-
-void ScreenshotToolCommandWorkflow::setSpeechBubbleTool() {
-    setCanvasTool(SnowCanvasTool::SpeechBubble);
-}
-
-void ScreenshotToolCommandWorkflow::setShapeTool() {
-    setCanvasTool(SnowCanvasTool::Shape);
-}
-
-void ScreenshotToolCommandWorkflow::setArrowTool() {
-    setCanvasTool(SnowCanvasTool::Arrow);
-}
-
-void ScreenshotToolCommandWorkflow::setLineTool() {
-    setCanvasTool(SnowCanvasTool::Line);
-}
-
-void ScreenshotToolCommandWorkflow::setDistanceTool() {
-    setCanvasTool(SnowCanvasTool::Distance);
-}
-
-void ScreenshotToolCommandWorkflow::setAngleTool() {
-    setCanvasTool(SnowCanvasTool::Angle);
-}
-
-void ScreenshotToolCommandWorkflow::setFreeDrawTool() {
-    setCanvasTool(SnowCanvasTool::FreeDraw);
-}
-
-void ScreenshotToolCommandWorkflow::setHighlightTool() {
-    setCanvasTool(SnowCanvasTool::RectangleHighlight);
-}
-
-void ScreenshotToolCommandWorkflow::setPenHighlightTool() {
-    setCanvasTool(SnowCanvasTool::PenHighlight);
-}
-
-void ScreenshotToolCommandWorkflow::setEraserTool() {
-    setCanvasTool(SnowCanvasTool::Eraser);
-}
-
-void ScreenshotToolCommandWorkflow::setRectangleEraserTool() {
-    setCanvasTool(SnowCanvasTool::RectangleEraser);
-}
-
-void ScreenshotToolCommandWorkflow::setBrushEraserTool() {
-    setCanvasTool(SnowCanvasTool::BrushEraser);
-}
-
-void ScreenshotToolCommandWorkflow::setFilterTool() {
-    setRectangleFilterTool();
-}
-
-void ScreenshotToolCommandWorkflow::setMagnifierTool() {
-    setCanvasTool(SnowCanvasTool::Magnifier);
-}
-
-void ScreenshotToolCommandWorkflow::setSpotlightTool() {
-    setCanvasTool(SnowCanvasTool::Spotlight);
-}
-
-void ScreenshotToolCommandWorkflow::setRectangleFilterTool() {
-    setCanvasTool(SnowCanvasTool::RectangleFilter);
-}
-
-void ScreenshotToolCommandWorkflow::setAutoFilterTool() {
-    setCanvasTool(SnowCanvasTool::AutoFilter);
-}
-
-void ScreenshotToolCommandWorkflow::setPenFilterTool() {
-    setCanvasTool(SnowCanvasTool::PenFilter);
-}
-
-void ScreenshotToolCommandWorkflow::setWatermarkTool() {
-    setCanvasTool(SnowCanvasTool::Watermark);
-}
-
 void ScreenshotToolCommandWorkflow::setWatermarkConfigFromToolbar(
     const SnowCanvasWatermarkConfig& config) {
     m_context.actions.setWatermarkConfig(config);
@@ -134,24 +54,16 @@ void ScreenshotToolCommandWorkflow::setFilterStyleFromToolbar(const SnowCanvasFi
     m_context.actions.setFilterStyle(style, properties);
 }
 
-void ScreenshotToolCommandWorkflow::setTextTool() {
-    setCanvasTool(SnowCanvasTool::Text);
+void ScreenshotToolCommandWorkflow::decrementSelectedSequenceNumbers() {
+    m_context.actions.adjustSelectedSequenceNumbers(-1);
 }
 
-void ScreenshotToolCommandWorkflow::setSerialNumberTool() {
-    setCanvasTool(SnowCanvasTool::SerialNumber);
+void ScreenshotToolCommandWorkflow::incrementSelectedSequenceNumbers() {
+    m_context.actions.adjustSelectedSequenceNumbers(1);
 }
 
-void ScreenshotToolCommandWorkflow::decrementSelectedSerialNumbers() {
-    m_context.actions.adjustSelectedSerialNumbers(-1);
-}
-
-void ScreenshotToolCommandWorkflow::incrementSelectedSerialNumbers() {
-    m_context.actions.adjustSelectedSerialNumbers(1);
-}
-
-void ScreenshotToolCommandWorkflow::createTextForSelectedSerialNumber() {
-    m_context.actions.createCanvasTextForSelectedSerialNumber();
+void ScreenshotToolCommandWorkflow::createTextForSelectedSequenceNumber() {
+    m_context.actions.createCanvasTextForSelectedSequenceNumber();
 }
 
 SnowCanvasShapeStyle ScreenshotToolCommandWorkflow::currentRectangleStyle() const {
@@ -170,9 +82,9 @@ void ScreenshotToolCommandWorkflow::setTextStyleFromToolbar(const SnowCanvasText
     m_context.actions.setTextStyle(style, properties);
 }
 
-void ScreenshotToolCommandWorkflow::setSerialNumberStyleFromToolbar(
+void ScreenshotToolCommandWorkflow::setSequenceNumberStyleFromToolbar(
     const SnowCanvasSerialNumberStyle& style, std::optional<quint32> properties) {
-    m_context.actions.setSerialNumberStyle(style, properties);
+    m_context.actions.setSequenceNumberStyle(style, properties);
 }
 
 bool ScreenshotToolCommandWorkflow::stepStrokeWidth(int delta) {

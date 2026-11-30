@@ -1,4 +1,5 @@
 #include "snow_shot/presentation/windowcloseshortcut.h"
+#include "widgets/detail/window_modality.h"
 #include "snow_shot/presentation/screenrecordingtoolbarwindow.h"
 
 #include "snow_shot/presentation/screenshotgeometry.h"
@@ -41,6 +42,7 @@
 #include <QTimer>
 #include <QWindow>
 #include <QHash>
+#include <optional>
 
 namespace {
 constexpr int kToolbarGap = 4;
@@ -161,9 +163,10 @@ ScreenshotToolPalette::Options recordingToolbarOptions() {
     options.showLineTool = true;
     options.showDistanceTool = true;
     options.showAngleTool = true;
-    options.showFreeDrawTool = true;
+    options.showBracketTool = true;
+    options.showBrushTool = true;
     options.showHighlightTool = true;
-    options.showPenHighlightTool = true;
+    options.showBrushHighlightTool = true;
     options.showSpotlightTool = true;
     // Magnifiers sample captured images; recording annotations have no image source.
     options.showMagnifierTool = false;
@@ -171,7 +174,7 @@ ScreenshotToolPalette::Options recordingToolbarOptions() {
     options.showFilterTool = true;
     options.showWatermarkTool = true;
     options.showTextTool = true;
-    options.showSerialNumberTool = true;
+    options.showSequenceNumberTool = true;
     options.showHistoryActions = true;
     options.showRecordingControls = true;
     options.recordingDrawingMode = true;
@@ -261,6 +264,7 @@ class ScreenRecordingToolbarWindow::AutoHide final : public QObject {
         collapsed = false;
         pendingCollapse = false;
         transfer = {};
+        fittedDockRowPosition.reset();
         side = auto_hide::Side::None;
         screen.clear();
         reveal.stop();
@@ -310,6 +314,12 @@ class ScreenRecordingToolbarWindow::AutoHide final : public QObject {
         });
     }
 
+    bool eligible() const {
+        const auto session = toolbar.palette()->recordingSession();
+        return enabled && session.state() == ScreenshotToolPalette::RecordingState::Recording &&
+               !session.busy();
+    }
+
     void reconcile(bool retryPending = false) {
         if (evaluating || toolbar.m_placing)
             return;
@@ -319,10 +329,14 @@ class ScreenRecordingToolbarWindow::AutoHide final : public QObject {
             if (alive)
                 alive->evaluating = false;
         });
-        if (!presented || toolbar.m_regionInteractionActive || !enabled) {
+        if (!presented || toolbar.m_regionInteractionActive || !eligible()) {
+            pendingCollapse = false;
             reveal.stop();
             retreat.stop();
             watch.stop();
+            if (collapsed)
+                revealToolbar();
+            transfer = {};
             return;
         }
         if (dragging) {
@@ -345,7 +359,7 @@ class ScreenRecordingToolbarWindow::AutoHide final : public QObject {
             if (retryPending && showGuard) {
                 const auto guard = showGuard;
                 const bool allowed = guard(control.get());
-                if (!alive || !presented || !enabled || !collapsed)
+                if (!alive || !presented || !eligible() || !collapsed)
                     return;
                 if (!allowed) {
                     revealToolbar();
@@ -381,7 +395,7 @@ class ScreenRecordingToolbarWindow::AutoHide final : public QObject {
     }
 
     void collapseToolbar(bool newRequest) {
-        if (!enabled || !presented || collapsed || toolbar.m_regionInteractionActive ||
+        if (!eligible() || !presented || collapsed || toolbar.m_regionInteractionActive ||
             toolbar.m_placing || !updateDock() || protectedInteraction()) {
             pendingCollapse = false;
             return;
@@ -407,7 +421,7 @@ class ScreenRecordingToolbarWindow::AutoHide final : public QObject {
         if (!alive)
             return;
         // A synchronous guard/request handler may dismiss or reconfigure us.
-        if (!presented || !enabled || !pendingCollapse || protectedInteraction())
+        if (!presented || !eligible() || !pendingCollapse || protectedInteraction())
             return;
         const bool wasChangingVisibility = changingVisibility;
         changingVisibility = true;
@@ -420,7 +434,7 @@ class ScreenRecordingToolbarWindow::AutoHide final : public QObject {
             return;
         if (guard && control->winId() != preparedIdentity) {
             const bool allowed = guard(surface);
-            if (!alive || !presented || !enabled || !pendingCollapse)
+            if (!alive || !presented || !eligible() || !pendingCollapse)
                 return;
             if (!allowed) {
                 control->hide();
@@ -430,7 +444,6 @@ class ScreenRecordingToolbarWindow::AutoHide final : public QObject {
         control->raise();
         if (!control->isVisible())
             return;
-        transfer = auto_hide::transferRegion(rowRect, tabRect, side);
         collapsed = true;
         pendingCollapse = false;
         retreat.stop();
@@ -446,9 +459,28 @@ class ScreenRecordingToolbarWindow::AutoHide final : public QObject {
         reveal.stop();
         pendingCollapse = false;
         collapsed = false;
+        const QRect tab = control->geometry();
         control->hide();
         syncPlacementContext();
+        const QPoint position = toolbar.contentPosition();
+        if (screen) {
+            const QRect bounds = screen->geometry();
+            const QPoint fittedPosition = ScreenshotGeometryMapper::clampContentPositionToRect(
+                position, toolbar.occupiedContentRect(), bounds);
+            // Keep the recording controls reachable if a secondary row exceeds the screen.
+            const QPoint target = ScreenshotGeometryMapper::clampContentPositionToRect(
+                fittedPosition, toolbar.paletteHost()->mainToolbarContentRect(), bounds);
+            if (target != position)
+                toolbar.moveContentTo(target);
+        }
         toolbar.showWithoutActivating();
+        const QRect row =
+            toolbar.paletteHost()->mainToolbarContentRect().translated(toolbar.contentPosition());
+        // Fitting the rows can move the main row away from the tab's edge.
+        // Preserve that dock while the toolbar remains at its fitted position.
+        if (side != auto_hide::Side::None && position != toolbar.contentPosition())
+            fittedDockRowPosition = row.topLeft();
+        transfer = auto_hide::transferRegion(row, tab, side);
         queueReconcile();
     }
 
@@ -463,7 +495,7 @@ class ScreenRecordingToolbarWindow::AutoHide final : public QObject {
         transfer = {};
         QWidget* focus = QApplication::focusWidget();
         return dragging || !blockers.isEmpty() || QWidget::mouseGrabber() ||
-               QApplication::activeModalWidget() ||
+               adqt::widgets::detail::blockingModalWindow(toolbar.windowHandle()) ||
                QGuiApplication::mouseButtons() != Qt::NoButton ||
                (focus && (focus == &toolbar || toolbar.isAncestorOf(focus)) &&
                 focus->testAttribute(Qt::WA_InputMethodEnabled)) ||
@@ -471,7 +503,7 @@ class ScreenRecordingToolbarWindow::AutoHide final : public QObject {
     }
 
     bool updateDock() {
-        rowRect =
+        QRect rowRect =
             toolbar.paletteHost()->mainToolbarContentRect().translated(toolbar.contentPosition());
         QScreen* selected = nullptr;
         qint64 bestArea = 0;
@@ -495,14 +527,16 @@ class ScreenRecordingToolbarWindow::AutoHide final : public QObject {
             rowRect = toolbar.paletteHost()->mainToolbarContentRect().translated(
                 toolbar.contentPosition());
         }
+        if (selected != screen || fittedDockRowPosition != rowRect.topLeft()) {
+            fittedDockRowPosition.reset();
+            side = auto_hide::sideForRow(rowRect, selected->geometry(), side);
+        }
         screen = selected;
-        side = auto_hide::sideForRow(rowRect, screen->geometry(), side);
         tabRect = auto_hide::tabGeometry(rowRect, screen->geometry(), side,
                                          toolbar.paletteHost()->physicalScale());
         if (collapsed && control && side != auto_hide::Side::None) {
             control->setSide(side);
             control->setGeometry(tabRect);
-            transfer = auto_hide::transferRegion(rowRect, tabRect, side);
         }
         return side != auto_hide::Side::None;
     }
@@ -535,7 +569,7 @@ class ScreenRecordingToolbarWindow::AutoHide final : public QObject {
             // Retire it immediately; the next collapse must pass the guard again.
             revealToolbar();
         }
-        if (enabled && presented) {
+        if (eligible() && presented) {
             switch (event->type()) {
             case QEvent::Enter:
             case QEvent::Leave:
@@ -572,9 +606,9 @@ class ScreenRecordingToolbarWindow::AutoHide final : public QObject {
     QTimer reveal;
     QTimer retreat;
     QTimer watch;
-    QRect rowRect;
     QRect tabRect;
     QRegion transfer;
+    std::optional<QPoint> fittedDockRowPosition;
     auto_hide::Side side = auto_hide::Side::None;
     bool enabled = false;
     bool presented = false;
@@ -587,7 +621,9 @@ class ScreenRecordingToolbarWindow::AutoHide final : public QObject {
 };
 
 ScreenRecordingToolbarWindow::ScreenRecordingToolbarWindow(QWidget* parent)
-    : ScreenshotFloatingToolPaletteWindow(recordingToolbarOptions(), parent) {
+    // The toolbar's own Cocoa level keeps it above the area as the capture guide moves.
+    : ScreenshotFloatingToolPaletteWindow(recordingToolbarOptions(), parent,
+                                          /*attachToMacOwner=*/false) {
 #ifdef Q_OS_WIN
     snow_shot::platform::windows::detail::enableCaptureExclusionCompositionFallback(this);
 #endif
@@ -601,6 +637,8 @@ ScreenRecordingToolbarWindow::ScreenRecordingToolbarWindow(QWidget* parent)
     snow_shot::platform::configureScreenRecordingToolbarWindow(this);
 #endif
     m_autoHide = std::make_unique<AutoHide>(*this);
+    connect(palette(), &ScreenshotToolPalette::recordingSessionChanged, this,
+            [this] { m_autoHide->queueReconcile(); });
     // Secondary rows can grow without changing the fixed native frame or the
     // main-row anchor. Observe the committed host content, including those cases.
     connect(paletteHost(), &ScreenshotToolPaletteHost::visibleContentChanged, this, [this]() {
@@ -622,8 +660,16 @@ ScreenRecordingToolbarWindow::ScreenRecordingToolbarWindow(QWidget* parent)
         m_autoHide->dragging = false;
         m_autoHide->queueReconcile();
     });
-    connect(this, &ScreenshotFloatingToolPaletteWindow::dpiScaleCommitCompleted, this,
-            [this] { m_autoHide->queueReconcile(); });
+    connect(
+        this, &ScreenshotFloatingToolPaletteWindow::dpiScaleCommitCompleted, this,
+        [this] {
+            // Qt can deliver the final widget geometry after the native DPI
+            // commit. Repair the frame and region anchor after those events.
+            if (!m_manuallyDragged && !m_regionInteractionActive)
+                placeForRecordingRegion(m_recordingRegion);
+            m_autoHide->queueReconcile();
+        },
+        Qt::QueuedConnection);
     auto& storage = snow_shot::storage::ApplicationStorage::instance();
     if (storage.isInitialized()) {
         connect(

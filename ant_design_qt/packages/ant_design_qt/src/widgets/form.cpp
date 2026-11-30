@@ -1286,6 +1286,18 @@ void AdFormItem::setNoStyle(bool value) {
   refresh();
 }
 
+int AdFormItem::bottomMargin() const { return bottomMargin_; }
+
+void AdFormItem::setBottomMargin(int value) {
+  value = std::max(-1, value);
+  if (bottomMargin_ == value) {
+    return;
+  }
+  bottomMargin_ = value;
+  emit bottomMarginChanged(bottomMargin_);
+  refresh();
+}
+
 bool AdFormItem::itemHidden() const { return itemHidden_; }
 
 void AdFormItem::setItemHidden(bool value) {
@@ -1407,6 +1419,15 @@ void AdFormItem::clearHelpText() {
   helpText_.clear();
   emit helpTextChanged(helpText_);
   refresh();
+}
+
+void AdFormItem::setHelpAction(const QString& label, const QColor& color) {
+  if (helpActionLabel_ == label && helpActionColor_ == color) {
+    return;
+  }
+  helpActionLabel_ = label;
+  helpActionColor_ = color;
+  refreshMessages();
 }
 
 QString AdFormItem::extraText() const { return extraText_; }
@@ -1849,6 +1870,8 @@ void AdFormItem::ensureUi() {
   helpWidget_->setWordWrap(true);
   helpWidget_->setTextFormat(Qt::PlainText);
   helpWidget_->setTextInteractionFlags(Qt::NoTextInteraction);
+  helpWidget_->setOpenExternalLinks(false);
+  connect(helpWidget_, &QLabel::linkActivated, this, &AdFormItem::helpActionRequested);
   helpWidget_->setVisible(false);
 
   extraWidget_ = new QLabel(additionalHost_);
@@ -1905,9 +1928,10 @@ void AdFormItem::rebuildItemLayout(const detail::FormVisualStyle* resolvedStyle)
   };
   itemLayoutGrid_->setContentsMargins(
       0, 0, 0,
-      noStyle_
-          ? 0
-          : (inlineLayout ? style.metrics.inlineItemMarginBottom : style.metrics.itemMarginBottom));
+      noStyle_ ? 0
+               : (bottomMargin_ >= 0 ? bottomMargin_
+                                     : (inlineLayout ? style.metrics.inlineItemMarginBottom
+                                                     : style.metrics.itemMarginBottom)));
   itemLayoutGrid_->setHorizontalSpacing(0);
   itemLayoutGrid_->setVerticalSpacing(0);
   itemLayoutGrid_->setColumnMinimumWidth(
@@ -2089,11 +2113,25 @@ void AdFormItem::refreshMessages(const detail::FormVisualStyle* resolvedStyle) {
     helpColor = style.warningColor;
   }
 
-  helpWidget_->setText(helpText);
+  const bool hasAction = !helpText.isEmpty() && !helpActionLabel_.isEmpty();
+  helpWidget_->setTextFormat(hasAction ? Qt::RichText : Qt::PlainText);
+  helpWidget_->setTextInteractionFlags(hasAction ? Qt::LinksAccessibleByMouse |
+                                                       Qt::LinksAccessibleByKeyboard
+                                                 : Qt::NoTextInteraction);
+  helpWidget_->setFocusPolicy(hasAction ? Qt::StrongFocus : Qt::NoFocus);
+  helpWidget_->setText(
+      hasAction ? helpText.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>")) +
+                      QStringLiteral(" <a href=\"help-action\">%1</a>")
+                          .arg(helpActionLabel_.toHtmlEscaped())
+                : helpText);
   extraWidget_->setText(extraText_);
 
   QPalette helpPalette = helpWidget_->palette();
   helpPalette.setColor(QPalette::WindowText, helpColor);
+  if (hasAction && helpActionColor_.isValid()) {
+    helpPalette.setColor(QPalette::Link, helpActionColor_);
+    helpPalette.setColor(QPalette::LinkVisited, helpActionColor_);
+  }
   helpWidget_->setPalette(helpPalette);
 
   QPalette extraPalette = extraWidget_->palette();
@@ -2117,14 +2155,13 @@ void AdFormItem::updateAdditionalSpacing(const detail::FormVisualStyle* resolved
       resolvedStyle ? *resolvedStyle : resolveStyleFor(this, controlSize);
   const bool inlineLayout = effectiveInlineLayout();
   const bool helpVisible = hasVisibleHelpMessage();
-  const int bottomMargin =
-      noStyle_ ? 0
-               : (inlineLayout ? style.metrics.inlineItemMarginBottom
-                               : (helpVisible ? 0 : style.metrics.itemMarginBottom));
+  const int itemMargin = bottomMargin_ >= 0 ? bottomMargin_ : style.metrics.itemMarginBottom;
+  const int layoutMargin =
+      inlineLayout && bottomMargin_ < 0 ? style.metrics.inlineItemMarginBottom : itemMargin;
+  const int bottomMargin = noStyle_ || helpVisible ? 0 : layoutMargin;
   itemLayoutGrid_->setContentsMargins(0, 0, 0, bottomMargin);
   if (additionalHost_) {
-    additionalHost_->setMinimumHeight(!noStyle_ && helpVisible ? style.metrics.itemMarginBottom
-                                                               : 0);
+    additionalHost_->setMinimumHeight(!noStyle_ && helpVisible ? itemMargin : 0);
   }
   updateGeometry();
 }

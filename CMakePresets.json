@@ -20,6 +20,7 @@
         "VCPKG_FORCE_SYSTEM_BINARIES": null
       },
       "cacheVariables": {
+        "SNOW_APPS_FREE_TRANSLATION_API_BASE_URL": "https://index-translate.bilibili.com/v1",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "CMAKE_CXX_EXTENSIONS": "OFF",
         "SNOW_APPS_ENABLE_RELEASE_OPTIMIZATION": "ON",
@@ -29,13 +30,12 @@
         "VCPKG_OVERLAY_PORTS": "${sourceDir}/cmake/vcpkg-overlay-ports/crashpad;${sourceDir}/cmake/vcpkg-overlay-ports/ffmpeg;${sourceDir}/cmake/vcpkg-overlay-ports/ffmpeg-bin2c;${sourceDir}/cmake/vcpkg-overlay-ports/libde265;${sourceDir}/cmake/vcpkg-overlay-ports/libheif;${sourceDir}/cmake/vcpkg-overlay-ports/libjxl;${sourceDir}/cmake/vcpkg-overlay-ports/libvpl;${sourceDir}/cmake/vcpkg-overlay-ports/amd-amf;${sourceDir}/cmake/vcpkg-overlay-ports/minizip-ng;${sourceDir}/cmake/vcpkg-overlay-ports/opencv4;${sourceDir}/cmake/vcpkg-overlay-ports/x264;${sourceDir}/cmake/vcpkg-overlay-ports/x265;${sourceDir}/cmake/vcpkg-overlay-ports/zlib",
         "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/cmake/vcpkg-overlay-triplets",
         "VCPKG_MANIFEST_INSTALL": "ON",
-        "VCPKG_MANIFEST_FEATURES": "snow-shot;full-codecs;image-viewer",
+        "VCPKG_MANIFEST_FEATURES": "snow-shot;full-codecs",
         "SNOW_APPS_STRICT_COMPILE": "ON",
         "SNOW_APPS_ENABLE_CLANG_TIDY": "OFF",
         "SNOW_APPS_BUILD_ANT_DESIGN_QT": "ON",
         "SNOW_APPS_BUILD_SNOW_IMAGE": "ON",
         "SNOW_APPS_BUILD_DRAW_ENGINE": "ON",
-        "SNOW_APPS_BUILD_IMAGE_VIEWER": "ON",
         "SNOW_APPS_BUILD_SNOW_SHOT": "ON",
         "SNOW_APPS_BUILD_SNOW_SHOT_MINI": "ON"
       },
@@ -56,7 +56,7 @@
         "SNOW_APPS_BUILD_BENCHMARKS": "OFF",
         "SNOW_APPS_RELEASE_STATIC": "OFF",
         "SNOW_APPS_PACKAGE_SNOW_SHOT": "OFF",
-        "SNOW_APPS_API_BASE_URL": "http://localhost:8080",
+        "SNOW_APPS_API_BASE_URL": "http://localhost:5101",
         "SNOW_IMAGE_PROFILE": "full",
         "SNOW_IMAGE_DEFAULT_LINKAGE": "static"
       }
@@ -98,7 +98,7 @@
         "SNOW_APPS_BUILD_BENCHMARKS": "OFF",
         "SNOW_APPS_RELEASE_STATIC": "OFF",
         "SNOW_APPS_PACKAGE_SNOW_SHOT": "OFF",
-        "SNOW_APPS_API_BASE_URL": "http://localhost:8080",
+        "SNOW_APPS_API_BASE_URL": "https://test.snowshot.top",
         "SNOW_IMAGE_PROFILE": "full",
         "SNOW_IMAGE_DEFAULT_LINKAGE": "static"
       }
@@ -116,7 +116,6 @@
         "SNOW_APPS_BUILD_ANT_DESIGN_QT": "ON",
         "SNOW_APPS_BUILD_SNOW_IMAGE": "ON",
         "SNOW_APPS_BUILD_DRAW_ENGINE": "ON",
-        "SNOW_APPS_BUILD_IMAGE_VIEWER": "OFF",
         "SNOW_APPS_BUILD_SNOW_SHOT": "ON",
         "SNOW_APPS_BUILD_TESTS": "OFF",
         "SNOW_APPS_BUILD_BENCHMARKS": "OFF",
@@ -158,6 +157,7 @@
         "VCPKG_ROOT": "${sourceDir}/.tools/vcpkg"
       },
       "cacheVariables": {
+        "SNOW_APPS_FREE_TRANSLATION_API_BASE_URL": "https://index-translate.bilibili.com/v1",
         "CMAKE_OSX_DEPLOYMENT_TARGET": "15.0",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "VCPKG_INSTALLED_DIR": "${sourceDir}/.tools/macos/installed/dynamic",
@@ -167,7 +167,6 @@
         "SNOW_APPS_BUILD_ANT_DESIGN_QT": "ON",
         "SNOW_APPS_BUILD_SNOW_IMAGE": "ON",
         "SNOW_APPS_BUILD_DRAW_ENGINE": "ON",
-        "SNOW_APPS_BUILD_IMAGE_VIEWER": "OFF",
         "SNOW_APPS_BUILD_SNOW_SHOT": "ON",
         "SNOW_APPS_STRICT_COMPILE": "ON",
         "SNOW_APPS_ENABLE_RELEASE_SIZE_OPTIMIZATION": "OFF",
@@ -206,7 +205,7 @@
         "SNOW_APPS_RELEASE_STATIC": "OFF",
         "SNOW_APPS_QT_STATIC": "OFF",
         "SNOW_APPS_PACKAGE_SNOW_SHOT": "OFF",
-        "SNOW_APPS_API_BASE_URL": "http://localhost:8080",
+        "SNOW_APPS_API_BASE_URL": "https://test.snowshot.top",
         "SNOW_APPS_ENABLE_RELEASE_OPTIMIZATION": "ON"
       }
     },
@@ -238,6 +237,7 @@
         "SNOW_RUST_TARGET": "aarch64-apple-darwin",
         "CMAKE_BUILD_TYPE": "Release",
         "SNOW_APPS_PACKAGE_SNOW_SHOT": "ON",
+        "SNOW_MACOS_CODESIGN_IDENTITY": "PROJECT",
         "SNOW_APPS_ENABLE_RELEASE_OPTIMIZATION": "ON"
       }
     },
@@ -271,7 +271,7 @@
         "SNOW_APPS_RELEASE_STATIC": "OFF",
         "SNOW_APPS_QT_STATIC": "OFF",
         "SNOW_APPS_PACKAGE_SNOW_SHOT": "OFF",
-        "SNOW_APPS_API_BASE_URL": "http://localhost:8080",
+        "SNOW_APPS_API_BASE_URL": "https://test.snowshot.top",
         "SNOW_APPS_ENABLE_RELEASE_OPTIMIZATION": "ON",
         "SNOW_APPS_BUILD_SNOW_SHOT_MINI": "OFF"
       }
@@ -305,6 +305,7 @@
         "SNOW_RUST_TARGET": "x86_64-apple-darwin",
         "CMAKE_BUILD_TYPE": "Release",
         "SNOW_APPS_PACKAGE_SNOW_SHOT": "ON",
+        "SNOW_MACOS_CODESIGN_IDENTITY": "PROJECT",
         "SNOW_APPS_ENABLE_RELEASE_OPTIMIZATION": "ON",
         "SNOW_APPS_BUILD_SNOW_SHOT_MINI": "OFF"
       }
@@ -385,6 +386,7 @@
         "VCPKG_FORCE_SYSTEM_BINARIES": null
       },
       "cacheVariables": {
+        "SNOW_APPS_FREE_TRANSLATION_API_BASE_URL": "https://index-translate.bilibili.com/v1",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "CMAKE_CXX_EXTENSIONS": "OFF",
         "SNOW_APPS_ENABLE_RELEASE_OPTIMIZATION": "ON",
@@ -400,7 +402,6 @@
         "SNOW_APPS_BUILD_ANT_DESIGN_QT": "ON",
         "SNOW_APPS_BUILD_SNOW_IMAGE": "ON",
         "SNOW_APPS_BUILD_DRAW_ENGINE": "ON",
-        "SNOW_APPS_BUILD_IMAGE_VIEWER": "OFF",
         "SNOW_APPS_BUILD_SNOW_SHOT": "ON",
         "SNOW_APPS_BUILD_SNOW_SHOT_MINI": "ON",
         "SNOW_RUST_TARGET": "aarch64-pc-windows-msvc"
@@ -422,11 +423,10 @@
         "SNOW_APPS_BUILD_BENCHMARKS": "OFF",
         "SNOW_APPS_RELEASE_STATIC": "OFF",
         "SNOW_APPS_PACKAGE_SNOW_SHOT": "OFF",
-        "SNOW_APPS_API_BASE_URL": "http://localhost:8080",
+        "SNOW_APPS_API_BASE_URL": "https://test.snowshot.top",
         "SNOW_IMAGE_PROFILE": "full",
         "SNOW_IMAGE_DEFAULT_LINKAGE": "static",
-        "VCPKG_MANIFEST_FEATURES": "snow-shot;full-codecs",
-        "SNOW_APPS_BUILD_IMAGE_VIEWER": "OFF"
+        "VCPKG_MANIFEST_FEATURES": "snow-shot;full-codecs"
       }
     },
     {
@@ -444,8 +444,7 @@
         "SNOW_APPS_API_BASE_URL": "https://snowshot.top",
         "SNOW_IMAGE_PROFILE": "full",
         "SNOW_IMAGE_DEFAULT_LINKAGE": "static",
-        "VCPKG_MANIFEST_FEATURES": "snow-shot;full-codecs",
-        "SNOW_APPS_BUILD_IMAGE_VIEWER": "OFF"
+        "VCPKG_MANIFEST_FEATURES": "snow-shot;full-codecs"
       }
     },
     {
@@ -461,7 +460,6 @@
         "SNOW_APPS_BUILD_ANT_DESIGN_QT": "ON",
         "SNOW_APPS_BUILD_SNOW_IMAGE": "ON",
         "SNOW_APPS_BUILD_DRAW_ENGINE": "ON",
-        "SNOW_APPS_BUILD_IMAGE_VIEWER": "OFF",
         "SNOW_APPS_BUILD_SNOW_SHOT": "ON",
         "SNOW_APPS_BUILD_TESTS": "OFF",
         "SNOW_APPS_BUILD_BENCHMARKS": "OFF",
@@ -487,8 +485,7 @@
         "CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE": "OFF",
         "SNOW_APPS_PACKAGE_SNOW_SHOT": "OFF",
         "SNOW_RUST_RELEASE_PROFILE": "release-fast",
-        "VCPKG_MANIFEST_FEATURES": "snow-shot",
-        "SNOW_APPS_BUILD_IMAGE_VIEWER": "OFF"
+        "VCPKG_MANIFEST_FEATURES": "snow-shot"
       }
     },
     {

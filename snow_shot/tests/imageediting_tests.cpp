@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "canvas_automatic_selection_test_support.h"
+#include "screenshot_clipboard_test_output.h"
+#include "physical_key_test_support.h"
+#include "snow_shot/presentation/canvasstatusreadout.h"
 #include "snow_shot/presentation/imageeditingdocument.h"
 #include "snow_shot/presentation/imageeditingwindow.h"
 #include "snow_shot/presentation/imageeditingcanvas.h"
+#include "snow_shot/presentation/screenshotcanvastoolstyles.h"
 #include "snow_shot/presentation/screenshottoolpalette.h"
 #include "snow_shot/presentation/screenshottoolpalettehost.h"
 #include "snow_shot/presentation/screenshotfloatingtoolpalettewindow.h"
@@ -10,12 +14,14 @@
 #include "widgets/modal.h"
 #include "widgets/message.h"
 #include <QApplication>
+#include <QByteArrayView>
 #include <QFontDatabase>
 #include "snow_shot/storage/settingsadapters.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/configurationstore.h"
 #include "snow_shot/presentation/styles/thememanager.h"
 #include <QClipboard>
+#include <QMimeData>
 #include <QElapsedTimer>
 #include <QThread>
 #include <QTimer>
@@ -24,6 +30,8 @@
 #include <QFileInfo>
 #include <QFileDialog>
 #include "snow_shot/presentation/screenshotprintservice.h"
+#include "snow_shot/presentation/screenshotairdropservice.h"
+#include "cloud_upload_test_support.h"
 #include <QDir>
 #include <QUuid>
 #include "snow_shot/presentation/screenshotclipboardcontent.h"
@@ -43,14 +51,17 @@
 #include "widgets/color_picker.h"
 #include "snow_shot/presentation/screenshotrecognitionsessioncontroller.h"
 #include "snow_shot/presentation/screenshotrecognitionwindow.h"
+#include "recognition_attachment_test_access.h"
 #include "snow_shot/presentation/screenshotocrpresentation.h"
 #include "snow_shot/presentation/screenshotexportartifact.h"
+#include "snow_shot/presentation/screenshottextannotationgeometry.h"
 #include "snow_shot/presentation/screenshotscrollingsnapshot.h"
 #include "snow_stitch_images.h"
 #include <QColorSpace>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QKeyEvent>
+#include <QLineEdit>
 #include <stdexcept>
 #include <algorithm>
 #include <cmath>
@@ -73,6 +84,9 @@ void awaitCondition(const std::function<bool()>& condition, const char* message)
     }
     require(condition(), message);
 }
+} // namespace
+
+namespace {
 void sendWindowInteraction(snow_shot::presentation::ImageEditingWindow& window, bool active) {
 #if defined(Q_OS_WIN)
     MSG message{};
@@ -368,6 +382,30 @@ void verifyScrollingSourceImport() {
         require(editor.document()->image() == expected &&
                     editor.document()->bounds() == QRectF(QPointF(), QSizeF(expected.size())),
                 "editor imports exact stitched pixels and trim after scrolling session teardown");
+        require(editor.document()->crop(ImageEditingDocument::CropAxis::Rows, 4, 8),
+                "scrolling screenshot can be edited before copying");
+        const auto edited = editor.document()->image();
+        adqt::widgets::AdButton* copy = nullptr;
+        for (auto* button : editor.palette()->findChildren<adqt::widgets::AdButton*>()) {
+            if (button->property("screenshotToolbarItemId").toString() == QStringLiteral("copy") &&
+                !button->isHidden()) {
+                copy = button;
+                break;
+            }
+        }
+        require(copy && copy->isEnabled(),
+                "copy button stays enabled after asynchronous scrolling import and editing");
+        bool copied = false;
+        QObject::connect(&editor, &ImageEditingWindow::exportFinished, &editor, [&](bool success) {
+            require(success, "edited scrolling screenshot copies successfully");
+            copied = true;
+        });
+        copy->click();
+        awaitCondition([&] { return copied; }, "clicking copy exports the edited scrolling image");
+        require(readScreenshotClipboardOutput().image.convertToFormat(QImage::Format_RGBA8888) ==
+                        edited.convertToFormat(QImage::Format_RGBA8888) &&
+                    !editor.dirty() && editor.modal()->isOpen(),
+                "copy publishes the full edited image and keeps the editor open");
         editor.shutdown();
     }
 }
@@ -480,11 +518,12 @@ class DeferredOcr final : public ScreenshotOcrRecognitionPort {
     ScreenshotOcrAssetStatus assetStatus() const override {
         return assets;
     }
-    void complete(int index, std::shared_ptr<ScreenshotOcrPresentation> result,
-                  QString error = {}) {
+    void complete(int index, std::shared_ptr<ScreenshotOcrPresentation> result, QString error = {},
+                  QImage filtered = {}, QRectF filteredBounds = {}) {
         auto callback = pending[index].completion;
         if (pending[index].receiver)
-            callback(ScreenshotOcrRecognitionResult{std::move(result), std::move(error)});
+            callback(ScreenshotOcrRecognitionResult{std::move(result), std::move(error),
+                                                    std::move(filtered), filteredBounds});
     }
 };
 snow_shot::presentation::ImageEditingSource source() {
@@ -495,6 +534,221 @@ snow_shot::presentation::ImageEditingSource source() {
             value.image.setPixel(x, y, qRgba(x * 10, y * 11, x + y, 20 + x + y));
     value.canvasRect = QRectF(-20, 15, 6, 5);
     return value;
+}
+void verifyRecognitionOverlayViewport() {
+    using namespace snow_shot::presentation;
+    auto& configuration = snow_shot::storage::ApplicationStorage::instance().configuration();
+    const auto fillKey = QStringLiteral("text_recognition/fill_style");
+    const auto oldFill = configuration.value(fillKey);
+    const auto restoreFill = qScopeGuard([&] { configuration.setValue(fillKey, oldFill); });
+    require(configuration.setValue(fillKey, QStringLiteral("blur")), "select filtered OCR");
+    const snow_shot::storage::TextRecognitionSettings settings;
+    const bool highlight = settings.showTextHighlighting();
+    const bool recognitionImages = settings.saveRecognitionResultAsImage();
+    const auto restoreRecognition = qScopeGuard([&] {
+        settings.setShowTextHighlighting(highlight);
+        settings.setSaveRecognitionResultAsImage(recognitionImages);
+    });
+    require(settings.setShowTextHighlighting(false) &&
+                settings.setSaveRecognitionResultAsImage(true),
+            "configure recognition image export for the pixel fixture");
+
+    const snow_shot::storage::ScreenshotSettings output;
+    const snow_shot::storage::CloudUploadConfigurationSettings cloud;
+    const auto previousCloud = cloud.settings();
+    const auto previousDirectory = output.imageSaveDirectory();
+    const auto previousFormat = output.imageFormat();
+    const auto previousName = output.autoSaveFilenameFormat();
+    const auto restoreOutput = qScopeGuard([&] {
+        output.setImageSaveDirectory(previousDirectory);
+        output.setImageFormat(previousFormat);
+        output.setAutoSaveFilenameFormat(previousName);
+        cloud.setSettings(previousCloud);
+    });
+    QTemporaryDir directory;
+    cloud_upload_tests::S3Server server;
+    const auto profile = cloud_upload_tests::configuration(server.url());
+    require(directory.isValid() && output.setImageSaveDirectory(directory.path()) &&
+                output.setImageFormat(QStringLiteral("png")) &&
+                cloud.setSettings({{profile}, profile.id}),
+            "configure isolated recognition image destinations");
+
+    DeferredOcr provider;
+    QImage printed;
+    ScreenshotPrintService printing([&](QWidget*, QImage image, auto completion) {
+        printed = std::move(image);
+        completion({ScreenshotPrintService::Status::Submitted, {}});
+    });
+    ImageEditingServices services;
+    services.providers = [&] { return ScreenshotPinnedRecognitionProviders{&provider}; };
+    services.printing = &printing;
+#ifdef Q_OS_MACOS
+    QImage shared;
+    QWidget* shareOwner = nullptr;
+    ScreenshotAirDropService sharing([&](QWidget* owner, QString path, auto completion) {
+        shareOwner = owner;
+        shared = QImage(path);
+        completion({ScreenshotAirDropService::Status::Shared, {}});
+    });
+    services.airDrop = &sharing;
+#endif
+    ImageEditingWindow window(services);
+    ImageEditingSource input;
+    input.image = QImage(160, 100, QImage::Format_ARGB32_Premultiplied);
+    input.image.fill(Qt::blue);
+    input.canvasRect = QRectF(-20.5, 15.5, 80, 50);
+    window.present(input);
+    require(window.document()->crop(ImageEditingDocument::CropAxis::Rows, 68, 80),
+            "overlay fixture crops the recognition target");
+    require(!window.document()
+                 ->runtime()
+                 .applyAnnotationTransaction(QByteArrayLiteral(
+                     R"({"version":1,"operations":[{"type":"rectangle","bounds":[23,40,10,10]}]})"))
+                 .isEmpty(),
+            "overlay fixture keeps a drawing on the standard composite");
+    int completed = 0;
+    QObject::connect(&window, &ImageEditingWindow::exportFinished, &window, [&](bool success) {
+        require(success, "recognition image export succeeds");
+        ++completed;
+    });
+    const auto invoke = [&](auto action) {
+        const int expected = completed + 1;
+        action();
+        awaitCondition([&] { return completed == expected; }, "image output completes once");
+    };
+    const auto save = [&](const QString& name) {
+        require(output.setAutoSaveFilenameFormat(name), "choose a unique test output filename");
+        invoke([&] { window.palette()->quickSaveRequested(); });
+        return QImage(directory.filePath(name + QStringLiteral(".png")));
+    };
+    window.palette()->ocrRequested();
+    const auto bounds = window.document()->bounds();
+    require(provider.pending.size() == 1 && provider.pending[0].request.canvasRect == bounds &&
+                provider.pending[0].request.image == window.document()->image() &&
+                provider.pending[0].request.renderFilteredImage,
+            "fresh OCR and its filtered background use the cropped image");
+    const auto pending = save(QStringLiteral("pending"));
+    require(ScreenshotPrintService::opaqueImage(pending) ==
+                    ScreenshotPrintService::opaqueImage(window.document()->image()) &&
+                window.dirty(),
+            "pending OCR exports the base image and leaves annotations unsaved");
+    const QRectF lineBounds(bounds.topLeft() + QPointF(18, 10), QSizeF(40, 8));
+    auto presentation = std::make_shared<ScreenshotOcrPresentation>();
+    presentation->selection = bounds.toAlignedRect();
+    ScreenshotOcrLine line;
+    line.text = QStringLiteral("Recognized text");
+    line.quad = {lineBounds.topLeft(), lineBounds.topRight(), lineBounds.bottomRight(),
+                 lineBounds.bottomLeft()};
+    presentation->lines.append(line);
+    presentation->prepareForRendering();
+    QImage filtered(128, 44, QImage::Format_ARGB32_Premultiplied);
+    filtered.fill(Qt::green);
+    const QRectF filteredBounds(bounds.topLeft() + QPointF(8, 5), QSizeF(64, 22));
+    provider.complete(0, presentation, {}, filtered, filteredBounds);
+
+    auto* canvas = window.canvas();
+    auto* view = canvas->findChild<ScreenshotRecognitionWindow*>();
+    require(view && canvas->isVisible() && view->boxSelectionEnabled() &&
+                !canvas->canvasContentVisible(),
+            "the shared selectable OCR layer covers the base image while drawings are hidden");
+    const auto aligned = [&] {
+        return view->geometry() == canvas->rect() &&
+               ScreenshotRecognitionWindowTestAccess::canvasSelection(*view) ==
+                   canvas->canvasToViewTransform().inverted().mapRect(QRectF(canvas->rect()));
+    };
+    const auto sampledColor = [&] {
+        const QImage pixels = canvas->grab().toImage();
+        const QPointF pixel =
+            canvas->canvasToViewTransform().map(filteredBounds.topLeft() + QPointF(3, 3));
+        return pixels.pixelColor((pixel * pixels.devicePixelRatio()).toPoint());
+    };
+    require(aligned(), "the first OCR result is aligned to the cropped image viewport");
+    require(sampledColor() == QColor(Qt::green),
+            "the shared background painter places the worker crop at its canvas coordinates");
+    window.palette()->showOriginalImageRequested(true);
+    require(!view->boxSelectionEnabled() && sampledColor() == QColor(Qt::blue),
+            "the original-image action hides the text and filtered background");
+    window.palette()->showOriginalImageRequested(false);
+    require(view->boxSelectionEnabled() && sampledColor() == QColor(Qt::green),
+            "restoring results reuses the filtered crop");
+
+    canvas->actualSize();
+    require(aligned(), "Actual Size keeps the overlay aligned");
+    const auto zoom = canvas->zoom();
+    const QPointF center = canvas->rect().center();
+    QWheelEvent wheel(center, canvas->mapToGlobal(center), {}, QPoint(0, 120), Qt::NoButton,
+                      Qt::NoModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(view, &wheel);
+    require(canvas->zoom() > zoom && aligned(), "wheel zoom keeps the overlay aligned");
+    const auto beforePan = canvas->center();
+    const auto mouse = [&](QEvent::Type type, const QPointF& point, Qt::MouseButton button,
+                           Qt::MouseButtons buttons) {
+        QMouseEvent event(type, point, view->mapToGlobal(point), button, buttons, Qt::NoModifier);
+        QApplication::sendEvent(view, &event);
+    };
+    mouse(QEvent::MouseButtonPress, center, Qt::MiddleButton, Qt::MiddleButton);
+    mouse(QEvent::MouseMove, center + QPointF(24, 8), Qt::NoButton, Qt::MiddleButton);
+    mouse(QEvent::MouseButtonRelease, center + QPointF(24, 8), Qt::MiddleButton, Qt::NoButton);
+    require(canvas->center() != beforePan && aligned(), "middle drag keeps the overlay aligned");
+    canvas->resize(canvas->size() - QSize(32, 24));
+    require(aligned(), "resize keeps the overlay aligned");
+    canvas->fit();
+    require(aligned(), "Fit keeps the overlay aligned");
+    const QImage saved = save(QStringLiteral("recognized"));
+    invoke([&] { window.palette()->printRequested(); });
+    invoke([&] { window.palette()->cloudUploadRequested(); });
+    require(printed.size() == window.document()->image().size() &&
+                printed == ScreenshotPrintService::opaqueImage(saved) &&
+                printed == ScreenshotPrintService::opaqueImage(QImage::fromData(server.body)),
+            "save, print and upload receive the same recognition pixels at document resolution");
+#ifdef Q_OS_MACOS
+    require(window.palette()->findChild<QWidget*>(QStringLiteral("screenshotAirDropButton")),
+            "Image Editing exposes AirDrop on macOS");
+    invoke([&] { window.palette()->airDropRequested(); });
+    require(shareOwner == window.canvas()->window() &&
+                ScreenshotPrintService::opaqueImage(shared) == printed,
+            "editor AirDrop shares the same raster from the editor window");
+#endif
+    const auto printedColor = [&](const QPointF& point) {
+        const auto position = point - bounds.topLeft();
+        return printed.pixelColor(qRound(position.x() * printed.width() / bounds.width()),
+                                  qRound(position.y() * printed.height() / bounds.height()));
+    };
+    require(printedColor(bounds.topLeft() + QPointF(3, 3)) == QColor(Qt::blue) &&
+                printedColor(filteredBounds.topLeft() + QPointF(3, 3)) == QColor(Qt::green),
+            "printing composites both the original and filtered pixels beneath OCR");
+    require(settings.setSaveRecognitionResultAsImage(false), "disable recognition image output");
+    const auto standard = save(QStringLiteral("standard"));
+    require(!standard.isNull() && ScreenshotPrintService::opaqueImage(standard) != printed,
+            "disabling recognition output restores the annotated image");
+    require(settings.setSaveRecognitionResultAsImage(true), "restore recognition output");
+    window.palette()->showOriginalImageRequested(true);
+    require(save(QStringLiteral("original")) == standard,
+            "Show Original Image exports the standard composite");
+    window.palette()->showOriginalImageRequested(false);
+    const auto transform = canvas->canvasToViewTransform();
+    const QPointF selectionStart = transform.map(lineBounds.center());
+    const QPointF selectionEnd =
+        transform.map(QPointF(lineBounds.right() + 4, lineBounds.center().y()));
+    mouse(QEvent::MouseButtonPress, selectionStart, Qt::LeftButton, Qt::LeftButton);
+    mouse(QEvent::MouseMove, selectionEnd, Qt::NoButton, Qt::LeftButton);
+    mouse(QEvent::MouseButtonRelease, selectionEnd, Qt::LeftButton, Qt::NoButton);
+    const QString selectedText = presentation->selectedText();
+    require(!selectedText.isEmpty(), "left drag selects the mapped image text");
+    window.palette()->copyRequested();
+    require(QApplication::clipboard()->text() == selectedText, "selected OCR text can be copied");
+    window.palette()->textEditRequested();
+    require(window.recognition()->editing() && !view->showsOcrLayer(),
+            "Edit opens the OCR text draft");
+    require(save(QStringLiteral("editor")) == standard,
+            "saving with the OCR editor open uses the standard composite");
+    window.palette()->textEditRequested();
+    require(!window.recognition()->editing() && view->boxSelectionEnabled() && aligned(),
+            "Edit toggles back to the aligned OCR layer");
+    window.palette()->moveRequested();
+    require(canvas->canvasContentVisible() && view->isHidden(),
+            "leaving recognition restores drawing layers");
+    window.shutdown();
 }
 void verifyRecognitionFeedback(snow_shot::presentation::ImageEditingSource original) {
     using namespace snow_shot::presentation;
@@ -538,8 +792,9 @@ void verifyRecognitionFeedback(snow_shot::presentation::ImageEditingSource origi
     presentation->selection = original.canvasRect.toRect();
     presentation->prepareForRendering();
     provider.complete(1, presentation);
-    require(!editorMessage(window, recognitionKey) && window.recognition()->editing(),
-            "successful recognition dismisses progress and enters editing");
+    require(!editorMessage(window, recognitionKey) && window.recognition()->hasTextResult() &&
+                !window.recognition()->editing(),
+            "successful recognition dismisses progress and shows the image overlay");
     window.shutdown();
     require(!editorMessage(window, recognitionKey) && !editorMessage(window, statusKey),
             "closing the editor dismisses recognition feedback");
@@ -624,6 +879,9 @@ void verifyCanvasToolbar(snow_shot::presentation::ImageEditingSource original) {
     auto* toolbar = canvas->findChild<QWidget*>(QStringLiteral("imageEditingCanvasToolbar"));
     auto* fit = canvas->findChild<AdButton*>(QStringLiteral("imageEditingFit"));
     auto* actual = canvas->findChild<AdButton*>(QStringLiteral("imageEditingActualSize"));
+    auto* hint = canvas->findChild<CanvasStatusReadout*>(QStringLiteral("imageEditingZoom"));
+    require(hint && hint->isHidden() && !hint->dismissalTimer()->isActive(),
+            "opening an image must fit it without flashing a scale readout");
     require(toolbar && toolbar->parentWidget() == canvas && !toolbar->isWindow() &&
                 toolbar->isVisible() && fit && actual && fit->parentWidget() == toolbar &&
                 actual->parentWidget() == toolbar,
@@ -669,16 +927,29 @@ void verifyCanvasToolbar(snow_shot::presentation::ImageEditingSource original) {
         QWheelEvent zoom(anchor, canvas->mapToGlobal(anchor.toPoint()), {}, QPoint(0, 120),
                          Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
         QApplication::sendEvent(canvas, &zoom);
+        require(hint->isVisible() && hint->text() == QStringLiteral("Scale: 115%") &&
+                    hint->x() == 8 && canvas->height() - hint->geometry().bottom() - 1 == 8 &&
+                    hint->dismissalTimer()->isActive() &&
+                    hint->dismissalTimer()->interval() == 1000,
+                "wheel zoom displays a transient scale relative to actual size at every DPI");
+        const int timerId = hint->dismissalTimer()->timerId();
         mouse(canvas, QEvent::MouseButtonPress, anchor, Qt::MiddleButton, Qt::MiddleButton);
         mouse(canvas, QEvent::MouseMove, anchor + QPointF(20, 10), Qt::NoButton, Qt::MiddleButton);
         mouse(canvas, QEvent::MouseButtonRelease, anchor + QPointF(20, 10), Qt::MiddleButton,
               Qt::NoButton);
         require(toolbar->geometry() == geometry,
                 "image zooming and panning preserve the floating toolbar geometry");
+        require(hint->dismissalTimer()->timerId() == timerId,
+                "panning must not restart the zoom readout timer");
         fit->click();
         require(qFuzzyCompare(canvas->zoom(), fittedZoom) && canvas->center() == fittedCenter &&
                     window.document()->checkpoint() == checkpoint && !window.dirty(),
                 "floating fit action restores the camera without changing image content");
+        hint->dismissalTimer()->stop();
+        require(
+            QMetaObject::invokeMethod(hint->dismissalTimer(), "timeout", Qt::DirectConnection) &&
+                hint->isHidden(),
+            "the editing scale readout must disappear after the shared timeout");
         mouse(toolbar, QEvent::MouseButtonPress, {1, 1}, Qt::MiddleButton, Qt::MiddleButton);
         mouse(toolbar, QEvent::MouseMove, {6, 1}, Qt::NoButton, Qt::MiddleButton);
         mouse(toolbar, QEvent::MouseButtonRelease, {6, 1}, Qt::MiddleButton, Qt::NoButton);
@@ -732,10 +1003,17 @@ void verifyCropToolHighlight(snow_shot::presentation::ImageEditingWindow& window
             require(window.canvas()->mode() == (selected == rows
                                                     ? ImageEditingCanvas::Mode::CropRows
                                                     : ImageEditingCanvas::Mode::CropColumns),
-                    "crop clicks preserve the selected editing mode");
+                    "the first crop click selects its editing mode");
             requireHighlight(selected);
+            selected->click();
+            require(window.canvas()->mode() == ImageEditingCanvas::Mode::Pan &&
+                        window.palette()->activeTool() == ScreenshotToolPalette::Tool::Move &&
+                        !window.canvas()->interactionEnabled(),
+                    "clicking the active crop tool restores Pan and disables annotation input");
+            requireHighlight(nullptr);
         }
     }
+    rows->click();
     window.palette()->shapeRequested();
     require(window.canvas()->mode() == ImageEditingCanvas::Mode::Draw, "drawing exits crop mode");
     requireHighlight(nullptr);
@@ -747,6 +1025,40 @@ void verifyCropToolHighlight(snow_shot::presentation::ImageEditingWindow& window
 void verifyEditingToolbar(snow_shot::presentation::ImageEditingWindow& window) {
     verifyCropToolHighlight(window);
     using Tool = ScreenshotToolPalette::Tool;
+    using Mode = snow_shot::presentation::ImageEditingCanvas::Mode;
+    auto* palette = window.palette();
+    const auto checkpoint = window.document()->checkpoint();
+    for (const auto& [tool, label] :
+         {std::pair{Tool::Select, "Select elements"}, std::pair{Tool::Shape, "Shape"},
+          std::pair{Tool::Move, "Pan"}}) {
+        adqt::widgets::AdButton* button = nullptr;
+        for (auto* candidate : palette->findChildren<adqt::widgets::AdButton*>()) {
+            if (candidate->accessibleName() == QLatin1String(label)) {
+                button = candidate;
+                break;
+            }
+        }
+        require(button, "the editor exposes the tool's toolbar control");
+        for (const bool shortcut : {false, true}) {
+            palette->clearActiveTool();
+            const auto activate = [&] {
+                if (shortcut)
+                    require(palette->activateToolShortcut(tool), "editor tool shortcut activates");
+                else
+                    button->click();
+            };
+            activate();
+            require(palette->activeTool() == tool &&
+                        window.canvas()->mode() == (tool == Tool::Move ? Mode::Pan : Mode::Draw),
+                    "the first activation selects the requested editor mode");
+            activate();
+            require(palette->activeTool() == Tool::Move && window.canvas()->mode() == Mode::Pan &&
+                        !window.canvas()->interactionEnabled(),
+                    "repeating an editor tool returns to Pan and disables annotation interaction");
+        }
+    }
+    require(window.document()->checkpoint() == checkpoint,
+            "returning to Pan preserves the editor document and history");
     auto* screen = QGuiApplication::primaryScreen();
     require(screen && screen->handle(), "editing toolbar fixture has a screen");
     const auto originalBounds = screen->handle()->geometry();
@@ -978,7 +1290,317 @@ void verifyEditingToolbar(snow_shot::presentation::ImageEditingWindow& window) {
     editor->setGeometry(geometry);
     QApplication::processEvents();
 }
+void verifyRecognitionHistoryShortcuts() {
+    using namespace snow_shot::presentation;
+    auto recognized = source();
+    auto presentation = std::make_shared<ScreenshotOcrPresentation>();
+    presentation->selection = recognized.canvasRect.toRect();
+    ScreenshotOcrLine line;
+    line.text = QStringLiteral("Original text");
+    line.quad = {QPointF(-20, 15), QPointF(-15, 15), QPointF(-15, 17), QPointF(-20, 17)};
+    presentation->lines.append(line);
+    presentation->prepareForRendering();
+    recognized.recognition.key = QStringLiteral("editor-history");
+    recognized.recognition.text = ScreenshotOcrRecognitionResult{presentation};
+#if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+    const snow_shot::storage::ScreenshotTranslationSettings settings;
+    const bool imageMode = settings.originalImageTranslationEnabled();
+    const auto restore = qScopeGuard(
+        [&] { static_cast<void>(settings.setOriginalImageTranslationEnabled(imageMode)); });
+    require(settings.setOriginalImageTranslationEnabled(false), "select editable translation");
+#endif
+    for (const bool translation : {false, true}) {
+#if !SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+        if (translation)
+            continue;
+#endif
+        ImageEditingWindow window;
+        window.present(recognized);
+        window.palette()->ocrRequested();
+        window.palette()->textEditRequested();
+        auto* session = window.recognition();
+        require(session && session->editing(), "image editor opens editable cached OCR");
+        if (translation) {
+            window.palette()->textTranslationRequested();
+            session->setTextDraft(QStringLiteral("Translation"));
+        }
+        auto* text = window.canvas()->parentWidget()->findChild<QTextEdit*>(
+            QStringLiteral("screenshotOcrEditor"));
+        require(text && text->isVisible() && !text->isReadOnly(),
+                "image editor exposes the active recognition result");
+        const QString baseline = session->textDraft();
+        auto cursor = text->textCursor();
+        cursor.movePosition(QTextCursor::End);
+        cursor.insertText(QStringLiteral(" edited"));
+        const QString edited = baseline + QStringLiteral(" edited");
+        window.canvas()->window()->activateWindow();
+        text->setFocus();
+        QApplication::processEvents();
+        require(text->hasFocus() && session->textDraft() == edited,
+                "typed result receives image editor keyboard commands");
+        const auto shortcut = [&](QKeySequence::StandardKey command) {
+            const auto combination = QKeySequence::keyBindings(command).first()[0];
+            for (const auto type :
+                 {QEvent::ShortcutOverride, QEvent::KeyPress, QEvent::KeyRelease}) {
+                PhysicalKeyEvent event(type, combination.key(), combination.keyboardModifiers());
+                QApplication::sendEvent(text, &event);
+            }
+        };
+        shortcut(QKeySequence::Undo);
+        require(session->textDraft() == baseline,
+                "keyboard Undo reaches the image editor result history");
+        shortcut(QKeySequence::Redo);
+        require(session->textDraft() == edited,
+                "keyboard Redo reaches the image editor result history");
+        window.shutdown();
+    }
+}
+void annotationOptionShortcutReachesEditorCanvas() {
+    using namespace snow_shot::presentation;
+    ImageEditingWindow window;
+    window.present(source());
+    auto* canvas = window.canvas();
+    require(window.palette()->activateToolShortcut(ScreenshotToolPalette::Tool::Shape) &&
+                canvas->canvasTool() == SnowCanvasTool::Shape,
+            "activate Shape on the image editor canvas");
+    const auto currentShape = [canvas] {
+        return canvas->canvasStyleToolbarState().shapeStyle.shape;
+    };
+    const auto pressTab = [](QWidget& widget) {
+        for (const auto type : {QEvent::ShortcutOverride, QEvent::KeyPress, QEvent::KeyRelease}) {
+            PhysicalKeyEvent event(type, Qt::Key_Tab, Qt::NoModifier);
+            QApplication::sendEvent(&widget, &event);
+        }
+    };
+    const auto originalShape = currentShape();
+    pressTab(*canvas);
+    const auto cycledShape = currentShape();
+    require(originalShape != cycledShape &&
+                cycledShape == window.palette()->creationStyleDefaults().rectangle.shape,
+            "Tab advances the image editor canvas and its toolbar together");
+
+    QLineEdit field(canvas);
+    field.show();
+    canvas->window()->activateWindow();
+    field.setFocus();
+    QApplication::processEvents();
+    require(field.hasFocus(), "the annotation shortcut fixture must focus the text field");
+    pressTab(field);
+    require(currentShape() == cycledShape, "the text field owns its Tab input");
+    field.hide();
+
+    QWidget popup(canvas);
+    popup.setProperty("adqt.interaction.surface", true);
+    popup.setFocusPolicy(Qt::StrongFocus);
+    popup.show();
+    popup.setFocus();
+    require(popup.hasFocus(), "the annotation shortcut fixture must focus the popup");
+    pressTab(popup);
+    require(currentShape() == cycledShape, "popup input must not cycle annotation options");
+}
+
+void verifySharedAnnotationStyles() {
+    using namespace snow_shot::presentation;
+    const auto original = screenshotCanvasToolStyleDefaults();
+    const auto restore =
+        qScopeGuard([&] { static_cast<void>(persistScreenshotCanvasToolStyles(original)); });
+
+    ImageEditingWindow editor;
+    auto shape = original.rectangle;
+    shape.strokeWidth = 13.0;
+    require(persistScreenshotCanvasStyleEdit(
+                SnowCanvasShapeEdit{shape, SnowCanvasShapeStylePropertyStrokeWidth}),
+            "save a shape style through the screenshot preference path");
+    const auto openShapeTool = [](ImageEditingWindow& window, double expectedWidth) {
+        require(window.palette()->activateToolShortcut(ScreenshotToolPalette::Tool::Shape) &&
+                    window.canvas()->canvasTool() == SnowCanvasTool::Shape &&
+                    window.canvas()->canvasStyleToolbarState().shapeStyle.strokeWidth ==
+                        expectedWidth &&
+                    window.palette()->creationStyleDefaults().rectangle.strokeWidth ==
+                        expectedWidth,
+                "the editor canvas and palette use the shared creation width");
+    };
+    editor.present(source());
+    openShapeTool(editor, shape.strokeWidth);
+    require(editor.palette()->stepStrokeWidth(1),
+            "commit a creation width from the editor toolbar");
+    const double editedWidth = editor.canvas()->canvasStyleToolbarState().shapeStyle.strokeWidth;
+    require(editedWidth > shape.strokeWidth &&
+                screenshotCanvasToolStyleDefaults().rectangle.strokeWidth == editedWidth,
+            "the screenshot preference reader sees the editor's committed width");
+    require(!editor.document()->dirty(), "changing a creation style leaves the image clean");
+
+    ImageEditingWindow restored;
+    auto drawing = source();
+    SnowCanvasRuntime older{SnowCanvasRuntimeConfig{original}};
+    require(!older
+                 .applyAnnotationTransaction(
+                     R"({"version":1,"operations":[{"type":"rectangle","bounds":[-19,16,2,2]}]})")
+                 .isEmpty(),
+            "create an annotated image with older creation styles");
+    const auto checkpoint = older.documentCheckpoint();
+    for (const bool fullSession : {true, false}) {
+        drawing.canvasSession = fullSession ? older.serializeDocumentSession() : QByteArray{};
+        drawing.canvasHistory = fullSession ? QByteArray{} : older.serializeDocumentHistory();
+        restored.present(drawing);
+        openShapeTool(restored, editedWidth);
+        require(restored.document()->runtime().documentCheckpoint() == checkpoint &&
+                    restored.document()->runtime().canUndo() && !restored.document()->dirty(),
+                "loading shared styles preserves the imported annotations and undo history");
+    }
+}
 } // namespace
+
+void runImageEditingOcrCopyShortcutTests() {
+    using namespace snow_shot::presentation;
+    const snow_shot::storage::ScreenshotShortcutSettings shortcuts;
+    const snow_shot::storage::TextRecognitionSettings settings;
+    const QString id = QStringLiteral("text_recognition_copy");
+    const auto original = shortcuts.shortcuts(id);
+    const auto formatting = settings.defaultFormatting();
+    const auto punctuation = settings.defaultPunctuation();
+    const auto restore = qScopeGuard([&] {
+        shortcuts.setShortcuts(id, original);
+        settings.setDefaultFormatting(formatting);
+        settings.setDefaultPunctuation(punctuation);
+    });
+    const auto copyBinding = snow_shot::shortcuts::bindingFromKeyEvent(
+        PhysicalKeyEvent(QEvent::KeyPress, Qt::Key_D, Qt::ShiftModifier, QStringLiteral("D")));
+    require(shortcuts.setShortcuts(id, {copyBinding}) &&
+                settings.setDefaultFormatting(QStringLiteral("remove")) &&
+                settings.setDefaultPunctuation(QStringLiteral("half")),
+            "configure the shared copy shortcut and OCR transforms");
+    DeferredOcr provider;
+    ImageEditingServices services;
+    services.providers = [&] { return ScreenshotPinnedRecognitionProviders{&provider}; };
+    ImageEditingWindow window(services);
+    window.present(source());
+    auto* canvas = window.canvas();
+    require(window.palette()->activateDrawingShortcut(QStringLiteral("shape")),
+            "activate the shape tool");
+    canvas->window()->activateWindow();
+    canvas->setFocus();
+    QApplication::processEvents();
+    const auto press = [](QWidget* receiver) {
+        for (auto type : {QEvent::KeyPress, QEvent::KeyRelease}) {
+            PhysicalKeyEvent event(type, Qt::Key_D, Qt::ShiftModifier, QStringLiteral("D"));
+            QApplication::sendEvent(receiver, &event);
+        }
+    };
+    press(canvas);
+    press(canvas);
+    require(provider.pending.size() == 1 && window.recognition()->active() &&
+                window.recognition()->mode() ==
+                    ScreenshotRecognitionSessionController::Mode::Text &&
+                window.palette()->activeToolForTests() == ScreenshotToolPalette::Tool::Ocr,
+            "copy immediately selects the OCR tool and repeated copy joins the visible request");
+    auto presentation = std::make_shared<ScreenshotOcrPresentation>();
+    presentation->selection = window.document()->bounds().toAlignedRect();
+    for (const QString& text : {QStringLiteral("Alpha！"), QStringLiteral("Beta")}) {
+        ScreenshotOcrLine line;
+        line.text = text;
+        line.quad =
+            QPolygonF(QRectF(-20, 15 + static_cast<qreal>(presentation->lines.size()), 5, 1));
+        presentation->lines.append(line);
+    }
+    presentation->prepareForRendering();
+    provider.complete(0, presentation);
+    const auto expected = QStringLiteral("Alpha!Beta");
+    auto* view = canvas->parentWidget()->findChild<ScreenshotRecognitionWindow*>();
+    require(QApplication::clipboard()->text() == expected && view && view->isVisible() &&
+                window.recognition()->active() &&
+                window.palette()->activeToolForTests() == ScreenshotToolPalette::Tool::Ocr,
+            "copy formats the full original and keeps the recognition view open");
+
+    window.palette()->textEditRequested();
+    const QPointer<QTextEdit> editor =
+        canvas->parentWidget()->findChild<QTextEdit*>(QStringLiteral("screenshotOcrEditor"));
+    require(editor && editor->isVisible(), "open the OCR draft");
+    const QString draft = QStringLiteral("Draft only");
+    window.recognition()->setTextDraft(draft);
+    editor->selectAll();
+    editor->setFocus();
+    QApplication::processEvents();
+    const auto sentinel = QStringLiteral("Previous clipboard");
+    QApplication::clipboard()->setText(sentinel);
+    press(editor);
+    require(QApplication::clipboard()->text() == sentinel &&
+                editor->toPlainText() == QStringLiteral("D"),
+            "Shift+D types into the focused draft without triggering OCR copy");
+    editor->selectAll();
+    canvas->setFocus();
+    press(canvas);
+    require(QApplication::clipboard()->text() == expected && provider.pending.size() == 1 &&
+                !window.recognition()->editing() && view->isVisible() &&
+                (!editor || !editor->isVisible()) &&
+                window.recognition()->textDraft() == QStringLiteral("D"),
+            "copy leaves the draft for the original result and retains the draft text");
+    window.recognition()->setShowOriginalImage(true);
+    press(canvas);
+    require(!window.recognition()->showOriginalImage() && view->isVisible(),
+            "copy returns from the original image preview to the recognition result");
+
+    require(window.document()->crop(ImageEditingDocument::CropAxis::Rows, 1, 3),
+            "replace the OCR target");
+    canvas->setFocus();
+    press(canvas);
+    require(provider.pending.size() == 2 &&
+                provider.pending.last().request.image == window.document()->image(),
+            "fresh editor OCR uses the cropped document state");
+    QApplication::clipboard()->setText(sentinel);
+    provider.complete(1, presentation);
+    require(QApplication::clipboard()->text() == sentinel, "a newer clipboard write wins");
+    require(window.document()->crop(ImageEditingDocument::CropAxis::Columns, 1, 3),
+            "create an uncached target");
+    press(canvas);
+    require(provider.pending.size() == 3, "start OCR before replacing this target");
+    require(window.document()->undo(), "leave the target with pending OCR");
+    provider.complete(2, presentation);
+    require(QApplication::clipboard()->text() == sentinel,
+            "stale target completion cannot publish");
+    press(canvas);
+    require(provider.pending.size() == 3 && QApplication::clipboard()->text() == expected,
+            "the restored target reuses its completed OCR");
+    require(window.document()->redo(), "restore the target whose OCR was cancelled");
+    QApplication::clipboard()->setText(sentinel);
+    press(canvas);
+    require(provider.pending.size() == 4,
+            "restart the cancelled recognition on the restored target");
+    provider.complete(3, {}, QStringLiteral("OCR failed"));
+    require(QApplication::clipboard()->text() == sentinel,
+            "recognition failures preserve the clipboard");
+    press(canvas);
+    require(provider.pending.size() == 5, "retry after failed recognition");
+    provider.complete(4, std::make_shared<ScreenshotOcrPresentation>());
+    require(QApplication::clipboard()->mimeData()->hasText() &&
+                QApplication::clipboard()->text().isEmpty(),
+            "successful empty editor OCR replaces the clipboard with empty text");
+    window.shutdown();
+#if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+    auto translatedSource = source();
+    translatedSource.recognition.text = ScreenshotOcrRecognitionResult{presentation};
+    auto translation = std::make_shared<ScreenshotOcrPresentation>(*presentation);
+    translation->setLineText(0, QStringLiteral("Translated line"));
+    translatedSource.recognition.translatedText = translation;
+    ImageEditingWindow translatedWindow;
+    translatedWindow.present(std::move(translatedSource));
+    translatedWindow.palette()->textTranslationRequested();
+    auto* translatedSession = translatedWindow.recognition();
+    require(translatedSession && translatedSession->translating(), "open the cached translation");
+    auto* translatedCanvas = translatedWindow.canvas();
+    translatedCanvas->window()->activateWindow();
+    translatedCanvas->setFocus();
+    QApplication::processEvents();
+    press(translatedCanvas);
+    require(translatedSession->active() && !translatedSession->translating() &&
+                translatedWindow.palette()->activeToolForTests() ==
+                    ScreenshotToolPalette::Tool::Ocr &&
+                QApplication::clipboard()->text() == expected,
+            "copy selects original OCR from a translated editor without a provider");
+    translatedWindow.shutdown();
+#endif
+}
+
 void runImageEditingEntryPointTests() {
     const int font = QFontDatabase::addApplicationFont(
         QStringLiteral(":/recording-test-fonts/SnowRecordingTestSans-Regular.ttf"));
@@ -986,12 +1608,15 @@ void runImageEditingEntryPointTests() {
     QApplication::setFont(QFont(QFontDatabase::applicationFontFamilies(font).first(), 12));
     verifySourceLoading(source());
     verifyScrollingSourceImport();
+    annotationOptionShortcutReachesEditorCanvas();
 }
+void runImageEditingImportTests();
 void runImageEditingLifetimeTests();
 void runImageEditingCloseTests();
 void runImageEditingSourceTests();
 void runImageEditingSmartEraseTests();
 void runImageEditingSaveTests();
+void runImageEditingPinTests();
 void runImageEditingSpreadsheetOpenTests();
 void runImageEditingConversionAvailabilityTests();
 void runImageEditingCanvasTests();
@@ -1006,6 +1631,156 @@ void runImageEditingTests() {
         QStringLiteral(":/recording-test-fonts/SnowRecordingTestSans-Regular.ttf"));
     require(font >= 0, "editor fixtures load the bundled font");
     QApplication::setFont(QFont(QFontDatabase::applicationFontFamilies(font).first(), 12));
+    if (QApplication::arguments().contains(QStringLiteral("--image-editing-style-only"))) {
+        verifySharedAnnotationStyles();
+        return;
+    }
+    if (QApplication::arguments().contains(QStringLiteral("--image-editing-import-only"))) {
+        runImageEditingImportTests();
+        return;
+    }
+    if (QApplication::arguments().contains(
+            QStringLiteral("--image-editing-text-annotations-only"))) {
+        ImageEditingSource original;
+        original.image = QImage(80, 60, QImage::Format_ARGB32_Premultiplied);
+        original.image.fill(Qt::white);
+        original.canvasRect = QRectF(100, 200, 80, 60);
+        SnowCanvasRuntime drawing;
+        require(
+            !drawing
+                 .applyAnnotationTransaction(
+                     R"({"version":1,"operations":[{"type":"rectangle","bounds":[115,215,10,10],"style":{"fill":[0,0,255,255],"stroke":[0,0,0,0]}}]})")
+                 .isEmpty(),
+            "create ordinary drawing content for quick annotation import");
+        original.canvasSession = drawing.serializeDocumentSession();
+        QPainterPath highlight;
+        highlight.addRect(QRectF(105, 205, 40, 30));
+        original.textAnnotations.items.append({highlight, QColor(255, 0, 0, 128), true});
+        original.textAnnotations.bounds = highlight.boundingRect();
+        const auto expected = renderScreenshotTextAnnotations(original.image, original.canvasRect,
+                                                              original.textAnnotations);
+        ImageEditingWindow window;
+        bool loaded = false;
+        QObject::connect(&window, &ImageEditingWindow::loaded, &window, [&](bool success) {
+            require(success, "quick text annotation import completes successfully");
+            loaded = true;
+        });
+        window.present(original);
+        awaitCondition([&] { return loaded; }, "wait for the asynchronous text annotation bake");
+        require(window.document()->image() == expected &&
+                    original.image.pixelColor(12, 12) == QColor(Qt::white),
+                "quick annotations bake into an owned editing base exactly once");
+        const auto snapshot = window.document()->snapshot();
+        require(snapshot.textAnnotations.empty() &&
+                    window.document()->runtime().hasDocumentContent(),
+                "import consumes quick annotation metadata while preserving ordinary drawing");
+        QImage output;
+        ScreenshotExportArtifact artifact(imageEditingExportSource(snapshot));
+        require(artifact.requestImage(&window,
+                                      [&](ScreenshotExportImageResult result) {
+                                          require(result.succeeded(),
+                                                  "export the imported text annotation image");
+                                          output = std::move(result.image);
+                                      }),
+                "schedule an image-editor export after text mark transfer");
+        awaitCondition([&] { return !output.isNull(); }, "complete imported text mark export");
+        require(output.pixelColor(12, 12) == expected.pixelColor(12, 12) &&
+                    output.pixelColor(20, 20) == QColor(Qt::blue),
+                "editor export preserves text marks without duplicate alpha below ordinary shapes");
+        window.shutdown();
+
+        auto cropped = original;
+        cropped.canvasSession.clear();
+        cropped.resultStyle = ScreenshotResultStyle{};
+        cropped.resultStyle->cornerRadius = 30;
+        const auto rounded = ScreenshotResultCompositor::compose(expected, *cropped.resultStyle);
+        const auto expectedCrop = rounded.copy(QRect(0, 0, 70, 50));
+        require(expectedCrop.pixelColor(5, 5).alpha() == 0,
+                "the rounded text annotation fixture has a transparent selected corner");
+        restrictImageEditingSource(cropped, original.canvasRect.adjusted(0, 0, -10, -10));
+        loaded = false;
+        ImageEditingWindow croppedWindow;
+        QObject::connect(&croppedWindow, &ImageEditingWindow::loaded, &croppedWindow,
+                         [&](bool success) {
+                             require(success, "cropped rounded text annotation import succeeds");
+                             loaded = true;
+                         });
+        croppedWindow.present(cropped);
+        awaitCondition([&] { return loaded; }, "complete cropped rounded text annotation import");
+        require(croppedWindow.document()->image() == expectedCrop,
+                "text annotation import preserves rounded alpha and paints each mark once");
+        require(cropped.textAnnotations.empty() && !cropped.resultStyle &&
+                    cropped.samplingSources.size() == 1 &&
+                    cropped.samplingSources.front().image == original.image,
+                "cropping consumes marks before the appearance and retains pristine donors");
+        croppedWindow.shutdown();
+
+        snow_shot::storage::PinnedWindowRecord record;
+        record.sourceKind = snow_shot::storage::PinnedWindowSourceKind::ClipboardText;
+        record.originalText = QStringLiteral("Preserved source text");
+        record.firstCreationTextDpi = 1.5;
+        const auto preparation = captureScreenshotPinnedTextPreparation();
+        ScreenshotClipboardOriginalContent content;
+        content.text = record.originalText;
+        const auto rendered =
+            prepareScreenshotPinnedText(content, record.firstCreationTextDpi, preparation);
+        require(rendered && rendered->formattedDocument,
+                "prepare the closed formatted pin annotation fixture");
+        ScreenshotTextAnnotationDocument annotations;
+        annotations.bindSource(
+            ScreenshotTextAnnotationSource::Formatted,
+            screenshotFormattedTextAnnotationFingerprint(*rendered->formattedDocument));
+        ScreenshotTextAnnotationStyle style;
+        style.color = QColor(30, 180, 60, 150);
+        require(annotations.toggle({{0, 0, 9}}, ScreenshotTextAnnotationTool::Highlight, style),
+                "annotate the persisted formatted text source");
+        record.textAnnotations = annotations.serialize();
+        record.canvasSession = original.canvasSession;
+        record.canvasSourceRect = record.contentCanvasRect =
+            QRectF(QPointF(100, 200), rendered->image.size());
+        record.initialWindowSize = rendered->image.size();
+        record.nativeGeometry = QRect(QPoint(), rendered->image.size());
+        auto restored = readImageEditingPinned(record, preparation);
+        require(restored.error.isEmpty() && restored.textAnnotations.empty() &&
+                    restored.canvasSession.isEmpty() && restored.flattened,
+                "closed-pin import bakes quick marks and drawing into the shared rendered base");
+        QTransform toCanvas;
+        toCanvas.translate(100, 200);
+        const auto marks = screenshotFormattedTextAnnotationSnapshot(
+            annotations, *rendered->formattedDocument, QTransform::fromScale(1.5, 1.5) * toCanvas);
+        ScreenshotPinnedViewportExportSource expectedSource{
+            original.canvasSession,
+            ScreenshotResultCompositor::normalizeImage(rendered->image),
+            record.contentCanvasRect,
+            rendered->image.size(),
+            {},
+            {}};
+        expectedSource.textAnnotations = marks;
+        const auto expectedStored = renderScreenshotPinnedViewport(expectedSource);
+        loaded = false;
+        ImageEditingWindow storedWindow;
+        QObject::connect(&storedWindow, &ImageEditingWindow::loaded, &storedWindow,
+                         [&](bool success) {
+                             require(success, "stored pin text annotation import succeeds");
+                             loaded = true;
+                         });
+        storedWindow.present(restored);
+        awaitCondition([&] { return loaded; }, "complete closed pin annotation import");
+        require(storedWindow.document()->image() == expectedStored &&
+                    !storedWindow.document()->runtime().hasDocumentContent() &&
+                    record.originalText == QStringLiteral("Preserved source text"),
+                "closed-pin marks survive editing transfer while source text remains unchanged");
+        storedWindow.shutdown();
+        return;
+    }
+    if (QApplication::arguments().contains(QStringLiteral("--image-editing-pin-only"))) {
+        runImageEditingPinTests();
+        return;
+    }
+    if (QApplication::arguments().contains(QStringLiteral("--image-editing-history-only"))) {
+        verifyRecognitionHistoryShortcuts();
+        return;
+    }
     if (QApplication::arguments().contains(
             QStringLiteral("--image-editing-automatic-selection-only"))) {
         canvas_automatic_selection_test::exercise([](auto verify) {
@@ -1086,6 +1861,7 @@ void runImageEditingTests() {
     if (QApplication::arguments().contains(
             QStringLiteral("--image-editing-recognition-feedback-only"))) {
         verifyRecognitionFeedback(source());
+        verifyRecognitionOverlayViewport();
         return;
     }
     const bool nativeToolbar =
@@ -1103,7 +1879,7 @@ void runImageEditingTests() {
             auto* surface = editor.canvas()->window();
             require(surface->isVisible() && surface->windowHandle() &&
                         surface->windowHandle()->isVisible(),
-                    "the image editor surface opens with its floating toolbar");
+                    "the image editor surface opens immediately");
 #if defined(Q_OS_WIN)
             if (QGuiApplication::platformName() == QStringLiteral("windows")) {
                 const auto hwnd = reinterpret_cast<HWND>(surface->winId());
@@ -1112,6 +1888,11 @@ void runImageEditingTests() {
             }
 #endif
             auto* toolbar = editor.palette()->window();
+            if (editor.document()->image().isNull()) {
+                require(!toolbar->isVisible(),
+                        "editing controls stay hidden until the first image loads");
+                return;
+            }
             require(toolbar->isVisible() && editor.palette()->mainPanel()->isVisible() &&
                         toolbar->windowHandle() && toolbar->windowHandle()->isVisible(),
                     "main editing toolbar opens immediately without a resize or user interaction");
@@ -1217,6 +1998,7 @@ void runImageEditingTests() {
     verifyCanvasToolbar(original);
     verifyLoadingFeedback(original);
     verifyRecognitionFeedback(original);
+    verifyRecognitionOverlayViewport();
     verifySourceLoading(original);
     verifyScrollingSourceImport();
     ImageEditingDocument document;
@@ -1434,12 +2216,12 @@ void runImageEditingTests() {
     EditorTranslator translator;
     QApplication::installTranslator(&translator);
     QApplication::processEvents();
-    require(rowButton->accessibleName() == QStringLiteral("[translated] Vertical Crop") &&
+    require(rowButton->accessibleName() == QStringLiteral("[translated] Vertical crop") &&
                 rowButton->toolTip() == rowButton->accessibleName() && rowButton->text().isEmpty(),
             "open editor retranslates at runtime");
     QApplication::removeTranslator(&translator);
     QApplication::processEvents();
-    require(rowButton->accessibleName() == QStringLiteral("Vertical Crop"),
+    require(rowButton->accessibleName() == QStringLiteral("Vertical crop"),
             "runtime language restored");
     rowButton->click();
     const auto map = window.canvas()->canvasToViewTransform();
@@ -1538,10 +2320,12 @@ void runImageEditingTests() {
     ImageEditingWindow ocr;
     ocr.present(recognized);
     ocr.palette()->ocrRequested();
-    require(ocr.recognition() && ocr.recognition()->editing(),
-            "cached OCR enters editing directly");
-    ocr.recognition()->setShowOriginalImage(true);
-    require(!ocr.recognition()->showOriginalImage(), "original image mode remains disabled");
+    require(ocr.recognition() && ocr.recognition()->hasTextResult() &&
+                !ocr.recognition()->editing() && ocr.canvas()->isVisible(),
+            "cached OCR opens on the original image");
+    ocr.palette()->showOriginalImageRequested(true);
+    require(ocr.recognition()->showOriginalImage(), "the original-image action hides recognition");
+    ocr.palette()->textEditRequested();
     const auto camera = ocr.canvas()->center();
     const auto cameraZoom = ocr.canvas()->zoom();
     ocr.recognition()->setTextDraft(QStringLiteral("Unsaved draft"));
@@ -1553,6 +2337,10 @@ void runImageEditingTests() {
     ocr.palette()->ocrRequested();
     require(ocr.recognition()->textDraft() == QStringLiteral("Unsaved draft"),
             "recognition draft survives mode switches");
+    ocr.palette()->copyRequested();
+    require(ocr.dirty() && QApplication::clipboard()->text() == QStringLiteral("Original text"),
+            "copying the visible OCR result preserves the hidden unsaved draft");
+    ocr.palette()->textEditRequested();
     bool copied = false;
     QObject::connect(&ocr, &ImageEditingWindow::exportFinished, &ocr,
                      [&](bool success) { copied = success; });
@@ -1571,22 +2359,22 @@ void runImageEditingTests() {
     ocr.palette()->ocrRequested();
     require(ocr.recognition()->textDraft() == QStringLiteral("Unsaved draft"),
             "matching cache and draft reused after undo");
-    bool cachedReadyInEditMode = false;
+    bool cachedReadyOnImage = false;
     const auto cachedConnection = QObject::connect(
         ocr.recognition(), &ScreenshotRecognitionSessionController::textResultChanged, &ocr,
         [&](bool ready) {
             if (ready)
-                cachedReadyInEditMode = ocr.recognition()->editing();
+                cachedReadyOnImage = !ocr.recognition()->editing();
         });
     ocr.palette()->moveRequested();
     ocr.palette()->ocrRequested();
-    require(cachedReadyInEditMode,
-            "cached OCR establishes editing before notifying result consumers");
+    require(cachedReadyOnImage, "cached OCR publishes the overlay before notifying consumers");
     QObject::disconnect(cachedConnection);
     auto* recognitionView = ocr.canvas()->parentWidget()->findChild<ScreenshotRecognitionWindow*>();
+    ocr.palette()->textEditRequested();
     auto* textEditor = recognitionView ? recognitionView->findChild<QTextEdit*>() : nullptr;
-    require(textEditor && ocr.canvas()->isHidden() &&
-                recognitionView->geometry() == ocr.canvas()->parentWidget()->rect(),
+    require(textEditor && !ocr.canvas()->canvasContentVisible() &&
+                recognitionView->geometry() == ocr.canvas()->rect(),
             "recognition fills the preview at UI scale");
     const auto textFont = textEditor->font();
     QWheelEvent textWheel(QPointF(20, 20), textEditor->mapToGlobal(QPoint(20, 20)), {},
@@ -1648,7 +2436,8 @@ void runImageEditingTests() {
     require(provider.pending.size() == 1, "fresh OCR starts once");
     require(provider.pending[0].request.image == original.image, "recognition uses base pixels");
     provider.complete(0, presentation);
-    require(fresh.recognition()->editing(), "fresh OCR enters editing directly");
+    require(fresh.recognition()->hasTextResult() && !fresh.recognition()->editing(),
+            "fresh OCR opens on the image");
     fresh.palette()->moveRequested();
     require(fresh.document()->crop(Axis::Rows, 1, 3), "new recognition state");
     fresh.palette()->ocrRequested();
@@ -1685,11 +2474,15 @@ void runImageEditingTests() {
     const auto published = repository->publish(std::move(draft)).get();
     require(published.storage.success, "history fixture publishes");
     const auto snapshotRevision = repository->recordsSnapshot().revision;
+    const auto storedResult = repository->loadResultImagePreservingRecord(published.record);
+    require(storedResult.has_value(), "history fixture retains its encoded result image");
     const auto historySource = readImageEditingHistory(*repository, published.record);
-    require(historySource.error.isEmpty() && !historySource.canvasHistory.isEmpty() &&
-                historySource.canvasRect == original.canvasRect &&
-                historySource.image.size() == original.image.size(),
-            "history restores editable data and mixed DPI mapping");
+    require(historySource.error.isEmpty() && historySource.flattened &&
+                historySource.canvasHistory.isEmpty() && historySource.canvasSession.isEmpty() &&
+                historySource.canvasRect == QRectF(QPointF(), QSizeF(original.image.size())) &&
+                historySource.image == *storedResult &&
+                historySource.pixelSize == original.image.size(),
+            "history opens its stored result as a new image in pixel coordinates");
     require(repository->recordsSnapshot().revision == snapshotRevision,
             "opening history never writes record");
     const auto assets = repository->displayAssets(published.record);
@@ -1700,7 +2493,7 @@ void runImageEditingTests() {
         "corrupt history fixture");
     const auto flattened = readImageEditingHistory(*repository, published.record);
     require(flattened.error.isEmpty() && flattened.flattened && flattened.canvasHistory.isEmpty(),
-            "unreadable edit payload uses composite");
+            "history opens the result independently of its unreadable canvas history");
     require(repository->records().size() == 1 &&
                 repository->recordsSnapshot().revision == snapshotRevision,
             "failed read never prunes history");
@@ -1716,18 +2509,29 @@ void runImageEditingTests() {
     pinRecord.canvasSession = saved.serializeDocumentSession();
     pinRecord.imageTransform.rotate(90);
     pinRecord.imageTransform.scale(-1, 1);
+    pinRecord.quarterTurns = 1;
+    pinRecord.canvasSourceRect = original.canvasRect;
     pinRecord.contentCanvasRect = QRectF(-20, 15, 5, 6);
-    const auto textPreparation = captureScreenshotPinnedTextPreparation();
-    auto rotated = readImageEditingPinned(pinRecord, textPreparation);
-    require(rotated.image == snowCanvasTransformImage(original.image, pinRecord.imageTransform,
-                                                      Qt::SmoothTransformation) &&
-                rotated.canvasSession == pinRecord.canvasSession,
-            "pinned transform preserves annotation mapping");
+    pinRecord.initialWindowSize = QSize(6, 5);
+    pinRecord.nativeGeometry = QRect(0, 0, 10, 12);
+    const auto renderPreparation = captureScreenshotPinnedRenderPreparation();
+    const auto textPreparation = renderPreparation.text;
+    auto rotated = readImageEditingPinned(pinRecord, renderPreparation);
+    const auto transformed = ScreenshotResultCompositor::normalizeImage(snowCanvasTransformImage(
+        original.image, pinRecord.imageTransform, Qt::SmoothTransformation));
+    ScreenshotPinnedViewportExportSource expectedPin{
+        pinRecord.canvasSession, transformed, pinRecord.contentCanvasRect,
+        transformed.size(),      {},          {}};
+    require(rotated.image == renderScreenshotPinnedViewport(expectedPin) &&
+                rotated.canvasSession.isEmpty() && rotated.flattened,
+            "pinned transform and annotations bake into the shared rendering output");
     auto animation = std::make_shared<ScreenshotAnimationSource>();
     animation->firstFrame = original.image;
     pinRecord.animationSource = animation;
     pinRecord.image.fill(Qt::black);
-    require(readImageEditingPinned(pinRecord, textPreparation).image == rotated.image,
+    expectedPin.documentSession.clear();
+    require(readImageEditingPinned(pinRecord, renderPreparation).image ==
+                renderScreenshotPinnedViewport(expectedPin),
             "closed animation uses first frame");
     pinRecord = {};
     pinRecord.sourceKind = snow_shot::storage::PinnedWindowSourceKind::ClipboardText;

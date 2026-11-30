@@ -46,23 +46,29 @@ class MainWindow : public QMainWindow {
     void showAppPermissions(const QString& permissionId = {});
     void showScreenshotHistory();
     void showPinToScreenManagement();
+    void openTranslationPage();
     void showTranslation(const QString& text);
 
   signals:
+    void aboutToShowAndActivate();
     void screenshotRequested();
     void quickActionRequested(snow_shot::presentation::GlobalShortcutAction action);
     void
     globalMouseDragRequested(snow_shot::presentation::settings::SettingsGlobalMouseAction action);
     void screenshotHistoryEditRequested(const QString& recordId);
+    void imageDragRequested(QObject* gesture, const QImage& image);
     void screenshotHistoryPinRequested(const QString& recordId);
-    void screenshotHistoryCollageRequested(
+    void screenshotHistoryStitchImagesRequested(
         const QVector<snow_shot::storage::CaptureHistoryRecord>& records);
     void screenshotHistorySplitRequested(const snow_shot::storage::CaptureHistoryRecord& record);
     void
     screenshotHistoryImageEditingRequested(const snow_shot::storage::CaptureHistoryRecord& record);
-    void pinnedWindowCollageRequested(const QStringList& recordIds);
+    void screenshotHistoryImageCompressionRequested(
+        const snow_shot::storage::CaptureHistoryRecord& record);
+    void pinnedWindowStitchImagesRequested(const QStringList& recordIds);
     void pinnedWindowSplitRequested(const QString& recordId);
     void pinnedWindowImageEditingRequested(const QString& recordId);
+    void pinnedWindowImageCompressionRequested(const QString& recordId);
 
   protected:
     bool event(QEvent* event) override;

@@ -50,6 +50,9 @@ class SnowCanvasWidget : public QWidget {
     using CommandKeyResolver = std::function<Qt::Key(const QKeyEvent&)>;
     void setCommandKeyResolver(CommandKeyResolver resolver);
 
+    // Called after canvas tools decline a mouse event, before QWidget propagates it.
+    void setUnhandledMouseHandler(std::function<bool(QMouseEvent*)> handler);
+
     SnowCanvasTool canvasTool() const;
     bool setCanvasTool(SnowCanvasTool tool);
 
@@ -65,6 +68,9 @@ class SnowCanvasWidget : public QWidget {
     bool applyStyleEdit(const SnowCanvasStyleEdit& edit);
     // Apply explicit user intent and publish it only on success.
     bool commitStyleEdit(const SnowCanvasStyleEdit& edit);
+    // Applies preferences to future creations and reapplies them on document replacement.
+    bool setTextAndArrowCreationStyles(const SnowCanvasStyleDefaults& defaults);
+    bool setSharedCreationColor(const std::optional<QColor>& color);
     bool stepFontSize(int direction);
     SnowCanvasStyleToolbarState canvasStyleToolbarState() const;
     SnowCanvasSerialNumberToolbarState serialNumberToolbarState() const;
@@ -83,6 +89,11 @@ class SnowCanvasWidget : public QWidget {
         const SnowCanvasAngleStyle& style,
         quint32 properties = static_cast<quint32>(SnowCanvasAngleStyleProperty::All));
     bool setCanvasAngleStylePatch(const SnowCanvasAngleStyle& style, quint32 properties);
+    SnowCanvasBracketStyle canvasBracketStyle() const;
+    bool setCanvasBracketStyle(
+        const SnowCanvasBracketStyle& style,
+        quint32 properties = static_cast<quint32>(SnowCanvasBracketStyleProperty::All));
+    bool setCanvasBracketStylePatch(const SnowCanvasBracketStyle& style, quint32 properties);
     // Adjusts the third-point preview, otherwise an angle-only selection, in radians.
     bool adjustAngleValue(double deltaRadians);
     // Factor-wheel ownership follows the active tool or selection, including in host routers.
@@ -234,7 +245,7 @@ class SnowCanvasWidget : public QWidget {
     void freeDrawMoveBatchProcessed(quint32 inputCount, quint32 dispatchedCount);
     void eraserMoveFrameProcessed();
     void unhandledLeftDoubleClick();
-    void unhandledMiddleClick();
+    void unhandledMiddleClick(const QPointF& position);
     void showDirtyRectsChanged();
 
   protected:

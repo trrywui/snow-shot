@@ -171,6 +171,12 @@ if(SNOW_DRAW_ENGINE_QT_BUILD_BENCHMARKS)
     target_link_libraries(snow-canvas-distance-benchmark PRIVATE snow_draw_engine_qt_canvas)
     snow_shot_import_offscreen_platform(snow-canvas-distance-benchmark)
 
+    add_executable(snow-canvas-bracket-benchmark tests/snow_canvas_bracket_benchmark.cpp)
+    target_include_directories(snow-canvas-bracket-benchmark PRIVATE
+        src/rendering crates/snow-draw-engine-c/include)
+    target_link_libraries(snow-canvas-bracket-benchmark PRIVATE snow_draw_engine_qt_canvas)
+    snow_shot_import_offscreen_platform(snow-canvas-bracket-benchmark)
+
     add_executable(snow-canvas-angle-benchmark tests/snow_canvas_angle_benchmark.cpp)
     target_link_libraries(snow-canvas-angle-benchmark PRIVATE snow_draw_engine_qt_canvas)
     snow_shot_import_offscreen_platform(snow-canvas-angle-benchmark)
@@ -543,6 +549,9 @@ if(SNOW_DRAW_ENGINE_QT_BUILD_TESTS)
     target_link_libraries(snow-canvas-arrow-text-tests PRIVATE snow_draw_engine_qt_canvas)
     qt_import_plugins(snow-canvas-arrow-text-tests INCLUDE Qt6::QOffscreenIntegrationPlugin)
     add_test(NAME snow-canvas-arrow-text-tests COMMAND snow-canvas-arrow-text-tests)
+    add_test(NAME snow-canvas-arrow-control-hover-tests
+        COMMAND snow-canvas-arrow-text-tests --control-hover-only -platform offscreen)
+    set_tests_properties(snow-canvas-arrow-control-hover-tests PROPERTIES LABELS unit TIMEOUT 60)
     add_test(NAME snow-canvas-arrow-outline-rendering-tests COMMAND snow-canvas-stroke-rendering-tests --arrow-outline-only -platform offscreen)
     set_tests_properties(snow-canvas-arrow-outline-rendering-tests PROPERTIES LABELS "unit" TIMEOUT 60 SNOW_TEST_CROSS_PLATFORM TRUE)
     add_test(NAME snow-canvas-arrow-outline-tests COMMAND snow-canvas-arrow-text-tests --arrow-outline-only -platform offscreen)
@@ -564,6 +573,19 @@ if(SNOW_DRAW_ENGINE_QT_BUILD_TESTS)
     qt_import_plugins(snow-canvas-angle-tests INCLUDE Qt6::QOffscreenIntegrationPlugin)
     add_test(NAME snow-canvas-angle-tests COMMAND snow-canvas-angle-tests)
     set_tests_properties(snow-canvas-angle-tests PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+        LABELS "unit"
+    )
+
+    add_executable(snow-canvas-bracket-tests tests/snow_canvas_bracket_tests.cpp)
+    target_include_directories(snow-canvas-bracket-tests PRIVATE
+        ${SNOW_CANVAS_QT_PRIVATE_SOURCE_DIRS}
+        "${CMAKE_CURRENT_SOURCE_DIR}/crates/snow-draw-engine-c/include"
+    )
+    target_link_libraries(snow-canvas-bracket-tests PRIVATE snow_draw_engine_qt_canvas)
+    qt_import_plugins(snow-canvas-bracket-tests INCLUDE Qt6::QOffscreenIntegrationPlugin)
+    add_test(NAME snow-canvas-bracket-tests COMMAND snow-canvas-bracket-tests)
+    set_tests_properties(snow-canvas-bracket-tests PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
         LABELS "unit"
     )
@@ -596,6 +618,16 @@ if(SNOW_DRAW_ENGINE_QT_BUILD_TESTS)
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
         LABELS "unit"
     )
+
+    add_executable(snow-canvas-serial-number-cursor-tests tests/snow_canvas_serial_number_cursor_tests.cpp)
+    target_include_directories(snow-canvas-serial-number-cursor-tests PRIVATE
+        ${SNOW_CANVAS_QT_PRIVATE_SOURCE_DIRS}
+        "${CMAKE_CURRENT_SOURCE_DIR}/crates/snow-draw-engine-c/include")
+    target_link_libraries(snow-canvas-serial-number-cursor-tests PRIVATE snow_draw_engine_qt_canvas)
+    snow_shot_import_offscreen_platform(snow-canvas-serial-number-cursor-tests)
+    add_test(NAME snow-canvas-serial-number-cursor-tests
+        COMMAND snow-canvas-serial-number-cursor-tests -platform offscreen)
+    set_tests_properties(snow-canvas-serial-number-cursor-tests PROPERTIES LABELS "unit" TIMEOUT 60)
 
     add_executable(snow-canvas-serial-number-drag-tests tests/snow_canvas_serial_number_drag_tests.cpp)
     target_include_directories(snow-canvas-serial-number-drag-tests PRIVATE
@@ -666,6 +698,10 @@ if(SNOW_DRAW_ENGINE_QT_BUILD_TESTS)
     )
     add_test(NAME snow-canvas-eraser-widget-tests
         COMMAND snow-canvas-custom-renderer-tests --eraser-only)
+    add_test(NAME snow-canvas-free-draw-continuation-tests
+        COMMAND snow-canvas-custom-renderer-tests --free-draw-continuation-only)
+    set_tests_properties(snow-canvas-free-draw-continuation-tests PROPERTIES
+        LABELS "unit" TIMEOUT 60)
     snow_shot_import_offscreen_platform(snow-canvas-custom-renderer-tests)
     snow_shot_offscreen_qpa_environment(_snow_canvas_reset_qpa_environment)
     add_test(NAME snow-canvas-crosshair-factory-tests
@@ -688,7 +724,8 @@ if(SNOW_DRAW_ENGINE_QT_BUILD_TESTS)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
         LABELS "unit")
     set_tests_properties(snow-canvas-document-reset-tests snow-canvas-render-state-tests
-        snow-canvas-filter-creation-tests snow-canvas-eraser-widget-tests PROPERTIES
+        snow-canvas-filter-creation-tests snow-canvas-eraser-widget-tests
+        snow-canvas-free-draw-continuation-tests PROPERTIES
         ENVIRONMENT "${_snow_canvas_reset_qpa_environment}"
         ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
@@ -734,6 +771,8 @@ if(SNOW_DRAW_ENGINE_QT_BUILD_TESTS)
         snow_canvas_image snow_pixel_buffer Qt6::Gui)
     add_test(NAME snow-canvas-filter-barrier-safety-tests
         COMMAND snow-canvas-filter-safety-tests barrier)
+    add_test(NAME snow-canvas-filter-worker-expiry-tests
+        COMMAND snow-canvas-filter-safety-tests worker-expiry)
     add_test(NAME snow-canvas-filter-cache-safety-tests
         COMMAND snow-canvas-filter-safety-tests cache)
     add_test(NAME snow-canvas-filter-caller-failure-safety-tests
@@ -741,7 +780,8 @@ if(SNOW_DRAW_ENGINE_QT_BUILD_TESTS)
     add_test(NAME snow-canvas-filter-worker-failure-safety-tests
         COMMAND snow-canvas-filter-safety-tests worker-failure)
     set_tests_properties(
-        snow-canvas-filter-barrier-safety-tests snow-canvas-filter-cache-safety-tests
+        snow-canvas-filter-barrier-safety-tests snow-canvas-filter-worker-expiry-tests
+        snow-canvas-filter-cache-safety-tests
         snow-canvas-filter-caller-failure-safety-tests
         snow-canvas-filter-worker-failure-safety-tests
         PROPERTIES TIMEOUT 30 LABELS unit
@@ -828,10 +868,13 @@ if(SNOW_DRAW_ENGINE_QT_BUILD_TESTS)
         COMMAND snow-canvas-filter-render-tests --retained-filter-paint-only)
     add_test(NAME snow-canvas-sparse-filter-damage-tests
         COMMAND snow-canvas-filter-render-tests --sparse-filter-damage-only)
+    add_test(NAME snow-canvas-rectangle-filter-outline-tests
+        COMMAND snow-canvas-filter-render-tests --rectangle-filter-outline-only)
     set_tests_properties(
         snow-canvas-filter-render-tests snow-canvas-filter-background-alpha-tests
         snow-canvas-export-tests snow-canvas-filter-simd-tests snow-canvas-retained-filter-paint-tests
-        snow-canvas-sparse-filter-damage-tests snow-canvas-serial-number-font-tests PROPERTIES
+        snow-canvas-sparse-filter-damage-tests snow-canvas-serial-number-font-tests
+        snow-canvas-rectangle-filter-outline-tests PROPERTIES
         ENVIRONMENT
             "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORM_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::QOffscreenIntegrationPlugin>"
         ENVIRONMENT_MODIFICATION

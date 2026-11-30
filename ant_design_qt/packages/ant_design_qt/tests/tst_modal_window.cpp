@@ -18,6 +18,10 @@
 #ifdef Q_OS_MACOS
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
+
+// adqt is linked statically. Count its AppKit feedback requests without playing audio.
+static int blockedClickBeeps = 0;
+extern "C" void NSBeep(void) { ++blockedClickBeeps; }
 #endif
 
 #ifdef Q_OS_WIN
@@ -26,6 +30,7 @@
 
 #include "widgets/modal.h"
 #include "widgets/form.h"
+#include "icons/widget_icons.h"
 
 using adqt::widgets::AdModal;
 
@@ -655,6 +660,74 @@ class TstModalWindow : public QObject {
     }
   }
 
+  void macBlockedClicksRequestFeedback() {
+    if (QGuiApplication::platformName() != QStringLiteral("cocoa"))
+      QSKIP("Requires AppKit event dispatch");
+    QPushButton owner(QStringLiteral("Owner"));
+    QPushButton independent(QStringLiteral("Independent"));
+    const auto available = qApp->primaryScreen()->availableGeometry();
+    owner.setGeometry(available.left() + 30, available.top() + 30, 160, 80);
+    independent.setGeometry(available.right() - 200, available.bottom() - 100, 160, 80);
+    owner.show();
+    independent.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&owner));
+    QVERIFY(QTest::qWaitForWindowExposed(&independent));
+    QSignalSpy ownerClicks(&owner, &QPushButton::clicked);
+    QSignalSpy independentClicks(&independent, &QPushButton::clicked);
+    const auto send = [](QWidget& target, NSEventType type) {
+      NSWindow* window = reinterpret_cast<NSView*>(target.winId()).window;
+      NSPoint point =
+          NSMakePoint(NSMidX(window.contentView.bounds), NSMidY(window.contentView.bounds));
+      NSEvent* event = [NSEvent mouseEventWithType:type
+                                          location:point
+                                     modifierFlags:0
+                                         timestamp:NSProcessInfo.processInfo.systemUptime
+                                      windowNumber:window.windowNumber
+                                           context:nil
+                                       eventNumber:1
+                                        clickCount:1
+                                          pressure:1];
+      [NSApp sendEvent:event];
+      QCoreApplication::processEvents();
+    };
+    for (auto preset : {AdModal::Preset::Plain, AdModal::Preset::Confirm}) {
+      AdModal modal(&owner);
+      modal.setMode(AdModal::Mode::Window);
+      modal.setPreset(preset);
+      modal.open();
+      QWidget* surface = modal.acceptButton()->window();
+      QVERIFY(QTest::qWaitForWindowExposed(surface));
+      NSWindow* other = reinterpret_cast<NSView*>(independent.winId()).window;
+      [other makeKeyAndOrderFront:nil];
+      blockedClickBeeps = 0;
+      const auto oldClicks = ownerClicks.count();
+      send(owner, NSEventTypeLeftMouseDown);
+      QCOMPARE(blockedClickBeeps, 1);
+      QCOMPARE(NSApp.keyWindow, reinterpret_cast<NSView*>(surface->winId()).window);
+      send(owner, NSEventTypeLeftMouseDragged);
+      send(owner, NSEventTypeLeftMouseUp);
+      send(owner, NSEventTypeMouseMoved);
+      QCOMPARE(ownerClicks.count(), oldClicks);
+      QCOMPARE(blockedClickBeeps, 1);
+      send(owner, NSEventTypeRightMouseDown);
+      send(owner, NSEventTypeRightMouseUp);
+      send(owner, NSEventTypeOtherMouseDown);
+      send(owner, NSEventTypeOtherMouseUp);
+      QCOMPARE(blockedClickBeeps, 3);
+      [other makeKeyAndOrderFront:nil];
+      const auto oldIndependentClicks = independentClicks.count();
+      send(independent, NSEventTypeLeftMouseDown);
+      send(independent, NSEventTypeLeftMouseUp);
+      QCOMPARE(independentClicks.count(), oldIndependentClicks + 1);
+      modal.close();
+      [reinterpret_cast<NSView*>(owner.winId()).window makeKeyAndOrderFront:nil];
+      send(owner, NSEventTypeLeftMouseDown);
+      send(owner, NSEventTypeLeftMouseUp);
+      QCOMPARE(ownerClicks.count(), oldClicks + 1);
+      QCOMPARE(blockedClickBeeps, 3);
+    }
+  }
+
   void macOwnerModalMovesIndependentlyAndBlocksOnlyOwner_data() {
     QTest::addColumn<bool>("expandedOwner");
     QTest::newRow("ordinary-owner") << false;
@@ -1280,9 +1353,200 @@ class TstModalWindow : public QObject {
     modal.close();
   }
 
+  void headerActionsStayAtRightEdge_data() {
+    QTest::addColumn<AdModal::Mode>("mode");
+    QTest::addColumn<AdModal::Preset>("preset");
+    for (const auto mode : {AdModal::Mode::Overlay, AdModal::Mode::Window}) {
+      for (const auto preset :
+           {AdModal::Preset::Plain, AdModal::Preset::Info, AdModal::Preset::Success,
+            AdModal::Preset::Error, AdModal::Preset::Warning, AdModal::Preset::Confirm}) {
+        QTest::addRow("mode-%d-preset-%d", static_cast<int>(mode), static_cast<int>(preset))
+            << mode << preset;
+      }
+    }
+  }
+
+  void presetCloseButtonVisibility_data() { headerActionsStayAtRightEdge_data(); }
+
+  void presetCloseButtonVisibility() {
+    QFETCH(AdModal::Mode, mode);
+    QFETCH(AdModal::Preset, preset);
+    QWidget owner;
+    owner.resize(800, 600);
+    owner.show();
+
+    AdModal modal(&owner);
+    modal.setOwnerWindow(&owner);
+    modal.setMode(mode);
+    QSignalSpy visibilityChanges(&modal, &AdModal::closeButtonVisibleChanged);
+    modal.setPreset(preset);
+    const bool defaultVisible = preset == AdModal::Preset::Plain;
+    QCOMPARE(modal.closeButtonVisible(), defaultVisible);
+    QCOMPARE(visibilityChanges.size(), defaultVisible ? 0 : 1);
+    modal.setWindowTitle(QStringLiteral("Preset visibility"));
+    modal.setText(QStringLiteral("Dialog body"));
+    bool styledCloseVisible = !defaultVisible;
+    modal.setSemanticStyleResolver([&](const AdModal::StyleContext& context) {
+      styledCloseVisible = context.closeButtonVisible;
+      return AdModal::SemanticStyles{};
+    });
+    modal.open();
+    auto* close = modal.closeButton();
+    QVERIFY(close);
+    qApp->processEvents();
+    QCOMPARE(close->isVisible(), defaultVisible);
+    QCOMPARE(close->parentWidget()->isVisible(), defaultVisible);
+    QCOMPARE(styledCloseVisible, defaultVisible);
+
+    // Defaults follow the preset until the caller explicitly chooses a value.
+    modal.setPreset(AdModal::Preset::Plain);
+    QVERIFY(modal.closeButtonVisible());
+    QVERIFY(close->isVisible());
+    modal.setPreset(preset);
+    QCOMPARE(close->isVisible(), defaultVisible);
+    modal.setCloseButtonVisible(true);
+    modal.setPreset(AdModal::Preset::Confirm);
+    QVERIFY(modal.closeButtonVisible());
+    QVERIFY(close->isVisible());
+    QVERIFY(styledCloseVisible);
+    modal.setCloseButtonVisible(false);
+    modal.setPreset(AdModal::Preset::Plain);
+    QVERIFY(!modal.closeButtonVisible());
+    QVERIFY(!close->isVisible());
+    QVERIFY(!styledCloseVisible);
+    modal.close();
+
+    // Setting the current default is still an explicit choice, even before open.
+    AdModal explicitlyVisible;
+    explicitlyVisible.setCloseButtonVisible(true);
+    explicitlyVisible.setPreset(preset);
+    QVERIFY(explicitlyVisible.closeButtonVisible());
+    AdModal explicitlyHidden;
+    explicitlyHidden.setPreset(AdModal::Preset::Error);
+    explicitlyHidden.setCloseButtonVisible(false);
+    explicitlyHidden.setPreset(AdModal::Preset::Plain);
+    QVERIFY(!explicitlyHidden.closeButtonVisible());
+  }
+
+  void preparedWindowHonorsRequestedScope() {
+    using adqt::widgets::AdModalService;
+    QWidget owner;
+    QWidget independent;
+    owner.show();
+    independent.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&owner));
+    QVERIFY(QTest::qWaitForWindowExposed(&independent));
+    ModalityObserver ownerState;
+    ModalityObserver independentState;
+    owner.windowHandle()->installEventFilter(&ownerState);
+    independent.windowHandle()->installEventFilter(&independentState);
+    for (auto scope : {Qt::WindowModal, Qt::ApplicationModal}) {
+      QObject lifetime;
+      AdModalService::Request request;
+      request.mode = AdModal::Mode::Window;
+      request.preset = AdModal::Preset::Confirm;
+      request.windowModality = scope;
+      auto* modal = AdModalService::create(request, &lifetime, &owner);
+      QCOMPARE(modal->parent(), &lifetime);
+      QCOMPARE(modal->ownerWindow(), &owner);
+      QVERIFY(!modal->isOpen());
+      QVERIFY(!ownerState.blocked);
+      QSignalSpy accepted(modal, &AdModal::accepted);
+      modal->open();
+      QVERIFY(ownerState.blocked);
+      QCOMPARE(independentState.blocked, scope == Qt::ApplicationModal);
+      modal->acceptButton()->click();
+      QCOMPARE(accepted.count(), 1);
+      QVERIFY(!ownerState.blocked);
+      QVERIFY(!independentState.blocked);
+    }
+  }
+
+  void servicePresetCloseButtonVisibility_data() {
+    QTest::addColumn<AdModal::Mode>("mode");
+    QTest::newRow("overlay") << AdModal::Mode::Overlay;
+    QTest::newRow("window") << AdModal::Mode::Window;
+  }
+
+  void servicePresetCloseButtonVisibility() {
+    QFETCH(AdModal::Mode, mode);
+    QWidget owner;
+    owner.resize(800, 600);
+    owner.show();
+    using adqt::widgets::AdModalService;
+    for (const auto factory :
+         {AdModalService::showInfo, AdModalService::showSuccess, AdModalService::showError,
+          AdModalService::showWarning, AdModalService::showConfirm}) {
+      for (const auto visible :
+           {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+        AdModalService::Request request;
+        request.mode = mode;
+        request.closeButtonVisible = visible;
+        QPointer<AdModal> modal = factory(request, &owner);
+        QVERIFY(modal && modal->isOpen());
+        QCOMPARE(modal->closeButtonVisible(), visible.value_or(false));
+        qApp->processEvents();
+        QVERIFY(modal->closeButton());
+        QCOMPARE(modal->closeButton()->isVisible(), visible.value_or(false));
+        modal->close();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QVERIFY(modal.isNull());
+      }
+    }
+  }
+
+  void headerActionsStayAtRightEdge() {
+    QFETCH(AdModal::Mode, mode);
+    QFETCH(AdModal::Preset, preset);
+    QWidget owner;
+    owner.resize(800, 600);
+    owner.show();
+
+    AdModal modal(&owner);
+    modal.setOwnerWindow(&owner);
+    modal.setMode(mode);
+    modal.setPreset(preset);
+    modal.setCloseButtonVisible(true);
+    modal.setWindowTitle(QStringLiteral("Screen recording"));
+    modal.setText(QStringLiteral("Unable to export recording: encode error"));
+    modal.setStandardButtons(AdModal::StandardButton::Ok);
+    modal.open();
+    auto* close = modal.closeButton();
+    QVERIFY(close);
+    auto* header = close->parentWidget();
+    QVERIFY(header && header->layout());
+    qApp->processEvents();
+    QVERIFY(close->isVisible());
+    QCOMPARE(close->geometry().right(), header->layout()->contentsRect().right());
+
+    // Both a hidden preset title and an empty plain title must leave the
+    // actions anchored, including when title visibility changes while open.
+    for (const auto& title : {QString(), QStringLiteral("Restored title")}) {
+      modal.setWindowTitle(title);
+      qApp->processEvents();
+      QCOMPARE(close->geometry().right(), header->layout()->contentsRect().right());
+    }
+
+    if (mode == AdModal::Mode::Window) {
+      modal.setWindowMinimizeButtonVisible(true);
+      modal.setWindowMaximizeButtonVisible(true);
+      modal.setWindowAlwaysOnTopButtonVisible(true);
+      qApp->processEvents();
+      int nextLeft = close->geometry().left();
+      for (const auto* name :
+           {"ad-modal-always-on-top", "ad-modal-maximize", "ad-modal-minimize"}) {
+        auto* action = header->findChild<QToolButton*>(QString::fromLatin1(name));
+        QVERIFY(action && action->isVisible());
+        QCOMPARE(action->geometry().right() + 1, nextLeft);
+        nextLeft = action->geometry().left();
+      }
+      QCOMPARE(close->geometry().right(), header->layout()->contentsRect().right());
+    }
+    modal.close();
+  }
+
   // The panel's outer vertical inset lives on the header top and footer
-  // bottom. Confirm dialogs hide that header (window-mode Confirm, or any
-  // confirm-like preset with the close button off), so the body must inherit
+  // bottom. Message/confirmation presets hide that header by default, so the body must inherit
   // the same inset instead of sitting flush against the panel edge.
   void hiddenEdgeSectionsInheritOuterVerticalInset() {
     AdModal reference;
@@ -1485,6 +1749,9 @@ class TstModalWindow : public QObject {
     modal.setWindowMinimizeButtonVisible(true);
     modal.setWindowMaximizeButtonVisible(true);
     modal.setWindowTitle(QStringLiteral("Independent window chrome"));
+    AdModal::ComponentTokens tokens;
+    tokens.closeIconColor = QColor(36, 96, 156);
+    modal.setComponentTokens(tokens);
     auto* content = new QLabel(QStringLiteral("Content"));
     modal.setContentWidget(content);
     QPixmap firstPixmap(16, 16);
@@ -1510,6 +1777,18 @@ class TstModalWindow : public QObject {
     QVERIFY(icon && icon->isVisible() && !icon->pixmap().isNull());
     QVERIFY(maximize && maximize->isVisible() && maximize->isEnabled());
     QVERIFY(minimize && minimize->isVisible());
+    const auto verifyWindowSizeIcon = [maximize, minimize](const adqt::icons::IconRef& glyph) {
+      const QSize size = minimize->iconSize();
+      const qreal ratio = maximize->devicePixelRatioF();
+      const QIcon expected(adqt::icons::renderIconPixmap(glyph, {size, ratio}));
+      QVERIFY(!expected.isNull());
+      QCOMPARE(maximize->iconSize(), size);
+      QCOMPARE(maximize->icon().pixmap(size, ratio).toImage(),
+               expected.pixmap(size, ratio).toImage());
+    };
+    const auto iconColors = adqt::icons::IconColors::primary(*tokens.closeIconColor);
+    const auto maximizeIcon = adqt::widgets::icons::outlined::WindowMaximize(iconColors);
+    verifyWindowSizeIcon(maximizeIcon);
     QCOMPARE(maximize->focusPolicy(), Qt::StrongFocus);
     QCOMPARE(maximize->accessibleName(), QStringLiteral("Maximize"));
     QCOMPARE(maximize->toolTip(), QStringLiteral("Maximize"));
@@ -1542,6 +1821,7 @@ class TstModalWindow : public QObject {
     QTRY_VERIFY(surface->isMaximized());
     QCOMPARE(maximize->accessibleName(), QStringLiteral("Restore"));
     QCOMPARE(maximize->toolTip(), QStringLiteral("Restore"));
+    verifyWindowSizeIcon(adqt::widgets::icons::outlined::WindowRestore(iconColors));
     QCOMPARE(surface->normalGeometry(), normal);
 #ifdef Q_OS_WIN
     if (QGuiApplication::platformName() == QStringLiteral("windows")) {
@@ -1567,6 +1847,7 @@ class TstModalWindow : public QObject {
     QTRY_VERIFY(!surface->isMaximized());
     QTRY_COMPARE(surface->geometry(), normal);
     QCOMPARE(maximize->accessibleName(), QStringLiteral("Maximize"));
+    verifyWindowSizeIcon(maximizeIcon);
 #ifdef Q_OS_WIN
     if (QGuiApplication::platformName() == QStringLiteral("windows")) {
       const auto hwnd = reinterpret_cast<HWND>(surface->winId());

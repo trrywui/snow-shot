@@ -11,7 +11,7 @@ import subprocess
 import tarfile
 import tempfile
 
-REPOSITORY = 'mg-chao/snow-apps'
+REPOSITORY = 'mg-chao/snow-shot'
 STABLE = r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
 VERSION = STABLE + r'(?:-beta(?:\.(?:0|[1-9][0-9]*))?)?'
 
@@ -20,6 +20,7 @@ PRODUCTS = {
     'full': ('snow-shot', 'Snow Shot'),
     'mini': ('snow-shot-mini', 'Snow Shot Mini'),
 }
+BUNDLE_IDS = {'full': 'com.snowshot.snow_shot', 'mini': 'com.snowshot.snow_shot_mini'}
 ARCHITECTURES = {'arm64': 'arm64', 'x64': 'x86_64'}
 
 
@@ -69,7 +70,7 @@ def release_version(release):
     return version
 
 
-def check_current(current, version, generated=None, edition='full'):
+def check_current(current, version, generated=None, edition='full', *, architecture_repairs=()):
     if not current.exists():
         return
     text = current.read_text(encoding='utf-8')
@@ -81,8 +82,41 @@ def check_current(current, version, generated=None, edition='full'):
         raise ValueError('Refusing to change the release channel of a cask.')
     if version_key(previous) > version_key(version):
         raise ValueError('Refusing to downgrade the Homebrew tap.')
-    if previous == version and generated is not None and text != generated:
+    if (previous == version and generated is not None and text != generated
+            and text not in architecture_repairs):
         raise ValueError('Refusing to change the contents of an already published cask version.')
+
+
+def published_architectures(current):
+    """Read the architecture forms emitted by this publisher, without executing Ruby."""
+    text = current.read_text(encoding='utf-8')
+    dual = '  arch arm: "arm64", intel: "x86_64"\n' in text
+    requirements = re.findall(r'^  depends_on arch: :([^\n]+)$', text, re.MULTILINE)
+    if dual and not requirements:
+        return list(ARCHITECTURES)
+    if not dual and len(requirements) == 1:
+        for architecture, suffix in ARCHITECTURES.items():
+            if requirements[0] == suffix:
+                return [architecture]
+    raise ValueError(f'Unrecognized architecture metadata in {current.name}; refusing to update the tap.')
+
+
+def check_release_coverage(release, tap, version):
+    # A release event can arrive while assets are still uploading. An incomplete
+    # snapshot must never drop an architecture or leave an existing edition behind.
+    for edition in PRODUCTS:
+        current = tap / f'Casks/{cask_name(version, edition)}.rb'
+        if not current.exists():
+            continue
+        check_current(current, version, edition=edition)
+        for architecture in published_architectures(current):
+            try:
+                required_assets(release, version, edition, architecture)
+            except ValueError as error:
+                raise ValueError(
+                    f'Cannot update {current.name}: published architecture {architecture} '
+                    f'is missing or incomplete. Keep releases in draft until all uploads '
+                    f'finish, then rerun Homebrew publication. {error}') from error
 
 
 def required_assets(release, version, edition='full', architecture='arm64'):
@@ -127,10 +161,15 @@ def github_digest(release, name):
     return value.split(':', 1)[1].lower()
 
 
-def cask_installation(edition, archive_architecture):
+def cask_installation(edition, archive_architecture, *, quit_application):
     slug, name = PRODUCTS[edition]
     edition_argument = ',\n                   "mini"' if edition == 'mini' else ''
-    return f'''  # Vendor installers preserve HOME and Keychain access; flight steps isolate HOME.
+    uninstall_directives = 'script:'
+    script_indent = ''
+    if quit_application:
+        uninstall_directives = f'quit:   "{BUNDLE_IDS[edition]}",\n            script:'
+        script_indent = ' ' * 10
+    return f'''  # Verify the publisher signature before Homebrew places the unchanged app.
   installer script: {{
     executable:   "/bin/bash",
     args:         [staged_path.join("prepare-snow-shot-homebrew.sh"),
@@ -142,15 +181,15 @@ def cask_installation(edition, archive_architecture):
   }}
 
   # Remove any prepared copy; the app artifact removes the installed app.
-  # Keep the installing account's persistent signing identity and state.
-  uninstall script: {{
-    executable: "/bin/rm",
-    args:       ["-rf", "--", "#{{staged_path}}/{name}.app"],
-    sudo:       false,
-  }}'''
+  # Keep user data and any legacy installer state.
+  uninstall {uninstall_directives} {{
+{script_indent}    executable: "/bin/rm",
+{script_indent}    args:       ["-rf", "--", "#{{staged_path}}/{name}.app"],
+{script_indent}    sudo:       false,
+{script_indent}  }}'''
 
 
-def cask(version, sha256, tag=None, edition='full', architecture='arm64'):
+def cask(version, sha256, tag=None, edition='full', architecture='arm64', *, quit_application=True):
     slug, name = PRODUCTS[edition]
     checksums = sha256 if isinstance(sha256, dict) else {architecture: sha256}
     if not checksums or any(arch not in ARCHITECTURES for arch in checksums):
@@ -185,14 +224,14 @@ def cask(version, sha256, tag=None, edition='full', architecture='arm64'):
 {conflict}{architecture_requirement}  depends_on macos: :sequoia
 
   app "{name}.app"
-{cask_installation(edition, archive_architecture)}
+{cask_installation(edition, archive_architecture, quit_application=quit_application)}
 
   caveats <<~EOS
-    {name} reuses a signing identity in your login Keychain. The first install
-    may request Keychain access. Grant Screen Recording and Accessibility when
-    macOS requests them. Local signing does not provide Apple notarization.
-    Keep ~/Library/Application Support/{name}/Installer and its Keychain
-    identity across upgrades and reinstalls. Use the same installing account.
+    {name} preserves the project signature shared by DMG and script installs.
+    No local signing key or Keychain access is needed. First installation or
+    migration from older ad-hoc/local signatures may require granting Screen
+    Recording and Accessibility again. Self-signing is not Apple notarization.
+    Use installers from the current release; older scripts re-sign applications.
   EOS
 end
 '''
@@ -250,7 +289,8 @@ def migrate_casks(tap):
                 remainder = text.replace(legacy, '', 1)
                 if re.search(r'^  (?:preflight|installer|uninstall)\b', remainder, re.MULTILINE):
                     raise ValueError(f'Conflicting installation artifacts in {token}; no casks were changed.')
-                migrated = text.replace(legacy, cask_installation(edition, architecture), 1)
+                installation = cask_installation(edition, architecture, quit_application=False)
+                migrated = text.replace(legacy, installation, 1)
                 break
             if migrated is None:
                 raise ValueError(f'Unrecognized legacy preflight in {token}; no casks were changed.')
@@ -298,7 +338,8 @@ def package_archive(version, edition, architecture, name, dmg, installer, prefli
     return archive
 
 
-def package_all(release, source, assets, output, current, edition='full', architectures=None):
+def package_all(release, source, assets, output, current, edition='full', architectures=None,
+                *, repair_architectures=False):
     version = release_version(release)
     check_current(current, version, edition=edition)
     available = architectures_for_release(release, version, edition)
@@ -306,6 +347,9 @@ def package_all(release, source, assets, output, current, edition='full', archit
     if not architectures or len(set(architectures)) != len(architectures) or any(
             architecture not in available for architecture in architectures):
         raise ValueError('Requested macOS architecture is missing from the release.')
+    published = published_architectures(current) if current.exists() else []
+    if not set(published).issubset(architectures):
+        raise ValueError('Refusing to remove a published architecture from the Homebrew cask.')
     installer, preflight = package_source(source, version, edition)
     inputs = []
     for architecture in architectures:
@@ -317,8 +361,21 @@ def package_all(release, source, assets, output, current, edition='full', archit
                 for architecture, name, dmg in inputs]
     checksums = {architecture: digest(archive)
                  for (architecture, _, _), archive in zip(inputs, archives)}
-    generated = cask(version, checksums, release['tag_name'], edition)
-    check_current(current, version, generated, edition)
+    tag = release['tag_name']
+    quit_application = True
+    if published:
+        # Match the original stanza when retrying or repairing a published version.
+        published_checksums = {arch: checksums[arch] for arch in published}
+        without_quit = cask(version, published_checksums, tag, edition, quit_application=False)
+        quit_application = current.read_text(encoding='utf-8') != without_quit
+    generated = cask(version, checksums, tag, edition, quit_application=quit_application)
+    # An explicit repair may only extend a canonical single-architecture cask.
+    # Re-rendering its old architecture must reproduce every byte, including its
+    # archive checksum, tag URL, installer arguments, and all other metadata.
+    repairs = [cask(version, {arch: checksum}, tag, edition, quit_application=quit_application)
+               for arch, checksum in checksums.items()
+               if repair_architectures and len(checksums) == 2]
+    check_current(current, version, generated, edition, architecture_repairs=repairs)
     casks = output / 'Casks'
     casks.mkdir(exist_ok=True)
     (casks / f'{cask_name(version, edition)}.rb').write_text(generated, encoding='utf-8')
@@ -349,12 +406,13 @@ def ensure_asset(release, archive, validate_only=False):
         run('gh', 'release', 'upload', release['tag_name'], str(archive), '--repo', REPOSITORY)
 
 
-def publish(tag, source, tap, output):
+def publish(tag, source, tap, output, *, repair_architectures=False):
     tag_version(tag)
     release = json.loads(run('gh', 'api', f'repos/{REPOSITORY}/releases/tags/{tag}'))
     if release['tag_name'] != tag:
         raise ValueError('Unexpected release tag returned by GitHub.')
     version = release_version(release)
+    check_release_coverage(release, tap, version)
     editions = products_for_release(release)
     prepared = []
     with tempfile.TemporaryDirectory(prefix='snow-homebrew-assets-') as directory:
@@ -369,7 +427,8 @@ def publish(tag, source, tap, output):
             *patterns, '--dir', directory)
         for edition in editions:
             current = tap / f'Casks/{cask_name(version, edition)}.rb'
-            archives, generated = package_all(release, source, Path(directory), output, current, edition)
+            archives, generated = package_all(release, source, Path(directory), output, current, edition,
+                                               repair_architectures=repair_architectures)
             prepared.append((current, archives, generated))
     # Validate both editions before uploading archives or modifying the tap.
     for _, archives, _ in prepared:
@@ -410,13 +469,18 @@ def main():
     for command in (local, remote):
         command.add_argument('--source', type=Path, required=True)
         command.add_argument('--output', type=Path, required=True)
+        command.add_argument('--repair-architectures', action='store_true',
+                             help='Allow adding a missing architecture at the same version only '
+                                  'when the existing cask and archive checksum are unchanged')
     args = parser.parse_args()
     try:
         if args.command == 'package':
             package_all(json.loads(args.release_json.read_text(encoding='utf-8')), args.source,
-                        args.assets, args.output, args.current_cask, args.edition)
+                        args.assets, args.output, args.current_cask, args.edition,
+                        repair_architectures=args.repair_architectures)
         elif args.command == 'publish':
-            publish(args.tag, args.source, args.tap, args.output)
+            publish(args.tag, args.source, args.tap, args.output,
+                    repair_architectures=args.repair_architectures)
         else:
             print(f'Migrated {migrate_casks(args.tap)} Homebrew cask(s). No release assets were changed.')
     except (ValueError, OSError, subprocess.CalledProcessError) as error:

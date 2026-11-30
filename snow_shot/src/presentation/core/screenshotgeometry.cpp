@@ -612,11 +612,15 @@ physicalPositionForCanvasPointInDisplaySession(const ScreenshotGeometryMapper& g
         return roundPointValue(point);
     }
 
-    const DisplayCoordinateTransform transform(*display);
-    return geometry.clampPhysicalPointToDisplay(*display,
-                                                roundPointValue(transform.canvasToPhysical(point)));
+    return geometry.physicalPositionForCanvasPoint(*display, point);
 }
 } // namespace
+
+QPoint ScreenshotGeometryMapper::physicalPositionForCanvasPoint(const CapturedDisplayModel& display,
+                                                                const QPointF& point) const {
+    const DisplayCoordinateTransform transform(display);
+    return clampPhysicalPointToDisplay(display, roundPointValue(transform.canvasToPhysical(point)));
+}
 
 QPoint ScreenshotGeometryMapper::physicalPositionForCanvasPoint(
     const ScreenshotDisplaySession& displaySession, const QPointF& point) const {
@@ -651,6 +655,20 @@ ScreenshotGeometryMapper::displayForLogicalPoint(const ScreenshotDisplaySession&
             found = &display;
     });
     return found;
+}
+
+QPointF ScreenshotGeometryMapper::canvasPositionForLogicalPoint(
+    const ScreenshotDisplaySession& displaySession, const QPointF& point) const {
+    const auto* display = displayForLogicalPoint(displaySession, point);
+    if (display == nullptr) {
+        display = nearestDisplayForPoint(
+            displaySession, point,
+            [](const CapturedDisplayModel& candidate) { return candidate.logicalRect; });
+    }
+    // Keep fractional and out-of-display positions intact. The selection gesture owns clamping.
+    return display != nullptr ? DisplayCoordinateTransform(*display).overlayLocalToCanvas(
+                                    point - QPointF(display->logicalRect.topLeft()))
+                              : point;
 }
 
 QPointF
@@ -1147,6 +1165,12 @@ ScreenshotAnchoredToolbarPlacement ScreenshotGeometryMapper::anchoredToolbarPlac
         return placement.occupiedContentRect.isEmpty() ? placement.mainToolbarContentRect
                                                        : placement.occupiedContentRect;
     };
+    const auto constrainHorizontally = [&bounds](const QPoint& position, const QRect& occupied) {
+        // A display-edge correction must not disqualify an otherwise usable
+        // vertical anchor. Leave Y unchanged until the bottom/top choice is made;
+        // clamping it here would make a toolbar overlapping the selection fit.
+        return QPoint(clampContentPositionToRect(position, occupied, bounds).x(), position.y());
+    };
 
     QPoint bottomPosition;
     QRect bottomOccupied;
@@ -1155,6 +1179,7 @@ ScreenshotAnchoredToolbarPlacement ScreenshotGeometryMapper::anchoredToolbarPlac
         bottomPosition = contentPositionForAnchor(bottomRightAnchor,
                                                   bottomPlacement.mainToolbarContentRect, false);
         bottomOccupied = occupiedRectFor(bottomPlacement);
+        bottomPosition = constrainHorizontally(bottomPosition, bottomOccupied);
         bottomFits = fullyVisible(bottomOccupied, bottomPosition);
     }
     if (bottomFits) {
@@ -1169,6 +1194,7 @@ ScreenshotAnchoredToolbarPlacement ScreenshotGeometryMapper::anchoredToolbarPlac
         topPosition =
             contentPositionForAnchor(topRightAnchor, topPlacement.mainToolbarContentRect, true);
         topOccupied = occupiedRectFor(topPlacement);
+        topPosition = constrainHorizontally(topPosition, topOccupied);
         topFits = fullyVisible(topOccupied, topPosition);
     }
     if (topFits) {

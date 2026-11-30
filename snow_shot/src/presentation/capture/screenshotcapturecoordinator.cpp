@@ -48,12 +48,11 @@ void ScreenshotCaptureCoordinator::prepareAsync(quint64 requestId) {
     }));
 }
 
-void ScreenshotCaptureCoordinator::refreshLayoutAsync(quint64 requestId, quint64 captureRequestId) {
+void ScreenshotCaptureCoordinator::refreshLayoutAsync(quint64 requestId) {
     const QPointer<ScreenshotCaptureCoordinator> coordinator(this);
-    static_cast<void>(
-        postWorkerTask([requestId, captureRequestId, coordinator](ScreenshotCaptureWorker& worker) {
-            worker.refreshLayout(requestId, coordinator, captureRequestId);
-        }));
+    static_cast<void>(postWorkerTask([requestId, coordinator](ScreenshotCaptureWorker& worker) {
+        worker.refreshLayout(requestId, coordinator);
+    }));
 }
 
 void ScreenshotCaptureCoordinator::captureAsync(const ScreenshotCaptureRequest& request) {

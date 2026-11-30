@@ -15,11 +15,15 @@
 #include "snow_shot/platform/macos/loginitemservice.h"
 #include "snow_shot/platform/windows/administratorlaunch.h"
 #include "snow_shot/platform/windows/shellcontextmenuregistration.h"
+#include "snow_shot/storage/radialmenusettings.h"
 
 #include <QObject>
+#include <QHash>
 #include <QPointer>
+#include <QSet>
 #include <QVariant>
 #include <QVector>
+#include <algorithm>
 #include <future>
 #include <functional>
 #include <memory>
@@ -54,6 +58,31 @@ struct SettingsActionState {
     QString label{};
     QString hint{};
     bool successAccent = false;
+};
+
+struct SettingsFieldResetResult {
+    bool accepted = false;
+    QString error{};
+    // A valid value identifies async work admitted by this reset, not an older field write.
+    QVariant pendingValue{};
+};
+
+struct SettingsResetResult {
+    // Providers with an atomic reset can return a boolean. Compound resets override
+    // individual fields so one failed operation does not reject unrelated fields.
+    SettingsResetResult(bool accepted) : defaultAccepted(accepted) {}
+
+    bool defaultAccepted = false;
+    QHash<QString, SettingsFieldResetResult> fields{};
+
+    [[nodiscard]] SettingsFieldResetResult fieldResult(const QString& fieldId) const {
+        return fields.value(fieldId, {defaultAccepted, {}});
+    }
+    [[nodiscard]] bool success() const {
+        return defaultAccepted &&
+               std::all_of(fields.cbegin(), fields.cend(),
+                           [](const SettingsFieldResetResult& field) { return field.accepted; });
+    }
 };
 
 class SettingsBackend : public QObject {
@@ -145,6 +174,13 @@ class SettingsBackend : public QObject {
     applyToolbarLayout(storage::ScreenshotToolbarLayoutKind kind,
                        const storage::ScreenshotToolbarLayout& layout) = 0;
 
+    [[nodiscard]] virtual storage::RadialMenuLayout radialMenuLayout() const {
+        return storage::defaultRadialMenuLayout();
+    }
+    [[nodiscard]] virtual bool applyRadialMenuLayout(const storage::RadialMenuLayout&) {
+        return false;
+    }
+
     [[nodiscard]] virtual CloudUploadSettings cloudUploadSettings() const {
         return {};
     }
@@ -167,7 +203,8 @@ class SettingsBackend : public QObject {
 #endif
     virtual bool
     importConfigurationSnapshot(const QMap<QString, QJsonValue>&, int,
-                                std::shared_future<storage::StorageResult>* completion = nullptr) {
+                                std::shared_future<storage::StorageResult>* completion = nullptr,
+                                const QSet<QString>* = nullptr) {
         if (completion)
             *completion = {};
         return false;
@@ -188,6 +225,10 @@ class SettingsBackend : public QObject {
     [[nodiscard]] virtual bool
     applyLocalShortcuts(SettingsLocalShortcutScope scope, const QString& shortcutId,
                         const shortcuts::ShortcutBindingList& shortcuts) = 0;
+    [[nodiscard]] virtual bool
+    applyContextMenuShortcutBatch(const QMap<QString, QJsonValue>&) {
+        return false;
+    }
     [[nodiscard]] virtual quint64 suspendGlobalShortcuts() {
         return 0;
     }
@@ -203,6 +244,13 @@ class SettingsBackend : public QObject {
                                 const SettingsGlobalMouseCombination& combination) {
         Q_UNUSED(action);
         Q_UNUSED(combination);
+        return false;
+    }
+
+    virtual mouse::Bindings mouseBindings() const {
+        return mouse::Bindings{};
+    }
+    virtual bool applyMouseOperation(mouse::Action, mouse::Binding) {
         return false;
     }
 
@@ -232,10 +280,20 @@ class SettingsBackend : public QObject {
     virtual void refreshStorageStatusIfStale() {
         refreshStorageStatus();
     }
-    [[nodiscard]] virtual bool resetSection(SettingsSectionReset reset) = 0;
+    [[nodiscard]] bool resetSection(SettingsSectionReset reset) {
+        return resetSectionWithResults(reset).success();
+    }
+    [[nodiscard]] virtual SettingsResetResult
+    resetSectionWithResults(SettingsSectionReset reset) = 0;
     [[nodiscard]] virtual QString fieldError(const QString& fieldId) const {
         Q_UNUSED(fieldId);
         return {};
+    }
+    // Native transactions report their own persistence errors; a concurrent settings write
+    // must not turn their successful completion into a failure.
+    [[nodiscard]] virtual bool fieldUsesStorageErrors(const QString& fieldId) const {
+        Q_UNUSED(fieldId);
+        return true;
     }
     [[nodiscard]] virtual bool fieldPending(const QString& fieldId) const {
         Q_UNUSED(fieldId);
@@ -276,6 +334,8 @@ class BuiltInSettingsBackend final : public SettingsBackend {
         return m_permissions;
     }
 
+    mouse::Bindings mouseBindings() const override;
+    bool applyMouseOperation(mouse::Action action, mouse::Binding binding) override;
     GlobalMousePermissionState globalMousePermissionState() const override;
     void requestGlobalMousePermission() override;
     void openGlobalMousePermissionSettings() override;
@@ -322,6 +382,8 @@ class BuiltInSettingsBackend final : public SettingsBackend {
     toolbarLayout(storage::ScreenshotToolbarLayoutKind kind) const override;
     [[nodiscard]] bool applyToolbarLayout(storage::ScreenshotToolbarLayoutKind kind,
                                           const storage::ScreenshotToolbarLayout& layout) override;
+    [[nodiscard]] storage::RadialMenuLayout radialMenuLayout() const override;
+    [[nodiscard]] bool applyRadialMenuLayout(const storage::RadialMenuLayout& layout) override;
     [[nodiscard]] GlobalShortcutRegistrationState
     shortcutState(GlobalShortcutAction action) const override;
     [[nodiscard]] GlobalShortcutValidationResult
@@ -337,6 +399,8 @@ class BuiltInSettingsBackend final : public SettingsBackend {
     [[nodiscard]] bool
     applyLocalShortcuts(SettingsLocalShortcutScope scope, const QString& shortcutId,
                         const shortcuts::ShortcutBindingList& shortcuts) override;
+    [[nodiscard]] bool
+    applyContextMenuShortcutBatch(const QMap<QString, QJsonValue>& changes) override;
     [[nodiscard]] quint64 suspendGlobalShortcuts() override;
     void resumeGlobalShortcuts(quint64 handle) override;
     [[nodiscard]] SettingsGlobalMouseCombination
@@ -356,15 +420,18 @@ class BuiltInSettingsBackend final : public SettingsBackend {
     bool applyTextTranslationConfigurations(const TextTranslationConfigurations& values) override;
 #endif
 
-    bool importConfigurationSnapshot(
-        const QMap<QString, QJsonValue>& values, int schemaVersion,
-        std::shared_future<storage::StorageResult>* completion = nullptr) override;
+    bool
+    importConfigurationSnapshot(const QMap<QString, QJsonValue>& values, int schemaVersion,
+                                std::shared_future<storage::StorageResult>* completion = nullptr,
+                                const QSet<QString>* explicitlyImported = nullptr) override;
     [[nodiscard]] storage::StorageStatus storageStatus() const override;
     void refreshPlatformSettings() override;
+    QString fieldError(const QString& fieldId) const override;
+    bool fieldUsesStorageErrors(const QString& fieldId) const override;
     void refreshStorageStatus() override;
     storage::StorageResult changeStorageDirectory(const QString& directory, bool migrate) override;
     void refreshStorageStatusIfStale() override;
-    [[nodiscard]] bool resetSection(SettingsSectionReset reset) override;
+    [[nodiscard]] SettingsResetResult resetSectionWithResults(SettingsSectionReset reset) override;
 
   protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -372,10 +439,13 @@ class BuiltInSettingsBackend final : public SettingsBackend {
   private:
     void observeAppearanceChanges();
     void connectSkinControllerIfNeeded();
-    [[nodiscard]] bool applyContextMenuSettings(const QJsonValue& mode,
-                                                const QJsonValue& shortcuts);
-    [[nodiscard]] platform::windows::AdministratorResult applyStartupSettings(bool enabled,
-                                                                              bool elevated);
+    [[nodiscard]] bool applyContextMenuSettings(
+        const QMap<QString, QJsonValue>& changes,
+        storage::ConfigurationWriteOrigin origin = storage::ConfigurationWriteOrigin::Explicit,
+        const QSet<QString>* imported = nullptr);
+    [[nodiscard]] platform::windows::AdministratorResult
+    applyStartupSettings(bool enabled, bool elevated, bool reportError = true,
+                         bool restartOnElevation = false);
 
     ::snow_shot::presentation::GlobalShortcutManager& m_shortcutManager;
     AppPermissionService* m_permissions = nullptr;
@@ -386,7 +456,7 @@ class BuiltInSettingsBackend final : public SettingsBackend {
     std::function<platform::windows::AdministratorResult(bool, bool)> m_startupSettingsApply;
     QPointer<MainWindowSkinController> m_skinController;
     QMetaObject::Connection m_skinStatusConnection;
-    bool m_copyLogBusy = false;
+    bool m_exportLogsBusy = false;
     bool m_configurationBusy = false;
 #if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
     QPointer<translation::TranslationService> m_translationService;

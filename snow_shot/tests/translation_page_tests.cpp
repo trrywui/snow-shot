@@ -20,6 +20,7 @@
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/settingsadapters.h"
 #include "snow_shot/shortcuts/shortcutdisplayservice.h"
+#include "snow_shot/translation/fasttranslation.h"
 #include "snow_shot/translation/translationlanguages.h"
 #include "widgets/button.h"
 #include "widgets/input_text_edit.h"
@@ -50,6 +51,7 @@
 #include <QScrollBar>
 #include <QTemporaryDir>
 #include <QTranslator>
+#include <algorithm>
 #include <memory>
 
 #ifdef Q_OS_WIN
@@ -88,6 +90,95 @@ void key(QWidget* widget, int value, Qt::KeyboardModifiers modifiers = Qt::NoMod
     PhysicalKeyEvent release(QEvent::KeyRelease, value, modifiers);
     QApplication::sendEvent(widget, &release);
     flushEvents();
+}
+
+void additionalLanguageSelectors() {
+    auto& configuration = snow_shot::storage::ApplicationStorage::instance().configuration();
+    Server server;
+    SnowShotApiClient client(server.url());
+    TranslationPageWidget page(nullptr, &client, 0);
+    auto& service = snow_shot::translation::TranslationService::forClient(client, configuration,
+                                                                          QLocale::English);
+    const auto previous = service.preferences();
+    snow_shot::presentation::GlobalShortcutManager shortcuts;
+    settings::BuiltInSettingsBackend backend(shortcuts);
+    backend.setTranslationService(&service);
+    settings::SettingsRuntimeSession runtime(settings::builtInSettingsRegistry(), backend);
+    auto* modal = snow_shot::presentation::createScreenshotTranslationSettingsDialog(service, &page,
+                                                                                     &page, {});
+    const QList<AdSelect*> selectors{
+        child<AdSelect>(page, "translationSourceLanguage"),
+        child<AdSelect>(page, "translationTargetLanguage"),
+        child<AdSelect>(*modal->contentWidget(), "screenshotTranslationSourceLanguage"),
+        child<AdSelect>(*modal->contentWidget(), "screenshotTranslationTargetLanguage"),
+        child<AdSelect>(*modal->contentWidget(), "screenshotTranslationSecondaryTargetLanguage")};
+    struct Language {
+        QString code;
+        QStringList labels;
+    };
+    const QList<Language> languages{
+        {QStringLiteral("hi"),
+         {QStringLiteral("Hindi"), QStringLiteral("印地语"), QStringLiteral("印地語")}},
+        {QStringLiteral("th"),
+         {QStringLiteral("Thai"), QStringLiteral("泰语"), QStringLiteral("泰語")}},
+        {QStringLiteral("vi"),
+         {QStringLiteral("Vietnamese"), QStringLiteral("越南语"), QStringLiteral("越南語")}}};
+    const QStringList locales{QStringLiteral("en_US"), QStringLiteral("zh_CN"),
+                              QStringLiteral("zh_TW")};
+    for (const auto& language : languages) {
+        auto preferences = service.preferences();
+        preferences.sourceLanguage = language.code;
+        preferences.targetLanguage = language.code;
+        preferences.secondaryTargetLanguage = language.code;
+        require(service.savePreferences(preferences), "select additional languages in shared UI");
+        for (int index = 0; index < locales.size(); ++index) {
+            QTranslator translator;
+            require(translator.load(QStringLiteral("snow_shot_%1.qm").arg(locales[index]),
+                                    QStringLiteral(SNOW_SHOT_TEST_TRANSLATIONS_DIR)),
+                    "load localized additional language names");
+            QCoreApplication::installTranslator(&translator);
+            QEvent languageChange(QEvent::LanguageChange);
+            QApplication::sendEvent(&page, &languageChange);
+            QApplication::sendEvent(modal->contentWidget(), &languageChange);
+            flushEvents();
+            const QStringList freeLabels{QStringLiteral("Free translation"),
+                                         QStringLiteral("免费翻译"), QStringLiteral("免費翻譯")};
+            const auto checkFreeLabel = [&](const auto& options) {
+                require(std::count_if(options.cbegin(), options.cend(),
+                                      [&](const auto& option) {
+                                          return option.value ==
+                                                     QStringLiteral("free-translation") &&
+                                                 option.label == freeLabels[index];
+                                      }) == 1,
+                        "Free Translation retranslates in every shared service selector");
+            };
+            checkFreeLabel(child<AdSelect>(page, "translationService")->options());
+            checkFreeLabel(child<AdSelect>(*modal->contentWidget(), "screenshotTranslationService")
+                               ->options());
+            checkFreeLabel(
+                runtime.dynamicSelectOptions(settings::SettingsSelectBinding::TranslationService));
+            const auto checkOptions = [&](const auto& options) {
+                require(std::count_if(options.cbegin(), options.cend(),
+                                      [&](const auto& option) {
+                                          return option.value == language.code &&
+                                                 option.label == language.labels[index];
+                                      }) == 1,
+                        "all translation selectors expose localized additional language names");
+            };
+            for (auto* selector : selectors) {
+                checkOptions(selector->options());
+                require(selector->currentValue() == language.code,
+                        "language changes preserve additional language selections");
+            }
+            for (const auto& id : {QStringLiteral("translation.source-language"),
+                                   QStringLiteral("translation.primary-target-language"),
+                                   QStringLiteral("translation.secondary-target-language")})
+                checkOptions(runtime.options(id).values);
+            QCoreApplication::removeTranslator(&translator);
+            flushEvents();
+        }
+    }
+    require(service.savePreferences(previous), "restore shared translation preferences");
 }
 
 void sharedServiceSelectors() {
@@ -241,11 +332,12 @@ void sharedServiceSelectors() {
         }
     }
     const auto options = pageSelect->options();
-    require(options.size() == 4 && options[0].value == QStringLiteral("general") &&
+    require(options.size() == 5 && options[0].value == QStringLiteral("general") &&
                 options[1].value == QStringLiteral("vision") &&
                 options[2].value == model.selectionId() && options[0].group == options[1].group &&
                 options[1].group == options[2].group &&
-                options[3].value == QStringLiteral("specialist"),
+                options[3].value == QStringLiteral("free-translation") &&
+                options[4].value == QStringLiteral("specialist"),
             "both selectors show server vision-capable general models alongside custom models");
     require(service.savePreferences({QStringLiteral("en"), QStringLiteral("fr"),
                                      QStringLiteral("specialist"), QStringLiteral("en"), 85}),
@@ -264,7 +356,7 @@ void sharedServiceSelectors() {
     require(configuration.setValue(customKey, QJsonArray{}), "remove selected model");
     compare();
     require(pageSelect->currentValue() == screenshotSelect->currentValue() &&
-                pageSelect->currentValue().toString() == QStringLiteral("general"),
+                pageSelect->currentValue().toString() == QStringLiteral("free-translation"),
             "both views resolve the same fallback after deletion");
     require(
         sharedEdits == 0 && sharedCommits == 0,
@@ -335,6 +427,37 @@ void sharedServiceSelectors() {
         "restore shared preferences");
 }
 
+void screenshotSettingsPreserveFastTranslationDuringDiscovery() {
+    Server server;
+    server.fastAvailable = true;
+    server.holdFastCatalog = true;
+    SnowShotApiClient client(server.url());
+    QTemporaryDir directory;
+    require(directory.isValid(), "create isolated screenshot translation preferences");
+    snow_shot::storage::ConfigurationStore configuration(
+        directory.filePath(QStringLiteral("settings.json")), true, true);
+    auto& service = snow_shot::translation::TranslationService::forClient(client, configuration,
+                                                                          QLocale::English);
+    auto preferences = service.preferences();
+    preferences.modelId = snow_shot::translation::fastTranslationId;
+    preferences.targetLanguage = QStringLiteral("en");
+    require(service.savePreferences(preferences), "save Fast Translation before opening settings");
+
+    QWidget owner;
+    auto* modal = snow_shot::presentation::createScreenshotTranslationSettingsDialog(
+        service, &owner, &owner, {});
+    waitUntil([&] { return server.fastCatalogRequests == 1; }, "hold Fast Translation discovery");
+    child<AdSelect>(*modal->contentWidget(), "screenshotTranslationTargetLanguage")
+        ->setCurrentValue(QStringLiteral("ja"));
+    modal->acceptButton()->click();
+    flushEvents();
+    require(service.preferences().targetLanguage == QStringLiteral("ja") &&
+                service.preferences().modelId == snow_shot::translation::fastTranslationId &&
+                configuration.value(QStringLiteral("screenshot_translation/model")) ==
+                    snow_shot::translation::fastTranslationId,
+            "saving a language edit preserves the persisted Fast Translation model");
+}
+
 class SettingsGeometryObserver final : public QObject {
   public:
     QList<QRect> frames;
@@ -382,7 +505,7 @@ void screenshotSettingsGeometry() {
                 "screenshot settings body fits its content without vertical blank space");
         const auto labels = body->findChildren<QLabel*>(QStringLiteral("ad-form-item-label"));
         require(labels.size() == 6 &&
-                    labels.at(5)->text() == QStringLiteral("Original Image Translation") &&
+                    labels.at(5)->text() == QStringLiteral("Original image translation") &&
                     !body->findChild<QWidget*>(
                         QStringLiteral("screenshotTranslationCopyResultsAsImage")),
                 "screenshot settings excludes the main-settings-only image copy option");
@@ -391,8 +514,8 @@ void screenshotSettingsGeometry() {
                         label->height() >= label->fontMetrics().height(),
                     "screenshot settings labels fit on one line without clipping");
         }
-        require(modal->acceptButton()->isEnabled() == cached,
-                "OK is available only once translation models are ready");
+        require(modal->acceptButton()->isEnabled(),
+                "local free translation keeps OK available during model discovery");
         if (!cached) {
             waitUntil([&] { return server.modelRequests == 1; }, "request translation models");
             server.respondModels();
@@ -579,8 +702,8 @@ void selectedTextNavigation() {
         return false;
     };
     searchSelect->setSearchText(QStringLiteral("Translation"));
-    require(!hasSearchLabel(QStringLiteral("Translate Selected Text")) &&
-                hasSearchLabel(QStringLiteral("Translation Page")),
+    require(!hasSearchLabel(QStringLiteral("Translate selected text")) &&
+                hasSearchLabel(QStringLiteral("Translation page")),
             "disabled search hides shortcut but exposes the opt-in toggle");
     require(card->currentRoute() == QStringLiteral("/settings/text-recognition-translation") &&
                 window.findChild<TranslationPageWidget*>() == nullptr,
@@ -590,7 +713,7 @@ void selectedTextNavigation() {
             "disabled direct route is guarded");
     require(snow_shot::storage::ExtendedFeaturesSettings().setTranslationPageEnabled(true),
             "enable translation page");
-    require(hasSearchLabel(QStringLiteral("Translate Selected Text")),
+    require(hasSearchLabel(QStringLiteral("Translate selected text")),
             "live enable restores selected text search result");
     window.showTranslation(QStringLiteral("first selection"));
     auto* page = window.findChild<TranslationPageWidget*>();
@@ -1047,7 +1170,7 @@ void navigationThemesLanguagesAndGeometry() {
                     return translated;
                 };
                 require(copyCloseAction->text() ==
-                            expectedMenuText("Copy and Close (%1)").arg(copyCloseShortcut),
+                            expectedMenuText("Copy and close (%1)").arg(copyCloseShortcut),
                         "floating actions retranslate immediately");
                 copyAction->setText(QStringLiteral("stale copy legend"));
                 copyCloseAction->setText(QStringLiteral("stale copy-and-close legend"));
@@ -1056,7 +1179,7 @@ void navigationThemesLanguagesAndGeometry() {
                     snow_shot::shortcuts::bindingFromPortableText(QStringLiteral("Ctrl+C")));
                 require(copyAction->text() == expectedMenuText("Copy (%1)").arg(copyShortcut) &&
                             copyCloseAction->text() ==
-                                expectedMenuText("Copy and Close (%1)").arg(copyCloseShortcut),
+                                expectedMenuText("Copy and close (%1)").arg(copyCloseShortcut),
                         "a keyboard-layout refresh must update fixed translation shortcuts");
                 for (const bool collapsed : {false, true}) {
                     sidebar->setCollapsed(collapsed);
@@ -1365,12 +1488,17 @@ int main(int argc, char** argv) {
     auto& storage = snow_shot::storage::ApplicationStorage::instance();
     require(storage.initialize({directory.path(), directory.path(), 60000}).success,
             "initialize isolated translation-page storage");
+    require(storage.configuration().setValue(QStringLiteral("screenshot_translation/model"),
+                                             QStringLiteral("general")),
+            "select the server fixture for translation UI tests");
     require(snow_shot::storage::ExtendedFeaturesSettings().setTranslationPageEnabled(true),
             "enable optional translation page for translation UI tests");
     styles::ThemeManager::instance().initialize(app);
     if (app.arguments().contains(QStringLiteral("--screenshot-settings"))) {
         screenshotSettingsGeometry();
         sharedServiceSelectors();
+        screenshotSettingsPreserveFastTranslationDuringDiscovery();
+        additionalLanguageSelectors();
         screenshotSettingsProviderLifetime();
         storage.shutdown();
         return 0;
@@ -1388,6 +1516,8 @@ int main(int argc, char** argv) {
     {
         screenshotSettingsGeometry();
         sharedServiceSelectors();
+        screenshotSettingsPreserveFastTranslationDuringDiscovery();
+        additionalLanguageSelectors();
         screenshotSettingsProviderLifetime();
         selectedTextHandoff();
         selectedTextNavigation();

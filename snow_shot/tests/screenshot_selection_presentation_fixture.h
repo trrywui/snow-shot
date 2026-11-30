@@ -84,21 +84,10 @@ class NoopToolbarCommands final : public ScreenshotToolbarCommandSink,
                                   public ScreenshotSelectionToolbarCommandSink {
   public:
     void setMoveTool() override {}
-    void setSelectTool() override {}
-    void setShapeTool() override {}
-    void setArrowTool() override {}
-    void setLineTool() override {}
-    void setFreeDrawTool() override {}
-    void setHighlightTool() override {}
-    void setPenHighlightTool() override {}
-    void setEraserTool() override {}
-    void setFilterTool() override {}
-    void setWatermarkTool() override {}
+    void setCanvasTool(SnowCanvasTool) override {}
     void setWatermarkConfigFromToolbar(const SnowCanvasWatermarkConfig&) override {}
     void previewWatermarkFromToolbar(const SnowCanvasWatermarkConfig&) override {}
     void setFilterStyleFromToolbar(const SnowCanvasFilterStyle&, quint32) override {}
-    void setTextTool() override {}
-    void setSerialNumberTool() override {}
     void setOcrTool() override {}
     void startScrollingScreenshot() override {}
     void pinSelectionToScreen() override {}
@@ -108,10 +97,10 @@ class NoopToolbarCommands final : public ScreenshotToolbarCommandSink,
     void setShapeStyleFromToolbar(const SnowCanvasShapeStyle&, quint32,
                                   SnowCanvasShapeKind) override {}
     void setTextStyleFromToolbar(const SnowCanvasTextStyle&, quint32) override {}
-    void setSerialNumberStyleFromToolbar(const SnowCanvasSerialNumberStyle&) override {}
-    void decrementSelectedSerialNumbers() override {}
-    void incrementSelectedSerialNumbers() override {}
-    void createTextForSelectedSerialNumber() override {}
+    void setSequenceNumberStyleFromToolbar(const SnowCanvasSerialNumberStyle&) override {}
+    void decrementSelectedSequenceNumbers() override {}
+    void incrementSelectedSequenceNumbers() override {}
+    void createTextForSelectedSequenceNumber() override {}
     void repositionToolbarForContentChange() override {}
     void hideColorPickersForScreenshotUi() override {
         hideColorPickers();
@@ -263,7 +252,7 @@ class Fixture final {
         coordinator.attachToolbarToOverlay(&overlay);
         coordinator.attachSelectionToolbarToOverlay(&overlay);
         interaction.enterOverlayVisible(true);
-        intelligentSelection.beginCaptureSession(true);
+        intelligentSelection.beginCaptureSession(snow_shot::SmartSelectionMode::WindowSubElement);
         captureState.sessionId = 1;
         captureState.sessionState = ScreenshotSessionState::OverlayVisible;
         ScreenshotPresentationServicesContext context{captureState,
@@ -288,6 +277,10 @@ class Fixture final {
         Q_UNUSED(virtualClock);
 #endif
 #if !defined(SNOW_SHOT_SELECTION_PRESENTATION_BASELINE)
+        context.sampleExternalDrag = [this] {
+            if (onSampleExternalDrag)
+                onSampleExternalDrag();
+        };
         context.frameSchedulerBackend = frameBackend;
         context.presentColorPicker = [this](ScreenshotOverlayWindow* owner,
                                             const QPointF& position) {
@@ -447,6 +440,7 @@ class Fixture final {
     std::unique_ptr<ScreenshotColorPickerController> colorPickerController;
     std::unique_ptr<ScreenshotPresentationServices> services;
     qint64 nowNanoseconds = 1000000000;
+    std::function<void()> onSampleExternalDrag;
     qint64 stateNotifications = 0;
     std::function<void()> onStateChanged;
     bool guidesEnabled = false;

@@ -110,6 +110,24 @@ void clipboardImagesTakePriorityOverAccompanyingFiles() {
     }
     require(ScreenshotClipboardContentReader::filePathsForImport(nullptr).isEmpty(),
             "missing clipboard MIME data must not offer file imports");
+
+    class TextOnlyMimeData final : public QMimeData {
+      public:
+        bool hasFormat(const QString& type) const override {
+            if (type == QStringLiteral("text/uri-list"))
+                return false;
+            return QMimeData::hasFormat(type);
+        }
+        QStringList formats() const override {
+            ++formatRequests;
+            return QMimeData::formats();
+        }
+        mutable int formatRequests = 0;
+    } textOnly;
+    textOnly.setText(QStringLiteral("clipboard text"));
+    require(ScreenshotClipboardContentReader::filePathsForImport(&textOnly).isEmpty() &&
+                textOnly.formatRequests == 0,
+            "clipboard file routing must skip image format discovery when no URLs are offered");
 }
 
 void imageFilesDecodeByContent() {
@@ -204,6 +222,87 @@ void imageFilesDecodeByContent() {
                         reference->firstFrame,
                 "mislabeled animations must retain playback and composited preview semantics");
     }
+}
+
+void tiffFilesAndMimeDataPreservePixels() {
+    QTemporaryDir directory;
+    require(directory.isValid(), "TIFF imports need temporary storage");
+    QImage pixels(3, 2, QImage::Format_RGBA8888);
+    pixels.fill(QColor(23, 117, 209, 127));
+    pixels.setPixelColor(0, 0, QColor(87, 42, 19, 0));
+    pixels.setPixelColor(2, 1, QColor(9, 33, 71, 255));
+    pixels.setColorSpace(QColorSpace::SRgb);
+    QByteArray bytes;
+    QBuffer buffer(&bytes);
+    snow::image::EncodeOptions options;
+    options.format = snow::image::Format::tiff;
+    QString error;
+    require(buffer.open(QIODevice::WriteOnly) &&
+                snow_shot::image_codec::encodeToDevice(pixels, &buffer, options.format, options,
+                                                       &error),
+            "encode a TIFF import fixture with straight alpha");
+
+#ifdef Q_OS_MACOS
+    ScreenshotClipboardContentSnapshot native;
+    native.nativeTiff = bytes;
+    const auto nativeReference = ScreenshotClipboardContentReader::decode(native);
+    const auto rasterOnlyBudget = bytes.size() + pixels.width() * pixels.height() * 8;
+    require(!ScreenshotClipboardContentReader::decode(
+                native, {},
+                [rasterOnlyBudget](qint64 requested) { return requested <= rasterOnlyBudget; }),
+            "native TIFF decode must reserve conversion storage beyond a single raster");
+    QList<qint64> reservations;
+    const auto nativeBudgeted =
+        ScreenshotClipboardContentReader::decode(native, {}, [&reservations](qint64 requested) {
+            reservations.append(requested);
+            return true;
+        });
+    require(reservations.size() >= 2 && reservations.first() == bytes.size() &&
+                reservations.last() > rasterOnlyBudget,
+            "native TIFF decode must account for both retained bytes and conversion storage");
+    require(nativeReference && nativeBudgeted && nativeBudgeted->image == nativeReference->image &&
+                nativeBudgeted->image.colorSpace() == nativeReference->image.colorSpace(),
+            "the budgeted native TIFF conversion must preserve pixels and the color profile");
+#endif
+
+    QMimeData mime;
+    mime.setData(QStringLiteral("image/tiff"), bytes);
+    const auto decoded = ScreenshotClipboardContentReader::readMimeData(&mime, 1.0);
+    require(decoded && decoded->image.convertToFormat(pixels.format()) == pixels &&
+                !decoded->animationSource &&
+                ScreenshotClipboardContentReader::filePathsForImport(&mime).isEmpty(),
+            "TIFF MIME data must import as one still image with exact RGBA pixels");
+    for (const QString& suffix :
+         {QStringLiteral("TIF"), QStringLiteral("tiff"), QStringLiteral("png")}) {
+        const QString path = directory.filePath(QStringLiteral("scan.") + suffix);
+        QFile file(path);
+        require(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size(),
+                "write TIFF with an accepted or misleading suffix");
+        file.close();
+        require(snow_shot::image_codec::decodeFileBgra(path, snow::image::Format::unknown)
+                        .convertToFormat(pixels.format()) == pixels,
+                "TIFF file decoding must support the app's BGRA import path");
+        const auto files = ScreenshotClipboardContentReader::snapshotLocalFiles({path});
+        require(files.size() == 1, "both TIFF suffixes must reach file import");
+        ScreenshotClipboardContentSnapshot snapshot;
+        snapshot.localImage = files.first();
+        const auto imported = ScreenshotClipboardContentReader::decode(snapshot);
+        require(imported && imported->image.convertToFormat(pixels.format()) == pixels &&
+                    !imported->animationSource && imported->originalContent.localFilePath == path,
+                "TIFF file imports must detect content and retain source identity");
+        require(ScreenshotClipboardContentReader::decodeImageFile(files.first())
+                            .convertToFormat(pixels.format()) == pixels &&
+                    ScreenshotClipboardContentReader::decodeImageFile(files.first(),
+                                                                      [] { return true; })
+                        .isNull(),
+                "first-page TIFF previews must preserve pixels and cancellation");
+    }
+    mime.setData(QStringLiteral("image/tiff"), QByteArrayLiteral("truncated TIFF"));
+    mime.setText(QStringLiteral("text fallback"));
+    const auto fallback = ScreenshotClipboardContentReader::readMimeData(&mime, 1.0);
+    require(fallback && fallback->isFormattedText() &&
+                fallback->plainText == QStringLiteral("text fallback"),
+            "an invalid TIFF offer must allow the existing text fallback");
 }
 
 void bmpFilesPreservePixelsAndIdentity() {
@@ -383,6 +482,28 @@ void firstFrameFilesKeepCompositionProfilesAndRevisionChecks() {
     require(files.size() == 1 &&
                 ScreenshotClipboardContentReader::decodeImageFile(files.first()).isNull(),
             "first-frame-only decoding rejects malformed image files");
+
+    const auto largePath = directory.filePath(QStringLiteral("large-still.bmp"));
+    QImage pixels(1024, 1024, QImage::Format_RGB32);
+    const QColor color(28, 91, 187);
+    pixels.fill(color);
+    require(pixels.save(largePath, "BMP"), "write a multi-chunk image fixture");
+    const auto large = ScreenshotClipboardContentReader::snapshotLocalFiles({largePath});
+    require(large.size() == 1 && large.first().size > 2 * 1024 * 1024,
+            "the large fixture must span multiple reads");
+    int readPolls = 0;
+    int admissions = 0;
+    const auto interrupted = ScreenshotClipboardContentReader::decodeImageFile(
+        large.first(), [&] { return admissions > 0 && ++readPolls == 2; },
+        [&](qint64) {
+            ++admissions;
+            return true;
+        });
+    require(interrupted.isNull() && readPolls == 2 && admissions == 1,
+            "cancel a large import between reads before admitting the decoded raster");
+    const auto decoded = ScreenshotClipboardContentReader::decodeImageFile(large.first());
+    require(decoded.size() == pixels.size() && decoded.pixelColor(975, 975) == color,
+            "a multi-chunk import retains pixels after its encoded snapshot is released");
 }
 
 void animationReplacementPreparationIsAtomicAndWorkerSafe() {
@@ -1849,7 +1970,7 @@ void nativeDibSnapshotDecodesOffClipboard() {
     pixels[0] = 0xff0000ff; // bottom row: blue, red
     pixels[1] = 0xffff0000;
     pixels[2] = 0xff00ff00; // top row: green, white
-    pixels[3] = 0xffffffff;
+    pixels[3] = 0x8064c832;
 
     for (const int maskOrder : {0, 1, 2}) {
         QByteArray payload = bytes;
@@ -1867,10 +1988,10 @@ void nativeDibSnapshotDecodesOffClipboard() {
         require(decoded.has_value() && decoded->image.size() == QSize(2, 2),
                 "native DIB snapshot should decode into an image");
         require(decoded->image.pixelColor(0, 0) == QColor(Qt::green) &&
-                    decoded->image.pixelColor(1, 0) == QColor(Qt::white) &&
+                    decoded->image.pixel(1, 0) == qPremultiply(QRgb(0x8064c832)) &&
                     decoded->image.pixelColor(0, 1) == QColor(Qt::blue) &&
                     decoded->image.pixelColor(1, 1) == QColor(Qt::red),
-                "native DIB snapshot should preserve orientation and channels");
+                "native DIB snapshot should preserve orientation and premultiply alpha");
         if (maskOrder != 0) {
             // Declare the table so truncation is unambiguous: an undeclared
             // partial table is indistinguishable from pixels and trailing data.
@@ -1925,6 +2046,29 @@ void nativeDibMaskColoredPixelsRemainPixels() {
 #include "pinned_color_swatch_content_tests.h"
 } // namespace
 
+void textThumbnailsPreserveLayoutWithBoundedRasters() {
+    for (const bool html : {false, true}) {
+        ScreenshotClipboardOriginalContent content;
+        if (html)
+            content.html =
+                QStringLiteral("<table width='1500'><tr><td>Wide table</td></tr></table>");
+        else
+            content.text = QStringLiteral("A long pinned text line\n").repeated(120);
+        const auto full = ScreenshotClipboardContentReader::renderOriginalText(content, 2.0);
+        QSize naturalSize;
+        const auto thumbnail = ScreenshotClipboardContentReader::renderOriginalTextThumbnail(
+            content, 2.0, QSize(260, 156), &naturalSize);
+        require(full && thumbnail && naturalSize == full->image.size() &&
+                    thumbnail->image.width() <= 260 && thumbnail->image.height() <= 156 &&
+                    thumbnail->image.sizeInBytes() < full->image.sizeInBytes() &&
+                    thumbnail->formattedDocument->size() == full->formattedDocument->size(),
+                "text thumbnails preserve layout and natural dimensions with a bounded raster");
+        require(!ScreenshotClipboardContentReader::renderOriginalTextThumbnail(
+                    content, 2.0, QSize(260, 156), nullptr, [] { return true; }),
+                "cancelled text previews must not render");
+    }
+}
+
 int main(int argc, char** argv) {
     QApplication application(argc, argv);
     QApplication::setQuitOnLastWindowClosed(false);
@@ -1935,6 +2079,9 @@ int main(int argc, char** argv) {
         "offscreen document tests require proportional and monospace fonts");
     QApplication::setFont(QFont(QStringLiteral("Segoe UI")));
 #endif
+    textThumbnailsPreserveLayoutWithBoundedRasters();
+    if (application.arguments().contains(QStringLiteral("--thumbnail-only")))
+        return EXIT_SUCCESS;
     if (application.arguments().contains(QStringLiteral("--color-swatch-only"))) {
         pinnedColorSwatchContentTests();
         return EXIT_SUCCESS;
@@ -1946,7 +2093,13 @@ int main(int argc, char** argv) {
     }
     if (application.arguments().contains(QStringLiteral("--import-routing-only"))) {
         imageFilesDecodeByContent();
+        tiffFilesAndMimeDataPreservePixels();
         clipboardImagesTakePriorityOverAccompanyingFiles();
+        return EXIT_SUCCESS;
+    }
+    if (application.arguments().contains(QStringLiteral("--tiff-only"))) {
+        imageFileExtensionsMatchShellRegistration();
+        tiffFilesAndMimeDataPreservePixels();
         return EXIT_SUCCESS;
     }
     if (application.arguments().contains(QStringLiteral("--text-layout-only"))) {
@@ -1960,6 +2113,7 @@ int main(int argc, char** argv) {
     }
     imageFileExtensionsMatchShellRegistration();
     imageFilesDecodeByContent();
+    tiffFilesAndMimeDataPreservePixels();
     clipboardImagesTakePriorityOverAccompanyingFiles();
     embeddedImagesUseManagedCachedPixels();
     if (application.arguments().contains(QStringLiteral("--embedded-images-only"))) {

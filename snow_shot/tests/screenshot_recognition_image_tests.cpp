@@ -1,4 +1,6 @@
 #include "snow_shot/presentation/screenshotrecognitionimage.h"
+#include "snow_shot/presentation/screenshotocrtextlayout.h"
+#include "snow_shot/presentation/screenshotocrvisuals.h"
 #include "snow_draw_engine_qt/snow_canvas_image.h"
 #include "snow_shot/presentation/screenshotselectionshadowrenderer.h"
 #include "../../test-support/virtualmemory.h"
@@ -10,6 +12,8 @@
 #include <iostream>
 #include <stdexcept>
 #include <limits>
+#include <algorithm>
+#include <cmath>
 
 namespace {
 void require(bool condition, const char* message) {
@@ -29,6 +33,298 @@ ScreenshotRecognitionImageSnapshot fixture() {
     snapshot.lines.push_back(line);
     return snapshot;
 }
+
+qreal fittedFontSize(const ScreenshotOcrLine& line, const QTransform& output = {}) {
+    ScreenshotOcrTextLayout layout;
+    QTransform transform;
+    qreal size = 0;
+    require(configureScreenshotOcrTextLayout(layout, line, output, QGuiApplication::font(),
+                                             Qt::black, {}, &transform, &size),
+            "font-size fixture must produce a valid layout");
+    require(std::abs(size - layout.fontPixelSize() * std::hypot(transform.m11(), transform.m12())) <
+                0.0001,
+            "reported font size must include the actual glyph and quad transforms");
+    return size;
+}
+
+void translationsNeverExceedTheirSourceFontSize() {
+    for (const bool vertical : {false, true}) {
+        for (const qreal angle : {0.0, 27.0}) {
+            auto original = fixture().lines[0];
+            original.text = vertical ? QString(18, QChar(0x7530)) : QString(32, QLatin1Char('M'));
+            if (vertical) {
+                original.direction = ScreenshotOcrTextDirection::Vertical;
+                original.quad = {{20, 20}, {60, 20}, {60, 140}, {20, 140}};
+            }
+            original.quad = QTransform().rotate(angle).map(original.quad);
+            const qreal baseline = fittedFontSize(original);
+            QVector<ScreenshotOcrLine> translated{original};
+            prepareScreenshotOcrTranslationLayout(translated, {original}, {{0}},
+                                                  QGuiApplication::font());
+            require(translated[0].fontSizeCapRatio && !original.fontSizeCapRatio,
+                    "only the translation owns a source font cap");
+            for (const QString& text : {QStringLiteral("M"), QString(QChar(0x7530)), original.text,
+                                        original.text.repeated(4)}) {
+                translated[0].text = text;
+                for (const qreal scale : {0.5, 1.0, 1.25, 2.0}) {
+                    const auto output = QTransform::fromScale(scale, scale);
+                    require(fittedFontSize(translated[0], output) <= baseline * scale + 0.0001,
+                            "translation size must remain capped after zoom, rotation and shaping");
+                }
+            }
+            translated[0].text = QStringLiteral("M");
+            auto uncapped = translated[0];
+            uncapped.fontSizeCapRatio.reset();
+            require(fittedFontSize(uncapped) > baseline * 1.5,
+                    "short-text regression must exercise enlargement in the uncapped fitter");
+            require(std::abs(fittedFontSize(translated[0]) - baseline) < 0.0001,
+                    "a short translation can retain the source baseline without filling its box");
+            // A vertical box can accommodate several columns before the source size must drop.
+            translated[0].text = original.text.repeated(16);
+            require(fittedFontSize(translated[0]) < baseline,
+                    "long translations may shrink below the cap");
+        }
+    }
+}
+
+void streamingTextKeepsItsFirstGlyphInPlace() {
+    ScreenshotOcrLine line;
+    line.quad = {{0, 0}, {180, 0}, {180, 24}, {0, 24}};
+    line.fontSizeCapRatio = 16.0 / 24;
+    ScreenshotOcrTextLayout layout;
+    QTransform transform;
+    const auto firstCharacter = [&] {
+        require(configureScreenshotOcrTextLayout(layout, line, {}, QGuiApplication::font(),
+                                                 Qt::black, {}, &transform),
+                "configure the Original box translation");
+        const auto fragments = layout.rangeFragments({0, 1});
+        require(fragments.size() == 1, "one Latin character occupies one selection fragment");
+        const auto& fragment = fragments.first();
+        return (fragment.localToSource * transform).mapRect(fragment.rect);
+    };
+    line.text = QStringLiteral("Hi");
+    const auto finalFirst = firstCharacter();
+    line.translationStreaming = true;
+    const auto first = firstCharacter();
+    require(first == finalFirst, "identical Original text uses the same preview and final fit");
+    line.text += QStringLiteral(" there");
+    require(QLineF(first.topLeft(), firstCharacter().topLeft()).length() < 0.5,
+            "adding letters keeps a fitting Original prefix anchored");
+}
+
+void streamingVerticalTextGrowsDownTheColumn() {
+    ScreenshotOcrLine line;
+    line.quad = {{0, 0}, {24, 0}, {24, 180}, {0, 180}};
+    line.direction = ScreenshotOcrTextDirection::Vertical;
+    line.fontSizeCapRatio = 0.6;
+    ScreenshotOcrTextLayout layout;
+    const auto bounds = [&] {
+        QTransform transform;
+        require(configureScreenshotOcrTextLayout(layout, line, {}, QGuiApplication::font(),
+                                                 Qt::black, {}, &transform),
+                "configure the vertical translation layout");
+        return transform.mapRect(layout.boundingRect());
+    };
+    line.translationStreaming = true;
+    line.text = QString(QChar(0x7530));
+    const auto first = bounds();
+    line.text += line.text;
+    const auto second = bounds();
+    require(std::abs(first.top()) < 0.01 && std::abs(second.top()) < 0.01 &&
+                std::abs(second.height() - 2 * first.height()) < 0.01,
+            "vertical streaming adds a natural cell below the first one");
+    line.translationStreaming = false;
+    require(bounds() == second, "the completed Original box keeps the same vertical geometry");
+}
+
+void streamingTypeMatchesTheRenderedOcr() {
+    struct Sample {
+        qreal fontSize;
+        QPointF start;
+        qreal advance;
+    };
+    ScreenshotOcrTextLayout layout;
+    const auto measure = [&](const ScreenshotOcrLine& line, qreal zoom) {
+        QTransform transform;
+        qreal size = 0;
+        require(configureScreenshotOcrTextLayout(layout, line, QTransform::fromScale(zoom, zoom),
+                                                 QGuiApplication::font(), Qt::black, {}, &transform,
+                                                 &size),
+                "fit the typography sample");
+        const auto origin = [&](int index) {
+            const auto fragments = layout.rangeFragments({index, 1});
+            require(fragments.size() == 1, "measure a single shaped character");
+            const auto& cell = fragments.first();
+            return (cell.localToSource * transform).mapRect(cell.rect).topLeft();
+        };
+        return Sample{size, origin(0), QLineF(origin(1), origin(2)).length()};
+    };
+    for (const bool vertical : {false, true}) {
+        ScreenshotOcrLine original;
+        original.text = QString(6, vertical ? QChar(0x7530) : QChar(u'H'));
+        original.quad = vertical ? QPolygonF{{0, 0}, {24, 0}, {24, 300}, {0, 300}}
+                                 : QPolygonF{{0, 0}, {300, 0}, {300, 24}, {0, 24}};
+        original.direction = vertical ? ScreenshotOcrTextDirection::Vertical
+                                      : ScreenshotOcrTextDirection::Horizontal;
+        QVector<ScreenshotOcrLine> translated{original};
+        prepareScreenshotOcrTranslationLayout(translated, {original}, {{0}},
+                                              QGuiApplication::font());
+        auto& line = translated[0];
+        for (const qreal zoom : {1.0, 2.0}) {
+            const auto source = measure(original, zoom);
+            line.text = original.text.left(3);
+            line.translationStreaming = false;
+            const auto final = measure(line, zoom);
+            line.translationStreaming = true;
+            const auto prefix = measure(line, zoom);
+            require(std::abs(prefix.fontSize - source.fontSize) < zoom &&
+                        std::abs(prefix.advance - final.advance) < 0.01,
+                    "Original translations use the source font cap and stable natural spacing");
+            line.text += original.text.left(2);
+            const auto more = measure(line, zoom);
+            require(QLineF(more.start, prefix.start).length() < 0.5 &&
+                        std::abs(more.advance - prefix.advance) < 0.5 &&
+                        std::abs(more.fontSize - prefix.fontSize) < 0.01,
+                    "another delta retains the source typography and starting edge");
+            line.text = original.text.left(3);
+            line.translationStreaming = false;
+            const auto completed = measure(line, zoom);
+            require(completed.start == final.start && completed.advance == final.advance &&
+                        completed.fontSize == final.fontSize,
+                    "completion restores the fitted layout of the same translation");
+        }
+    }
+}
+
+void cappedSnapshotsMatchDirectPaintingAtEveryResolution() {
+    auto snapshot = fixture();
+    snapshot.lines[0].text = QString(32, QLatin1Char('M'));
+    const auto source = snapshot.lines;
+    prepareScreenshotOcrTranslationLayout(snapshot.lines, source, {{0}}, snapshot.font);
+    snapshot.lines[0].text = QStringLiteral("M");
+    for (const qreal scale : {0.5, 1.25, 2.0}) {
+        auto scaled = snapshot;
+        scaled.image = snapshot.image.scaled(qRound(320 * scale), qRound(180 * scale));
+        scaled.image.setDevicePixelRatio(1.75);
+        QImage expected = scaled.image.copy();
+        expected.setDevicePixelRatio(1);
+        QPainter painter(&expected);
+        ScreenshotOcrTextLayout layout;
+        QTransform textTransform;
+        const QTransform output(scale, 0, 0, scale, -640 * scale, -360 * scale);
+        require(configureScreenshotOcrTextLayout(layout, scaled.lines[0], output, scaled.font,
+                                                 scaled.textColor, {}, &textTransform),
+                "capped export fixture must fit");
+        painter.setTransform(textTransform);
+        layout.paint(&painter);
+        painter.end();
+        const auto rendered = std::async(std::launch::async, [scaled] {
+                                  return renderScreenshotRecognitionImage(scaled);
+                              }).get();
+        require(rendered == expected,
+                "worker export must preserve the cap and match direct painting");
+        auto uncapped = scaled;
+        uncapped.lines[0].fontSizeCapRatio.reset();
+        require(rendered != renderScreenshotRecognitionImage(uncapped),
+                "export must not silently lose the font cap from its snapshot");
+    }
+}
+
+void smartMergeExportSamplesTheSourceBeforeTheLiveFillArrives() {
+    auto snapshot = fixture();
+    const QColor ink(195, 35, 53);
+    const QColor background(232, 220, 180);
+    snapshot.image.fill(background);
+    const QColor outside(18, 36, 55);
+    snapshot.image.setPixelColor(19, 55, outside);
+    snapshot.image.setPixelColor(85, 18, ink);
+    const auto canvasQuad = [&](const QRectF& pixels) {
+        const auto box = pixels.translated(snapshot.canvasRect.topLeft());
+        return QPolygonF{box.topLeft(), box.topRight(), box.bottomRight(), box.bottomLeft()};
+    };
+    auto& line = snapshot.lines[0];
+    line.smartMergeTranslation = true;
+    line.translationStreaming = true;
+    line.text = QStringLiteral("MMMM\nMMMMMMMM");
+    line.quad = canvasQuad(QRectF(20, 20, 260, 80));
+    line.sourceLineQuads = {canvasQuad(QRectF(20, 20, 220, 18)),
+                            canvasQuad(QRectF(20, 82, 260, 18))};
+    {
+        QPainter painter(&snapshot.image);
+        for (const int y : {21, 83})
+            for (int x = 24; x < 230; x += 11)
+                painter.fillRect(x, y, 3, 15, ink);
+    }
+    auto prepared = snapshot;
+    ScreenshotOcrPresentation presentation;
+    presentation.lines = snapshot.lines;
+    prepareScreenshotOcrTextColors(presentation, snapshot.image, snapshot.canvasRect);
+    prepareScreenshotOcrFillColors(presentation, snapshot.image, snapshot.canvasRect, false);
+    prepared.lines = presentation.lines;
+    require(prepared.lines[0].sourceTextColor == ink &&
+                prepared.lines[0].backgroundFillColor == background,
+            "the reference overlay recovers both colors");
+    QRect pixels;
+    prepared.filteredImage = renderScreenshotOcrFilteredImage(snapshot.image, snapshot.canvasRect,
+                                                              presentation, Qt::white, 1, &pixels);
+    prepared.filteredCanvasRect =
+        screenshotOcrFilteredImageCanvasRect(snapshot.canvasRect, snapshot.image.size(), pixels);
+    const auto exported = renderScreenshotRecognitionImage(snapshot);
+    require(exported == renderScreenshotRecognitionImage(prepared) &&
+                exported.pixelColor(25, 23) == background &&
+                exported.pixelColor(85, 18) == background && exported.pixelColor(19, 55) == outside,
+            "early and prepared exports erase protruding source ink and preserve adjacent content");
+    bool foundInk = false;
+    for (int y = 20; y < 100 && !foundInk; ++y)
+        for (int x = 20; x < 280 && !foundInk; ++x)
+            foundInk = exported.pixelColor(x, y) == ink;
+    require(foundInk, "the exported translation paints in the source ink color");
+
+    snapshot.displayedBackgroundOnly = true;
+    const auto currentView = renderScreenshotRecognitionImage(snapshot);
+    require(!currentView.isNull() && currentView.pixelColor(85, 18) == ink &&
+                currentView != exported,
+            "an image export keeps the visible pixels before the filter arrives");
+    prepared.displayedBackgroundOnly = true;
+    require(renderScreenshotRecognitionImage(prepared) == exported,
+            "image export includes a filter as soon as it is displayed");
+    snapshot.lines.clear();
+    require(renderScreenshotRecognitionImage(snapshot).cacheKey() == snapshot.image.cacheKey(),
+            "an empty recognition view exports the shared base raster directly");
+}
+
+void overflowingSingleLineTranslationWrapsInExport() {
+    auto snapshot = fixture();
+    const QRect footprint(20, 20, 112, 48);
+    const QRectF bounds = QRectF(footprint).translated(snapshot.canvasRect.topLeft());
+    auto& line = snapshot.lines[0];
+    line.quad = {bounds.topLeft(), bounds.topRight(), bounds.bottomRight(), bounds.bottomLeft()};
+    const auto source = snapshot.lines;
+    prepareScreenshotOcrTranslationLayout(snapshot.lines, source, {{0}}, snapshot.font);
+    snapshot.lines[0].text = QStringLiteral("MMMMMM ").repeated(6).trimmed();
+
+    const QImage rendered = renderScreenshotRecognitionImage(snapshot);
+    require(rendered.size() == snapshot.image.size(),
+            "overflowing translation exports at full size");
+    int inkBands = 0;
+    bool previousRowHasInk = false;
+    for (int y = 0; y < rendered.height(); ++y) {
+        bool rowHasInk = false;
+        for (int x = 0; x < rendered.width(); ++x) {
+            const QRgb pixel = rendered.pixel(x, y);
+            if (pixel != snapshot.image.pixel(x, y)) {
+                require(footprint.contains(x, y),
+                        "wrapped translation stays inside the source box");
+                rowHasInk = rowHasInk || qRed(pixel) < 100;
+            }
+        }
+        if (rowHasInk && !previousRowHasInk)
+            ++inkBands;
+        previousRowHasInk = rowHasInk;
+    }
+    require(inkBands >= 2, "overflowing translation must paint on multiple rows in the export");
+}
+
 void rendersNativeCoordinatesAndPreservesSource() {
     auto snapshot = fixture();
     snapshot.image.setDevicePixelRatio(2.0);
@@ -316,6 +612,15 @@ int main(int argc, char** argv) {
 #endif
 
     try {
+        overflowingSingleLineTranslationWrapsInExport();
+        if (application.arguments().contains(QStringLiteral("--overflow-wrap-only")))
+            return 0;
+        translationsNeverExceedTheirSourceFontSize();
+        streamingTextKeepsItsFirstGlyphInPlace();
+        streamingVerticalTextGrowsDownTheColumn();
+        streamingTypeMatchesTheRenderedOcr();
+        cappedSnapshotsMatchDirectPaintingAtEveryResolution();
+        smartMergeExportSamplesTheSourceBeforeTheLiveFillArrives();
         rendersNativeCoordinatesAndPreservesSource();
         displayedBackgroundAndEffectsAreAppliedOnce();
         effectsScaleOnceForEverySelectionShape();

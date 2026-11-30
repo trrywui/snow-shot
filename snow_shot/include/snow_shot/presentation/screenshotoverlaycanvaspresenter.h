@@ -46,6 +46,8 @@ class ScreenshotOverlayCanvasPresenter final {
                                      const QColor& cursorColor, const QColor& monitorCenterColor,
                                      const QColor& selectionCenterColor = Qt::transparent) const;
     void clearGuideLines(const ScreenshotDisplaySession& displaySession) const;
+    void updateSelectionGridGuide(ScreenshotOverlayWindow* owner, const QRectF& bounds,
+                                  const QColor& color) const;
     void setOverlayCursor(ScreenshotOverlayWindow* overlay,
                           ScreenshotSelectionDragMode dragMode) const;
     static void setOverlayEffectCursor(ScreenshotOverlayWindow* overlay,
@@ -75,12 +77,12 @@ class ScreenshotOverlayCanvasPresenter final {
                                 const SnowCanvasSpotlightConfig& config) const;
     void setTextStyle(const ScreenshotDisplaySession& displaySession,
                       const SnowCanvasTextStyle& style, quint32 properties) const;
-    void setSerialNumberStyle(const ScreenshotDisplaySession& displaySession,
-                              const SnowCanvasSerialNumberStyle& style,
-                              std::optional<quint32> properties = std::nullopt) const;
-    void adjustSelectedSerialNumbers(const ScreenshotDisplaySession& displaySession,
-                                     qint64 delta) const;
-    void createTextForSelectedSerialNumber(const ScreenshotDisplaySession& displaySession) const;
+    void setSequenceNumberStyle(const ScreenshotDisplaySession& displaySession,
+                                const SnowCanvasSerialNumberStyle& style,
+                                std::optional<quint32> properties = std::nullopt) const;
+    void adjustSelectedSequenceNumbers(const ScreenshotDisplaySession& displaySession,
+                                       qint64 delta) const;
+    void createTextForSelectedSequenceNumber(const ScreenshotDisplaySession& displaySession) const;
     void reorderSelectedElements(const ScreenshotDisplaySession& displaySession,
                                  SnowCanvasSelectionOrder order) const;
     void alignSelectedElements(const ScreenshotDisplaySession& displaySession,
@@ -94,6 +96,7 @@ class ScreenshotOverlayCanvasPresenter final {
   private:
     OverlayFactory m_ensureOverlay;
     mutable QPointer<ScreenshotOverlayWindow> m_guideLineOwner;
+    mutable QPointer<ScreenshotOverlayWindow> m_selectionGridGuideOwner;
 };
 
 #endif // SNOW_SHOT_PRESENTATION_SCREENSHOTOVERLAYCANVASPRESENTER_H

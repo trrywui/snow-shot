@@ -3,12 +3,13 @@ pub(crate) mod cursor;
 pub(crate) mod d3d11;
 pub(crate) mod dirty_rect;
 pub(crate) mod display_change;
+mod display_color;
 pub(crate) mod duplication;
 pub(crate) mod gdi;
 pub(crate) mod gpu_tonemap;
 pub(crate) mod monitor;
 pub(crate) mod region_pipeline;
-mod rotation;
+pub(crate) mod rotation;
 pub(crate) mod surface;
 pub(crate) mod wgc;
 
@@ -16,8 +17,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::backend::{
-    AutoBackendPolicy, CaptureBackend, CaptureBackendKind, CaptureBlitRegion, CaptureMode,
-    CaptureSampleMetadata, MonitorCapturer, WgcUpdateMode,
+    AutoBackendPolicy, CaptureBackend, CaptureBackendKind, CaptureBackendSelection,
+    CaptureBlitRegion, CaptureMode, CaptureSampleMetadata, MonitorCapturer, WgcUpdateMode,
 };
 use crate::capture_session::CaptureTargetInfo;
 use crate::error::{CaptureError, CaptureResult};
@@ -71,17 +72,6 @@ const DEFAULT_WINDOW_AUTO_PRIORITY: [CaptureBackendKind; 3] = [
     CaptureBackendKind::Gdi,
 ];
 
-fn window_auto_priority(
-    policy: &AutoBackendPolicy,
-    policy_is_explicit: bool,
-) -> Vec<CaptureBackendKind> {
-    if policy_is_explicit {
-        policy.normalized_priority()
-    } else {
-        DEFAULT_WINDOW_AUTO_PRIORITY.to_vec()
-    }
-}
-
 #[derive(Clone)]
 enum AutoTarget {
     Monitor(MonitorId),
@@ -93,13 +83,34 @@ struct AutoCandidate {
     capturer: Option<Box<dyn MonitorCapturer>>,
 }
 
+fn auto_candidates(priority: impl IntoIterator<Item = CaptureBackendKind>) -> Vec<AutoCandidate> {
+    priority
+        .into_iter()
+        .map(|kind| AutoCandidate {
+            kind,
+            capturer: None,
+        })
+        .collect()
+}
+
+fn desktop_screenshot_priority(hdr: bool) -> Vec<CaptureBackendKind> {
+    let preferred = if hdr {
+        CaptureBackendKind::WindowsGraphicsCapture
+    } else {
+        CaptureBackendKind::Gdi
+    };
+    AutoBackendPolicy::prefer(preferred).priority
+}
+
 struct AutomaticWindowsCapturer {
     resolver: Arc<monitor::MonitorResolver>,
     target: AutoTarget,
     candidates: Vec<AutoCandidate>,
     preferred: Option<CaptureBackendKind>,
     selected: Option<CaptureBackendKind>,
+    last_successful: Option<CaptureBackendKind>,
     topology_generation: Option<u64>,
+    desktop_screenshot_auto: bool,
     capture_mode: CaptureMode,
     gpu_hdr_conversion_enabled: bool,
     hdr_tonemap_lut_enabled: bool,
@@ -115,22 +126,18 @@ impl AutomaticWindowsCapturer {
     fn new(
         resolver: Arc<monitor::MonitorResolver>,
         target: AutoTarget,
-        priority: Vec<CaptureBackendKind>,
+        priority: impl IntoIterator<Item = CaptureBackendKind>,
     ) -> Self {
         let topology_generation = resolver.display_generation();
         Self {
             resolver,
             target,
-            candidates: priority
-                .into_iter()
-                .map(|kind| AutoCandidate {
-                    kind,
-                    capturer: None,
-                })
-                .collect(),
+            candidates: auto_candidates(priority),
             preferred: None,
             selected: None,
+            last_successful: None,
             topology_generation,
+            desktop_screenshot_auto: false,
             capture_mode: CaptureMode::Snapshot,
             gpu_hdr_conversion_enabled: true,
             hdr_tonemap_lut_enabled: true,
@@ -143,14 +150,39 @@ impl AutomaticWindowsCapturer {
         }
     }
 
-    fn refresh_topology_state(&mut self) {
-        let generation = self.resolver.display_generation();
+    fn for_desktop_screenshot(
+        resolver: Arc<monitor::MonitorResolver>,
+        monitor: MonitorId,
+    ) -> CaptureResult<Self> {
+        let (generation, hdr) = resolver.desktop_screenshot_configuration()?;
+        let mut capturer = Self::new(
+            resolver,
+            AutoTarget::Monitor(monitor),
+            desktop_screenshot_priority(hdr),
+        );
+        capturer.topology_generation = generation;
+        capturer.desktop_screenshot_auto = true;
+        Ok(capturer)
+    }
+
+    fn refresh_topology_state(&mut self) -> CaptureResult<()> {
+        let (generation, screenshot_hdr) = if self.capture_mode == CaptureMode::Snapshot {
+            let (generation, hdr) = self.resolver.desktop_screenshot_configuration()?;
+            (generation, self.desktop_screenshot_auto.then_some(hdr))
+        } else {
+            (self.resolver.checked_display_generation()?, None)
+        };
         if generation != self.topology_generation {
             self.discard_all_candidates();
+            if let Some(hdr) = screenshot_hdr {
+                self.candidates = auto_candidates(desktop_screenshot_priority(hdr));
+            }
             self.preferred = None;
             self.selected = None;
+            self.last_successful = None;
             self.topology_generation = generation;
         }
+        Ok(())
     }
 
     fn create_candidate(
@@ -262,7 +294,7 @@ impl AutomaticWindowsCapturer {
         reuse: Option<Frame>,
         destination_has_history: bool,
     ) -> CaptureResult<Frame> {
-        self.refresh_topology_state();
+        self.refresh_topology_state()?;
         let started_at = Instant::now();
         let continuous = self.capture_mode == CaptureMode::Continuous;
         let mut valid_history = destination_has_history;
@@ -286,6 +318,7 @@ impl AutomaticWindowsCapturer {
             match result {
                 Ok(frame) => {
                     self.record_success(index);
+                    self.last_successful = self.selected;
                     return Ok(frame);
                 }
                 Err(error) if error.allows_backend_fallback() => {
@@ -313,7 +346,7 @@ impl AutomaticWindowsCapturer {
         destination: &mut Frame,
         destination_has_history: bool,
     ) -> CaptureResult<Option<CaptureSampleMetadata>> {
-        self.refresh_topology_state();
+        self.refresh_topology_state()?;
         let started_at = Instant::now();
         let continuous = self.capture_mode == CaptureMode::Continuous;
         let mut valid_history = destination_has_history;
@@ -334,6 +367,9 @@ impl AutomaticWindowsCapturer {
             match result {
                 Ok(sample) => {
                     self.record_success(index);
+                    if sample.is_some() {
+                        self.last_successful = self.selected;
+                    }
                     return Ok(sample);
                 }
                 Err(error) if error.allows_backend_fallback() => {
@@ -370,7 +406,7 @@ impl AutomaticWindowsCapturer {
         destination: &mut Frame,
         destination_has_history: bool,
     ) -> CaptureResult<Option<CaptureSampleMetadata>> {
-        self.refresh_topology_state();
+        self.refresh_topology_state()?;
         let started_at = Instant::now();
         let continuous = self.capture_mode == CaptureMode::Continuous;
         let mut valid_history = destination_has_history;
@@ -398,6 +434,9 @@ impl AutomaticWindowsCapturer {
             match result {
                 Ok(sample) => {
                     self.record_success(index);
+                    if sample.is_some() {
+                        self.last_successful = self.selected;
+                    }
                     return Ok(sample);
                 }
                 Err(error) if error.allows_backend_fallback() => {
@@ -443,8 +482,27 @@ impl MonitorCapturer for AutomaticWindowsCapturer {
         self.selected.unwrap_or(CaptureBackendKind::Auto)
     }
 
+    fn backend_selection(&self) -> Option<CaptureBackendSelection> {
+        self.last_successful.map(|kind| CaptureBackendSelection {
+            kind,
+            display_generation: self.topology_generation,
+        })
+    }
+
+    fn restore_backend_selection(&mut self, selection: CaptureBackendSelection) {
+        if selection.display_generation == self.topology_generation
+            && self
+                .candidates
+                .iter()
+                .any(|candidate| candidate.kind == selection.kind)
+        {
+            self.preferred = Some(selection.kind);
+            self.last_successful = Some(selection.kind);
+        }
+    }
+
     fn prewarm_environment(&mut self) -> CaptureResult<()> {
-        self.refresh_topology_state();
+        self.refresh_topology_state()?;
         let mut errors = Vec::new();
         for index in self.attempt_order() {
             let kind = self.candidates[index].kind;
@@ -648,27 +706,66 @@ fn all_backends_failed(
     ))
 }
 
+enum WindowsAutoPolicy {
+    TargetDefault,
+    Ordered(AutoBackendPolicy),
+    DesktopScreenshot,
+}
+
+impl WindowsAutoPolicy {
+    fn priority(&self, defaults: &[CaptureBackendKind]) -> Vec<CaptureBackendKind> {
+        match self {
+            Self::Ordered(policy) => policy.normalized_priority(),
+            _ => defaults.to_vec(),
+        }
+    }
+}
+
 pub(crate) struct WindowsBackend {
     resolver: Arc<monitor::MonitorResolver>,
     kind: CaptureBackendKind,
-    auto_policy: AutoBackendPolicy,
-    auto_policy_is_explicit: bool,
+    auto_policy: WindowsAutoPolicy,
 }
 
 impl WindowsBackend {
     pub(crate) fn with_kind_and_policy(
         kind: CaptureBackendKind,
-        auto_policy: AutoBackendPolicy,
-        auto_policy_is_explicit: bool,
+        auto_policy: Option<AutoBackendPolicy>,
     ) -> CaptureResult<Self> {
-        let display_cache = display_change::DisplayInfoCache::new()?;
-        let resolver = Arc::new(monitor::MonitorResolver::with_display_cache(display_cache));
+        let cache = display_change::DisplayInfoCache::new()?;
         Ok(Self {
-            resolver,
+            resolver: Arc::new(monitor::MonitorResolver::with_display_cache(cache)),
             kind,
-            auto_policy,
-            auto_policy_is_explicit,
+            auto_policy: auto_policy
+                .map_or(WindowsAutoPolicy::TargetDefault, WindowsAutoPolicy::Ordered),
         })
+    }
+
+    pub(crate) fn for_screenshots(
+        preference: crate::ScreenshotBackendPreference,
+    ) -> CaptureResult<Self> {
+        Ok(Self::with_screenshot_cache(
+            preference,
+            display_change::screenshot_display_cache()?,
+        ))
+    }
+
+    fn with_screenshot_cache(
+        preference: crate::ScreenshotBackendPreference,
+        cache: Arc<display_change::DisplayInfoCache>,
+    ) -> Self {
+        use crate::ScreenshotBackendPreference::{Backend, DisplayAuto};
+        Self {
+            resolver: Arc::new(monitor::MonitorResolver::with_display_cache(cache)),
+            kind: CaptureBackendKind::Auto,
+            auto_policy: match preference {
+                Backend(kind) if kind != CaptureBackendKind::Auto => {
+                    WindowsAutoPolicy::Ordered(AutoBackendPolicy::prefer(kind))
+                }
+                DisplayAuto => WindowsAutoPolicy::DesktopScreenshot,
+                Backend(_) => WindowsAutoPolicy::TargetDefault,
+            },
+        }
     }
 
     fn create_by_kind(
@@ -687,19 +784,32 @@ impl WindowsBackend {
         create_window_by_kind(&self.resolver, kind, window)
     }
 
-    fn create_auto_capturer(&self, monitor: &MonitorId) -> CaptureResult<Box<dyn MonitorCapturer>> {
-        Ok(Box::new(AutomaticWindowsCapturer::new(
+    fn create_auto_capturer(
+        &self,
+        monitor: &MonitorId,
+        mode: CaptureMode,
+    ) -> CaptureResult<AutomaticWindowsCapturer> {
+        if matches!(self.auto_policy, WindowsAutoPolicy::DesktopScreenshot)
+            && mode == CaptureMode::Snapshot
+        {
+            return AutomaticWindowsCapturer::for_desktop_screenshot(
+                self.resolver.clone(),
+                monitor.clone(),
+            );
+        }
+        Ok(AutomaticWindowsCapturer::new(
             self.resolver.clone(),
             AutoTarget::Monitor(monitor.clone()),
-            self.auto_policy.normalized_priority(),
-        )))
+            self.auto_policy
+                .priority(&crate::backend::DEFAULT_AUTO_BACKEND_PRIORITY),
+        ))
     }
 
     fn create_auto_window_capturer(
         &self,
         window: &WindowId,
     ) -> CaptureResult<Box<dyn MonitorCapturer>> {
-        let priority = window_auto_priority(&self.auto_policy, self.auto_policy_is_explicit);
+        let priority = self.auto_policy.priority(&DEFAULT_WINDOW_AUTO_PRIORITY);
         Ok(Box::new(AutomaticWindowsCapturer::new(
             self.resolver.clone(),
             AutoTarget::Window(*window),
@@ -764,6 +874,10 @@ impl CaptureBackend for WindowsBackend {
         self.resolver.display_generation()
     }
 
+    fn checked_display_generation(&self) -> CaptureResult<Option<u64>> {
+        self.resolver.checked_display_generation()
+    }
+
     fn refresh_display_configuration(&self) -> CaptureResult<()> {
         self.resolver.refresh_display_configuration()
     }
@@ -772,8 +886,16 @@ impl CaptureBackend for WindowsBackend {
         &self,
         monitor: &MonitorId,
     ) -> CaptureResult<Box<dyn MonitorCapturer>> {
+        self.create_monitor_capturer_for_mode(monitor, CaptureMode::Snapshot)
+    }
+
+    fn create_monitor_capturer_for_mode(
+        &self,
+        monitor: &MonitorId,
+        mode: CaptureMode,
+    ) -> CaptureResult<Box<dyn MonitorCapturer>> {
         match self.kind {
-            CaptureBackendKind::Auto => self.create_auto_capturer(monitor),
+            CaptureBackendKind::Auto => Ok(Box::new(self.create_auto_capturer(monitor, mode)?)),
             other => self.create_by_kind(other, monitor),
         }
     }
@@ -794,6 +916,8 @@ mod tests {
 
     #[derive(Default)]
     struct CandidateState {
+        creations: usize,
+        drops: usize,
         calls: usize,
         prewarm_calls: usize,
         releases: usize,
@@ -805,6 +929,12 @@ mod tests {
     struct ScriptedCapturer {
         kind: CaptureBackendKind,
         state: Arc<Mutex<CandidateState>>,
+    }
+
+    impl Drop for ScriptedCapturer {
+        fn drop(&mut self) {
+            self.state.lock().unwrap().drops += 1;
+        }
     }
 
     impl MonitorCapturer for ScriptedCapturer {
@@ -851,6 +981,19 @@ mod tests {
             *destination = self.capture(None)?;
             Ok(Some(CaptureSampleMetadata::default()))
         }
+
+        fn capture_desktop_region_into(
+            &mut self,
+            _x: i32,
+            _y: i32,
+            _width: u32,
+            _height: u32,
+            destination: &mut Frame,
+            _destination_has_history: bool,
+        ) -> CaptureResult<Option<CaptureSampleMetadata>> {
+            *destination = self.capture(None)?;
+            Ok(Some(CaptureSampleMetadata::default()))
+        }
     }
 
     fn scripted_auto(
@@ -861,15 +1004,217 @@ mod tests {
         let mut capturer = AutomaticWindowsCapturer::new(
             resolver,
             AutoTarget::Monitor(monitor),
-            scripts.iter().map(|(kind, _)| *kind).collect(),
+            scripts.iter().map(|(kind, _)| *kind),
         );
         for (candidate, (kind, state)) in capturer.candidates.iter_mut().zip(scripts) {
+            state.lock().unwrap().creations += 1;
             candidate.capturer = Some(Box::new(ScriptedCapturer {
                 kind: *kind,
                 state: Arc::clone(state),
             }));
         }
         capturer
+    }
+
+    struct ScriptedAutoBackend {
+        scripts: Vec<(CaptureBackendKind, Arc<Mutex<CandidateState>>)>,
+    }
+
+    impl CaptureBackend for ScriptedAutoBackend {
+        fn primary_monitor(&self) -> CaptureResult<MonitorId> {
+            Ok(MonitorId::from_parts(
+                101,
+                103,
+                0,
+                "auto-test-monitor",
+                true,
+            ))
+        }
+
+        fn enumerate_monitors(&self) -> CaptureResult<Vec<MonitorId>> {
+            Ok(vec![self.primary_monitor()?])
+        }
+
+        fn monitor_layout(&self) -> CaptureResult<MonitorLayout> {
+            Ok(MonitorLayout {
+                monitors: vec![crate::region::MonitorGeometry {
+                    monitor: self.primary_monitor()?,
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                }],
+                virtual_left: 0,
+                virtual_top: 0,
+                virtual_width: 2,
+                virtual_height: 2,
+            })
+        }
+
+        fn inspect_window(&self, _window: &WindowId) -> CaptureResult<CaptureTargetInfo> {
+            Ok(CaptureTargetInfo {
+                origin_x: 0,
+                origin_y: 0,
+                width: 2,
+                height: 2,
+            })
+        }
+
+        fn create_monitor_capturer(
+            &self,
+            _monitor: &MonitorId,
+        ) -> CaptureResult<Box<dyn MonitorCapturer>> {
+            Ok(Box::new(scripted_auto(&self.scripts)))
+        }
+
+        fn create_window_capturer(
+            &self,
+            _window: &WindowId,
+        ) -> CaptureResult<Box<dyn MonitorCapturer>> {
+            Ok(Box::new(scripted_auto(&self.scripts)))
+        }
+    }
+
+    #[test]
+    fn snapshot_cleanup_retains_only_successful_selection_and_still_falls_back() -> CaptureResult<()>
+    {
+        use crate::{CaptureOptions, CaptureRegion, CaptureSession, CaptureTarget};
+        use CaptureBackendKind::{DxgiDuplication, Gdi, WindowsGraphicsCapture};
+
+        for target in [
+            CaptureTarget::PrimaryMonitor,
+            CaptureTarget::Window(WindowId::from_windows_handle(7)),
+            CaptureTarget::Region(CaptureRegion::new(0, 0, 2, 2)?),
+        ] {
+            let wgc = Arc::new(Mutex::new(CandidateState {
+                outcomes: VecDeque::from([Err(CaptureError::Timeout)]),
+                ..Default::default()
+            }));
+            let dxgi = Arc::new(Mutex::new(CandidateState::default()));
+            let gdi = Arc::new(Mutex::new(CandidateState::default()));
+            let backend = Arc::new(ScriptedAutoBackend {
+                scripts: vec![
+                    (WindowsGraphicsCapture, Arc::clone(&wgc)),
+                    (DxgiDuplication, Arc::clone(&dxgi)),
+                    (Gdi, Arc::clone(&gdi)),
+                ],
+            });
+            let mut session =
+                CaptureSession::open_with_backend(target, backend, CaptureOptions::default())?;
+
+            let frame = session.capture_snapshot(false, Default::default())?;
+            assert_eq!(frame.metadata().backend_kind(), DxgiDuplication);
+            assert_eq!(session.active_capture_access_count(), 0);
+            // Reset prewarms a fresh capturer for the successful API, dropping the old one.
+            assert_eq!(dxgi.lock().unwrap().creations, 2);
+            assert_eq!(dxgi.lock().unwrap().drops, 1);
+            assert_eq!(dxgi.lock().unwrap().prewarm_calls, 1);
+            assert_eq!(wgc.lock().unwrap().prewarm_calls, 0);
+
+            session.release_idle_resources();
+            session.release_idle_resources();
+            let canceled = snow_core::cancellation::CancellationToken::default();
+            canceled.cancel();
+            assert!(matches!(
+                session.capture_snapshot(false, canceled),
+                Err(CaptureError::Canceled)
+            ));
+            for state in [&wgc, &dxgi, &gdi] {
+                let state = state.lock().unwrap();
+                assert_eq!(state.creations, state.drops);
+                assert!(!state.active);
+            }
+
+            let frame = session.capture_snapshot(false, Default::default())?;
+            assert_eq!(frame.metadata().backend_kind(), DxgiDuplication);
+            assert_eq!(dxgi.lock().unwrap().calls, 2);
+            assert_eq!(wgc.lock().unwrap().calls, 1);
+            assert_eq!(gdi.lock().unwrap().calls, 0);
+
+            // A remembered API can fail; the next successful fallback replaces it.
+            session.release_idle_resources();
+            dxgi.lock()
+                .unwrap()
+                .outcomes
+                .push_back(Err(CaptureError::Timeout));
+            let frame = session.capture_snapshot(false, Default::default())?;
+            assert_eq!(frame.metadata().backend_kind(), WindowsGraphicsCapture);
+            let frame = session.capture_snapshot(false, Default::default())?;
+            assert_eq!(frame.metadata().backend_kind(), WindowsGraphicsCapture);
+            assert_eq!(dxgi.lock().unwrap().calls, 3);
+            assert_eq!(wgc.lock().unwrap().calls, 3);
+            assert_eq!(gdi.lock().unwrap().calls, 0);
+            assert_eq!(session.active_capture_access_count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_selection_requires_success_and_matching_topology_and_policy() -> CaptureResult<()> {
+        use CaptureBackendKind::{DxgiDuplication, Gdi, WindowsGraphicsCapture};
+        let scripts = [
+            (
+                WindowsGraphicsCapture,
+                Arc::new(Mutex::new(CandidateState::default())),
+            ),
+            (
+                DxgiDuplication,
+                Arc::new(Mutex::new(CandidateState::default())),
+            ),
+        ];
+        let mut capturer = scripted_auto(&scripts);
+        capturer.prewarm_environment()?;
+        assert_eq!(capturer.backend_selection(), None);
+
+        for selection in [
+            CaptureBackendSelection {
+                kind: Gdi,
+                display_generation: None,
+            },
+            CaptureBackendSelection {
+                kind: DxgiDuplication,
+                display_generation: Some(1),
+            },
+        ] {
+            let mut restored = scripted_auto(&scripts);
+            restored.restore_backend_selection(selection);
+            assert_eq!(restored.attempt_order(), [0, 1]);
+            assert_eq!(restored.backend_selection(), None);
+        }
+
+        let selection = CaptureBackendSelection {
+            kind: DxgiDuplication,
+            display_generation: None,
+        };
+        let mut restored = scripted_auto(&scripts);
+        restored.restore_backend_selection(selection);
+        scripts[1]
+            .1
+            .lock()
+            .unwrap()
+            .prewarm_outcomes
+            .push_back(Err(CaptureError::Timeout));
+        restored.prewarm_environment()?;
+        // Preparation of a fallback is not a successful screenshot.
+        assert_eq!(restored.backend_selection(), Some(selection));
+        restored.capture(None)?;
+        assert_eq!(
+            restored.backend_selection().unwrap().kind,
+            WindowsGraphicsCapture
+        );
+        scripts[0]
+            .1
+            .lock()
+            .unwrap()
+            .outcomes
+            .push_back(Err(CaptureError::InvalidConfig("test".into())));
+        assert!(restored.capture(None).is_err());
+        assert_eq!(
+            restored.backend_selection().unwrap().kind,
+            WindowsGraphicsCapture
+        );
+        assert!(retained_candidate_kinds(&restored).is_empty());
+        Ok(())
     }
 
     fn retained_candidate_kinds(capturer: &AutomaticWindowsCapturer) -> Vec<CaptureBackendKind> {
@@ -879,6 +1224,82 @@ mod tests {
             .filter(|candidate| candidate.capturer.is_some())
             .map(|candidate| candidate.kind)
             .collect()
+    }
+
+    #[test]
+    fn native_wgc_exception_falls_back_for_snapshots_and_continuous_regions() -> CaptureResult<()> {
+        use CaptureBackendKind::{DxgiDuplication, Gdi, WindowsGraphicsCapture};
+
+        for window in [false, true] {
+            for mode in [CaptureMode::Snapshot, CaptureMode::Continuous] {
+                for dxgi_fails in [false, true] {
+                    let factory = wgc::interop::tests::factory(2);
+                    let handle = 0x10003_usize as *mut std::ffi::c_void;
+                    let native_error = if window {
+                        wgc::interop::create_for_window(&factory, HWND(handle))
+                    } else {
+                        wgc::interop::create_for_monitor(
+                            &factory,
+                            windows::Win32::Graphics::Gdi::HMONITOR(handle),
+                        )
+                    }
+                    .unwrap_err();
+                    let error = wgc::map_platform_error(native_error, "WGC item creation failed");
+                    assert!(error.to_string().contains("synthetic WGC server failure"));
+                    let wgc = Arc::new(Mutex::new(CandidateState {
+                        outcomes: VecDeque::from([Err(error)]),
+                        ..Default::default()
+                    }));
+                    let dxgi = Arc::new(Mutex::new(CandidateState {
+                        outcomes: VecDeque::from([if dxgi_fails {
+                            Err(CaptureError::Timeout)
+                        } else {
+                            Ok(())
+                        }]),
+                        ..Default::default()
+                    }));
+                    let gdi = Arc::new(Mutex::new(CandidateState::default()));
+                    let mut capturer = scripted_auto(&[
+                        (WindowsGraphicsCapture, Arc::clone(&wgc)),
+                        (DxgiDuplication, Arc::clone(&dxgi)),
+                        (Gdi, Arc::clone(&gdi)),
+                    ]);
+                    if window {
+                        capturer.target = AutoTarget::Window(WindowId::from_windows_handle(7));
+                    }
+                    capturer.set_capture_mode(mode)?;
+                    let selected = if dxgi_fails { Gdi } else { DxgiDuplication };
+                    for _ in 0..2 {
+                        let mut destination = Frame::empty();
+                        assert!(
+                            capturer
+                                .capture_region_into(
+                                    CaptureBlitRegion {
+                                        src_x: 0,
+                                        src_y: 0,
+                                        width: 2,
+                                        height: 2,
+                                        dst_x: 0,
+                                        dst_y: 0,
+                                    },
+                                    &mut destination,
+                                    false,
+                                )?
+                                .is_some()
+                        );
+                        assert_eq!(destination.dimensions(), (2, 2));
+                        assert_eq!(capturer.backend_kind(), selected);
+                    }
+                    let wgc = wgc.lock().unwrap();
+                    assert_eq!(wgc.calls, 1);
+                    assert_eq!(wgc.drops, 1);
+                    assert!(!wgc.active);
+                    assert_eq!(dxgi.lock().unwrap().calls, if dxgi_fails { 1 } else { 2 });
+                    assert_eq!(gdi.lock().unwrap().calls, if dxgi_fails { 2 } else { 0 });
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1126,8 +1547,8 @@ mod tests {
         assert_eq!(
             crate::backend::DEFAULT_AUTO_BACKEND_PRIORITY,
             [
-                CaptureBackendKind::DxgiDuplication,
                 CaptureBackendKind::WindowsGraphicsCapture,
+                CaptureBackendKind::DxgiDuplication,
                 CaptureBackendKind::Gdi,
             ]
         );
@@ -1140,11 +1561,12 @@ mod tests {
             ]
         );
         assert_eq!(
-            window_auto_priority(&AutoBackendPolicy::default(), false),
+            WindowsAutoPolicy::TargetDefault.priority(&DEFAULT_WINDOW_AUTO_PRIORITY),
             DEFAULT_WINDOW_AUTO_PRIORITY
         );
         assert_eq!(
-            window_auto_priority(&AutoBackendPolicy::default(), true),
+            WindowsAutoPolicy::Ordered(AutoBackendPolicy::default())
+                .priority(&DEFAULT_WINDOW_AUTO_PRIORITY),
             crate::backend::DEFAULT_AUTO_BACKEND_PRIORITY
         );
     }

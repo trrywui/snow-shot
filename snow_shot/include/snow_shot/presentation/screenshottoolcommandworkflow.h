@@ -27,46 +27,24 @@ class ScreenshotToolCommandWorkflow final {
     explicit ScreenshotToolCommandWorkflow(ScreenshotToolCommandWorkflowContext context);
 
     void setMoveTool();
-    void setSelectTool();
-    void setShapeTool();
-    void setSpeechBubbleTool();
-    void setArrowTool();
-    void setLineTool();
-    void setDistanceTool();
-    void setAngleTool();
-    void setFreeDrawTool();
-    void setHighlightTool();
-    void setPenHighlightTool();
-    void setSpotlightTool();
-    void setMagnifierTool();
-    void setEraserTool();
-    void setRectangleEraserTool();
-    void setBrushEraserTool();
-    void setFilterTool();
-    void setRectangleFilterTool();
-    void setPenFilterTool();
-    void setAutoFilterTool();
-    void setWatermarkTool();
+    void setCanvasTool(SnowCanvasTool tool);
     void setWatermarkConfigFromToolbar(const SnowCanvasWatermarkConfig& config);
     void setSpotlightConfigFromToolbar(const SnowCanvasSpotlightConfig& config);
     void setFilterStyleFromToolbar(const SnowCanvasFilterStyle& style, quint32 properties);
-    void setTextTool();
-    void setSerialNumberTool();
 
-    void decrementSelectedSerialNumbers();
-    void incrementSelectedSerialNumbers();
-    void createTextForSelectedSerialNumber();
+    void decrementSelectedSequenceNumbers();
+    void incrementSelectedSequenceNumbers();
+    void createTextForSelectedSequenceNumber();
 
     [[nodiscard]] SnowCanvasShapeStyle currentRectangleStyle() const;
     void setShapeStyleFromToolbar(const SnowCanvasShapeStyle& style, quint32 properties,
                                   SnowCanvasShapeKind kind);
     void setTextStyleFromToolbar(const SnowCanvasTextStyle& style, quint32 properties);
-    void setSerialNumberStyleFromToolbar(const SnowCanvasSerialNumberStyle& style,
-                                         std::optional<quint32> properties = std::nullopt);
+    void setSequenceNumberStyleFromToolbar(const SnowCanvasSerialNumberStyle& style,
+                                           std::optional<quint32> properties = std::nullopt);
     [[nodiscard]] bool stepStrokeWidth(int delta);
 
   private:
-    void setCanvasTool(SnowCanvasTool canvasTool);
 
     ScreenshotToolCommandWorkflowContext m_context;
 };

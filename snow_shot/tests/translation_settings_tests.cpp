@@ -58,7 +58,7 @@ bool thumbIsOnRight(adqt::widgets::AdSwitch* toggle) {
     require(left + right > 0, "rendered switch contains the test thumb color");
     return right > left;
 }
-class FakeTranslationHotkeyBackend final : public snow_shot::presentation::GlobalShortcutBackend {
+class FakeTranslationShortcutBackend final : public snow_shot::presentation::GlobalShortcutBackend {
   public:
     void setActivationHandler(ActivationHandler value) override {
         handler = std::move(value);
@@ -122,6 +122,88 @@ void requireCompactTrayOptions(QWidget* widget) {
     }
 }
 
+#ifdef Q_OS_WIN
+void windowAlwaysOnTopShortcutSettings() {
+    using namespace snow_shot::presentation;
+    namespace storage = snow_shot::storage;
+    constexpr auto action = GlobalShortcutAction::ToggleWindowUnderCursorAlwaysOnTop;
+    const QString id = QStringLiteral("quick.toggle-window-under-cursor-always-on-top");
+    const QString fullscreenKey =
+        QStringLiteral("global_shortcuts/disable_on_focused_fullscreen_window");
+    auto& store = storage::ApplicationStorage::instance().configuration();
+    const auto previousFullscreen = store.value(fullscreenKey);
+    const storage::ShortcutSettings persisted;
+    const snow_shot::shortcuts::ShortcutBindingList keys{QStringLiteral("Ctrl+Alt+F11"),
+                                                         QStringLiteral("Ctrl+Alt+F12")};
+    require(persisted.toggleWindowUnderCursorAlwaysOnTop().isEmpty() &&
+                !storage::TraySettings().menuOptions().contains(id),
+            "window-under-cursor topmost has neither a shortcut nor a tray entry by default");
+    require(storage::ExtendedFeaturesSettings().setTranslationPageEnabled(false),
+            "disable translation independently of the topmost action");
+    {
+        auto native = std::make_unique<FakeTranslationShortcutBackend>();
+        auto* input = native.get();
+        bool fullscreen = false;
+        GlobalShortcutManager manager(std::move(native), nullptr, [&] { return fullscreen; });
+        settings::BuiltInSettingsBackend backend(manager);
+        settings::SettingsRuntimeSession session(settings::builtInSettingsRegistry(), backend);
+        manager.initialize();
+        require(session.state(id).visible && session.state(id).enabled &&
+                    manager.state(action).status == GlobalShortcutStatus::Unset,
+                "the topmost action is usable while translation is disabled");
+        require(session.applyShortcuts(action, keys) &&
+                    persisted.toggleWindowUnderCursorAlwaysOnTop() == keys &&
+                    manager.state(action).status == GlobalShortcutStatus::Registered,
+                "both topmost bindings register and persist through settings");
+        int activations = 0;
+        QObject::connect(&manager, &GlobalShortcutManager::activated, &manager,
+                         [&](GlobalShortcutAction received) {
+                             require(received == action,
+                                     "topmost bindings dispatch their own action");
+                             ++activations;
+                         });
+        const auto activate = [&] {
+            for (const auto& binding : manager.state(action).bindings) {
+                for (auto it = input->registrations.cbegin(); it != input->registrations.cend();
+                     ++it) {
+                    if (it.value() == binding.binding)
+                        input->handler(it.key());
+                }
+            }
+        };
+        activate();
+        require(activations == 2, "each assigned topmost shortcut activates once");
+        manager.setGlobalShortcutsEnabled(false);
+        require(manager.state(action).status == GlobalShortcutStatus::Disabled,
+                "manual global suppression disables topmost shortcuts");
+        manager.setGlobalShortcutsEnabled(true);
+        require(store.setValue(fullscreenKey, true), "enable fullscreen suppression");
+        fullscreen = true;
+        manager.refreshFocusedFullscreenState();
+        require(manager.state(action).status == GlobalShortcutStatus::Disabled,
+                "fullscreen suppression also disables topmost shortcuts");
+        fullscreen = false;
+        manager.refreshFocusedFullscreenState();
+        require(manager.state(action).status == GlobalShortcutStatus::Registered,
+                "leaving fullscreen restores topmost shortcuts");
+    }
+    {
+        GlobalShortcutManager manager(std::make_unique<FakeTranslationShortcutBackend>(), nullptr,
+                                      [] { return false; });
+        settings::BuiltInSettingsBackend backend(manager);
+        manager.initialize();
+        require(manager.state(action).shortcuts == keys &&
+                    manager.state(action).status == GlobalShortcutStatus::Registered,
+                "topmost bindings survive manager recreation");
+        require(backend.resetSection(settings::SettingsSectionReset::OtherShortcuts) &&
+                    persisted.toggleWindowUnderCursorAlwaysOnTop().isEmpty() &&
+                    manager.state(action).status == GlobalShortcutStatus::Unset,
+                "Other reset clears topmost shortcuts and their native registrations");
+    }
+    require(store.setValue(fullscreenKey, previousFullscreen), "restore fullscreen preference");
+}
+#endif
+
 void selectedTextShortcutSettings() {
     using namespace snow_shot::presentation;
     namespace storage = snow_shot::storage;
@@ -141,7 +223,7 @@ void selectedTextShortcutSettings() {
     const snow_shot::shortcuts::ShortcutBindingList keys{QStringLiteral("Ctrl+Alt+T"),
                                                          QStringLiteral("Ctrl+Shift+T")};
     {
-        auto native = std::make_unique<FakeTranslationHotkeyBackend>();
+        auto native = std::make_unique<FakeTranslationShortcutBackend>();
         auto* input = native.get();
         bool fullscreen = false;
         GlobalShortcutManager manager(std::move(native), nullptr, [&]() { return fullscreen; });
@@ -301,7 +383,7 @@ void selectedTextShortcutSettings() {
         require(input->registrations.values().contains(keys.first()),
                 "re-enable restores native registration");
         id = input->registrations.key(keys.first());
-        manager.setGlobalHotkeysEnabled(false);
+        manager.setGlobalShortcutsEnabled(false);
         require(
             !input->registrations.values().contains(keys.first()) &&
                 !input->registrations.values().contains(keys.last()) &&
@@ -309,7 +391,7 @@ void selectedTextShortcutSettings() {
             "manual hotkey disablement releases both selected text bindings and preserves keys");
         input->handler(id);
         require(activations == 1, "disabled global hotkeys suppress selected text translation");
-        manager.setGlobalHotkeysEnabled(true);
+        manager.setGlobalShortcutsEnabled(true);
         const int restoredId = input->registrations.key(keys.first());
         require(restoredId != 0 && restoredId != id &&
                     input->registrations.values().contains(keys.last()),
@@ -357,7 +439,7 @@ void selectedTextShortcutSettings() {
         require(session.applyShortcuts(action, keys), "prepare selected text bindings for reload");
     }
     {
-        GlobalShortcutManager reloaded(std::make_unique<FakeTranslationHotkeyBackend>(), nullptr,
+        GlobalShortcutManager reloaded(std::make_unique<FakeTranslationShortcutBackend>(), nullptr,
                                        []() { return false; });
         reloaded.initialize();
         require(reloaded.state(action).shortcuts == keys &&
@@ -372,7 +454,7 @@ void ocrHighlightingDefaultsPersistsAndResets() {
     auto& applicationStorage = storage::ApplicationStorage::instance();
     auto& configuration = applicationStorage.configuration();
     snow_shot::presentation::GlobalShortcutManager shortcuts(
-        std::make_unique<FakeTranslationHotkeyBackend>());
+        std::make_unique<FakeTranslationShortcutBackend>());
     settings::BuiltInSettingsBackend backend(shortcuts);
     const storage::TextRecognitionSettings recognition;
     constexpr auto binding = settings::SettingsSwitchBinding::ShowTextHighlighting;
@@ -593,6 +675,16 @@ int main(int argc, char** argv) {
     auto& applicationStorage = storage::ApplicationStorage::instance();
     require(applicationStorage.initialize({executable, temporary.path(), 60000}).success,
             "initialize translation settings storage");
+    require(
+        storage::GlobalShortcutSettings().setFullscreenWindowFilter(QStringLiteral("all_windows")),
+        "translation hotkey fixtures explicitly use all-window suppression");
+#ifdef Q_OS_WIN
+    if (application.arguments().contains(QStringLiteral("--window-always-on-top-only"))) {
+        windowAlwaysOnTopShortcutSettings();
+        applicationStorage.shutdown();
+        return 0;
+    }
+#endif
     if (application.arguments().contains(QStringLiteral("--translation-confidence-only"))) {
         languageDetectionConfidenceDefaultsPersistsAndResets();
         applicationStorage.shutdown();
@@ -695,10 +787,10 @@ int main(int argc, char** argv) {
         const storage::ScreenshotTranslationSettings translation;
         const auto copyImageBinding =
             settings::SettingsSwitchBinding::CopyTranslationResultsAsImage;
-        require(backend.switchEnabled(copyImageBinding) && !backend.switchValue(copyImageBinding) &&
-                    backend.applySwitchValue(copyImageBinding, true) &&
-                    translation.copyTranslationResultsAsImage(),
-                "translation image copy defaults off and persists through its switch binding");
+        require(backend.switchEnabled(copyImageBinding) && backend.switchValue(copyImageBinding) &&
+                    backend.applySwitchValue(copyImageBinding, false) &&
+                    !translation.copyTranslationResultsAsImage(),
+                "an explicit false overrides the enabled translation image copy default");
         settings::SettingsRuntimeSession session(settings::builtInSettingsRegistry(), backend);
         const auto resident = settings::SettingsSwitchBinding::OcrResidentProcess;
         const auto hot = settings::SettingsSwitchBinding::OcrModelHotStart;
@@ -758,63 +850,22 @@ int main(int argc, char** argv) {
                     session.state(hotId).enabled && !backend.switchValue(acceleration) &&
                     !session.state(accelerationId).acceptedValue.toBool(),
                 "OCR category reset must restore residency and clear hot start and acceleration");
-        const auto pinBinding = settings::SettingsSelectBinding::PinDoubleClickAction;
-        const QString pinId = QStringLiteral("pin-to-screen.double-click-action");
-        require(backend.selectValue(pinBinding).toString() == QStringLiteral("thumbnail_mode") &&
-                    session.state(pinId).enabled,
-                "pinned double-click defaults to the enabled thumbnail selector");
-        for (const QString& action :
-             {QStringLiteral("none"), QStringLiteral("reset_zoom"),
-              QStringLiteral("thumbnail_mode"), QStringLiteral("hide_to_top"),
-              QStringLiteral("show_text_recognition_results"), QStringLiteral("close"),
-              QStringLiteral("destroy")}) {
-            require(backend.applySelectValue(pinBinding, action) &&
-                        backend.selectValue(pinBinding).toString() == action,
-                    "pinned double-click backend must apply every option");
-        }
-        require(!backend.applySelectValue(pinBinding, QStringLiteral("unsupported")) &&
-                    backend.selectValue(pinBinding).toString() == QStringLiteral("destroy"),
-                "pinned double-click backend must reject invalid actions");
-        require(backend.resetSection(settings::SettingsSectionReset::PinToScreenBehavior) &&
-                    backend.selectValue(pinBinding).toString() == QStringLiteral("thumbnail_mode"),
-                "resetting pin behavior must restore thumbnail double-click");
-        const auto middleBinding = settings::SettingsSelectBinding::PinMiddleClickAction;
-        const QString middleId = QStringLiteral("pin-to-screen.middle-mouse-button-action");
-        require(backend.selectValue(middleBinding).toString() == QStringLiteral("reset_zoom") &&
-                    session.state(middleId).enabled,
-                "pinned middle-click defaults to the enabled reset zoom selector");
-        for (const QString& action :
-             {QStringLiteral("none"), QStringLiteral("reset_zoom"),
-              QStringLiteral("thumbnail_mode"), QStringLiteral("hide_to_top"),
-              QStringLiteral("show_text_recognition_results"), QStringLiteral("close"),
-              QStringLiteral("destroy")}) {
-            require(backend.applySelectValue(middleBinding, action) &&
-                        backend.selectValue(middleBinding).toString() == action,
-                    "pinned middle-click backend must apply every option");
-        }
-        require(!backend.applySelectValue(middleBinding, QStringLiteral("unsupported")) &&
-                    backend.selectValue(middleBinding).toString() == QStringLiteral("destroy"),
-                "pinned middle-click backend must reject invalid actions");
-        require(backend.resetSection(settings::SettingsSectionReset::PinToScreenBehavior) &&
-                    backend.selectValue(middleBinding).toString() == QStringLiteral("reset_zoom"),
-                "resetting pin behavior must restore reset zoom middle-click");
-        require(
-            session.applySelectValue(pinBinding, QStringLiteral("show_text_recognition_results")) &&
-                backend.selectValue(pinBinding).toString() ==
-                    QStringLiteral("show_text_recognition_results") &&
-                backend.selectValue(middleBinding).toString() == QStringLiteral("reset_zoom") &&
-                session.applySelectValue(middleBinding,
-                                         QStringLiteral("show_text_recognition_results")) &&
-                backend.selectValue(pinBinding).toString() ==
-                    QStringLiteral("show_text_recognition_results") &&
-                backend.selectValue(middleBinding).toString() ==
-                    QStringLiteral("show_text_recognition_results"),
-            "runtime selectors must independently apply text recognition");
-        require(backend.resetSection(settings::SettingsSectionReset::PinToScreenBehavior) &&
-                    backend.selectValue(pinBinding).toString() ==
-                        QStringLiteral("thumbnail_mode") &&
-                    backend.selectValue(middleBinding).toString() == QStringLiteral("reset_zoom"),
-                "resetting recognition mouse actions must restore both defaults");
+        namespace mouse = snow_shot::mouse;
+        const mouse::Binding side{mouse::Kind::Click, Qt::BackButton, Qt::ShiftModifier};
+        require(backend.applyMouseOperation(mouse::Action::ResetZoom, side) &&
+                    backend.applyMouseOperation(mouse::Action::ShotPin, side) &&
+                    backend.resetSection(settings::SettingsSectionReset::PinToScreenBehavior) &&
+                    backend.mouseBindings().get(mouse::Action::ResetZoom) == side,
+                "resetting pinned interaction preserves mouse bindings");
+        require(backend.resetSection(settings::SettingsSectionReset::PinnedMouse) &&
+                    backend.mouseBindings().get(mouse::Action::ResetZoom) ==
+                        mouse::definition(mouse::Action::ResetZoom).factory &&
+                    backend.mouseBindings().get(mouse::Action::ShotPin) == side,
+                "resetting pinned mouse operations preserves screenshot bindings");
+        require(backend.resetSection(settings::SettingsSectionReset::ScreenshotMouse) &&
+                    backend.mouseBindings().get(mouse::Action::ShotPin) ==
+                        mouse::definition(mouse::Action::ShotPin).factory,
+                "screenshot mouse reset restores the factory binding");
         const auto fillBinding = settings::SettingsSelectBinding::OcrFillStyle;
         require(backend.selectValue(fillBinding).toString() == QStringLiteral("background_fill"),
                 "OCR fill defaults to Background Fill");
@@ -847,7 +898,7 @@ int main(int argc, char** argv) {
                 "reject unknown mode");
         require(backend.resetSection(settings::SettingsSectionReset::Translation),
                 "reset translation layout");
-        require(!backend.switchValue(copyImageBinding), "translation reset disables image copying");
+        require(backend.switchValue(copyImageBinding), "translation reset enables image copying");
         session.refreshAll();
         require(session.state(layoutId).enabled &&
                     translation.layoutProcessing() == QStringLiteral("smart_merge"),
@@ -867,32 +918,31 @@ int main(int argc, char** argv) {
                     translation.configuration().targetLanguage.isEmpty() &&
                     translation.configuration().secondaryTargetLanguage == QStringLiteral("en") &&
                     translation.configuration().languageDetectionConfidenceThreshold == 60 &&
-                    translation.configuration().modelId.isEmpty() &&
+                    translation.configuration().modelId == QStringLiteral("free-translation") &&
                     translation.configuration().layoutProcessing == QStringLiteral("smart_merge"),
                 "reset Translation restores all seven settings");
 
-        const auto resizeBinding = settings::SettingsSelectBinding::OcrDetectorResizePolicy;
-        require(backend.selectValue(resizeBinding).toString() == QStringLiteral("max") &&
-                    backend.applySelectValue(resizeBinding, QStringLiteral("min")) &&
-                    backend.selectValue(resizeBinding).toString() == QStringLiteral("min") &&
-                    !backend.applySelectValue(resizeBinding, QStringLiteral("unsupported")) &&
-                    backend.selectValue(resizeBinding).toString() == QStringLiteral("min"),
-                "detector scaling must default to max and persist only supported policies");
-        require(
-            backend.applySelectValue(settings::SettingsSelectBinding::OcrModelType,
-                                     QStringLiteral("medium")) &&
-                backend.selectValue(settings::SettingsSelectBinding::OcrModelType).toString() ==
-                    QStringLiteral("medium") &&
-                !applicationStorage.configuration().setValue(
-                    QStringLiteral("text_recognition/direct_ml_acceleration"), true) &&
-                backend.resetSection(settings::SettingsSectionReset::TextRecognition) &&
-                backend.selectValue(settings::SettingsSelectBinding::OcrModelType).toString() ==
-                    QStringLiteral("small") &&
-                backend.selectValue(resizeBinding).toString() == QStringLiteral("max") &&
-                !applicationStorage.configuration()
-                     .value(QStringLiteral("text_recognition/direct_ml_acceleration"))
-                     .toBool(),
-            "obsolete acceleration settings are rejected and reset restores Small and max scaling");
+        const auto processingBinding = settings::SettingsSelectBinding::OcrTextDetectionProcessing;
+        require(backend.applySelectValue(processingBinding, QStringLiteral("speed_first")) &&
+                    backend.selectValue(processingBinding).toString() ==
+                        QStringLiteral("speed_first"),
+                "OCR processing must persist the selected mode");
+        require(backend.applySelectValue(settings::SettingsSelectBinding::OcrModelType,
+                                         QStringLiteral("medium")) &&
+                    backend.selectValue(settings::SettingsSelectBinding::OcrModelType).toString() ==
+                        QStringLiteral("medium") &&
+                    !applicationStorage.configuration().setValue(
+                        QStringLiteral("text_recognition/direct_ml_acceleration"), true) &&
+                    backend.resetSection(settings::SettingsSectionReset::TextRecognition) &&
+                    backend.selectValue(settings::SettingsSelectBinding::OcrModelType).toString() ==
+                        QStringLiteral("small") &&
+                    backend.selectValue(processingBinding).toString() ==
+                        QStringLiteral("accuracy_first") &&
+                    !applicationStorage.configuration()
+                         .value(QStringLiteral("text_recognition/direct_ml_acceleration"))
+                         .toBool(),
+                "obsolete acceleration settings are rejected and reset restores Small and accuracy "
+                "first");
     }
     require(storage::PinToScreenSettings().setDoubleClickAction(QStringLiteral("reset_zoom")),
             "save pinned double-click action before restart");

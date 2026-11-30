@@ -6,6 +6,41 @@ controls are hidden without changing their stored values. Screenshot selections
 can be pinned through the shared export pipeline; screen recording remains
 unavailable on macOS.
 
+## Capture startup benchmark
+
+Build the application and the `snow-shot-capture-startup-performance-benchmark` target with
+`build-snow-shot-macos-arm64-performance`. Deploy the `SnowShot` install component before running
+the benchmark. The benchmark host needs Screen Recording and permission to post keyboard events.
+Use one active display and keep the desktop input idle while it runs.
+
+```sh
+cmake --build --preset build-snow-shot-macos-arm64-performance \
+  --target snow_shot snow-shot-capture-startup-performance-benchmark
+cmake --install build/snow-shot-macos-arm64-performance --component SnowShot \
+  --prefix "$PWD/build/snow-shot-macos-arm64-performance/run"
+build/snow-shot-macos-arm64-performance/snow_shot/snow-shot-capture-startup-performance-benchmark \
+  --app "$PWD/build/snow-shot-macos-arm64-performance/run/snow_shot.app/Contents/MacOS/snow_shot" \
+  --launches 24 --captures 4 > build/macos-capture-startup.jsonl
+```
+
+The benchmark uses an isolated settings profile and a dedicated global shortcut. It timestamps
+the shortcut before posting the event and reads the WindowServer display timestamp of the first
+frame with the overlay. Pixel probes check the newly captured desktop and the selection both
+inside and outside its expected bounds. The fixture then changes color behind the overlay to
+confirm that the visible image stays frozen until Escape closes it. A wrong or partial frame
+fails the run. Use `--mode window` or `--mode disabled` to verify the other smart selection
+settings and `--compare-app` to alternate two builds in ABBA order.
+
+For multi-display first-frame acceptance, use two active extended displays and add
+`--multi-display`, with `--captures` set to at least 2. The fixture gives each display a
+distinct desktop and alternates the cursor between them, so each display acts as the
+preferred overlay and as the deferred overlay. Both displays must show the correct first
+frame, stay frozen and close on Escape. The JSON rows include each display's result.
+
+The JSON Lines output records the first capture of each new process separately from repeat
+captures. Memory rows report that process's resident bytes after startup and after the overlay
+closes and settles. `--idle-ms` controls the latter interval.
+
 ## Workflows and sizing
 
 Ordinary, delayed, fixed-region and smart selections share the editor, annotations,
@@ -129,6 +164,45 @@ it also tests direct target resolution and horizontal/vertical scroll dispatch t
 a helper process while checking that the pointer stays fixed. Missing native
 prerequisites are reported explicitly, not treated as validated functionality.
 
+## Background main-window protection
+
+Visible captures invoked over another application temporarily order Snow Shot's main
+window out before acquisition or presentation. Fully obscured windows are included;
+hidden and minimized windows are not. Foreground self-capture remains supported.
+The lease spans scrolling, return to editing, and recapture. Completion restores the
+same surviving native window with `orderBack:`, independently of keyboard-focus
+restoration. Explicit reopening supersedes the lease and pending focus restoration.
+
+Focused checks:
+
+```sh
+cmake --build --preset build-snow-shot-macos-arm64-debug --target \
+  snow_shot snow-shot-macos-screenshot-focus-tests \
+  snow-shot-macos-screenshot-focus-native-tests snow-shot-capture-workflow-tests
+ctest --preset test-snow-shot-macos-arm64-debug --output-on-failure \
+  -R '^snow-shot-(macos-screenshot-focus(-controller)?|capture-workflow)-tests$'
+ctest --test-dir build/snow-shot-macos-arm64-debug --output-on-failure \
+  -R '^snow-shot-macos-capture-background-window-native-tests$' -j 1
+```
+
+The Cocoa regression starts a separate process and verifies that its native window
+completely covers the main-window fixture in WindowServer order before capture.
+It exercises process-activating Qt raises, scrolling input transparency, restoration,
+explicit reopen/hide/close, minimization, destruction, and native-surface replacement.
+It needs a desktop session but no Screen Recording or Accessibility permission.
+The same regression was compiled against the original focus implementation and failed
+at `capture activation must not reveal the obscured main window`; it passes with the
+guard. `--without-background-guard` is a test-only negative control.
+
+For hardware acceptance, leave Settings behind a browser and invoke both the ordinary
+capture shortcut followed by the scrolling toolbar action and the direct scrolling
+shortcut. Test manual/automatic scrolling, pause/resume, resize, recapture, cancellation,
+copy/save, and pinning. Settings must remain absent during capture and return behind
+the browser afterward. Repeat across displays and fullscreen Spaces, checking that
+neither the active Space nor the main window's geometry/state changes. Also capture
+Settings while Snow Shot is initially foreground, and explicitly reopen it from the
+Dock/tray during capture.
+
 ## Hardware acceptance checklist
 
 On a Retina + non-Retina pair, repeat ordinary/delayed/fixed and direct captures;
@@ -137,6 +211,13 @@ history after disconnecting a monitor. Confirm the exact sizing example above,
 negative origins, portrait layouts and desktop gaps. Check cursor inclusion on
 both displays. Scroll in each direction, pause/resume, and change a display scale
 while scrolling; the session must stop with a recoverable error.
+
+Take an ordinary screenshot to warm the capture session, then leave Snow Shot
+in the background. Compare the first ordinary screenshot after display-only
+sleep and after system sleep with a second capture immediately afterward. Try
+the shortcut as soon as the desktop is usable. Repeat on the built-in display
+and with an external display reconnecting through a dock. Both captures should
+open a usable overlay on the current displays.
 
 Development validation used one Apple Silicon Mac with a 3840 × 2160 capture
 surface. Physical mixed-scale displays, live monitor reconfiguration, Intel

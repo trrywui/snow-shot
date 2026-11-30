@@ -3,6 +3,9 @@
 #include "snow_draw_engine_qt/snow_canvas_widget.h"
 #include "snow_shot/presentation/screenshottoolpalette.h"
 #include "snow_shot/presentation/screenshotcanvastoolstyles.h"
+#include "snow_shot/presentation/screenshotcanvastoolmapping.h"
+#include "snow_shot/storage/applicationstorage.h"
+#include "snow_shot/storage/settingsadapters.h"
 #include <QDebug>
 #include <QPointer>
 #include <numbers>
@@ -12,6 +15,59 @@ ScreenshotStyleBinding::ScreenshotStyleBinding(ScreenshotToolPalette& palette,
                                                SnowCanvasWidget& canvas, QObject* parent,
                                                Replicate replicate, Save save)
     : QObject(parent) {
+    auto& storage = storage::ApplicationStorage::instance();
+    if (storage.isInitialized()) {
+        const auto refreshColor = [source = QPointer<ScreenshotToolPalette>(&palette),
+                                   target = QPointer<SnowCanvasWidget>(&canvas)] {
+            if (!source || !target)
+                return;
+            const storage::DrawingSettings settings;
+            const auto color = settings.syncToolColors()
+                                   ? std::optional<QColor>(settings.sharedToolColor())
+                                   : std::nullopt;
+            if (!target->setSharedCreationColor(color)) {
+                qWarning("Unable to apply shared creation color");
+                return;
+            }
+            source->setSharedCreationColor(color);
+            if (color)
+                source->setStyleToolbarState(target->canvasStyleToolbarState());
+        };
+        const auto refreshStyles = [source = QPointer<ScreenshotToolPalette>(&palette),
+                                    target = QPointer<SnowCanvasWidget>(&canvas)] {
+            if (!source || !target)
+                return;
+            const auto defaults = screenshotCanvasToolStyleDefaults();
+            if (!target->setTextAndArrowCreationStyles(defaults)) {
+                qWarning("Unable to apply text and arrow creation preferences");
+                return;
+            }
+            if (source && target) {
+                source->rememberTextAndArrowCreationStyles(defaults);
+                source->setStyleToolbarState(target->canvasStyleToolbarState());
+            }
+        };
+        refreshStyles();
+        connect(&storage.configuration(), &storage::ConfigurationStore::valuesCommitted, this,
+                [refreshStyles](storage::ConfigurationWriteOrigin,
+                                const QMap<QString, QJsonValue>& previous,
+                                const QMap<QString, QJsonValue>& values) {
+                    for (auto it = values.cbegin(); it != values.cend(); ++it) {
+                        if (isScreenshotTextOrArrowStyleKey(it.key()) &&
+                            previous.value(it.key()) != it.value()) {
+                            refreshStyles();
+                            break;
+                        }
+                    }
+                });
+        refreshColor();
+        connect(&storage.configuration(), &storage::ConfigurationStore::valueChanged, this,
+                [refreshColor](const QString& key, const QJsonValue&) {
+                    if (key == QStringLiteral("drawing/sync_tool_colors") ||
+                        key == QStringLiteral("drawing/shared_tool_color"))
+                        refreshColor();
+                });
+    }
     connect(&canvas, &SnowCanvasWidget::angleAdjustmentTargetChanged, this,
             [source = QPointer<ScreenshotToolPalette>(&palette)] {
                 if (source != nullptr)
@@ -46,13 +102,23 @@ ScreenshotStyleBinding::ScreenshotStyleBinding(ScreenshotToolPalette& palette,
                     source->restoreWatermarkContentForActivation(target->canvasWatermarkConfig());
             });
     connect(&canvas, &SnowCanvasWidget::styleEditCommitted, this,
-            [this, source = QPointer<ScreenshotToolPalette>(&palette), replicate,
+            [this, source = QPointer<ScreenshotToolPalette>(&palette),
+             target = QPointer<SnowCanvasWidget>(&canvas), replicate,
              save](const SnowCanvasStyleEdit& edit) {
                 if (source == nullptr)
                     return;
                 if (snowCanvasCreationStyleProperties(edit) == 0)
                     return;
                 source->rememberStyleEdit(edit);
+                if (target && storage::ApplicationStorage::instance().isInitialized() &&
+                    storage::DrawingSettings().syncToolColors()) {
+                    const auto color = snowCanvasCreationColorEdit(edit);
+                    if (color && color->isValid()) {
+                        if (!target->setSharedCreationColor(color))
+                            qWarning("Unable to apply shared creation color");
+                        source->setStyleToolbarState(target->canvasStyleToolbarState());
+                    }
+                }
                 if (replicate)
                     replicate(edit);
                 m_lastSaveSucceeded = save ? save(edit) : persistScreenshotCanvasStyleEdit(edit);
@@ -79,16 +145,10 @@ bool stepScreenshotStyle(ScreenshotToolPalette& palette, SnowCanvasWidget& canva
         canvas.canvasStyleToolbarState().source == SnowCanvasStyleToolbarSource::SelectedAngle) {
         return canvas.adjustAngleValue(direction * (fine ? 0.1 : 1.0) * std::numbers::pi / 180.0);
     }
-    switch (canvas.canvasTool()) {
-    case SnowCanvasTool::SpeechBubble:
-    case SnowCanvasTool::Shape:
-    case SnowCanvasTool::Distance:
-    case SnowCanvasTool::Arrow:
-    case SnowCanvasTool::Line:
-    case SnowCanvasTool::FreeDraw:
-    case SnowCanvasTool::RectangleHighlight:
-    case SnowCanvasTool::PenHighlight:
+    const auto activeTool = activeToolForCanvasTool(canvas.canvasTool());
+    if (activeTool && strokeWidthWheelTarget(*activeTool))
         return palette.stepStrokeWidth(direction);
+    switch (canvas.canvasTool()) {
     case SnowCanvasTool::Select:
         return palette.stepSelectionOpacity(direction);
     case SnowCanvasTool::Magnifier:
@@ -99,7 +159,7 @@ bool stepScreenshotStyle(ScreenshotToolPalette& palette, SnowCanvasWidget& canva
     case SnowCanvasTool::AutoFilter:
         return palette.stepFilterIntensity(direction);
     case SnowCanvasTool::PenFilter:
-        return palette.stepPenFilterStrokeWidth(direction);
+        return palette.stepBrushFilterStrokeWidth(direction);
     case SnowCanvasTool::BrushEraser:
         return palette.stepBrushEraserStrokeWidth(direction);
     case SnowCanvasTool::Watermark:

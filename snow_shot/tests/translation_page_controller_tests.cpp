@@ -1,4 +1,5 @@
 #include "translation_test_support.h"
+#include "snow_shot/translation/fasttranslation.h"
 
 #include "snow_shot/presentation/translationlanguages.h"
 #include "snow_shot/presentation/translationpagecontroller.h"
@@ -6,7 +7,9 @@
 
 #include <QTemporaryDir>
 
+#include <algorithm>
 #include <memory>
+#include <utility>
 
 using namespace translation_tests;
 using snow_shot::presentation::TranslationPageController;
@@ -15,7 +18,7 @@ using snow_shot::storage::ConfigurationStore;
 namespace {
 void sharedLanguageAndModelHelpers() {
     using namespace snow_shot::presentation;
-    require(translationLanguages().size() == 13 &&
+    require(translationLanguages().size() == 16 &&
                 defaultTranslationTargetLanguage(QLocale(QStringLiteral("zh_TW"))) ==
                     QStringLiteral("zh-Hant") &&
                 defaultTranslationTargetLanguage(QLocale(QStringLiteral("ja_JP"))) ==
@@ -26,6 +29,18 @@ void sharedLanguageAndModelHelpers() {
                     QStringLiteral("en") &&
                 translationLanguageName(QStringLiteral("ko")) == QStringLiteral("Korean"),
             "shared language metadata includes Korean and retains unsupported-locale fallback");
+    for (const auto& [code, name] :
+         {std::pair{"hi", "Hindi"}, std::pair{"th", "Thai"}, std::pair{"vi", "Vietnamese"}}) {
+        const QString language = QString::fromLatin1(code);
+        require(translationLanguageName(language) == QString::fromLatin1(name) &&
+                    defaultTranslationTargetLanguage(QLocale(language)) == language,
+                "additional translation languages have names and native locale defaults");
+        require(std::count_if(translationLanguages().cbegin(), translationLanguages().cend(),
+                              [&](const auto& entry) {
+                                  return language == QLatin1StringView(entry.code);
+                              }) == 1,
+                "each additional language appears exactly once in the shared catalog");
+    }
     const QVector<SnowShotChatModel> models{
         {QStringLiteral("vision"), QStringLiteral("Vision"), false, QStringLiteral("default"),
          true},
@@ -54,6 +69,9 @@ void coalescedEditsAndCancellation(const QString& directory) {
     SnowShotApiClient client(server.url());
     ConfigurationStore settings(directory + QStringLiteral("/cancellation.json"), true, true,
                                 60000);
+    require(settings.setValue(QStringLiteral("screenshot_translation/model"),
+                              QStringLiteral("general")),
+            "select the server fixture");
     require(settings.setValue(QStringLiteral("screenshot_translation/model"),
                               QStringLiteral("specialist")),
             "save a preferred service before discovery");
@@ -124,6 +142,9 @@ void streamLifecycleAndSharedPreferences(const QString& directory) {
     server.holdModels = true;
     SnowShotApiClient client(server.url());
     ConfigurationStore settings(directory + QStringLiteral("/stream.json"), true, true, 60000);
+    require(settings.setValue(QStringLiteral("screenshot_translation/model"),
+                              QStringLiteral("general")),
+            "select the server fixture");
     TranslationPageController controller(client, settings, QLocale(QStringLiteral("zh_CN")),
                                          nullptr, 0);
     require(controller.preferences().sourceLanguage == QStringLiteral("auto") &&
@@ -170,6 +191,18 @@ void streamLifecycleAndSharedPreferences(const QString& directory) {
     controller.retry();
     waitUntil([&]() { return server.streams.size() == 3; }, "explicit retry starts a new request");
     server.delta(2, QStringLiteral("完整的翻譯"));
+    waitUntil([&] { return controller.resultText() == QStringLiteral("完整的翻譯"); },
+              "show the translation before receiving settings");
+    require(settings.setValues(
+                {{QStringLiteral("screenshot_translation/target_language"), QStringLiteral("ja")},
+                 {QStringLiteral("screenshot_translation/model"), QStringLiteral("general")}},
+                snow_shot::storage::ConfigurationWriteOrigin::Remote),
+            "save translated preferences received from another device");
+    flushEvents();
+    require(controller.translating() && controller.resultText() == QStringLiteral("完整的翻譯") &&
+                server.streams.size() == 3 &&
+                controller.preferences().targetLanguage == QStringLiteral("ja"),
+            "remote preferences update controls and preserve the active result and request");
     server.finish(2);
     waitUntil([&]() { return !controller.translating(); }, "stream finishes");
     require(controller.errorText().isEmpty() &&
@@ -189,6 +222,8 @@ void streamLifecycleAndSharedPreferences(const QString& directory) {
     require(server.streams.size() == 3, "IME preedit never reaches the service");
     controller.setComposing(false);
     waitUntil([&]() { return server.streams.size() == 4; }, "translate committed IME text");
+    require(server.streams[3].body.value(QStringLiteral("model")) == QStringLiteral("general"),
+            "new text uses the synchronized model");
     controller.deactivate();
     waitUntil([&]() { return server.disconnected(3); }, "deactivation aborts active stream");
     require(controller.sourceText().isEmpty() && controller.resultText().isEmpty(),
@@ -200,6 +235,9 @@ void modelFailureAndDestroyedReceiver(const QString& directory) {
     server.rejectModels = true;
     SnowShotApiClient client(server.url());
     ConfigurationStore settings(directory + QStringLiteral("/models.json"), true, true, 60000);
+    require(settings.setValue(QStringLiteral("screenshot_translation/model"),
+                              QStringLiteral("general")),
+            "select the server fixture");
     TranslationPageController controller(client, settings, QLocale::English, nullptr, 0);
     controller.activate();
     controller.setSourceText(QStringLiteral("Hello"));
@@ -232,6 +270,9 @@ void persistenceAndFailedWrites(const QString& directory) {
     SnowShotApiClient client(QString{});
     {
         ConfigurationStore settings(file, true, true, 60000);
+        require(settings.setValue(QStringLiteral("screenshot_translation/model"),
+                                  QStringLiteral("general")),
+                "select the server fixture");
         require(settings.setValue(QStringLiteral("screenshot_translation/layout_processing"),
                                   QStringLiteral("original")),
                 "set screenshot-only setting");
@@ -262,6 +303,9 @@ void independentConsumers(const QString& directory) {
     Server server;
     SnowShotApiClient client(server.url());
     ConfigurationStore settings(directory + QStringLiteral("/independent.json"), true, true, 60000);
+    require(settings.setValue(QStringLiteral("screenshot_translation/model"),
+                              QStringLiteral("general")),
+            "select the server fixture");
     TranslationPageController first(client, settings, QLocale::English, nullptr, 0);
     TranslationPageController second(client, settings, QLocale::English, nullptr, 0);
     first.activate();
@@ -284,11 +328,40 @@ void independentConsumers(const QString& directory) {
             "consumer results never mix");
 }
 
+void fastTranslationPageRetriesOnlyTheFailedBatch(const QString& directory) {
+    Server server;
+    server.fastAvailable = true;
+    ConfigurationStore settings(directory + QStringLiteral("/fast-translation-page.json"), true,
+                                true);
+    SnowShotApiClient client(server.url());
+    TranslationPageController controller(client, settings, QLocale::English, nullptr, 0);
+    controller.activate();
+    require(controller.setPreferences(QStringLiteral("en"), QStringLiteral("fr"),
+                                      snow_shot::translation::fastTranslationId),
+            "select Fast Translation in the page");
+    controller.setSourceText(QString(3000, u'a') + u'\n' + QString(3000, u'b'));
+    waitUntil([&] { return server.fastRequests.size() == 1; }, "page starts the first batch");
+    server.finishFast(0, {QStringLiteral("first")});
+    waitUntil([&] { return server.fastRequests.size() == 2; }, "page starts the next batch");
+    const auto failed = server.fastRequests.at(1).body;
+    server.failFast(1);
+    waitUntil([&] { return !controller.errorText().isEmpty(); }, "page shows the failed batch");
+    controller.retry();
+    waitUntil([&] { return server.fastRequests.size() == 3; }, "page retries the failed batch");
+    require(server.fastRequests.last().body == failed, "page retains the first translated chunk");
+    server.finishFast(2, {QStringLiteral("second")});
+    waitUntil([&] { return controller.resultText() == QStringLiteral("first\nsecond"); },
+              "page displays the reassembled output after retry");
+}
+
 void customModelEditStopsPendingDraft(const QString& directory) {
     Server server;
     server.streamPath = QByteArrayLiteral("/v1/chat/completions");
     ConfigurationStore settings(directory + QStringLiteral("/pending-custom.json"), true, true,
                                 60000);
+    require(settings.setValue(QStringLiteral("screenshot_translation/model"),
+                              QStringLiteral("general")),
+            "select the server fixture");
     snow_shot::CustomAiModelConfiguration model{
         QStringLiteral("33333333-3333-4333-8333-333333333333"),
         QStringLiteral("Custom model"),
@@ -299,6 +372,8 @@ void customModelEditStopsPendingDraft(const QString& directory) {
     const QString key = QStringLiteral("api_configuration/custom_models");
     require(settings.setValue(key, snow_shot::customAiModelsToJson({model})),
             "configure the pending draft's custom model");
+    require(settings.setValue(QStringLiteral("screenshot_translation/model"), model.selectionId()),
+            "select pending custom model");
     SnowShotApiClient client(QString{});
     TranslationPageController controller(client, settings, QLocale::English, nullptr, 60000);
     controller.activate();
@@ -335,5 +410,6 @@ int main(int argc, char** argv) {
     persistenceAndFailedWrites(directory.path());
     independentConsumers(directory.path());
     customModelEditStopsPendingDraft(directory.path());
+    fastTranslationPageRetriesOnlyTheFailedBatch(directory.path());
     return 0;
 }

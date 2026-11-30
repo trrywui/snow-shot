@@ -70,10 +70,9 @@ void ScreenshotCaptureRuntimeAdapter::prepareAsync(quint64 requestId) {
     m_captureCoordinator->prepareAsync(requestId);
 }
 
-void ScreenshotCaptureRuntimeAdapter::refreshLayoutAsync(quint64 requestId,
-                                                         quint64 captureRequestId) {
+void ScreenshotCaptureRuntimeAdapter::refreshLayoutAsync(quint64 requestId) {
     ensureCaptureCoordinator();
-    m_captureCoordinator->refreshLayoutAsync(requestId, captureRequestId);
+    m_captureCoordinator->refreshLayoutAsync(requestId);
 }
 
 void ScreenshotCaptureRuntimeAdapter::captureAsync(const ScreenshotCaptureRequest& request) {

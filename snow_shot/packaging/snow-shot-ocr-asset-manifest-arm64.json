@@ -2,24 +2,24 @@
   "schema": 2,
   "default_model": "small",
   "runtime": {
-    "version": "1.2.1",
+    "version": "1.5.3",
     "platform": "windows-arm64",
     "archive": {
-      "name": "snow-ocr-runtime-1.2.1-windows-arm64.zip",
-      "size": 8723675,
-      "sha256": "b6ad5084dff63417b1c77966c5cafc610ebbc22c8a5c0b99a85498b1c9625aeb",
-      "url": "https://www.modelscope.cn/models/mgchao/SnowShotOCR/resolve/master/runtime/1.2.1/windows-arm64/snow-ocr-runtime-1.2.1-windows-arm64.zip"
+      "name": "snow-ocr-runtime-1.5.3-windows-arm64.zip",
+      "size": 8878475,
+      "sha256": "39f3f42c3361869f7ad35f1925c554a05761f655ec49447d329eaeb3f795de32",
+      "url": "https://www.modelscope.cn/models/mgchao/SnowShotOCR/resolve/master/runtime/1.5.3/windows-arm64/snow-ocr-runtime-1.5.3-windows-arm64.zip"
     },
     "files": [
       {
-        "name": "snow-ocr-process-1.2.1-windows-arm64.exe",
-        "size": 11170816,
-        "sha256": "9795d83949c0dd41b5737c2fb22c493e1c794329da4608ac68cfeb39053ecad1"
+        "name": "snow-ocr-process-1.5.3-windows-arm64.exe",
+        "size": 11493376,
+        "sha256": "71412ca80546ab4797ba0eecfbe8d75fe9db13336ea57ffe4b5d49da90c409c6"
       },
       {
         "name": "runtime-manifest.json",
         "size": 296,
-        "sha256": "f04b5cca1991f4a7a194d3bfec6484285950b345e3a0d6c2747a1832f588f2b4"
+        "sha256": "ec86dd8deb1f6c56dc5397f36976b8029dc88651a7c218e21b4a563a54a20d05"
       }
     ]
   },
@@ -105,5 +105,16 @@
         }
       ]
     }
-  ]
+  ],
+  "paragraph_model": {
+    "id": "line2para-1-2-956253e",
+    "files": [
+      {
+        "name": "line2para_1_2-epoch12-signed-1.625.onnx",
+        "size": 3061303,
+        "sha256": "956253efb9eefe81692b5ba88b2923f1a012427933768acd5657c509b7363ac5",
+        "url": "https://www.modelscope.cn/models/mgchao/SnowShotOCR/resolve/master/line2para/line2para_1_2-epoch12-signed-1.625.onnx?download=true"
+      }
+    ]
+  }
 }

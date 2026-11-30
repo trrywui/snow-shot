@@ -1,7 +1,11 @@
 #include "snow_shot/app/distribution.h"
+#include "../radialmenu/radialmenueditor.h"
+#include "toollayouteditor_p.h"
+#include "snow_shot/app/mcp/mcpstartuperror.h"
 #include "snow_shot/presentation/components/clouduploadsettingswidget.h"
 #include "snow_shot/presentation/components/settingscustomwidget.h"
 #include "snow_shot/presentation/components/formfields.h"
+#include "snow_shot/presentation/components/settingspageutils.h"
 #include "snow_shot/app/edition.h"
 #if SNOW_SHOT_ENABLE_API_CONFIGURATION
 #include "snow_shot/presentation/components/customaimodelssettingswidget.h"
@@ -14,7 +18,8 @@
 
 #include "snow_shot/presentation/components/toolbareditorsettingswidget.h"
 #include "snow_shot/presentation/components/storagestatussettingswidget.h"
-#include "snow_shot/presentation/screenshottoolbarlayoutmodel.h"
+#include "snow_shot/presentation/languagemanager.h"
+#include "snow_shot/presentation/floatingtoolbardescriptors.h"
 #include "snow_shot/presentation/settings/settingsregistry.h"
 #include "snow_shot/presentation/settings/settingsruntimesession.h"
 #include "snow_shot/presentation/styles/thememanager.h"
@@ -25,6 +30,8 @@
 #include "widgets/checkbox.h"
 #include "widgets/divider.h"
 #include "widgets/input_text_edit.h"
+#include "widgets/modal.h"
+#include "widgets/switch.h"
 #include "widgets/tag.h"
 #include "antd_icons.h"
 
@@ -38,7 +45,6 @@
 #include <QShowEvent>
 #include <QStandardPaths>
 #include <QTimer>
-#include <QDrag>
 #include <QDragEnterEvent>
 #include <QDragLeaveEvent>
 #include <QDragMoveEvent>
@@ -68,82 +74,41 @@
 namespace {
 namespace toolbar_layout = snow_shot::presentation::toolbar_layout;
 
-// QWidget::show() activates ancestor layouts synchronously. Keep incomplete
-// custom-control layouts out of the page geometry until the whole edit is ready.
-class SettingsLayoutUpdate final {
-  public:
-    explicit SettingsLayoutUpdate(QWidget& widget) {
-        for (QLayout* layout : widget.findChildren<QLayout*>()) {
-            if (layout != widget.layout() && layout->isEnabled()) {
-                childLayouts.push_back(layout);
-                layout->setEnabled(false);
-            }
-        }
-        for (QWidget* ancestor = &widget; ancestor != nullptr;
-             ancestor = ancestor->parentWidget()) {
-            if (QLayout* layout = ancestor->layout(); layout != nullptr && layout->isEnabled()) {
-                ancestorLayouts.push_back(layout);
-                layout->setEnabled(false);
-            }
-        }
-    }
-
-    ~SettingsLayoutUpdate() {
-        // Commit from the innermost layout outward so size hints and fixed-size
-        // constraints already describe the completed children when parents run.
-        for (auto it = childLayouts.crbegin(); it != childLayouts.crend(); ++it) {
-            activate(*it);
-        }
-        for (const auto& layout : std::as_const(ancestorLayouts)) {
-            activate(layout);
-        }
-    }
-
-  private:
-    static void activate(const QPointer<QLayout>& layout) {
-        if (layout != nullptr) {
-            layout->setEnabled(true);
-            layout->activate();
-        }
-    }
-
-    QVector<QPointer<QLayout>> childLayouts;
-    QVector<QPointer<QLayout>> ancestorLayouts;
-};
+using snow_shot::presentation::components::kToolLayoutButtonSize;
+using snow_shot::presentation::components::kToolLayoutRadius;
+using snow_shot::presentation::components::kToolLayoutSpacing;
+using snow_shot::presentation::components::kToolbarItemMimeType;
+using snow_shot::presentation::components::kToolbarItemProperty;
+using snow_shot::presentation::components::SettingsLayoutUpdate;
+using snow_shot::presentation::components::ToolLayoutDragButton;
+using snow_shot::presentation::components::ToolLayoutEditorView;
 namespace storage = snow_shot::storage;
 
 [[maybe_unused]] const char* const kFloatingToolbarEditorTexts[] = {
     QT_TRANSLATE_NOOP("FloatingToolbarEditorSettingsWidget",
                       "Drop beside a tool to create a position. Drop above a tool to stack it. The "
-                      "bottom tool stays on the main toolbar row."),
+                      "bottom tool stays on the main toolbar row"),
     QT_TRANSLATE_NOOP("FloatingToolbarEditorSettingsWidget", "Floating toolbar preview"),
     QT_TRANSLATE_NOOP("FloatingToolbarEditorSettingsWidget", "Hidden tools"),
     QT_TRANSLATE_NOOP("FloatingToolbarEditorSettingsWidget",
-                      "Drag tools here to hide them from the floating toolbar."),
+                      "Drag tools here to hide them from the floating toolbar"),
     QT_TRANSLATE_NOOP("FloatingToolbarEditorSettingsWidget", "No hidden tools"),
     QT_TRANSLATE_NOOP("FloatingToolbarEditorSettingsWidget", "Hidden floating toolbar tools"),
 };
 
-constexpr char kToolbarItemMimeType[] = "application/x-snow-shot-toolbar-item";
-constexpr char kToolbarItemProperty[] = "screenshotToolbarItemId";
-constexpr int kToolbarButtonSize = 32;
-constexpr int kToolbarIconSize = 24;
 constexpr int kToolbarHorizontalMargin = 12;
 constexpr int kToolbarVerticalMargin = 4;
-constexpr int kToolbarPositionSpacing = 8;
 constexpr int kToolbarStackSpacing = 4;
-constexpr int kToolbarRadius = 8;
 constexpr int kDropIndicatorThickness = 3;
-constexpr int kHiddenZoneHeight = 56;
 [[maybe_unused]] constexpr const char* kDrawingEditorTranslations[] = {
     QT_TRANSLATE_NOOP(
         "DrawingToolbarEditorSettingsWidget",
         "Drop beside a tool to create a position. Drop above a tool to stack it. The bottom "
-        "tool stays on the main toolbar row. Separator Component occupies its own position."),
+        "tool stays on the main toolbar row. Separator component occupies its own position"),
     QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Annotation toolbar preview"),
     QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Hidden tools"),
     QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget",
-                      "Drag tools here to hide them from the screenshot toolbar."),
+                      "Drag tools here to hide them from the screenshot toolbar"),
     QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "No hidden tools"),
     QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Hidden annotation toolbar tools"),
 };
@@ -152,11 +117,11 @@ constexpr int kHiddenZoneHeight = 56;
     QT_TRANSLATE_NOOP(
         "ScreenshotToolbarEditorSettingsWidget",
         "Drop beside a tool to create a position. Drop above a tool to stack it. The bottom "
-        "tool stays on the main toolbar row."),
+        "tool stays on the main toolbar row"),
     QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget", "Screenshot toolbar preview"),
     QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget", "Hidden tools"),
     QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget",
-                      "Drag tools here to hide them from the screenshot toolbar."),
+                      "Drag tools here to hide them from the screenshot toolbar"),
     QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget", "No hidden tools"),
     QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget", "Hidden screenshot toolbar tools"),
 };
@@ -165,11 +130,11 @@ constexpr int kHiddenZoneHeight = 56;
     QT_TRANSLATE_NOOP(
         "PinnedToolbarEditorSettingsWidget",
         "Drop beside a tool to create a position. Drop above a tool to stack it. The bottom "
-        "tool stays on the main toolbar row. Separator Component occupies its own position."),
-    QT_TRANSLATE_NOOP("PinnedToolbarEditorSettingsWidget", "Pin to Screen toolbar preview"),
+        "tool stays on the main toolbar row. Separator component occupies its own position"),
+    QT_TRANSLATE_NOOP("PinnedToolbarEditorSettingsWidget", "Pin to screen toolbar preview"),
     QT_TRANSLATE_NOOP("PinnedToolbarEditorSettingsWidget", "Hidden tools"),
     QT_TRANSLATE_NOOP("PinnedToolbarEditorSettingsWidget",
-                      "Drag tools here to hide them from the pinned toolbar."),
+                      "Drag tools here to hide them from the pinned toolbar"),
     QT_TRANSLATE_NOOP("PinnedToolbarEditorSettingsWidget", "No hidden tools"),
     QT_TRANSLATE_NOOP("PinnedToolbarEditorSettingsWidget", "Hidden pinned toolbar tools"),
 };
@@ -178,12 +143,12 @@ constexpr int kHiddenZoneHeight = 56;
     QT_TRANSLATE_NOOP(
         "RecordingToolbarEditorSettingsWidget",
         "Drop beside a tool to create a position. Drop above a tool to stack it. The bottom "
-        "tool stays on the main toolbar row. Recording duration and Separator Component "
-        "occupy their own positions."),
+        "tool stays on the main toolbar row. Recording duration and separator component "
+        "occupy their own positions"),
     QT_TRANSLATE_NOOP("RecordingToolbarEditorSettingsWidget", "Recording toolbar preview"),
     QT_TRANSLATE_NOOP("RecordingToolbarEditorSettingsWidget", "Hidden tools"),
     QT_TRANSLATE_NOOP("RecordingToolbarEditorSettingsWidget",
-                      "Drag tools here to hide them from the recording toolbar."),
+                      "Drag tools here to hide them from the recording toolbar"),
     QT_TRANSLATE_NOOP("RecordingToolbarEditorSettingsWidget", "No hidden tools"),
     QT_TRANSLATE_NOOP("RecordingToolbarEditorSettingsWidget", "Hidden recording toolbar tools"),
 };
@@ -202,60 +167,6 @@ QString cssColor(const QColor& color) {
         .arg(color.blue())
         .arg(color.alpha());
 }
-
-class ToolbarDragButton final : public adqt::widgets::AdButton {
-  public:
-    explicit ToolbarDragButton(const QString& itemId, const QString& objectNamePrefix,
-                               QWidget* parent)
-        : adqt::widgets::AdButton(parent), m_itemId(itemId) {
-        setProperty(kToolbarItemProperty, itemId);
-        setObjectName(QStringLiteral("%1-item-%2").arg(objectNamePrefix, itemId));
-        setButtonStyle(ButtonStyle::Text);
-        setAccentRole(AccentRole::Neutral);
-        setCursor(Qt::OpenHandCursor);
-        setFixedSize(kToolbarButtonSize, kToolbarButtonSize);
-        setIconSize(QSize(kToolbarIconSize, kToolbarIconSize));
-        if (toolbar_layout::isSeparator(itemId)) {
-            setText(QStringLiteral("│"));
-        }
-    }
-
-  protected:
-    void mousePressEvent(QMouseEvent* event) override {
-        if (event != nullptr && event->button() == Qt::LeftButton) {
-            m_pressPosition = event->position().toPoint();
-        }
-        adqt::widgets::AdButton::mousePressEvent(event);
-    }
-
-    void mouseMoveEvent(QMouseEvent* event) override {
-        if (event == nullptr || !(event->buttons() & Qt::LeftButton) ||
-            (event->position().toPoint() - m_pressPosition).manhattanLength() <
-                QApplication::startDragDistance()) {
-            adqt::widgets::AdButton::mouseMoveEvent(event);
-            return;
-        }
-
-        auto* mimeData = new QMimeData();
-        mimeData->setData(kToolbarItemMimeType, m_itemId.toUtf8());
-        auto* drag = new QDrag(this);
-        drag->setMimeData(mimeData);
-        const qreal pixelRatio = devicePixelRatioF();
-        QPixmap preview(qRound(width() * pixelRatio), qRound(height() * pixelRatio));
-        preview.setDevicePixelRatio(pixelRatio);
-        preview.fill(Qt::transparent);
-        render(&preview);
-        drag->setPixmap(preview);
-        drag->setHotSpot(m_pressPosition);
-        setCursor(Qt::ClosedHandCursor);
-        static_cast<void>(drag->exec(Qt::MoveAction));
-        setCursor(Qt::OpenHandCursor);
-    }
-
-  private:
-    QString m_itemId;
-    QPoint m_pressPosition;
-};
 
 class ToolbarPositionWidget final : public QWidget {
   public:
@@ -315,13 +226,13 @@ class ToolbarDropSurface final : public QFrame {
         setObjectName(QStringLiteral("%1-surface").arg(objectNamePrefix));
         setAcceptDrops(true);
         setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-        setMinimumSize(kToolbarButtonSize + kToolbarHorizontalMargin * 2,
-                       kToolbarButtonSize + kToolbarVerticalMargin * 2);
+        setMinimumSize(kToolLayoutButtonSize + kToolbarHorizontalMargin * 2,
+                       kToolLayoutButtonSize + kToolbarVerticalMargin * 2);
         setAttribute(Qt::WA_StyledBackground, false);
         m_layout = new QHBoxLayout(this);
         m_layout->setContentsMargins(kToolbarHorizontalMargin, kToolbarVerticalMargin,
                                      kToolbarHorizontalMargin, kToolbarVerticalMargin);
-        m_layout->setSpacing(kToolbarPositionSpacing);
+        m_layout->setSpacing(kToolLayoutSpacing);
         m_layout->setAlignment(Qt::AlignLeft | Qt::AlignBottom);
         m_layout->setSizeConstraint(QLayout::SetFixedSize);
 
@@ -335,11 +246,6 @@ class ToolbarDropSurface final : public QFrame {
         m_stackIndicator->setAttribute(Qt::WA_TransparentForMouseEvents, true);
         m_stackIndicator->hide();
 
-        auto* shadow = new QGraphicsDropShadowEffect(this);
-        shadow->setBlurRadius(18.0);
-        shadow->setOffset(0.0, 3.0);
-        shadow->setColor(QColor(0, 0, 0, 90));
-        setGraphicsEffect(shadow);
         connect(&adqt::theme::ThemeManager::instance(), &adqt::theme::ThemeManager::themeChanged,
                 this, [this] { update(); });
     }
@@ -437,19 +343,19 @@ class ToolbarDropSurface final : public QFrame {
         } else {
             painter.setPen(Qt::NoPen);
         }
-        const int bottomBarHeight = kToolbarButtonSize + kToolbarVerticalMargin * 2;
+        const int bottomBarHeight = kToolLayoutButtonSize + kToolbarVerticalMargin * 2;
         const bool translucent = background.alpha() < 255;
         QPainterPath surfacePath;
         const QRectF bottomBarRect =
             QRectF(0, qMax(0, height() - bottomBarHeight), width(), bottomBarHeight)
                 .adjusted(0.5, 0.5, -0.5, -0.5);
         if (translucent) {
-            surfacePath.addRoundedRect(bottomBarRect, kToolbarRadius, kToolbarRadius);
+            surfacePath.addRoundedRect(bottomBarRect, kToolLayoutRadius, kToolLayoutRadius);
         } else {
-            painter.drawRoundedRect(bottomBarRect, kToolbarRadius, kToolbarRadius);
+            painter.drawRoundedRect(bottomBarRect, kToolLayoutRadius, kToolLayoutRadius);
         }
         for (ToolbarPositionWidget* position : std::as_const(m_positions)) {
-            if (position == nullptr || position->height() <= kToolbarButtonSize) {
+            if (position == nullptr || position->height() <= kToolLayoutButtonSize) {
                 continue;
             }
             const QRect geometry = position->geometry();
@@ -460,10 +366,10 @@ class ToolbarDropSurface final : public QFrame {
                     .adjusted(0.5, 0.5, -0.5, -0.5);
             if (translucent) {
                 QPainterPath extension;
-                extension.addRoundedRect(extensionRect, kToolbarRadius, kToolbarRadius);
+                extension.addRoundedRect(extensionRect, kToolLayoutRadius, kToolLayoutRadius);
                 surfacePath = surfacePath.united(extension);
             } else {
-                painter.drawRoundedRect(extensionRect, kToolbarRadius, kToolbarRadius);
+                painter.drawRoundedRect(extensionRect, kToolLayoutRadius, kToolLayoutRadius);
             }
         }
         // Paint the joined surface once so stacked tool positions share one mask.
@@ -518,9 +424,9 @@ class ToolbarDropSurface final : public QFrame {
                                  2;
                 }
             }
-            const int indicatorY = height() - kToolbarVerticalMargin - kToolbarButtonSize;
+            const int indicatorY = height() - kToolbarVerticalMargin - kToolLayoutButtonSize;
             m_positionIndicator->setGeometry(indicatorX - kDropIndicatorThickness / 2, indicatorY,
-                                             kDropIndicatorThickness, kToolbarButtonSize);
+                                             kDropIndicatorThickness, kToolLayoutButtonSize);
             m_stackIndicator->hide();
             m_positionIndicator->show();
             m_positionIndicator->raise();
@@ -567,165 +473,6 @@ class ToolbarDropSurface final : public QFrame {
     QFrame* m_positionIndicator = nullptr;
     QFrame* m_stackIndicator = nullptr;
     QColor m_surfaceColor;
-    QColor m_accentColor;
-    bool m_dragActive = false;
-};
-
-class ToolbarHiddenDropZone final : public QFrame {
-  public:
-    using DropHandler = std::function<void(const QString&, int)>;
-
-    explicit ToolbarHiddenDropZone(DropHandler handler,
-                                   std::function<bool(const QString&)> itemValidator,
-                                   const QString& objectNamePrefix, QWidget* parent)
-        : QFrame(parent), m_dropHandler(std::move(handler)),
-          m_itemValidator(std::move(itemValidator)) {
-        setObjectName(QStringLiteral("%1-hidden-zone").arg(objectNamePrefix));
-        setAcceptDrops(true);
-        setAttribute(Qt::WA_StyledBackground, false);
-        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        setMinimumHeight(kHiddenZoneHeight);
-
-        m_layout = new QHBoxLayout(this);
-        m_layout->setContentsMargins(12, 10, 12, 10);
-        m_layout->setSpacing(kToolbarPositionSpacing);
-        m_layout->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
-
-        m_emptyLabel = new QLabel(this);
-        m_emptyLabel->setObjectName(QStringLiteral("%1-hidden-empty").arg(objectNamePrefix));
-        m_emptyLabel->setAlignment(Qt::AlignCenter);
-        m_layout->addWidget(m_emptyLabel, 1);
-        connect(&adqt::theme::ThemeManager::instance(), &adqt::theme::ThemeManager::themeChanged,
-                this, [this] { update(); });
-    }
-
-    void setButtons(const QVector<ToolbarDragButton*>& buttons) {
-        for (ToolbarDragButton* button : std::as_const(m_buttons)) {
-            if (button != nullptr) {
-                m_layout->removeWidget(button);
-            }
-        }
-        m_buttons = buttons;
-        m_layout->removeWidget(m_emptyLabel);
-        m_emptyLabel->setVisible(m_buttons.isEmpty());
-        if (m_buttons.isEmpty()) {
-            m_layout->addWidget(m_emptyLabel, 1);
-        } else {
-            for (ToolbarDragButton* button : std::as_const(m_buttons)) {
-                if (button == nullptr) {
-                    continue;
-                }
-                button->setParent(this);
-                button->show();
-                m_layout->addWidget(button, 0, Qt::AlignVCenter);
-            }
-            m_layout->addStretch(1);
-        }
-        updateGeometry();
-        update();
-    }
-
-    void releaseButtons() {
-        while (m_layout->count() > 0) {
-            QLayoutItem* item = m_layout->takeAt(0);
-            delete item;
-        }
-        m_buttons.clear();
-    }
-
-    void applyTheme(const QColor& background, const QColor& border, const QColor& accent,
-                    const QColor& emptyText) {
-        m_backgroundColor = background;
-        m_borderColor = border;
-        m_accentColor = accent;
-        QPalette palette = m_emptyLabel->palette();
-        palette.setColor(QPalette::WindowText, emptyText);
-        m_emptyLabel->setPalette(palette);
-        update();
-    }
-
-    void setEmptyText(const QString& text) {
-        m_emptyLabel->setText(text);
-    }
-
-  protected:
-    void dragEnterEvent(QDragEnterEvent* event) override {
-        if (hasToolbarItem(event != nullptr ? event->mimeData() : nullptr)) {
-            m_dragActive = true;
-            update();
-            event->acceptProposedAction();
-            return;
-        }
-        QFrame::dragEnterEvent(event);
-    }
-
-    void dragMoveEvent(QDragMoveEvent* event) override {
-        if (hasToolbarItem(event != nullptr ? event->mimeData() : nullptr)) {
-            event->acceptProposedAction();
-            return;
-        }
-        QFrame::dragMoveEvent(event);
-    }
-
-    void dragLeaveEvent(QDragLeaveEvent* event) override {
-        m_dragActive = false;
-        update();
-        QFrame::dragLeaveEvent(event);
-    }
-
-    void dropEvent(QDropEvent* event) override {
-        m_dragActive = false;
-        update();
-        if (!hasToolbarItem(event != nullptr ? event->mimeData() : nullptr)) {
-            QFrame::dropEvent(event);
-            return;
-        }
-        const QString itemId = QString::fromUtf8(event->mimeData()->data(kToolbarItemMimeType));
-        if (!m_itemValidator || !m_itemValidator(itemId)) {
-            event->ignore();
-            return;
-        }
-        if (m_dropHandler) {
-            m_dropHandler(itemId, insertionIndex(event->position().toPoint()));
-        }
-        event->setDropAction(Qt::MoveAction);
-        event->accept();
-    }
-
-    void paintEvent(QPaintEvent* event) override {
-        Q_UNUSED(event);
-        QPainter painter(this);
-        painter.setRenderHint(QPainter::Antialiasing, true);
-        painter.setBrush(snow_shot::presentation::styles::mainWindowBackgroundColor(
-            this, m_backgroundColor.isValid() ? m_backgroundColor : QColor(Qt::transparent)));
-        QColor outline = m_dragActive && m_accentColor.isValid() ? m_accentColor : m_borderColor;
-        painter.setPen(outline.isValid() ? QPen(outline, m_dragActive ? 1.5 : 1.0) : Qt::NoPen);
-        painter.drawRoundedRect(QRectF(rect()).adjusted(0.75, 0.75, -0.75, -0.75), kToolbarRadius,
-                                kToolbarRadius);
-    }
-
-  private:
-    static bool hasToolbarItem(const QMimeData* mimeData) {
-        return mimeData != nullptr && mimeData->hasFormat(kToolbarItemMimeType);
-    }
-
-    [[nodiscard]] int insertionIndex(const QPoint& position) const {
-        for (int index = 0; index < m_buttons.size(); ++index) {
-            const ToolbarDragButton* button = m_buttons.at(index);
-            if (button != nullptr && position.x() < button->geometry().center().x()) {
-                return index;
-            }
-        }
-        return static_cast<int>(m_buttons.size());
-    }
-
-    DropHandler m_dropHandler;
-    std::function<bool(const QString&)> m_itemValidator;
-    QHBoxLayout* m_layout = nullptr;
-    QLabel* m_emptyLabel = nullptr;
-    QVector<ToolbarDragButton*> m_buttons;
-    QColor m_backgroundColor;
-    QColor m_borderColor;
     QColor m_accentColor;
     bool m_dragActive = false;
 };
@@ -991,7 +738,9 @@ struct ToolbarEditorSettingsWidget::Private {
         : owner(sourceOwner), renderer(sourceRenderer), layoutKind(sourceLayoutKind),
           runtimeSession(sourceRuntimeBindings),
           colorScheme(snow_shot::presentation::styles::ThemeManager::instance().themeColorScheme()),
-          descriptors(toolbar_layout::editorDescriptors(layoutKind)) {
+          descriptors(layoutKind == storage::ScreenshotToolbarLayoutKind::FloatingTools
+                          ? toolbar_layout::floatingToolbarEditorDescriptors()
+                          : toolbar_layout::editorDescriptors(layoutKind)) {
         const bool drawing = layoutKind == storage::ScreenshotToolbarLayoutKind::DrawingTools;
         objectNamePrefix = drawing ? QStringLiteral("settings-drawing-toolbar")
                                    : QStringLiteral("settings-screenshot-toolbar");
@@ -1012,59 +761,38 @@ struct ToolbarEditorSettingsWidget::Private {
     }
 
     void initialize() {
+        const bool floating = layoutKind == storage::ScreenshotToolbarLayoutKind::FloatingTools;
         owner.setObjectName(QStringLiteral("%1-editor").arg(objectNamePrefix));
-        auto* rootLayout = new QVBoxLayout(&owner);
-        rootLayout->setContentsMargins(0, 0, 0, 0);
-        rootLayout->setSpacing(8);
-
-        previewStage = new QWidget(&owner);
-        previewStage->setObjectName(QStringLiteral("%1-preview-stage").arg(objectNamePrefix));
-        previewStage->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        auto* previewLayout = new QHBoxLayout(previewStage);
-        previewLayout->setContentsMargins(24, 24, 24, 28);
-        previewLayout->setSpacing(0);
-        previewLayout->setAlignment(Qt::AlignHCenter | Qt::AlignBottom);
+        editorView = std::make_unique<ToolLayoutEditorView>(
+            owner, objectNamePrefix, floating,
+            [](const QMimeData& mime) { return mime.hasFormat(kToolbarItemMimeType); },
+            [this](const QMimeData& mime, int index) {
+                const auto id = QString::fromUtf8(mime.data(kToolbarItemMimeType));
+                if (!buttons.contains(id))
+                    return false;
+                applyHiddenDrop(id, index);
+                return true;
+            });
         toolbarSurface = new ToolbarDropSurface(
             [this](const QString& itemId, const ToolbarDropSurface::DropLocation& location) {
                 applyDrop(itemId, location);
             },
             [this](const QString& itemId) { return buttons.contains(itemId); }, layoutKind,
-            objectNamePrefix, previewStage);
-        previewLayout->addWidget(toolbarSurface, 0, Qt::AlignHCenter | Qt::AlignBottom);
-        rootLayout->addWidget(previewStage);
-
-        instructionLabel = new QLabel(&owner);
-        instructionLabel->setObjectName(QStringLiteral("%1-instruction").arg(objectNamePrefix));
-        instructionLabel->setWordWrap(true);
-        instructionLabel->setAlignment(Qt::AlignHCenter);
-        rootLayout->addWidget(instructionLabel);
-
-        hiddenSection = new QWidget(&owner);
-        hiddenSection->setObjectName(QStringLiteral("%1-hidden-section").arg(objectNamePrefix));
-        auto* hiddenLayout = new QVBoxLayout(hiddenSection);
-        hiddenLayout->setContentsMargins(0, 8, 0, 0);
-        hiddenLayout->setSpacing(4);
-        hiddenTitleLabel = new QLabel(hiddenSection);
-        hiddenTitleLabel->setObjectName(QStringLiteral("%1-hidden-title").arg(objectNamePrefix));
-        hiddenLayout->addWidget(hiddenTitleLabel);
-        hiddenDescriptionLabel = new QLabel(hiddenSection);
-        hiddenDescriptionLabel->setObjectName(
-            QStringLiteral("%1-hidden-description").arg(objectNamePrefix));
-        hiddenDescriptionLabel->setWordWrap(true);
-        hiddenLayout->addWidget(hiddenDescriptionLabel);
-        hiddenZone = new ToolbarHiddenDropZone(
-            [this](const QString& itemId, int index) { applyHiddenDrop(itemId, index); },
-            [this](const QString& itemId) { return buttons.contains(itemId); }, objectNamePrefix,
-            hiddenSection);
-        hiddenLayout->addWidget(hiddenZone);
-        rootLayout->addWidget(hiddenSection);
+            objectNamePrefix, editorView->previewStage());
+        auto* shadow = new QGraphicsDropShadowEffect(toolbarSurface);
+        shadow->setBlurRadius(18.0);
+        shadow->setOffset(0.0, 3.0);
+        shadow->setColor(QColor(0, 0, 0, 90));
+        toolbarSurface->setGraphicsEffect(shadow);
+        editorView->setPreview(toolbarSurface, floating);
 
         for (const toolbar_layout::EditorDescriptor& descriptor : descriptors) {
             const QString itemId = QString::fromLatin1(descriptor.id);
-            auto* button = new ToolbarDragButton(itemId, objectNamePrefix, &owner);
-            if (!toolbar_layout::isSeparator(itemId)) {
-                button->setIconRef(toolbar_layout::icon(descriptor.icon));
-            }
+            auto* button = new ToolLayoutDragButton(itemId, objectNamePrefix, &owner);
+            if (toolbar_layout::isSeparator(itemId))
+                button->setText(QStringLiteral("│"));
+            else
+                button->setIconRef(toolbar_layout::icon(descriptor));
             buttons.insert(itemId, button);
         }
 
@@ -1091,6 +819,7 @@ struct ToolbarEditorSettingsWidget::Private {
         if (focused != nullptr && !owner.isAncestorOf(focused)) {
             focused.clear();
         }
+        auto* hiddenZone = editorView->hiddenZone();
         {
             const SettingsLayoutUpdate update(owner);
             toolbarSurface->hideIndicators();
@@ -1111,7 +840,7 @@ struct ToolbarEditorSettingsWidget::Private {
             const auto previousPositions = positionWidgets;
             positionWidgets.clear();
 
-            for (ToolbarDragButton* button : std::as_const(buttons)) {
+            for (ToolLayoutDragButton* button : std::as_const(buttons)) {
                 button->setProperty("screenshotToolbarMainButton", false);
             }
             for (int positionIndex = 0; positionIndex < layout.positions.size(); ++positionIndex) {
@@ -1132,7 +861,7 @@ struct ToolbarEditorSettingsWidget::Private {
                         return toolbar_layout::requiresOwnPosition(itemId, layoutKind);
                     }));
                 for (const QString& itemId : itemIds) {
-                    ToolbarDragButton* button = buttons.value(itemId);
+                    ToolLayoutDragButton* button = buttons.value(itemId);
                     if (button == nullptr) {
                         continue;
                     }
@@ -1157,10 +886,10 @@ struct ToolbarEditorSettingsWidget::Private {
                                                            Qt::AlignBottom | Qt::AlignHCenter);
             }
             toolbarSurface->setPositions(positionWidgets);
-            QVector<ToolbarDragButton*> hiddenButtons;
+            QVector<ToolLayoutDragButton*> hiddenButtons;
             hiddenButtons.reserve(layout.hidden.size());
             for (const QString& itemId : layout.hidden) {
-                if (ToolbarDragButton* button = buttons.value(itemId)) {
+                if (ToolLayoutDragButton* button = buttons.value(itemId)) {
                     if (focused == button && button->parentWidget() != hiddenZone) {
                         button->clearFocus();
                     }
@@ -1184,9 +913,10 @@ struct ToolbarEditorSettingsWidget::Private {
                     delete position;
                 }
             }
-            previewStage->updateGeometry();
+            editorView->previewStage()->updateGeometry();
             owner.updateGeometry();
         }
+        editorView->updatePreviewScrollHeight();
         if (focused != nullptr && focused->isVisibleTo(&owner) && !focused->hasFocus()) {
             focused->setFocus(Qt::OtherFocusReason);
         }
@@ -1237,85 +967,66 @@ struct ToolbarEditorSettingsWidget::Private {
 
     void applyTheme(const snow_shot::presentation::styles::ThemeColorScheme& scheme) {
         colorScheme = scheme;
-        const QColor border = scheme.map.colorBorder.isValid() ? scheme.map.colorBorder
-                                                               : QColor(QStringLiteral("#D9D9D9"));
         const QColor surface =
             scheme.map.colorBgContainer.isValid() ? scheme.map.colorBgContainer : QColor(Qt::white);
         const QColor activeBorder = scheme.map.colorPrimary.isValid()
                                         ? scheme.map.colorPrimary
                                         : QColor(QStringLiteral("#1677FF"));
         toolbarSurface->applyTheme(surface, activeBorder);
-        const QColor hiddenBackground = scheme.map.colorFillSecondary.isValid()
-                                            ? scheme.map.colorFillSecondary
-                                            : QColor(0, 0, 0, 10);
-        const QColor hiddenBorder =
-            scheme.map.colorBorderSecondary.isValid() ? scheme.map.colorBorderSecondary : border;
-        hiddenZone->applyTheme(hiddenBackground, hiddenBorder, activeBorder,
-                               scheme.map.colorTextTertiary);
-
-        QFont hiddenTitleFont = hiddenTitleLabel->font();
-        hiddenTitleFont.setPixelSize(scheme.metricAlias.fontSizeLG);
-        hiddenTitleFont.setWeight(QFont::DemiBold);
-        hiddenTitleLabel->setFont(hiddenTitleFont);
-
-        QPalette palette = instructionLabel->palette();
-        palette.setColor(QPalette::WindowText, scheme.map.colorTextSecondary);
-        instructionLabel->setPalette(palette);
-        QPalette descriptionPalette = hiddenDescriptionLabel->palette();
-        descriptionPalette.setColor(QPalette::WindowText, scheme.map.colorTextSecondary);
-        hiddenDescriptionLabel->setPalette(descriptionPalette);
+        editorView->applyTheme(scheme);
         owner.update();
     }
 
     void retranslateUi() {
-        instructionLabel->setText(translatedToolbarText(
-            translationContext,
-            layoutKind == storage::ScreenshotToolbarLayoutKind::RecordingActionTools
-                ? "Drop beside a tool to create a position. Drop above a tool to stack it. The "
-                  "bottom tool stays on the main toolbar row. Recording duration and Separator "
-                  "Component occupy their own positions."
-            : layoutKind == storage::ScreenshotToolbarLayoutKind::DrawingTools ||
-                    layoutKind == storage::ScreenshotToolbarLayoutKind::PinnedActionTools
-                ? "Drop beside a tool to create a position. Drop above a tool to stack it. The "
-                  "bottom tool stays on the main toolbar row. Separator Component occupies its "
-                  "own position."
-                : "Drop beside a tool to create a position. Drop above a tool to stack it. The "
-                  "bottom tool stays on the main toolbar row."));
-        toolbarSurface->setAccessibleName(translatedToolbarText(
-            translationContext,
-            layoutKind == storage::ScreenshotToolbarLayoutKind::DrawingTools
-                ? "Annotation toolbar preview"
-            : layoutKind == storage::ScreenshotToolbarLayoutKind::PinnedActionTools
-                ? "Pin to Screen toolbar preview"
-            : layoutKind == storage::ScreenshotToolbarLayoutKind::FloatingTools
-                ? "Floating toolbar preview"
-            : layoutKind == storage::ScreenshotToolbarLayoutKind::RecordingActionTools
-                ? "Recording toolbar preview"
-                : "Screenshot toolbar preview"));
-        hiddenTitleLabel->setText(translatedToolbarText(translationContext, "Hidden tools"));
-        hiddenDescriptionLabel->setText(translatedToolbarText(
-            translationContext,
-            layoutKind == storage::ScreenshotToolbarLayoutKind::PinnedActionTools
-                ? "Drag tools here to hide them from the pinned toolbar."
-            : layoutKind == storage::ScreenshotToolbarLayoutKind::FloatingTools
-                ? "Drag tools here to hide them from the floating toolbar."
-            : layoutKind == storage::ScreenshotToolbarLayoutKind::RecordingActionTools
-                ? "Drag tools here to hide them from the recording toolbar."
-                : "Drag tools here to hide them from the screenshot toolbar."));
-        hiddenZone->setEmptyText(translatedToolbarText(translationContext, "No hidden tools"));
-        hiddenZone->setAccessibleName(translatedToolbarText(
-            translationContext,
-            layoutKind == storage::ScreenshotToolbarLayoutKind::DrawingTools
-                ? "Hidden annotation toolbar tools"
-            : layoutKind == storage::ScreenshotToolbarLayoutKind::PinnedActionTools
-                ? "Hidden pinned toolbar tools"
-            : layoutKind == storage::ScreenshotToolbarLayoutKind::FloatingTools
-                ? "Hidden floating toolbar tools"
-            : layoutKind == storage::ScreenshotToolbarLayoutKind::RecordingActionTools
-                ? "Hidden recording toolbar tools"
-                : "Hidden screenshot toolbar tools"));
+        const auto translated = [this](const char* text) {
+            return translatedToolbarText(translationContext, text);
+        };
+        editorView->setText({
+            .instruction = translated(
+                layoutKind == storage::ScreenshotToolbarLayoutKind::RecordingActionTools
+                    ? "Drop beside a tool to create a position. Drop above a tool to stack it. The "
+                      "bottom tool stays on the main toolbar row. Recording duration and separator "
+                      "component occupy their own positions"
+                : layoutKind == storage::ScreenshotToolbarLayoutKind::DrawingTools ||
+                        layoutKind == storage::ScreenshotToolbarLayoutKind::PinnedActionTools
+                    ? "Drop beside a tool to create a position. Drop above a tool to stack it. The "
+                      "bottom tool stays on the main toolbar row. Separator component occupies its "
+                      "own position"
+                    : "Drop beside a tool to create a position. Drop above a tool to stack it. The "
+                      "bottom tool stays on the main toolbar row"),
+            .previewName = translated(
+                layoutKind == storage::ScreenshotToolbarLayoutKind::DrawingTools
+                    ? "Annotation toolbar preview"
+                : layoutKind == storage::ScreenshotToolbarLayoutKind::PinnedActionTools
+                    ? "Pin to screen toolbar preview"
+                : layoutKind == storage::ScreenshotToolbarLayoutKind::FloatingTools
+                    ? "Floating toolbar preview"
+                : layoutKind == storage::ScreenshotToolbarLayoutKind::RecordingActionTools
+                    ? "Recording toolbar preview"
+                    : "Screenshot toolbar preview"),
+            .hiddenTitle = translated("Hidden tools"),
+            .hiddenDescription = translated(
+                layoutKind == storage::ScreenshotToolbarLayoutKind::PinnedActionTools
+                    ? "Drag tools here to hide them from the pinned toolbar"
+                : layoutKind == storage::ScreenshotToolbarLayoutKind::FloatingTools
+                    ? "Drag tools here to hide them from the floating toolbar"
+                : layoutKind == storage::ScreenshotToolbarLayoutKind::RecordingActionTools
+                    ? "Drag tools here to hide them from the recording toolbar"
+                    : "Drag tools here to hide them from the screenshot toolbar"),
+            .emptyText = translated("No hidden tools"),
+            .hiddenZoneName = translated(
+                layoutKind == storage::ScreenshotToolbarLayoutKind::DrawingTools
+                    ? "Hidden annotation toolbar tools"
+                : layoutKind == storage::ScreenshotToolbarLayoutKind::PinnedActionTools
+                    ? "Hidden pinned toolbar tools"
+                : layoutKind == storage::ScreenshotToolbarLayoutKind::FloatingTools
+                    ? "Hidden floating toolbar tools"
+                : layoutKind == storage::ScreenshotToolbarLayoutKind::RecordingActionTools
+                    ? "Hidden recording toolbar tools"
+                    : "Hidden screenshot toolbar tools"),
+        });
         for (const toolbar_layout::EditorDescriptor& descriptor : descriptors) {
-            ToolbarDragButton* button = buttons.value(QString::fromLatin1(descriptor.id));
+            ToolLayoutDragButton* button = buttons.value(QString::fromLatin1(descriptor.id));
             if (button != nullptr) {
                 const QString label =
                     translatedToolbarText(descriptor.translationContext, descriptor.label)
@@ -1333,15 +1044,10 @@ struct ToolbarEditorSettingsWidget::Private {
     snow_shot::presentation::settings::SettingsRuntimeSession& runtimeSession;
     snow_shot::presentation::styles::ThemeColorScheme colorScheme;
     storage::ScreenshotToolbarLayout layout;
-    QWidget* previewStage = nullptr;
-    QLabel* instructionLabel = nullptr;
-    QWidget* hiddenSection = nullptr;
-    QLabel* hiddenTitleLabel = nullptr;
-    QLabel* hiddenDescriptionLabel = nullptr;
+    std::unique_ptr<ToolLayoutEditorView> editorView;
     ToolbarDropSurface* toolbarSurface = nullptr;
-    ToolbarHiddenDropZone* hiddenZone = nullptr;
     QVector<ToolbarPositionWidget*> positionWidgets;
-    QHash<QString, ToolbarDragButton*> buttons;
+    QHash<QString, ToolLayoutDragButton*> buttons;
     QString objectNamePrefix;
     const char* translationContext = nullptr;
     QVector<toolbar_layout::EditorDescriptor> descriptors;
@@ -1375,6 +1081,154 @@ void ToolbarEditorSettingsWidget::changeEvent(QEvent* event) {
 }
 
 namespace {
+#if !SNOW_SHOT_EDITION_MINI
+class CloudSettingsSyncWidget final : public SettingsCustomWidget {
+  public:
+    CloudSettingsSyncWidget(
+        const snow_shot::presentation::settings::SettingsItemDefinition& definition,
+        snow_shot::presentation::settings::SettingsRuntimeSession& session,
+        std::function<void()> openAccount, QWidget* parent)
+        : SettingsCustomWidget(parent), m_definition(definition), m_session(session),
+          m_openAccount(std::move(openAccount)) {
+        auto* layout = new QVBoxLayout(this);
+        layout->setContentsMargins(0, 0, 0, 0);
+        m_button = new adqt::widgets::AdButton(this);
+        m_button->setObjectName(QStringLiteral("settings-cloud-settings-sync"));
+        m_button->setButtonStyle(adqt::widgets::AdButton::ButtonStyle::Outline);
+        setFocusProxy(m_button);
+
+        const auto scheme =
+            snow_shot::presentation::styles::ThemeManager::instance().themeColorScheme();
+        auto* row = snow_shot::presentation::components::createSettingItemRow(
+            this, scheme.metricAlias, &m_title, &m_description, m_button, {});
+        layout->addWidget(row);
+        connect(m_button, &QAbstractButton::clicked, this, [this] {
+            if (m_session.cloudSettingsSyncState().signedIn)
+                openSettings();
+            else if (m_openAccount)
+                m_openAccount();
+        });
+        connect(&m_session,
+                &snow_shot::presentation::settings::SettingsRuntimeSession::
+                    cloudSettingsSyncStateChanged,
+                this, &CloudSettingsSyncWidget::refreshState);
+        applyTheme(scheme);
+        retranslateUi();
+    }
+
+    void applyTheme(const snow_shot::presentation::styles::ThemeColorScheme& scheme) override {
+        snow_shot::presentation::components::applySettingItemTheme(m_title, m_description, scheme);
+    }
+
+    void retranslateUi() override {
+        m_title->setText(m_definition.title.translated());
+        m_description->setText(m_definition.description.translated());
+        m_button->setAccessibleDescription(m_title->text());
+        if (m_dialog != nullptr) {
+            m_dialog->setWindowTitle(m_title->text());
+            m_enabledLabel->setText(
+                QCoreApplication::translate("CloudSettingsSyncWidget", "Sync on this device"));
+            m_enabled->setAccessibleName(m_enabledLabel->text());
+            m_syncNow->setText(QCoreApplication::translate("CloudSettingsSyncWidget", "Sync now"));
+        }
+        refreshState();
+    }
+
+  private:
+    void refreshState() {
+        const auto& state = m_session.cloudSettingsSyncState();
+        const QString text =
+            state.signedIn ? QCoreApplication::translate("CloudSettingsSyncWidget", "Settings")
+                           : QCoreApplication::translate("CloudSettingsSyncWidget",
+                                                         "Sign in to sync settings");
+        m_button->setText(text);
+        m_button->setIconRef(state.signedIn ? adqt::icons::antd::outlined::Setting()
+                                            : adqt::icons::antd::outlined::Login());
+        if (m_dialog == nullptr)
+            return;
+        if (!state.signedIn) {
+            m_dialog->close();
+            return;
+        }
+        const QSignalBlocker blocker(m_enabled);
+        m_enabled->setChecked(state.enabled);
+        m_syncNow->setEnabled(state.enabled);
+        const auto locale = snow_shot::presentation::LanguageManager::instance().currentLocale();
+        const QString lastSync =
+            state.lastSuccessfulSync.isValid()
+                ? locale.toString(state.lastSuccessfulSync.toLocalTime(), QLocale::ShortFormat)
+                : QCoreApplication::translate("CloudSettingsSyncWidget", "Not synced yet");
+        m_lastSuccess->setText(
+            QCoreApplication::translate("CloudSettingsSyncWidget", "Last sync: %1").arg(lastSync));
+    }
+
+    void openSettings() {
+        if (m_dialog != nullptr)
+            return;
+        auto* dialog = new adqt::widgets::AdModal(this);
+        m_dialog = dialog;
+        dialog->setObjectName(QStringLiteral("settings-cloud-settings-sync-dialog"));
+        dialog->setMode(adqt::widgets::AdModal::Mode::Overlay);
+        dialog->setOwnerWindow(window());
+        dialog->setCentered(true);
+        dialog->setPreferredWidth(440);
+        dialog->setFooterVisible(false);
+
+        auto* body = new QWidget;
+        auto* layout = new QGridLayout(body);
+        layout->setContentsMargins(0, 0, 0, 0);
+        const auto metric = snow_shot::presentation::styles::ThemeManager::instance()
+                                .themeColorScheme()
+                                .metricAlias;
+        layout->setHorizontalSpacing(metric.marginLG);
+        layout->setVerticalSpacing(metric.margin);
+        layout->setColumnStretch(0, 1);
+        m_enabledLabel = new QLabel(body);
+        m_enabledLabel->setWordWrap(true);
+        m_enabled = new adqt::widgets::AdSwitch(body);
+        m_enabled->setObjectName(QStringLiteral("settings-cloud-settings-sync-enabled"));
+        m_enabledLabel->setBuddy(m_enabled);
+        m_lastSuccess = new QLabel(body);
+        m_lastSuccess->setWordWrap(true);
+        m_lastSuccess->setObjectName(QStringLiteral("settings-cloud-settings-sync-last-success"));
+        m_syncNow = new adqt::widgets::AdButton(body);
+        m_syncNow->setObjectName(QStringLiteral("settings-cloud-settings-sync-now"));
+        m_syncNow->setButtonStyle(adqt::widgets::AdButton::ButtonStyle::Outline);
+        m_syncNow->setIconRef(adqt::icons::antd::outlined::CloudSync());
+        layout->addWidget(m_enabledLabel, 0, 0);
+        layout->addWidget(m_enabled, 0, 1, Qt::AlignRight | Qt::AlignVCenter);
+        layout->addWidget(m_lastSuccess, 1, 0);
+        layout->addWidget(m_syncNow, 1, 1, Qt::AlignRight | Qt::AlignVCenter);
+        dialog->setContentWidget(body);
+        connect(m_enabled, &QAbstractButton::toggled, this, [this](bool enabled) {
+            emit m_session.cloudSettingsSyncEnabledRequested(enabled);
+            refreshState();
+        });
+        connect(
+            m_syncNow, &QAbstractButton::clicked, &m_session,
+            &snow_shot::presentation::settings::SettingsRuntimeSession::cloudSettingsSyncRequested);
+        connect(dialog, &adqt::widgets::AdModal::finished, this, [this, dialog] {
+            m_dialog = nullptr;
+            dialog->deleteLater();
+        });
+        retranslateUi();
+        dialog->open();
+    }
+
+    const snow_shot::presentation::settings::SettingsItemDefinition& m_definition;
+    snow_shot::presentation::settings::SettingsRuntimeSession& m_session;
+    std::function<void()> m_openAccount;
+    adqt::widgets::AdButton* m_button = nullptr;
+    QLabel* m_title = nullptr;
+    QLabel* m_description = nullptr;
+    QPointer<adqt::widgets::AdModal> m_dialog;
+    QLabel* m_enabledLabel = nullptr;
+    adqt::widgets::AdSwitch* m_enabled = nullptr;
+    QLabel* m_lastSuccess = nullptr;
+    adqt::widgets::AdButton* m_syncNow = nullptr;
+};
+#endif
+
 class McpStatusSettingsWidget final : public SettingsCustomWidget {
   public:
     explicit McpStatusSettingsWidget(QWidget* parent) : SettingsCustomWidget(parent) {
@@ -1472,13 +1326,13 @@ class McpStatusSettingsWidget final : public SettingsCustomWidget {
             QCoreApplication::translate(
                 "ScreenshotMcpSettings",
                 "Add this configuration to your MCP client, then restart the client to connect. "
-                "Keep %1 running while using MCP.")
+                "Keep %1 running while using MCP")
                 .arg(snow_shot::app::edition::productName()));
 #else
         m_help->setText(QCoreApplication::translate(
             "ScreenshotMcpSettings",
             "Add this configuration to your MCP client, then restart the client to connect. "
-            "Keep Snow Shot running while using MCP."));
+            "Keep Snow Shot running while using MCP"));
 #endif
         updateCopyText();
         const QString executable = snow_shot::app::distribution::isStoreManaged()
@@ -1522,6 +1376,8 @@ class McpStatusSettingsWidget final : public SettingsCustomWidget {
     }
     void refresh() {
         const bool running = qApp->property("snowShotMcpRunning").toBool();
+        const QString error = snow_shot::app::mcp::mcpStartupErrorText(
+            qApp->property("snowShotMcpStartError").value<snow_shot::app::mcp::McpStartupError>());
         const int count = qApp->property("snowShotMcpConnections").toInt();
         m_status->setText(
             running ? QCoreApplication::translate("ScreenshotMcpSettings", "Running")
@@ -1531,8 +1387,9 @@ class McpStatusSettingsWidget final : public SettingsCustomWidget {
         m_clients->setText(
             running ? QCoreApplication::translate("ScreenshotMcpSettings", "Connected clients: %1")
                           .arg(count)
-                    : QCoreApplication::translate("ScreenshotMcpSettings",
-                                                  "MCP is disabled or unavailable."));
+            : !error.isEmpty() ? error
+                               : QCoreApplication::translate("ScreenshotMcpSettings",
+                                                             "MCP is disabled or unavailable"));
     }
     adqt::widgets::AdTag* m_status = nullptr;
     QLabel* m_clients = nullptr;
@@ -1548,8 +1405,12 @@ SettingsCustomWidget* createSettingsCustomWidget(
     snow_shot::presentation::settings::SettingsCustomRenderer renderer,
     const snow_shot::presentation::settings::SettingsRegistry& registry,
     const snow_shot::presentation::settings::SettingsItemDefinition& definition,
-    snow_shot::presentation::settings::SettingsRuntimeSession& runtimeSession, QWidget* parent) {
+    snow_shot::presentation::settings::SettingsRuntimeSession& runtimeSession, QWidget* parent,
+    std::function<void()> openAccount) {
     using snow_shot::presentation::settings::SettingsCustomRenderer;
+#if SNOW_SHOT_EDITION_MINI
+    Q_UNUSED(openAccount);
+#endif
     switch (renderer) {
     case SettingsCustomRenderer::CloudUploadConfigurations:
         return new CloudUploadSettingsWidget(runtimeSession, parent);
@@ -1572,6 +1433,13 @@ SettingsCustomWidget* createSettingsCustomWidget(
 #else
         return nullptr;
 #endif
+    case SettingsCustomRenderer::CloudSettingsSync:
+#if !SNOW_SHOT_EDITION_MINI
+        return new CloudSettingsSyncWidget(definition, runtimeSession, std::move(openAccount),
+                                           parent);
+#else
+        return nullptr;
+#endif
     case SettingsCustomRenderer::StorageStatus:
         return new StorageStatusSettingsWidget(runtimeSession, parent);
     case SettingsCustomRenderer::DrawingToolbarEditor:
@@ -1580,6 +1448,8 @@ SettingsCustomWidget* createSettingsCustomWidget(
     case SettingsCustomRenderer::FloatingToolbarEditor:
         return new ToolbarEditorSettingsWidget(
             renderer, storage::ScreenshotToolbarLayoutKind::FloatingTools, runtimeSession, parent);
+    case SettingsCustomRenderer::RadialMenuEditor:
+        return snow_shot::presentation::createRadialMenuEditor(definition, runtimeSession, parent);
     case SettingsCustomRenderer::PinnedToolbarEditor:
         return new ToolbarEditorSettingsWidget(
             renderer, storage::ScreenshotToolbarLayoutKind::PinnedActionTools, runtimeSession,

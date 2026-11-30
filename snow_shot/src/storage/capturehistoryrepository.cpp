@@ -37,7 +37,7 @@ constexpr qint64 kMaximumCanvasBytes = 16 * kMiB;
 constexpr qint64 kMaximumPixelsPerImage = 64'000'000;
 constexpr qint64 kMaximumPixelsPerRecord = 128'000'000;
 constexpr int kMaximumDisplays = 32;
-constexpr int kIndexVersion = 3;
+constexpr int kIndexVersion = 4;
 // Bounds arithmetic on persisted sizes without consulting payload files.
 constexpr qint64 kMaximumStoredBytes = 1LL << 40;
 constexpr auto kWorkerIdleTimeout = std::chrono::seconds(5);
@@ -160,18 +160,22 @@ QJsonObject recordJson(const StoredRecord& stored) {
                      {QStringLiteral("width"), record.canvasBounds.width()},
                      {QStringLiteral("height"), record.canvasBounds.height()}}},
         {QStringLiteral("selection"), persistedSelectionToJson(record.selection)},
-        {QStringLiteral("canvas_history_file"), stored.canvasFileName},
-        {QStringLiteral("canvas_byte_size"), record.canvasBytes},
-        {QStringLiteral("total_record_size"), record.totalBytes},
-        {QStringLiteral("displays"), displays}};
-    object.insert(QStringLiteral("cursor_visible"), record.cursorVisible);
-    object.insert(QStringLiteral("cursor_available"), record.cursorAvailable);
+        {QStringLiteral("total_record_size"), record.totalBytes}};
+    if (record.contentKind != CaptureHistoryContentKind::ResultOnly) {
+        object.insert(QStringLiteral("canvas_history_file"), stored.canvasFileName);
+        object.insert(QStringLiteral("canvas_byte_size"), record.canvasBytes);
+        object.insert(QStringLiteral("displays"), displays);
+        object.insert(QStringLiteral("cursor_visible"), record.cursorVisible);
+        object.insert(QStringLiteral("cursor_available"), record.cursorAvailable);
+    }
     if (record.result.has_value()) {
         object.insert(QStringLiteral("result"),
                       imageJson(record.result->imageSize, record.result->encodedBytes,
                                 *stored.resultFileName));
     }
-    if (record.contentKind == CaptureHistoryContentKind::Image) {
+    if (record.contentKind == CaptureHistoryContentKind::ResultOnly) {
+        object.insert(QStringLiteral("content_kind"), QStringLiteral("result_only"));
+    } else if (record.contentKind == CaptureHistoryContentKind::Image) {
         object.insert(QStringLiteral("content_kind"), QStringLiteral("image"));
     }
     if (record.scrolling.has_value()) {
@@ -217,9 +221,12 @@ bool parseRecord(const QJsonObject& object, StoredRecord* stored) {
     record.cursorAvailable = object.value(QStringLiteral("cursor_available")).toBool();
     const QJsonValue contentKind = object.value(QStringLiteral("content_kind"));
     if (!contentKind.isUndefined()) {
-        if (contentKind.toString() != QStringLiteral("image"))
+        if (contentKind.toString() == QStringLiteral("result_only"))
+            record.contentKind = CaptureHistoryContentKind::ResultOnly;
+        else if (contentKind.toString() == QStringLiteral("image"))
+            record.contentKind = CaptureHistoryContentKind::Image;
+        else
             return false;
-        record.contentKind = CaptureHistoryContentKind::Image;
     }
     const QJsonValue scrolling = object.value(QStringLiteral("scrolling"));
     if (!scrolling.isUndefined()) {
@@ -247,9 +254,11 @@ bool parseRecord(const QJsonObject& object, StoredRecord* stored) {
     const QString date = object.value(QStringLiteral("created_utc")).toString();
     record.createdUtc = QDateTime::fromString(date, Qt::ISODateWithMs);
     if (!validUuid(record.id) || !date.endsWith(u'Z') || !record.createdUtc.isValid() ||
-        object.value(QStringLiteral("canvas_history_file")).toString() != stored->canvasFileName ||
-        !integer(object.value(QStringLiteral("canvas_byte_size")), 1, kMaximumCanvasBytes,
-                 &record.canvasBytes) ||
+        (record.contentKind != CaptureHistoryContentKind::ResultOnly &&
+         (object.value(QStringLiteral("canvas_history_file")).toString() !=
+              stored->canvasFileName ||
+          !integer(object.value(QStringLiteral("canvas_byte_size")), 1, kMaximumCanvasBytes,
+                   &record.canvasBytes))) ||
         !integer(object.value(QStringLiteral("total_record_size")), 1, kMaximumStoredBytes,
                  &record.totalBytes)) {
         return false;
@@ -296,6 +305,11 @@ bool parseRecord(const QJsonObject& object, StoredRecord* stored) {
         record.result = image;
         bytes += image.encodedBytes;
     }
+    if (record.contentKind == CaptureHistoryContentKind::ResultOnly)
+        return record.result && record.desktopGeometry && record.totalBytes == bytes &&
+               !object.contains(QStringLiteral("canvas_history_file")) &&
+               !object.contains(QStringLiteral("canvas_byte_size")) &&
+               !object.contains(QStringLiteral("displays"));
     const QJsonArray displays = object.value(QStringLiteral("displays")).toArray();
     if (displays.isEmpty() || displays.size() > kMaximumDisplays) {
         return false;
@@ -405,9 +419,15 @@ QByteArray indexBytes(const Snapshot& snapshot) {
         .toJson(QJsonDocument::Compact);
 }
 
-bool writeFile(const QString& path, const QByteArray& bytes) {
+StorageResult writeFile(const QString& path, const QByteArray& bytes) {
     QSaveFile file(path);
-    return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit();
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) {
+        return StorageResult::failure(
+            QCoreApplication::translate("CaptureHistoryRepository",
+                                        "Unable to write screenshot history file %1: %2")
+                .arg(QFileInfo(path).fileName(), file.errorString()));
+    }
+    return StorageResult::ok();
 }
 
 // Called only at an actual I/O boundary, never to resolve metadata or URLs.
@@ -437,6 +457,11 @@ QImage decodeImage(const QString& path) {
 }
 
 bool encodeDraft(const CaptureHistoryDraft& draft, qint64 quota, EncodedDraft* result) {
+    const bool resultOnly = draft.contentKind == CaptureHistoryContentKind::ResultOnly;
+    if (resultOnly &&
+        (!draft.desktopGeometry || (!draft.resultImage && !draft.preparedResultImage) ||
+         !draft.canvasHistory.isEmpty() || !draft.displays.isEmpty()))
+        return false;
     if (draft.contentKind == CaptureHistoryContentKind::Image &&
         (draft.displays.size() != 1 || (!draft.resultImage && !draft.preparedResultImage)))
         return false;
@@ -449,7 +474,7 @@ bool encodeDraft(const CaptureHistoryDraft& draft, qint64 quota, EncodedDraft* r
         !draft.selection.borderColor.isValid() ||
         (draft.selection.borderType != ScreenshotSelectionBorderType::Shadow &&
          draft.selection.borderType != ScreenshotSelectionBorderType::Border) ||
-        !validCanvas(draft.canvasHistory) || draft.displays.isEmpty() ||
+        (!resultOnly && (!validCanvas(draft.canvasHistory) || draft.displays.isEmpty())) ||
         draft.displays.size() > kMaximumDisplays || sourceText(draft.source).isEmpty()) {
         return false;
     }
@@ -467,7 +492,8 @@ bool encodeDraft(const CaptureHistoryDraft& draft, qint64 quota, EncodedDraft* r
     record.cursorAvailable = draft.cursorAvailable;
     record.canvasBytes = draft.canvasHistory.size();
     record.totalBytes = record.canvasBytes;
-    result->files.insert(stored.canvasFileName, draft.canvasHistory);
+    if (!resultOnly)
+        result->files.insert(stored.canvasFileName, draft.canvasHistory);
     qint64 pixels = 0;
     const auto addImage = [&](const QSize& size, const QString& name,
                               const std::function<QByteArray()>& encode) -> qint64 {
@@ -586,12 +612,8 @@ class CaptureHistoryRepositoryImpl final : public CaptureHistoryRepository {
         if (!m_options.clock)
             m_options.clock = []() { return QDateTime::currentDateTimeUtc(); };
         loadIndex();
-        if (m_options.writeAvailable && m_indexHealthy &&
-            (!m_snapshot.pendingDeletions.isEmpty() || hasExpired())) {
-            Command command;
-            command.kind = Kind::Maintenance;
-            enqueue(std::move(command));
-        }
+        if (m_indexHealthy)
+            requestExpiryCleanup();
     }
 
     ~CaptureHistoryRepositoryImpl() override {
@@ -650,7 +672,8 @@ class CaptureHistoryRepositoryImpl final : public CaptureHistoryRepository {
     std::shared_future<CaptureHistoryPublishResult> publish(CaptureHistoryDraft draft) override {
         {
             std::lock_guard lock(m_stateMutex);
-            if (!m_options.writeAvailable || !m_indexHealthy || !m_policy.enabled) {
+            if (!m_options.writeAvailable || !m_indexHealthy ||
+                m_policy.mode == CaptureHistoryMode::Disabled) {
                 return readyFuture(
                     CaptureHistoryPublishResult{StorageResult::failure(QStringLiteral(
                                                     "Capture-history publication is unavailable")),
@@ -716,19 +739,9 @@ class CaptureHistoryRepositoryImpl final : public CaptureHistoryRepository {
     }
 
     std::optional<CaptureHistoryPayload> load(const CaptureHistoryRecord& record) const override {
-        return loadPayload(record, false);
-    }
-
-    std::optional<CaptureHistoryPayload>
-    loadPreservingRecord(const CaptureHistoryRecord& record) const override {
-        return loadPayload(record, true);
-    }
-
-    std::optional<CaptureHistoryPayload> loadPayload(const CaptureHistoryRecord& record,
-                                                     bool preserve) const {
         std::shared_lock access(m_relocationMutex);
         const auto stored = find(record);
-        if (!stored)
+        if (!stored || record.contentKind != CaptureHistoryContentKind::ScreenshotSession)
             return std::nullopt;
         const QDir directory(recordPath(record.id));
         const QString canvasPath = directory.filePath(stored->canvasFileName);
@@ -736,8 +749,7 @@ class CaptureHistoryRepositoryImpl final : public CaptureHistoryRepository {
         QFile canvas(canvasPath);
         CaptureHistoryPayload payload;
         if (!containedPath(m_root, canvasPath) || !canvas.open(QIODevice::ReadOnly)) {
-            if (!preserve)
-                readFailed(record);
+            readFailed(record);
             return std::nullopt;
         }
         payload.canvasHistory = canvas.read(kMaximumCanvasBytes + 1);
@@ -745,13 +757,12 @@ class CaptureHistoryRepositoryImpl final : public CaptureHistoryRepository {
         canvas.close();
         if (readError || payload.canvasHistory.size() != record.canvasBytes ||
             !validCanvas(payload.canvasHistory)) {
-            if (!preserve)
-                readFailed(record);
+            readFailed(record);
             return std::nullopt;
         }
         for (qsizetype i = 0; i < stored->displayFileNames.size(); ++i) {
             const auto image = readImage(record, directory.filePath(stored->displayFileNames[i]),
-                                         record.displays[i].imageSize, -1, preserve);
+                                         record.displays[i].imageSize);
             if (!image)
                 return std::nullopt;
             payload.displayImages.append(*image);
@@ -760,7 +771,7 @@ class CaptureHistoryRepositoryImpl final : public CaptureHistoryRepository {
                 const auto loaded =
                     readImage(record, directory.filePath(QStringLiteral("cursor_%1.png").arg(i)),
                               record.displays[i].cursor->pixelRect.size(),
-                              record.displays[i].cursor->encodedBytes, preserve);
+                              record.displays[i].cursor->encodedBytes);
                 if (!loaded)
                     return std::nullopt;
                 patch = *loaded;
@@ -857,6 +868,14 @@ class CaptureHistoryRepositoryImpl final : public CaptureHistoryRepository {
         return submit(std::move(command));
     }
 
+    void requestExpiryCleanup() override {
+        if (!m_options.writeAvailable || !needsMaintenance())
+            return;
+        Command command;
+        command.kind = Kind::Maintenance;
+        enqueue(std::move(command));
+    }
+
     void suspendWrites(bool suspended) override {
         std::lock_guard lock(m_queueMutex);
         m_suspended = suspended;
@@ -925,19 +944,16 @@ class CaptureHistoryRepositoryImpl final : public CaptureHistoryRepository {
     }
 
     std::optional<QImage> readImage(const CaptureHistoryRecord& record, const QString& path,
-                                    const QSize& size, qint64 encodedBytes = -1,
-                                    bool preserve = false) const {
+                                    const QSize& size, qint64 encodedBytes = -1) const {
         observe(CaptureHistoryOperation::PayloadRead);
         if (!containedPath(m_root, path) ||
             (encodedBytes >= 0 && QFileInfo(path).size() != encodedBytes)) {
-            if (!preserve)
-                readFailed(record);
+            readFailed(record);
             return std::nullopt;
         }
         const QImage image = decodeImage(path);
         if (image.isNull() || image.size() != size) {
-            if (!preserve)
-                readFailed(record);
+            readFailed(record);
             return std::nullopt;
         }
         return image;
@@ -997,9 +1013,12 @@ class CaptureHistoryRepositoryImpl final : public CaptureHistoryRepository {
     bool commit(Snapshot next, bool recordsChanged) {
         const QByteArray bytes = indexBytes(next);
         observe(CaptureHistoryOperation::IndexWrite);
-        if (!QDir().mkpath(m_root) || !containedPath(m_configurationDirectory, m_root) ||
-            !writeFile(m_indexPath, bytes)) {
+        if (!QDir().mkpath(m_root) || !containedPath(m_configurationDirectory, m_root)) {
             fail(QStringLiteral("Unable to commit the capture-history index"));
+            return false;
+        }
+        if (const auto write = writeFile(m_indexPath, bytes); !write.success) {
+            fail(write.error);
             return false;
         }
         install(std::move(next), bytes.size(), recordsChanged);
@@ -1021,7 +1040,8 @@ class CaptureHistoryRepositoryImpl final : public CaptureHistoryRepository {
         if (file.error() != QFileDevice::NoError || !document.isObject() ||
             (object.value(QStringLiteral("format_version")).toInteger() != kIndexVersion &&
              object.value(QStringLiteral("format_version")).toInteger() != 1 &&
-             object.value(QStringLiteral("format_version")).toInteger() != 2) ||
+             object.value(QStringLiteral("format_version")).toInteger() != 2 &&
+             object.value(QStringLiteral("format_version")).toInteger() != 3) ||
             !object.value(QStringLiteral("records")).isArray() ||
             !object.value(QStringLiteral("pending_deletions")).isArray()) {
             indexFailed();
@@ -1066,19 +1086,21 @@ class CaptureHistoryRepositoryImpl final : public CaptureHistoryRepository {
         fail(QStringLiteral("Unable to read the capture-history index; clear history to reset it"));
     }
 
-    bool hasExpired() const {
+    bool needsMaintenance() const {
+        const auto currentSnapshot = snapshot();
+        if (!currentSnapshot.pendingDeletions.isEmpty())
+            return true;
         const auto current = policy();
-        if (!current.enabled || current.keepPermanently)
+        if (current.keepPermanently)
             return false;
         const auto cutoff = m_options.clock().toUTC().addDays(-current.retentionDays);
-        const auto currentSnapshot = snapshot();
         return std::any_of(currentSnapshot.records.cbegin(), currentSnapshot.records.cend(),
                            [&](const auto& record) { return record.record.createdUtc < cutoff; });
     }
 
     void prune(Snapshot& next, bool capacity, const QString& protectedId = {}) const {
         const auto current = policy();
-        if (!current.enabled || current.keepPermanently)
+        if (current.keepPermanently)
             return;
         const auto cutoff = m_options.clock().toUTC().addDays(-current.retentionDays);
         qint64 bytes = 0;
@@ -1125,8 +1147,9 @@ class CaptureHistoryRepositoryImpl final : public CaptureHistoryRepository {
         return success;
     }
 
-    CaptureHistoryPublishResult publishNow(const CaptureHistoryDraft& draft) {
-        if (!policy().enabled)
+    CaptureHistoryPublishResult publishNow(CaptureHistoryDraft& draft) {
+        const auto current = policy();
+        if (current.mode == CaptureHistoryMode::Disabled)
             return {fail(QStringLiteral("Capture history is disabled")), {}};
         Snapshot next = snapshot();
         if (next.pendingDeletions.contains(draft.id) ||
@@ -1134,8 +1157,14 @@ class CaptureHistoryRepositoryImpl final : public CaptureHistoryRepository {
                         [&](const auto& r) { return r.record.id == draft.id; })) {
             return {fail(QStringLiteral("The capture-history ID already exists")), {}};
         }
+        if (current.mode == CaptureHistoryMode::ResultsOnly) {
+            draft.contentKind = CaptureHistoryContentKind::ResultOnly;
+            draft.canvasHistory.clear();
+            draft.displays.clear();
+            draft.cursorVisible = false;
+            draft.cursorAvailable = false;
+        }
         EncodedDraft encoded;
-        const auto current = policy();
         const qint64 quota = current.keepPermanently
                                  ? kMaximumStoredBytes
                                  : static_cast<qint64>(current.maxDiskMiB) * kMiB;
@@ -1148,26 +1177,28 @@ class CaptureHistoryRepositoryImpl final : public CaptureHistoryRepository {
             !containedPath(m_configurationDirectory, m_recordsRoot)) {
             return {fail(QStringLiteral("Unable to create the capture-history directory")), {}};
         }
-        const QString temporary =
-            QStringLiteral(".tmp-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        QDir root(m_recordsRoot);
-        if (root.exists(draft.id) || !root.mkdir(temporary)) {
-            return {fail(QStringLiteral("Unable to create a temporary history record")), {}};
+        // The index publishes the record. Renaming a populated directory here would fail on
+        // Windows if another process opened one of its payloads without delete sharing.
+        if (!QDir(m_recordsRoot).mkdir(draft.id)) {
+            return {fail(QCoreApplication::translate(
+                        "CaptureHistoryRepository",
+                        "Unable to create the screenshot history entry folder")),
+                    {}};
         }
-        const QString temporaryPath = root.filePath(temporary);
-        bool wrote = true;
-        for (auto it = encoded.files.cbegin(); wrote && it != encoded.files.cend(); ++it) {
-            wrote = writeFile(QDir(temporaryPath).filePath(it.key()), it.value());
-        }
-        if (!wrote || !root.rename(temporary, draft.id)) {
-            QDir(temporaryPath).removeRecursively();
-            return {fail(QStringLiteral("Unable to write a capture-history record")), {}};
+        QDir directory(recordPath(draft.id));
+        for (auto it = encoded.files.cbegin(); it != encoded.files.cend(); ++it) {
+            const auto write = writeFile(directory.filePath(it.key()), it.value());
+            if (!write.success) {
+                directory.removeRecursively();
+                return {fail(write.error), {}};
+            }
+            observe(CaptureHistoryOperation::PayloadWritten);
         }
         next.records.append(encoded.stored);
         sortRecords(next.records);
         prune(next, true, draft.id);
         if (!commit(std::move(next), true)) {
-            QDir(recordPath(draft.id)).removeRecursively();
+            directory.removeRecursively();
             return {StorageResult::failure(lastError()), {}};
         }
         changed();
@@ -1299,6 +1330,12 @@ class CaptureHistoryRepositoryImpl final : public CaptureHistoryRepository {
                 return;
             }
         }
+        // Capture admission changes immediately, even if an earlier write occupies the worker.
+        // Limit changes and expiry maintenance still complete in queue order.
+        if (command.kind == Kind::Policy) {
+            std::lock_guard stateLock(m_stateMutex);
+            m_policy.mode = command.policy.mode;
+        }
         if (command.kind == Kind::ReadFailure)
             m_failedReads.insert(command.record.id);
         if (command.kind == Kind::Publish)
@@ -1366,18 +1403,11 @@ class CaptureHistoryRepositoryImpl final : public CaptureHistoryRepository {
                         }
                         break;
                     case Kind::Policy: {
-                        const auto previous = policy();
                         {
                             std::lock_guard lock(m_stateMutex);
-                            m_policy = command.policy;
+                            static_cast<HistoryRetentionLimits&>(m_policy) = command.policy;
                         }
-                        if (command.policy.enabled &&
-                            (!previous.enabled ||
-                             previous.keepPermanently != command.policy.keepPermanently ||
-                             previous.retentionDays != command.policy.retentionDays))
-                            result = maintenance();
-                        else if (!cleanup())
-                            result = StorageResult::failure(lastError());
+                        result = maintenance();
                         break;
                     }
                     }

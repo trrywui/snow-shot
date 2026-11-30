@@ -107,7 +107,8 @@ typedef enum SnowActiveTool {
     SNOW_ACTIVE_TOOL_DISTANCE = 17,
     SNOW_ACTIVE_TOOL_ANGLE = 18,
     SNOW_ACTIVE_TOOL_MAGNIFIER = 19,
-    SNOW_ACTIVE_TOOL_SPEECH_BUBBLE = 20
+    SNOW_ACTIVE_TOOL_SPEECH_BUBBLE = 20,
+    SNOW_ACTIVE_TOOL_BRACKET = 21
 } SnowActiveTool;
 #define SNOW_ACTIVE_TOOL_FILTER SNOW_ACTIVE_TOOL_RECTANGLE_FILTER
 #define SNOW_ACTIVE_TOOL_HIGHLIGHT SNOW_ACTIVE_TOOL_RECTANGLE_HIGHLIGHT
@@ -146,7 +147,9 @@ typedef enum SnowStyleToolbarSource {
     SNOW_STYLE_TOOLBAR_SOURCE_DEFAULT_MAGNIFIER = 30,
     SNOW_STYLE_TOOLBAR_SOURCE_SELECTED_MAGNIFIER = 31,
     SNOW_STYLE_TOOLBAR_SOURCE_DEFAULT_SPEECH_BUBBLE = 32,
-    SNOW_STYLE_TOOLBAR_SOURCE_SELECTED_SPEECH_BUBBLE = 33
+    SNOW_STYLE_TOOLBAR_SOURCE_SELECTED_SPEECH_BUBBLE = 33,
+    SNOW_STYLE_TOOLBAR_SOURCE_DEFAULT_BRACKET = 34,
+    SNOW_STYLE_TOOLBAR_SOURCE_SELECTED_BRACKET = 35
 } SnowStyleToolbarSource;
 #define SNOW_STYLE_TOOLBAR_SOURCE_DEFAULT_FILTER SNOW_STYLE_TOOLBAR_SOURCE_DEFAULT_RECTANGLE_FILTER
 #define SNOW_STYLE_TOOLBAR_SOURCE_SELECTED_FILTER                                                  \
@@ -306,7 +309,8 @@ typedef enum SnowCursorStyle {
     SNOW_CURSOR_STYLE_CORNER_RADIUS = 11,
     SNOW_CURSOR_STYLE_HIDDEN = 12,
     SNOW_CURSOR_STYLE_STROKE = 13,
-    SNOW_CURSOR_STYLE_ERASER = 14
+    SNOW_CURSOR_STYLE_ERASER = 14,
+    SNOW_CURSOR_STYLE_SERIAL_NUMBER = 15
 } SnowCursorStyle;
 
 typedef enum SnowSceneDisplayItemKind {
@@ -452,7 +456,8 @@ typedef enum SnowOverlayRectKind {
     SNOW_OVERLAY_RECT_SPEECH_BUBBLE_ADD_TAIL_HANDLE = 17,
     SNOW_OVERLAY_RECT_SPEECH_BUBBLE_TAIL_BASE_HANDLE = 18,
     SNOW_OVERLAY_RECT_SPEECH_BUBBLE_TAIL_TIP_HANDLE = 19,
-    SNOW_OVERLAY_RECT_SHAPE_TEXT_HANDLE = 20
+    SNOW_OVERLAY_RECT_SHAPE_TEXT_HANDLE = 20,
+    SNOW_OVERLAY_RECT_RECTANGLE_FILTER_OUTLINE = 21
 } SnowOverlayRectKind;
 
 typedef enum SnowSnapGuideKind {
@@ -663,7 +668,11 @@ typedef enum SnowDistanceUnit {
     SNOW_DISTANCE_UNIT_CM = 1,
     SNOW_DISTANCE_UNIT_M = 2,
     SNOW_DISTANCE_UNIT_KM = 3,
-    SNOW_DISTANCE_UNIT_MM = 4
+    SNOW_DISTANCE_UNIT_MM = 4,
+    SNOW_DISTANCE_UNIT_PT = 5,
+    SNOW_DISTANCE_UNIT_IN = 6,
+    SNOW_DISTANCE_UNIT_FT = 7,
+    SNOW_DISTANCE_UNIT_UM = 8
 } SnowDistanceUnit;
 
 typedef struct SnowDistanceStyle {
@@ -701,6 +710,14 @@ typedef enum SnowAngleType {
     SNOW_ANGLE_TYPE_DIRECTED = 0,
     SNOW_ANGLE_TYPE_INTERIOR = 1,
 } SnowAngleType;
+
+typedef struct SnowBracketStyle {
+    SnowColorRgba8 stroke;
+    double stroke_width;
+} SnowBracketStyle;
+#define SNOW_BRACKET_STYLE_PROPERTY_STROKE (1u << 0)
+#define SNOW_BRACKET_STYLE_PROPERTY_STROKE_WIDTH (1u << 1)
+#define SNOW_BRACKET_STYLE_PROPERTY_ALL 3u
 
 typedef struct SnowAngleStyle {
     SnowColorRgba8 stroke;
@@ -766,12 +783,39 @@ typedef struct SnowStyleToolbarState {
     SnowDistanceStyle distance_style;
     uint32_t distance_style_mixed;
     SnowAngleStyle angle_style;
+    SnowBracketStyle bracket_style;
     uint32_t angle_style_mixed;
+    uint32_t bracket_style_mixed;
     /* Calibrated length before applying the factor; zero without a single valid distance. */
     double distance_measured_length;
     SnowMagnifierStyle magnifier_style;
     uint32_t magnifier_style_mixed;
 } SnowStyleToolbarState;
+
+typedef enum SnowCreationStyleQuery {
+    SNOW_CREATION_STYLE_TEXT_SELECTION = 0,
+    SNOW_CREATION_STYLE_TEXT_DRAFT = 1,
+    SNOW_CREATION_STYLE_ARROW = 2
+} SnowCreationStyleQuery;
+
+/* Scenario masks describe the creation preferences targeted by one edit. */
+#define SNOW_TEXT_SCENARIO_STANDALONE 1u
+#define SNOW_TEXT_SCENARIO_SERIAL_NUMBER 2u
+#define SNOW_TEXT_SCENARIO_SPEECH_BUBBLE 4u
+#define SNOW_TEXT_SCENARIO_SHAPE 8u
+#define SNOW_TEXT_SCENARIO_ARROW 16u
+#define SNOW_ARROW_SCENARIO_STANDALONE 1u
+#define SNOW_ARROW_SCENARIO_SERIAL_NUMBER 2u
+
+typedef struct SnowTextAndArrowCreationStyles {
+    SnowTextStyle text;
+    SnowTextStyle serial_number_text;
+    SnowTextStyle speech_bubble_text;
+    SnowTextStyle shape_text;
+    SnowTextStyle arrow_text;
+    SnowShapeStyle arrow;
+    SnowShapeStyle serial_number_arrow;
+} SnowTextAndArrowCreationStyles;
 
 typedef struct SnowStyleDefaults {
     SnowShapeStyle rectangle;
@@ -790,6 +834,7 @@ typedef struct SnowStyleDefaults {
     SnowRectangleShape spotlight_shape;
     SnowDistanceStyle distance;
     SnowAngleStyle angle;
+    SnowBracketStyle bracket;
     SnowCornerRadii spotlight_corner_radii;
     SnowMagnifierStyle magnifier;
     SnowShapeStyle speech_bubble;
@@ -985,6 +1030,7 @@ typedef struct SnowSpeechBubbleTextLayoutMetrics {
     double minimum_grapheme_width;
     double text_ink_reserve;
 } SnowSpeechBubbleTextLayoutMetrics;
+void snow_clear_speech_bubble_geometry_cache_for_current_thread(void);
 uint32_t snow_runtime_speech_bubble_text_count(SnowRuntime runtime);
 SnowError snow_viewport_get_speech_bubble_text_target(SnowRuntime runtime, SnowViewport viewport,
                                                       uint8_t use_point, double x, double y,
@@ -1473,6 +1519,15 @@ SnowError snow_runtime_visit_smart_erase(SnowRuntime runtime,
                                                          const SnowSceneDisplayItem* item),
                                          void* context);
 
+/* Read-only next badge at the pointer's view position, using current creation defaults.
+ * The visitor borrows the item and its pointer fields only for the callback's duration,
+ * must copy retained data, and must not reenter the runtime. Placement snapping is
+ * resolved for stroke seeds; the native cursor remains centered on its hotspot. */
+SnowError snow_viewport_visit_serial_number_cursor_preview(
+    SnowRuntime runtime, SnowViewport viewport, double view_x, double view_y,
+    SnowModifiers modifiers, void (*visitor)(void* context, const SnowSceneDisplayItem* item),
+    void* context);
+
 typedef struct SnowOverlayDisplayItem {
     SnowOverlayDisplayItemKind kind;
     SnowOverlayRectKind rect_kind;
@@ -1547,6 +1602,11 @@ SnowError snow_runtime_end_presentation_update_ex(SnowRuntime runtime,
 
 SnowError snow_runtime_set_automatically_select_newly_created_elements_ex(
     SnowRuntime runtime, uint8_t enabled, SnowChangedViewportList* out_changed_viewports);
+
+// Creation preferences only; preserves document content, selection, drafts and history.
+SnowError snow_runtime_set_creation_color_ex(SnowRuntime runtime, uint8_t enabled,
+                                             SnowColorRgba8 color,
+                                             SnowChangedViewportList* out_changed_viewports);
 
 SnowError snow_runtime_set_automatic_selection_excluded_tools_ex(
     SnowRuntime runtime, uint64_t tools, SnowChangedViewportList* out_changed_viewports);
@@ -1662,6 +1722,10 @@ SnowError snow_viewport_set_magnifier_style_patch_ex(
 SnowError snow_viewport_set_angle_style_patch_ex(SnowRuntime runtime, SnowViewport viewport,
                                                  const SnowAngleStyle* style, uint32_t properties,
                                                  SnowChangedViewportList* out_changed_viewports);
+SnowError snow_viewport_set_bracket_style_patch_ex(SnowRuntime runtime, SnowViewport viewport,
+                                                   const SnowBracketStyle* style,
+                                                   uint32_t properties,
+                                                   SnowChangedViewportList* out_changed_viewports);
 SnowError snow_viewport_adjust_angle_value_ex(SnowRuntime runtime, SnowViewport viewport,
                                               double delta_radians,
                                               SnowChangedViewportList* out_changed_viewports);
@@ -1705,6 +1769,21 @@ SnowError snow_viewport_patch_text_style_ex(SnowRuntime runtime, SnowViewport vi
                                             uint32_t layout_count,
                                             SnowChangedViewportList* out_changed_viewports);
 
+/* Atomically replace creation preferences without editing the document or its history. */
+SnowError
+snow_runtime_set_text_and_arrow_creation_styles_ex(SnowRuntime runtime,
+                                                   const SnowTextAndArrowCreationStyles* styles,
+                                                   SnowChangedViewportList* out_changed_viewports);
+SnowError snow_runtime_get_text_creation_style(SnowRuntime runtime, uint32_t scenario,
+                                               SnowTextStyle* out_style);
+/* Returns an OR of the matching scenario bits. Arrow queries include the active arrow gesture. */
+SnowError snow_viewport_get_creation_style_targets(SnowRuntime runtime, SnowViewport viewport,
+                                                   SnowCreationStyleQuery query,
+                                                   uint32_t* out_targets);
+SnowError
+snow_viewport_remember_draft_text_style_ex(SnowRuntime runtime, SnowViewport viewport,
+                                           const SnowTextStyle* style, uint32_t properties,
+                                           SnowChangedViewportList* out_changed_viewports);
 SnowError snow_viewport_set_text_creation_style_ex(SnowRuntime runtime, SnowViewport viewport,
                                                    const SnowTextStyle* style, uint32_t properties,
                                                    SnowChangedViewportList* out_changed_viewports);

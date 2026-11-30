@@ -2,18 +2,18 @@
 #include "snow_shot/runtime/runtimeactivitytracker.h"
 #include "nativeprintbackend.h"
 #include "screenshotprintdiagnostics.h"
+#include "snow_shot/presentation/screenshotexportcoordinator.h"
+#include "../../image/snowimageopacity.h"
 
 #include <QApplication>
 #include <QCoreApplication>
 #include <QColorSpace>
-#include <QFutureWatcher>
 #include <QElapsedTimer>
 #include <QPainter>
 #include <QPointer>
 #include <QThread>
 #include <QUuid>
 #include <QWidget>
-#include <QtConcurrentRun>
 
 #include <algorithm>
 #include <atomic>
@@ -23,7 +23,21 @@
 using snow_shot::print_detail::logPrintEvent;
 using snow_shot::print_detail::printStatusName;
 
+namespace {
+ScreenshotPrintService::NativeBackend withCancellation(ScreenshotPrintService::Backend backend) {
+    if (!backend)
+        return {};
+    return [backend = std::move(backend)](QWidget* owner, QImage image,
+                                          ScreenshotPrintService::Completion done,
+                                          ScreenshotPrintService::CancelNative&) {
+        backend(owner, std::move(image), std::move(done));
+    };
+}
+} // namespace
+
 struct ScreenshotPrintService::Request {
+    enum class BackendPhase { Pending, Starting, Active, Cancelling };
+
     snow_shot::runtime::RuntimeActivityLease activity =
         snow_shot::runtime::RuntimeActivityTracker::shared().acquire();
     QString operation = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -33,8 +47,11 @@ struct ScreenshotPrintService::Request {
     QImage image;
     std::shared_ptr<std::atomic_bool> cancelled = std::make_shared<std::atomic_bool>(false);
     Completion completion;
+    CancelNative cancelNative;
+    BackendPhase backendPhase = BackendPhase::Pending;
     bool legacy = false;
     bool completed = false;
+    ScreenshotExportJobHandle preparation;
     QMetaObject::Connection ownerDestroyed;
     QMetaObject::Connection receiverDestroyed;
 
@@ -47,12 +64,18 @@ struct ScreenshotPrintService::Request {
 
     ~Request() {
         cancelled->store(true, std::memory_order_release);
+        preparation.cancel();
         QObject::disconnect(ownerDestroyed);
         QObject::disconnect(receiverDestroyed);
     }
 };
 
 ScreenshotPrintService::ScreenshotPrintService(Backend primary, Backend legacy, QObject* parent)
+    : ScreenshotPrintService(withCancellation(std::move(primary)),
+                             withCancellation(std::move(legacy)), parent) {}
+
+ScreenshotPrintService::ScreenshotPrintService(NativeBackend primary, NativeBackend legacy,
+                                               QObject* parent)
     : QObject(parent), m_primary(std::move(primary)), m_legacy(std::move(legacy)) {}
 
 ScreenshotPrintService& ScreenshotPrintService::shared() {
@@ -68,19 +91,81 @@ bool ScreenshotPrintService::busy() const {
     return m_request != nullptr;
 }
 
+bool ScreenshotPrintService::cancel(QObject* receiver) {
+    Q_ASSERT(QThread::currentThread() == thread());
+    if (!receiver || !m_request || m_request->receiver != receiver || m_request->completed)
+        return false;
+    cancelRequest(m_request, "capture_cancelled");
+    return true;
+}
+
+void ScreenshotPrintService::cancelRequest(const std::shared_ptr<Request>& request,
+                                           const char* reason) {
+    if (m_request != request || request->completed)
+        return;
+    const auto active = request;
+    active->completed = true;
+    const auto activity = std::move(active->activity);
+    auto fields = active->fields();
+    fields.insert(QStringLiteral("status"), printStatusName(Status::Cancelled));
+    fields.insert(QStringLiteral("reason"), QString::fromLatin1(reason));
+    logPrintEvent("print.completed", fields);
+    active->cancelled->store(true, std::memory_order_release);
+    active->preparation.cancel();
+    QObject::disconnect(active->ownerDestroyed);
+    QObject::disconnect(active->receiverDestroyed);
+    active->image = {};
+    cancelBackend(active);
+    if (auto complete = std::move(active->completion); active->receiver && complete)
+        complete({Status::Cancelled, {}});
+}
+
+void ScreenshotPrintService::cancelBackend(const std::shared_ptr<Request>& request) {
+    if (m_request != request)
+        return;
+    if (auto cancel = std::move(request->cancelNative)) {
+        // Native cancellation can be asynchronous. Keep the admission slot until
+        // this backend confirms that its dialog and event hooks have retired.
+        request->backendPhase = Request::BackendPhase::Cancelling;
+        cancel();
+    } else if (request->backendPhase != Request::BackendPhase::Starting) {
+        m_request.reset();
+    }
+}
+
 QImage ScreenshotPrintService::opaqueImage(const QImage& image) {
     if (image.isNull())
         return {};
+    auto source = image;
+    if (source.colorSpace().isValid() && source.colorSpace() != QColorSpace(QColorSpace::SRgb))
+        source.convertToColorSpace(QColorSpace::SRgb);
+    if (source.isNull())
+        return {};
+    const bool nativeOpaque = source.format() == QImage::Format_RGB32 ||
+                              ((source.format() == QImage::Format_ARGB32 ||
+                                source.format() == QImage::Format_ARGB32_Premultiplied) &&
+                               snow_shot::image_codec::detail::imageAlphaContent(source) ==
+                                   ScreenshotImageAlphaContent::Opaque);
+    if (nativeOpaque) {
+        auto owner = std::make_unique<QImage>(std::move(source));
+        QImage view(
+            owner->constBits(), owner->width(), owner->height(), owner->bytesPerLine(),
+            QImage::Format_RGB32, [](void* context) { delete static_cast<QImage*>(context); },
+            owner.get());
+        if (view.isNull())
+            return {};
+        owner.release();
+        view.setColorSpace(QColorSpace::SRgb);
+        return view;
+    }
     QImage result(image.size(), QImage::Format_RGB32);
     if (result.isNull())
         return {};
     result.fill(Qt::white);
     QPainter painter(&result);
-    auto source = image;
-    if (source.colorSpace().isValid())
-        source.convertToColorSpace(QColorSpace::SRgb);
-    source.setDevicePixelRatio(1.0);
-    painter.drawImage(QPoint(), source);
+    // Keep the source palette and format metadata. Explicit pixel bounds ignore its DPR
+    // without detaching the source or constructing an incomplete raw-buffer view.
+    painter.drawImage(result.rect(), source, source.rect());
     result.setColorSpace(QColorSpace::SRgb);
     return result;
 }
@@ -121,31 +206,17 @@ bool ScreenshotPrintService::printImage(QObject* receiver, QWidget* owner, QImag
     fields.insert(QStringLiteral("pixel_format"), static_cast<int>(snapshot.format()));
     fields.insert(QStringLiteral("dpr"), snapshot.devicePixelRatio());
     logPrintEvent("print.accepted", fields);
-    const auto abandon = [this, request](const char* reason) {
-        if (m_request != request || request->completed)
-            return;
-        request->completed = true;
-        const auto activity = std::move(request->activity);
-        auto fields = request->fields();
-        fields.insert(QStringLiteral("status"), printStatusName(Status::Cancelled));
-        fields.insert(QStringLiteral("reason"), QString::fromLatin1(reason));
-        logPrintEvent("print.completed", fields);
-        request->cancelled->store(true, std::memory_order_release);
-        m_request.reset();
-        QObject::disconnect(request->ownerDestroyed);
-        QObject::disconnect(request->receiverDestroyed);
-        if (request->receiver)
-            request->completion({Status::Cancelled, {}});
+    const auto abandon = [this, weak = std::weak_ptr(request)](const char* reason) {
+        if (const auto active = weak.lock())
+            cancelRequest(active, reason);
     };
     request->ownerDestroyed =
         connect(owner, &QObject::destroyed, this, [abandon] { abandon("owner_destroyed"); });
     if (receiver != owner)
         request->receiverDestroyed = connect(receiver, &QObject::destroyed, this,
                                              [abandon] { abandon("receiver_destroyed"); });
-    auto* watcher = new QFutureWatcher<QImage>(this);
-    connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, request, watcher] {
-        const QImage prepared = watcher->result();
-        watcher->deleteLater();
+    auto completedPreparation = [this, request](ScreenshotExportTaskResult result) {
+        const QImage prepared = std::move(result.image);
         if (m_request != request || request->completed)
             return;
         request->image = prepared;
@@ -155,14 +226,32 @@ bool ScreenshotPrintService::printImage(QObject* receiver, QWidget* owner, QImag
         logPrintEvent(prepared.isNull() ? "print.preparation_failed" : "print.prepared", fields,
                       prepared.isNull() ? QtWarningMsg : QtInfoMsg);
         startBackend(request, false);
-    });
-    watcher->setFuture(QtConcurrent::run(snow_shot::runtime::trackRuntimeWork(
-        [snapshot = std::move(snapshot), cancelled = request->cancelled] {
-            if (cancelled->load(std::memory_order_acquire))
-                return QImage{};
-            QImage prepared = opaqueImage(snapshot);
-            return cancelled->load(std::memory_order_acquire) ? QImage{} : prepared;
-        })));
+    };
+    const bool native = snapshot.format() == QImage::Format_RGB32 &&
+                        (!snapshot.colorSpace().isValid() ||
+                         snapshot.colorSpace() == QColorSpace(QColorSpace::SRgb));
+    const qint64 workingBytes = native ? 4096
+                                       : snapshot.sizeInBytes() +
+                                             qint64(snapshot.width()) * snapshot.height() * 4 +
+                                             4 * 1024 * 1024;
+    request->preparation = ScreenshotExportCoordinator::shared().submit(
+        this, ScreenshotExportCoordinator::Priority::Foreground,
+        [snapshot = std::move(snapshot),
+         cancelled = request->cancelled](const ScreenshotExportCancellation& cancellation) {
+            ScreenshotExportTaskResult result;
+            if (!cancelled->load(std::memory_order_acquire) &&
+                !cancellation.isCancellationRequested())
+                result.image = opaqueImage(snapshot);
+            if (cancelled->load(std::memory_order_acquire) ||
+                cancellation.isCancellationRequested())
+                return ScreenshotExportTaskResult::failure(ScreenshotExportFailureStage::Cancelled,
+                                                           {});
+            return result;
+        },
+        completedPreparation, workingBytes);
+    if (!request->preparation.isValid())
+        QMetaObject::invokeMethod(
+            this, [completedPreparation] { completedPreparation({}); }, Qt::QueuedConnection);
     return true;
 }
 
@@ -181,21 +270,26 @@ void ScreenshotPrintService::startBackend(const std::shared_ptr<Request>& reques
     }
     request->legacy = legacy;
     const QPointer<ScreenshotPrintService> guard(this);
-    const auto finished = [guard, request, legacy](Result result) {
+    const auto finished = [guard, weak = std::weak_ptr(request), legacy](Result result) {
         if (!guard)
             return;
         QMetaObject::invokeMethod(
             guard,
-            [guard, request, legacy, result = std::move(result)]() mutable {
-                if (!guard || guard->m_request != request || request->completed ||
-                    request->legacy != legacy)
+            [guard, weak, legacy, result = std::move(result)]() mutable {
+                const auto active = weak.lock();
+                if (!guard || !active || guard->m_request != active || active->legacy != legacy)
                     return;
+                if (active->completed) {
+                    guard->m_request.reset();
+                    return;
+                }
                 if (result.status == Status::Unavailable && !legacy && guard->m_legacy &&
-                    request->receiver && request->owner) {
-                    auto fields = request->fields();
+                    active->receiver && active->owner) {
+                    auto fields = active->fields();
                     fields.insert(QStringLiteral("status"), printStatusName(result.status));
                     logPrintEvent("print.fallback", fields, QtWarningMsg);
-                    guard->startBackend(request, true);
+                    active->cancelNative = {};
+                    guard->startBackend(active, true);
                     return;
                 }
                 if (result.status == Status::Unavailable) {
@@ -204,17 +298,19 @@ void ScreenshotPrintService::startBackend(const std::shared_ptr<Request>& reques
                         result.error = QCoreApplication::translate(
                             "ScreenshotPrintService", "The native print interface is unavailable");
                 }
-                request->completed = true;
-                const auto activity = std::move(request->activity);
-                auto fields = request->fields();
+                active->completed = true;
+                const auto activity = std::move(active->activity);
+                auto fields = active->fields();
                 fields.insert(QStringLiteral("status"), printStatusName(result.status));
                 logPrintEvent("print.completed", fields,
                               result.status == Status::Failed ? QtWarningMsg : QtInfoMsg);
                 guard->m_request.reset();
-                QObject::disconnect(request->ownerDestroyed);
-                QObject::disconnect(request->receiverDestroyed);
-                if (request->receiver)
-                    request->completion(std::move(result));
+                QObject::disconnect(active->ownerDestroyed);
+                QObject::disconnect(active->receiverDestroyed);
+                if (result.status == Status::Submitted)
+                    result.submittedImage = active->image;
+                if (auto complete = std::move(active->completion); active->receiver && complete)
+                    complete(std::move(result));
             },
             Qt::QueuedConnection);
     };
@@ -225,7 +321,15 @@ void ScreenshotPrintService::startBackend(const std::shared_ptr<Request>& reques
                                               "The image could not be prepared for printing")});
     } else if (backend) {
         logPrintEvent("print.backend_started", request->fields());
-        backend(request->owner, request->image, finished);
+        request->backendPhase = Request::BackendPhase::Starting;
+        backend(request->owner, request->image, finished, request->cancelNative);
+        if (!guard || guard->m_request != request || request->legacy != legacy ||
+            request->backendPhase != Request::BackendPhase::Starting)
+            return;
+        request->backendPhase = Request::BackendPhase::Active;
+        // Startup can pump events before the cancellation hook has been installed.
+        if (request->completed)
+            guard->cancelBackend(request);
     } else {
         logPrintEvent("print.backend_unavailable", request->fields(), QtWarningMsg);
         finished({Status::Unavailable, {}});

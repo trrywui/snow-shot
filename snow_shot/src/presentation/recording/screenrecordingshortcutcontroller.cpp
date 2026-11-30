@@ -1,5 +1,6 @@
 #include "snow_shot/presentation/canvashistoryshortcuts.h"
 #include "snow_shot/presentation/screenrecordingshortcutcontroller.h"
+#include "snow_shot/shortcuts/annotationoptionshortcut.h"
 #include "recordingaudiogainpopover.h"
 #include "widgets/popover.h"
 #include "widgets/select.h"
@@ -19,6 +20,7 @@ ScreenRecordingShortcutController::ScreenRecordingShortcutController(
     : QObject(parent), m_area(&area), m_toolbar(&toolbar), m_shortcutManager(this) {
     m_shortcutManager.addScopeWindow(&area);
     m_shortcutManager.addScopeWindow(&toolbar);
+    m_shortcutManager.addScopeWindow(toolbar.autoHideControlWindow());
     connect(toolbar.palette(), &ScreenshotToolPalette::materializedScope, this,
             [this](QWidget* scope) { m_shortcutManager.addScopeWindow(scope); });
 
@@ -29,6 +31,8 @@ ScreenRecordingShortcutController::ScreenRecordingShortcutController(
         binding.priority = ShortcutManager::StandardPriority::DrawingShortcut;
         binding.canActivate = [this, toolId = tool.key()](const auto& context) {
             return canActivate(context) && !m_area->drawingBlocked() &&
+                   (toolId != snow_shot::shortcuts::kCycleAnnotationToolOptions ||
+                    !ShortcutManager::inputTargetsPopup(context)) &&
                    m_toolbar->palette()->canActivateDrawingShortcut(toolId);
         };
         binding.activate = [this, toolId = tool.key()](const auto&) {
@@ -138,6 +142,32 @@ bool ScreenRecordingShortcutController::canActivate(
             const QWidget* content = popup->popover()->contentWidget();
             if ((content && (content == receiver || content->isAncestorOf(receiver))) ||
                 (context.event && context.event->key() == Qt::Key_Escape))
+                return false;
+        }
+        auto* followOptions = m_toolbar->palette()->recordingFollowMousePopover();
+        if (followOptions && receiver == followOptions->sourceWidget() && context.event &&
+            context.event->key() == Qt::Key_Space && context.event->modifiers() == Qt::NoModifier)
+            return false;
+        for (const auto* popup :
+             {m_toolbar->palette()->recordingKeyboardPopover(), followOptions}) {
+            if (!popup)
+                continue;
+            const bool opensOptions = receiver == popup->sourceWidget() && context.event &&
+                                      context.event->key() == Qt::Key_Down &&
+                                      (context.event->modifiers() == Qt::NoModifier ||
+                                       context.event->modifiers() == Qt::AltModifier);
+            if (opensOptions)
+                return false;
+            const QWidget* content = popup->contentWidget();
+            const bool optionsFocused =
+                content && context.focusWidget &&
+                (content == context.focusWidget || content->isAncestorOf(context.focusWidget));
+            const QWidget* surface = popup->surfaceWidget();
+            const bool optionsReceiver =
+                (content && (content == receiver || content->isAncestorOf(receiver))) ||
+                (surface && (surface == receiver || surface->isAncestorOf(receiver)));
+            if (popup->isVisible() && (optionsFocused || optionsReceiver ||
+                                       (context.event && context.event->key() == Qt::Key_Escape)))
                 return false;
         }
     }

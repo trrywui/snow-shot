@@ -43,7 +43,7 @@ class ScreenshotToolPaletteHost final : public QWidget {
     bool stepSelectionOpacity(int direction);
     bool stepSpotlightOpacity(int direction);
     bool stepFilterIntensity(int direction);
-    bool stepPenFilterStrokeWidth(int direction);
+    bool stepBrushFilterStrokeWidth(int direction);
     bool stepWatermarkFontSize(int direction);
     void setShadowMargins(const QMargins& margins);
     void setPhysicalScale(qreal scale);
@@ -55,7 +55,7 @@ class ScreenshotToolPaletteHost final : public QWidget {
     void setScrollingScreenshotMode(bool enabled);
     void setActiveTool(ScreenshotToolPalette::Tool tool);
     void clearActiveTool();
-    bool handleToolbarWheel(QWheelEvent* event);
+    bool handleToolbarWheel(QWheelEvent* event, const QWidget* receiver);
     void cancelDrag();
 
   signals:

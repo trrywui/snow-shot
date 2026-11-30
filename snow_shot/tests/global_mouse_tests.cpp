@@ -2,14 +2,13 @@
 #include "snow_shot/presentation/globalshortcutmanager.h"
 #include "snow_shot/presentation/screenshotglobalmousedrag.h"
 #include "snow_shot/storage/applicationstorage.h"
+#include "snow_shot/storage/settingsadapters.h"
 
 #include <QApplication>
 #include <QHash>
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QTemporaryDir>
-#include <QTimer>
-#include <QThread>
 #include <array>
 #include <atomic>
 #include <cstdlib>
@@ -52,7 +51,7 @@ void everyCombinationMatchesExactlyAndLatchesItsAction() {
     const std::array buttons{QStringLiteral("left_drag"), QStringLiteral("right_drag"),
                              QStringLiteral("wheel_drag"), QStringLiteral("side_button_1_drag"),
                              QStringLiteral("side_button_2_drag")};
-    const std::array actions{Action::ScreenshotCopy,        Action::ScreenshotFixed,
+    const std::array actions{Action::ScreenshotCopy,        Action::ScreenshotPinToScreen,
                              Action::ScreenshotOcr,         Action::ScreenshotOcrCopy,
                              Action::ScreenshotTranslation, Action::ScreenshotQuickSave,
                              Action::ScreenshotSave,        Action::ScreenRecording};
@@ -164,6 +163,8 @@ void multipleKeysMustBeHeldTogetherOnlyAtActivation() {
 void directButtonDragPreservesQtInputAndLatchesAction() {
     GlobalMouseGesture gesture;
     const auto begin = gesture.beginButtonDrag(Action::ScreenshotOcr, {-20, 30});
+    require(begin.event && begin.event->fromSettingsButton,
+            "direct presses carry their admission origin");
     require(begin.event && !begin.consumed && begin.activationModifiers == GlobalMouseModifiers{} &&
                 begin.event->action == Action::ScreenshotOcr &&
                 begin.event->position == QPoint(-20, 30),
@@ -180,7 +181,7 @@ void directButtonDragPreservesQtInputAndLatchesAction() {
     require(!gesture.handle({InputKind::Release, {60, 90}, Qt::LeftButton}, {}).event,
             "duplicate local releases must not execute twice");
     gesture.cancel(begin.event->id);
-    const auto next = gesture.beginButtonDrag(Action::ScreenshotFixed, {});
+    const auto next = gesture.beginButtonDrag(Action::ScreenshotPinToScreen, {});
     require(next.event.has_value(), "a completed local drag must allow another gesture");
     gesture.cancel(next.event->id);
     require(!gesture.handle({InputKind::Release, {}, Qt::LeftButton}, {}).consumed,
@@ -196,7 +197,7 @@ void suppressionAndCancellationPreserveInputPairs() {
     require(!gesture.handle(press, config).consumed, "busy capture must leave desktop input alone");
     config.captureAvailable = true;
     config.bindings.push_back(
-        {Action::ScreenshotFixed, GlobalMouseModifier::Control, Qt::LeftButton});
+        {Action::ScreenshotPinToScreen, GlobalMouseModifier::Control, Qt::LeftButton});
     require(!gesture.handle(press, config).event, "ambiguous persisted bindings must fail closed");
     config.bindings.removeLast();
     auto injected = press;
@@ -259,28 +260,6 @@ void selectionRetainsThePhysicalAnchorUntilReady() {
             "cancelled sessions cannot be revived");
 }
 
-void revealRefreshCatchesUpToLiveCursorOnlyWhileDragging() {
-    ScreenshotGlobalMouseDrag drag;
-    drag.begin(7, {100, 100});
-    require(drag.update(7, {200, 200}) && !drag.ready(),
-            "a pending drag must buffer paced movement before readiness");
-    drag.setReady();
-    drag.refreshEndFromLivePosition(QPoint(319, 407));
-    require(drag.start() == QPoint(100, 100) && drag.end() == QPoint(319, 407) && !drag.released(),
-            "activation must adopt the live cursor instead of the last paced event");
-    drag.refreshEndFromLivePosition(std::nullopt);
-    require(drag.end() == QPoint(319, 407),
-            "an unavailable cursor position must keep the buffered end point");
-    require(drag.update(7, {400, 400}, true), "a release after activation must buffer normally");
-    drag.refreshEndFromLivePosition(QPoint(900, 900));
-    require(drag.end() == QPoint(400, 400) && drag.released(),
-            "a buffered release must never be overridden by the live cursor");
-    ScreenshotGlobalMouseDrag inactive;
-    inactive.refreshEndFromLivePosition(QPoint(5, 5));
-    require(!inactive.active() && inactive.end() == QPoint(),
-            "a reset drag must ignore live-cursor refreshes");
-}
-
 class FakeBackend final : public GlobalMouseBackend {
   public:
     void start(Handler callback, FailureHandler error) override {
@@ -315,7 +294,7 @@ class FakeBackend final : public GlobalMouseBackend {
     int stops = 0;
 };
 
-class FakeHotkeyBackend final : public GlobalShortcutBackend {
+class FakeShortcutBackend final : public GlobalShortcutBackend {
   public:
     void setActivationHandler(ActivationHandler value) override {
         handler = std::move(value);
@@ -337,7 +316,7 @@ class FakeHotkeyBackend final : public GlobalShortcutBackend {
     QHash<int, snow_shot::shortcuts::ShortcutBinding> registrations;
 };
 
-void hotkeySuppressionNeverDisablesMouseGestures() {
+void fullscreenSuppressionRespectsInputScope() {
     QTemporaryDir temporary;
     require(temporary.isValid(), "test storage directory must be available");
     auto& storage = snow_shot::storage::ApplicationStorage::instance();
@@ -345,6 +324,9 @@ void hotkeySuppressionNeverDisablesMouseGestures() {
         storage.initialize({temporary.filePath(QStringLiteral("bin")), temporary.path()}));
     require(storage.isInitialized(), "test storage must initialize");
     auto& store = storage.configuration();
+    const snow_shot::storage::GlobalShortcutSettings settings;
+    require(settings.setFullscreenWindowFilter(QStringLiteral("all_windows")),
+            "test all-window hotkey suppression");
     const QString fullscreenKey =
         QStringLiteral("global_shortcuts/disable_on_focused_fullscreen_window");
     require(store.setValue(fullscreenKey, true), "initial fullscreen suppression must persist");
@@ -356,74 +338,120 @@ void hotkeySuppressionNeverDisablesMouseGestures() {
         "configure a mouse binding independently of platform defaults");
     {
         bool fullscreen = true;
-        auto hotkeyBackend = std::make_unique<FakeHotkeyBackend>();
-        auto* hotkeyInput = hotkeyBackend.get();
-        GlobalShortcutManager hotkeys(std::move(hotkeyBackend), nullptr,
-                                      [&fullscreen]() { return fullscreen; });
-        const snow_shot::shortcuts::ShortcutBinding screenshotKey{QStringLiteral("Ctrl+F9")};
-        require(hotkeys.setShortcuts(GlobalShortcutAction::Screenshot, {screenshotKey}),
-                "configure a screenshot hotkey while fullscreen is focused");
-        require(!hotkeyInput->registrations.values().contains(screenshotKey),
-                "initial fullscreen suppression must leave the screenshot hotkey unregistered");
-        int hotkeyActivations = 0;
-        QObject::connect(&hotkeys, &GlobalShortcutManager::activated, &hotkeys,
-                         [&hotkeyActivations](GlobalShortcutAction action) {
-                             hotkeyActivations += action == GlobalShortcutAction::Screenshot;
-                         });
+        bool fullscreenGame = false;
+        auto shortcutBackend = std::make_unique<FakeShortcutBackend>();
+        auto* shortcutInput = shortcutBackend.get();
+        GlobalShortcutManager shortcuts(
+            std::move(shortcutBackend), nullptr, [&fullscreen]() { return fullscreen; },
+            [&fullscreenGame]() { return fullscreenGame; });
         auto mouseBackend = std::make_unique<FakeBackend>();
         auto* mouseInput = mouseBackend.get();
         GlobalMouseManager mouse(std::move(mouseBackend));
+        QObject::connect(&shortcuts,
+                         &GlobalShortcutManager::focusedFullscreenMouseSuppressionChanged, &mouse,
+                         &GlobalMouseManager::setFocusedFullscreenSuppressionActive);
+        const snow_shot::shortcuts::ShortcutBinding screenshotKey{QStringLiteral("Ctrl+F9")};
+        require(shortcuts.setShortcuts(GlobalShortcutAction::Screenshot, {screenshotKey}),
+                "configure a screenshot hotkey while fullscreen is focused");
+        require(!shortcutInput->registrations.values().contains(screenshotKey),
+                "initial fullscreen suppression must leave the screenshot hotkey unregistered");
+        int shortcutActivations = 0;
+        QObject::connect(&shortcuts, &GlobalShortcutManager::activated, &shortcuts,
+                         [&shortcutActivations](GlobalShortcutAction action) {
+                             shortcutActivations += action == GlobalShortcutAction::Screenshot;
+                         });
         mouse.setCaptureAvailable(true);
         mouse.initialize();
-        const auto requireMouseActivation = [&]() {
-            GlobalMouseGesture gesture;
-            const GlobalMouseInput press{InputKind::Press,
-                                         {10, 20},
-                                         Qt::LeftButton,
+        const GlobalMouseInput press{InputKind::Press,
+                                     {10, 20},
+                                     Qt::LeftButton,
 #ifdef Q_OS_MACOS
-                                         GlobalMouseModifier::Command};
+                                     GlobalMouseModifier::Command};
 #else
-                                         GlobalMouseModifier::Super};
+                                     GlobalMouseModifier::Super};
 #endif
+        const auto requireMouseActivation = [&](bool enabled) {
+            GlobalMouseGesture gesture;
             const auto result = gesture.handle(press, mouseInput->configuration);
-            require(result.consumed && result.event &&
-                        result.event->action == Action::ScreenshotCopy,
-                    "hotkey suppression must leave configured mouse gestures active");
+            require(result.consumed == enabled && result.event.has_value() == enabled &&
+                        (!result.event || result.event->action == Action::ScreenshotCopy),
+                    "configured mouse gestures respect the effective mouse pause");
         };
-        requireMouseActivation();
+        requireMouseActivation(true);
         int lastScreenshotRegistrationId = 0;
         for (const bool enabled : {false, true}) {
-            hotkeys.setGlobalHotkeysEnabled(enabled);
+            shortcuts.setGlobalShortcutsEnabled(enabled);
             for (const bool suppressFullscreen : {false, true}) {
                 require(store.setValue(fullscreenKey, suppressFullscreen),
                         "fullscreen suppression changes must persist");
                 for (const bool focusedFullscreen : {false, true}) {
                     fullscreen = focusedFullscreen;
-                    hotkeys.refreshFocusedFullscreenState();
+                    shortcuts.refreshFocusedFullscreenState();
                     const bool expectedRegistered = enabled && !(suppressFullscreen && fullscreen);
-                    const int registrationId = hotkeyInput->registrations.key(screenshotKey);
+                    const int registrationId = shortcutInput->registrations.key(screenshotKey);
                     require((registrationId != 0) == expectedRegistered,
                             "hotkey suppression must release and restore the native binding");
-                    const int previousActivations = hotkeyActivations;
+                    const int previousActivations = shortcutActivations;
                     if (registrationId != 0) {
                         if (lastScreenshotRegistrationId != 0 &&
                             lastScreenshotRegistrationId != registrationId) {
-                            hotkeyInput->handler(lastScreenshotRegistrationId);
-                            require(hotkeyActivations == previousActivations,
+                            shortcutInput->handler(lastScreenshotRegistrationId);
+                            require(shortcutActivations == previousActivations,
                                     "restoring a hotkey must not reactivate its released ID");
                         }
-                        hotkeyInput->handler(registrationId);
+                        shortcutInput->handler(registrationId);
                         lastScreenshotRegistrationId = registrationId;
                     } else {
-                        hotkeyInput->handler(lastScreenshotRegistrationId);
+                        shortcutInput->handler(lastScreenshotRegistrationId);
                     }
-                    require(hotkeyActivations - previousActivations ==
+                    require(shortcutActivations - previousActivations ==
                                 static_cast<int>(expectedRegistered),
                             "global hotkeys must obey manual and fullscreen suppression");
-                    requireMouseActivation();
+                    requireMouseActivation(true);
                 }
             }
         }
+        require(store.setValue(fullscreenKey, true), "enable automatic disabling");
+        const auto shortcutsScope = QStringLiteral("global_shortcuts");
+        const auto mouseScope = QStringLiteral("global_mouse");
+        for (const auto& scope :
+             {QStringList{}, QStringList{shortcutsScope}, QStringList{mouseScope},
+              QStringList{shortcutsScope, mouseScope}}) {
+            require(settings.setFullscreenDisableScope(scope), "change the scope in fullscreen");
+            require(shortcutInput->registrations.values().contains(screenshotKey) ==
+                        !scope.contains(shortcutsScope),
+                    "global shortcut registration follows the selected fullscreen scope");
+            requireMouseActivation(!scope.contains(mouseScope));
+        }
+        mouse.beginButtonDrag(Action::ScreenshotCopy);
+        require(mouseInput->buttonDrags == 1, "fullscreen pause allows settings-button drags");
+        require(settings.setFullscreenWindowFilter(QStringLiteral("game_windows")),
+                "switch to game-only filtering while the same window is focused");
+        requireMouseActivation(true);
+        require(shortcutInput->registrations.values().contains(screenshotKey),
+                "the game filter restores shortcuts for a non-game window");
+
+        GlobalMouseGesture inProgress;
+        require(inProgress.handle(press, mouseInput->configuration).event.has_value(),
+                "begin a gesture before entering a matching fullscreen window");
+        fullscreenGame = true;
+        shortcuts.refreshFocusedFullscreenState();
+        requireMouseActivation(false);
+        const auto finished = inProgress.handle({InputKind::Release, {15, 25}, Qt::LeftButton},
+                                                mouseInput->configuration);
+        require(finished.consumed && finished.event && finished.event->kind == EventKind::Finish,
+                "the mouse pause lets an in-flight gesture finish its claimed input pair");
+        mouse.setGlobalMouseEnabled(false);
+        mouse.setGlobalMouseEnabled(true);
+        requireMouseActivation(false);
+        mouse.setGlobalMouseEnabled(false);
+        fullscreenGame = false;
+        shortcuts.refreshFocusedFullscreenState();
+        requireMouseActivation(false);
+        mouse.beginButtonDrag(Action::ScreenshotCopy);
+        require(mouseInput->buttonDrags == 2, "manual pause allows settings-button drags");
+        mouse.setGlobalMouseEnabled(true);
+        requireMouseActivation(true);
         mouse.setCaptureAvailable(false);
         GlobalMouseGesture gesture;
         require(!gesture
@@ -461,7 +489,7 @@ void managerLoadsLiveSettingsAndCoalescesOnlyMovement() {
 #else
     require(input->starts == 1 && input->configuration.bindings.size() == 3,
             "initialization must be idempotent and load three default bindings");
-    const std::array defaultActions{Action::ScreenshotCopy, Action::ScreenshotFixed,
+    const std::array defaultActions{Action::ScreenshotCopy, Action::ScreenshotPinToScreen,
                                     Action::ScreenshotOcr};
     const std::array defaultButtons{Qt::LeftButton, Qt::MiddleButton, Qt::RightButton};
     for (qsizetype index = 0; index < 3; ++index) {
@@ -477,14 +505,42 @@ void managerLoadsLiveSettingsAndCoalescesOnlyMovement() {
         require(storage.configuration().setValue(QString::fromLatin1(key), QJsonObject{}),
                 "explicitly clearing a default must be accepted");
     }
-    manager.beginButtonDrag(Action::ScreenshotOcr);
-    require(input->buttonDrags == 1 && input->buttonAction == Action::ScreenshotOcr,
+    manager.beginButtonDrag(Action::Screenshot);
+    require(input->buttonDrags == 1 && input->buttonAction == Action::Screenshot,
             "direct button drags must work with unset bindings");
     manager.setCaptureAvailable(false);
-    manager.beginButtonDrag(Action::ScreenshotFixed);
+    manager.beginButtonDrag(Action::ScreenshotPinToScreen);
     require(input->buttonDrags == 1, "busy capture must reject a direct button drag");
+    manager.setRadialMenuAvailable(true);
+    manager.beginButtonDrag(Action::RadialMenu);
+    require(input->buttonDrags == 2 && input->buttonAction == Action::RadialMenu,
+            "the settings radial gesture works while capture is busy");
+    const GlobalMouseConfiguration radialOnly{
+        {{Action::RadialMenu, GlobalMouseModifier::Shift, Qt::RightButton},
+         {Action::Screenshot, GlobalMouseModifier::Shift, Qt::LeftButton}},
+        false,
+        true};
+    GlobalMouseGesture gesture;
+    require(!gesture.handle({InputKind::Press, {}, Qt::LeftButton, GlobalMouseModifier::Shift},
+                            radialOnly)
+                    .consumed &&
+                gesture
+                    .handle({InputKind::Press, {}, Qt::RightButton, GlobalMouseModifier::Shift},
+                            radialOnly)
+                    .consumed,
+            "capture availability gates only screenshot gestures");
+    manager.setRadialMenuAvailable(false);
     manager.setCaptureAvailable(true);
     auto& store = storage.configuration();
+    require(store.setValue(
+                QStringLiteral("global_mouse/screenshot"),
+                QJsonObject{{QStringLiteral("activation_key"), QStringLiteral("shift")},
+                            {QStringLiteral("mouse_button"), QStringLiteral("left_drag")}}) &&
+                input->configuration.bindings.size() == 1 &&
+                input->configuration.bindings.first().action == Action::Screenshot,
+            "plain screenshot bindings must reach the native backend immediately");
+    require(store.setValue(QStringLiteral("global_mouse/screenshot"), QJsonObject{}),
+            "plain screenshot bindings must be clearable");
     require(store.setValue(
                 QStringLiteral("global_mouse/screenshot_ocr_copy"),
                 QJsonObject{{QStringLiteral("activation_key"), QStringLiteral("shift")},
@@ -582,75 +638,88 @@ void managerPacesSustainedMovementAndDeliversTerminalEventsImmediately() {
         auto* input = backend.get();
         GlobalMouseManager manager(std::move(backend));
         manager.initialize();
-        auto* timer = manager.findChild<QTimer*>(QStringLiteral("globalMouseFrameTimer"));
-        require(timer != nullptr && timer->isSingleShot() && timer->timerType() == Qt::PreciseTimer,
-                "movement pacing must use a single-shot precise frame timer");
         QVector<GlobalMouseDragEvent> delivered;
+        int requests = 0;
         QObject::connect(&manager, &GlobalMouseManager::dragEvent, &manager,
-                         [&delivered](const auto& event) { delivered.push_back(event); });
+                         [&](const auto& event) { delivered.push_back(event); });
+        QObject::connect(&manager, &GlobalMouseManager::dragUpdatePending, &manager,
+                         [&](quint64, QPointF) { ++requests; });
         const auto drain = [&] { QCoreApplication::sendPostedEvents(&manager, QEvent::MetaCall); };
-        const auto deadline = [&] {
-            require(timer->isActive(), "a pending frame must have a deadline");
-            timer->stop();
-            require(QMetaObject::invokeMethod(timer, "timeout", Qt::DirectConnection),
-                    "the deterministic frame deadline must be delivered");
-        };
+        input->handler({EventKind::Begin, 42, Action::RadialMenu, {0, 0}});
+        drain();
+        input->handler({EventKind::Update, 42, Action::RadialMenu, {20, 20}});
+        input->handler({EventKind::Update, 42, Action::RadialMenu, {50, 20}});
+        drain();
+        require(delivered.size() == 2 && delivered.back().position == QPoint(50, 20) &&
+                    requests == 0,
+                "radial hover coalesces without waiting for a screenshot presenter");
+        input->handler({EventKind::Finish, 42, Action::RadialMenu, {70, 30}});
+        drain();
+        require(delivered.back().kind == EventKind::Finish &&
+                    delivered.back().position == QPoint(70, 30),
+                "radial release delivers the native endpoint");
+        manager.cancelGesture(42);
+        delivered.clear();
         input->handler({EventKind::Begin, 1, Action::ScreenshotCopy, {10, 20}});
         drain();
-        require(delivered.size() == 1 && timer->isActive() && timer->interval() > 0,
-                "Begin must arrive immediately and establish presentation pacing");
         for (int frame = 0; frame < 3; ++frame) {
-            for (int i = 0; i < 1000; ++i) {
-                input->handler({EventKind::Update, 1, Action::ScreenshotCopy, QPoint(i, frame)});
+            for (int x = 0; x < 1000; ++x) {
+                input->handler({EventKind::Update, 1, Action::ScreenshotCopy, QPoint(x, frame)});
                 drain();
             }
-            require(delivered.size() == frame + 1,
-                    "interleaved GUI delivery must not let movement bypass the frame deadline");
-            deadline();
-            require(delivered.size() == frame + 2 &&
-                        delivered.back().position == QPoint(999, frame),
-                    "each deadline must present exactly the newest position");
+            require(delivered.size() == frame + 1 && requests == frame + 1,
+                    "an input burst should request exactly one presenter frame");
+            manager.deliverPendingDrag(1);
+            require(delivered.back().position == QPoint(999, frame),
+                    "the display deadline should consume the newest native position");
         }
         input->handler({EventKind::Update, 1, Action::ScreenshotCopy, {1001, 4}});
+        drain();
         input->handler({EventKind::Finish, 1, Action::ScreenshotCopy, {1002, 5}});
+        manager.deliverPendingDrag(1);
         drain();
         require(delivered.size() == 5 && delivered.back().kind == EventKind::Finish &&
-                    delivered.back().position == QPoint(1002, 5) && !timer->isActive(),
-                "Finish must bypass pacing, supersede pending movement, and stop its timer");
-        QMetaObject::invokeMethod(timer, "timeout", Qt::DirectConnection);
-        require(delivered.size() == 5, "a stale deadline must not deliver movement after Finish");
+                    delivered.back().position == QPoint(1002, 5),
+                "release must supersede pending movement and bypass the frame");
         input->handler({EventKind::Cancel, 1, Action::ScreenshotCopy, {}});
         drain();
-        require(delivered.size() == 6 && delivered.back().kind == EventKind::Cancel &&
-                    !timer->isActive(),
-                "a released capture must remain cancellable while preparation is pending");
+        require(delivered.size() == 6 && delivered.back().kind == EventKind::Cancel,
+                "release remains cancellable until the capture acknowledges it");
         manager.cancelGesture(1);
         input->handler({EventKind::Cancel, 1, Action::ScreenshotCopy, {}});
         drain();
-        require(delivered.size() == 6, "acknowledged cancellation must reject stale events");
-        delivered.removeLast();
+        require(delivered.size() == 6, "stale cancellation after acknowledgement");
         input->handler({EventKind::Begin, 2, Action::ScreenshotCopy, {}});
         drain();
         input->handler({EventKind::Update, 2, Action::ScreenshotCopy, {5, 5}});
         input->handler({EventKind::Cancel, 2, Action::ScreenshotCopy, {}});
         drain();
-        require(delivered.size() == 7 && delivered.back().kind == EventKind::Cancel &&
-                    !timer->isActive(),
-                "Cancel must bypass the deadline and suppress its pending movement");
+        require(delivered.size() == 8 && delivered.back().kind == EventKind::Cancel,
+                "cancel must supersede unread movement");
         input->handler({EventKind::Begin, 3, Action::ScreenshotCopy, {}});
         drain();
-        deadline();
-        require(!timer->isActive(), "a stationary pointer must not keep waking the GUI");
-        input->handler({EventKind::Update, 3, Action::ScreenshotCopy, {6, 6}});
-        drain();
-        require(delivered.back().position == QPoint(6, 6) && timer->isActive(),
-                "movement after an idle deadline must resume without an extra frame of delay");
         input->handler({EventKind::Update, 3, Action::ScreenshotCopy, {7, 7}});
         manager.cancelGesture(3);
         drain();
-        require(delivered.back().position == QPoint(6, 6) && !timer->isActive(),
-                "controller cancellation must discard paced movement");
+        manager.deliverPendingDrag(3);
+        require(delivered.back().kind == EventKind::Begin, "cancel must discard unread motion");
 
+        for (const auto kind : {EventKind::Update, EventKind::Finish, EventKind::Cancel}) {
+            input->handler({EventKind::Begin, 10, Action::ScreenshotCopy, {1, 1}});
+            drain();
+            input->handler({EventKind::Update, 10, Action::ScreenshotCopy, {40, 30}});
+            if (kind != EventKind::Update)
+                input->handler({EventKind::Finish, 10, Action::ScreenshotCopy, {42, 32}});
+            if (kind == EventKind::Cancel)
+                input->handler({EventKind::Cancel, 10, Action::ScreenshotCopy, {}});
+            const auto beforeReveal = delivered.size();
+            manager.deliverPendingDrag(10, true);
+            drain();
+            require(delivered.size() == beforeReveal + 1 && delivered.back().kind == kind &&
+                        (kind != EventKind::Finish || delivered.back().position == QPoint(42, 32)),
+                    "reveal must drain the ordered endpoint or cancellation exactly once");
+            manager.cancelGesture(10);
+        }
         const auto oldHandler = input->handler;
         const auto oldFailure = input->failure;
         int failures = 0;
@@ -677,59 +746,27 @@ void managerPacesSustainedMovementAndDeliversTerminalEventsImmediately() {
         input->handler({EventKind::Begin, 6, Action::ScreenshotCopy, {}});
         input->handler({EventKind::Finish, 6, Action::ScreenshotCopy, {20, 20}});
         drain();
-        require(delivered.back().id == 6 && delivered.back().kind == EventKind::Cancel &&
-                    !timer->isActive(),
-                "reentrant restart must stop delivery of the old batch and its timer");
-
+        require(delivered.back().id == 6 && delivered.back().kind == EventKind::Cancel,
+                "reentrant restart must stop delivery of the old gesture");
         input->handler({EventKind::Begin, 7, Action::ScreenshotCopy, {}});
         drain();
-        input->handler({EventKind::Finish, 7, Action::ScreenshotCopy, {1, 1}});
-        input->handler({EventKind::Begin, 8, Action::ScreenshotCopy, {2, 2}});
-        deadline();
-        const auto beforeStaleWake = delivered.size();
-        input->handler({EventKind::Update, 8, Action::ScreenshotCopy, {3, 3}});
+        input->handler({EventKind::Update, 7, Action::ScreenshotCopy, {1, 1}});
+        manager.deliverPendingDrag(7);
+        const int beforeWake = requests;
         drain();
-        require(delivered.size() == beforeStaleWake,
-                "a queued wake overtaken by the timer must not present new movement early");
-        deadline();
-        require(delivered.size() == beforeStaleWake + 1 &&
-                    delivered.back().position == QPoint(3, 3),
-                "movement deferred by a stale wake must arrive at the next deadline");
-        input->handler({EventKind::Finish, 8, Action::ScreenshotCopy, {4, 4}});
+        require(requests == beforeWake && delivered.back().position == QPoint(1, 1),
+                "sampling before the queued wake must retire that wake");
+        input->handler({EventKind::Finish, 7, Action::ScreenshotCopy, {4, 4}});
         drain();
-        const auto completedCount = delivered.size();
-        input->handler({EventKind::Update, 8, Action::ScreenshotCopy, {5, 5}});
+        const auto countAfterRelease = delivered.size();
+        input->handler({EventKind::Update, 7, Action::ScreenshotCopy, {5, 5}});
         drain();
-        require(delivered.size() == completedCount && !timer->isActive(),
-                "released captures must reject movement while remaining cancellable");
-        input->handler({EventKind::Cancel, 8, Action::ScreenshotCopy, {}});
-        manager.cancelGesture(8);
+        manager.deliverPendingDrag(7);
+        input->handler({EventKind::Cancel, 7, Action::ScreenshotCopy, {}});
+        manager.cancelGesture(7);
         drain();
-        require(delivered.size() == completedCount && !timer->isActive(),
-                "completion acknowledgement must discard queued cancellation after release");
-
-        int frameBudget = 0;
-        const auto slowSubscriber = QObject::connect(
-            &manager, &GlobalMouseManager::dragEvent, &manager, [&](const auto& event) {
-                if (event.id == 9) {
-                    if (event.kind == EventKind::Begin) {
-                        frameBudget = timer->interval();
-                    }
-                    // Force an overrun without depending on machine speed or timer delivery.
-                    QThread::msleep(static_cast<unsigned long>(frameBudget + 20));
-                }
-            });
-        input->handler({EventKind::Begin, 9, Action::ScreenshotCopy, {}});
-        drain();
-        require(timer->isActive() && timer->interval() == 1,
-                "a subscriber exceeding the frame budget must not incur another full interval");
-        input->handler({EventKind::Update, 9, Action::ScreenshotCopy, {10, 10}});
-        deadline();
-        require(timer->isActive() && timer->interval() == 1 &&
-                    delivered.back().position == QPoint(10, 10),
-                "update subscribers must consume the frame budget just like capture startup");
-        QObject::disconnect(slowSubscriber);
-        manager.cancelGesture(9);
+        require(delivered.size() == countAfterRelease && requests == beforeWake,
+                "completed gestures must discard stale movement and cancellation");
     }
     storage.shutdown();
 }
@@ -798,8 +835,7 @@ int main(int argc, char** argv) {
     directButtonDragPreservesQtInputAndLatchesAction();
     suppressionAndCancellationPreserveInputPairs();
     selectionRetainsThePhysicalAnchorUntilReady();
-    revealRefreshCatchesUpToLiveCursorOnlyWhileDragging();
-    hotkeySuppressionNeverDisablesMouseGestures();
+    fullscreenSuppressionRespectsInputScope();
     managerLoadsLiveSettingsAndCoalescesOnlyMovement();
     managerPacesSustainedMovementAndDeliversTerminalEventsImmediately();
     return 0;

@@ -7,6 +7,7 @@
 #include <QEventLoop>
 #include <QFileInfo>
 #include <QStandardPaths>
+#include <QScopeGuard>
 #include <QTimer>
 
 namespace snow_shot::update {
@@ -31,6 +32,10 @@ bool isStartupUpdateRelaunch(const QStringList& arguments) {
     return arguments.contains(QString::fromLatin1(kSkipStartupUpdate));
 }
 
+bool startupUpdateMayDelayLaunch(const QStringList& arguments) {
+    return !app::parseShellImageLaunchRequest(arguments).requested;
+}
+
 QStringList normalStartupArguments(QStringList arguments) {
     arguments.removeAll(QString::fromLatin1(kSkipStartupUpdate));
     return arguments;
@@ -38,12 +43,18 @@ QStringList normalStartupArguments(QStringList arguments) {
 
 QStringList startupUpdateRelaunchArguments(bool foregroundRequested,
                                            const QStringList& imagePaths) {
+    return startupUpdateShellArguments(foregroundRequested,
+                                       app::shellImageLaunchArguments(imagePaths));
+}
+
+QStringList startupUpdateShellArguments(bool foregroundRequested,
+                                        const QStringList& fileArguments) {
     QStringList arguments;
     if (foregroundRequested)
         arguments.append(QStringLiteral("--show-main-window"));
-    else if (imagePaths.isEmpty())
+    else if (fileArguments.isEmpty())
         arguments.append(QStringLiteral("--autostart"));
-    arguments.append(app::shellImageLaunchArguments(imagePaths));
+    arguments.append(fileArguments);
     arguments.append(QString::fromLatin1(kSkipStartupUpdate));
     return arguments;
 }
@@ -52,7 +63,7 @@ StartupUpdateResult runStartupUpdate(UpdateService& service, const std::function
                                      const std::function<bool()>& foregroundRequested,
                                      std::chrono::milliseconds timeout,
                                      const std::function<QStringList()>& relaunchArguments) {
-    if (service.managedByStore())
+    if (!service.capabilities().install)
         return StartupUpdateResult::ContinueStartup;
     QEventLoop loop;
     QTimer deadline;
@@ -66,17 +77,27 @@ StartupUpdateResult runStartupUpdate(UpdateService& service, const std::function
     };
     QObject::connect(&service, &UpdateService::operationFinished, &loop,
                      [&](const QString&, const QString&) { finish(); });
-    QObject::connect(&service, &UpdateService::handoffReady, &loop, [&] {
+    service.setHandoffApproval(&loop, [&] {
         if (!flush || !flush()) {
             service.reportBlocked(QCoreApplication::translate(
                 "snow_shot::app::ApplicationController",
-                "Your settings could not be saved. Please retry before updating."));
-            return;
+                "Your settings could not be saved. Please retry before updating"));
+            return false;
         }
-        service.setRelaunchArguments(
-            relaunchArguments
-                ? relaunchArguments()
-                : startupUpdateRelaunchArguments(foregroundRequested && foregroundRequested()));
+        if (!service.setRelaunchArguments(
+                relaunchArguments ? relaunchArguments()
+                                  : startupUpdateRelaunchArguments(foregroundRequested &&
+                                                                   foregroundRequested()))) {
+            service.reportBlocked(QCoreApplication::translate(
+                "UpdateErrors", "The selected files exceed the update restart limit"));
+            return false;
+        }
+        return true;
+    });
+    service.setHandoffValidation(&loop, [&] { return !finished; });
+    const auto clearApproval = qScopeGuard([&] {
+        service.setHandoffApproval(nullptr, {});
+        service.setHandoffValidation(nullptr, {});
     });
     QObject::connect(&service, &UpdateService::handoffCommitted, &loop, [&] {
         result = StartupUpdateResult::ExitForUpdate;

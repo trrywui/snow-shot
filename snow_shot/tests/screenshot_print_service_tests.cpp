@@ -7,6 +7,7 @@
 
 #include <QApplication>
 #include <QColorSpace>
+#include <QPainter>
 #include <QElapsedTimer>
 #include <QKeyEvent>
 #include <QLineEdit>
@@ -52,6 +53,142 @@ QImage image() {
     result.setDevicePixelRatio(2);
     return result;
 }
+QImage referencePrintImage(QImage source) {
+    if (source.colorSpace().isValid())
+        source.convertToColorSpace(QColorSpace::SRgb);
+    source.setDevicePixelRatio(1);
+    QImage result(source.size(), QImage::Format_RGB32);
+    result.fill(Qt::white);
+    {
+        QPainter painter(&result);
+        painter.drawImage(QPoint(), source);
+    }
+    result.setColorSpace(QColorSpace::SRgb);
+    return result;
+}
+
+QImage palettedImage(QImage::Format format, bool transparent) {
+    // Odd dimensions exercise padding and both monochrome bit orders.
+    QImage result(19, 7, format);
+    QList<QRgb> palette{qRgba(237, 43, 19, transparent ? 0 : 255),
+                        qRgba(23, 91, 217, transparent ? 128 : 255)};
+    if (format == QImage::Format_Indexed8)
+        palette.append({qRgb(37, 173, 59), qRgba(183, 57, 229, transparent ? 64 : 255)});
+    result.setColorTable(palette);
+    result.fill(0);
+    for (int y = 0; y < result.height(); ++y)
+        for (int x = 0; x < result.width(); ++x)
+            result.setPixel(x, y, static_cast<uint>((x + y) % result.colorCount()));
+    return result;
+}
+
+void printPreparationSharesOpaquePixelsAndPreservesFlattening() {
+    for (const auto format : {QImage::Format_RGB32, QImage::Format_ARGB32,
+                              QImage::Format_ARGB32_Premultiplied, QImage::Format_RGBA8888}) {
+        for (const bool transparent : {false, true}) {
+            for (const auto& space : {QColorSpace(), QColorSpace(QColorSpace::SRgb),
+                                      QColorSpace(QColorSpace::DisplayP3)}) {
+                QImage source(43, 29, format);
+                for (int y = 0; y < source.height(); ++y)
+                    for (int x = 0; x < source.width(); ++x)
+                        source.setPixelColor(x, y,
+                                             QColor((x * 7) % 256, (y * 11) % 256, (x + y) % 256,
+                                                    transparent ? (x * 3 + y * 5) % 256 : 255));
+                source.setColorSpace(space);
+                source.setDevicePixelRatio(2);
+                const QImage expected = referencePrintImage(source);
+                auto actual = Service::opaqueImage(source);
+                require(actual.size() == expected.size() &&
+                            actual.format() == QImage::Format_RGB32 &&
+                            actual.devicePixelRatio() == 1 &&
+                            actual.colorSpace() == QColorSpace(QColorSpace::SRgb),
+                        "native print format and metadata remain stable");
+                for (int y = 0; y < actual.height(); ++y)
+                    for (int x = 0; x < actual.width(); ++x)
+                        require(actual.pixel(x, y) == expected.pixel(x, y),
+                                "print preparation preserves every flattened color");
+                if ((format == QImage::Format_RGB32 ||
+                     (!transparent && format != QImage::Format_RGBA8888)) &&
+                    (!space.isValid() || space == QColorSpace(QColorSpace::SRgb)))
+                    require(actual.constBits() == source.constBits(),
+                            "native opaque print pixels are shared");
+                actual.fill(Qt::green);
+                require(source.pixelColor(0, 0) != QColor(Qt::green),
+                        "native print storage detaches on mutation");
+            }
+        }
+    }
+}
+
+void printPreparationPreservesPalettes() {
+    for (const auto format :
+         {QImage::Format_Indexed8, QImage::Format_Mono, QImage::Format_MonoLSB}) {
+        for (const bool transparent : {false, true}) {
+            for (const auto& space : {QColorSpace(), QColorSpace(QColorSpace::SRgb),
+                                      QColorSpace(QColorSpace::DisplayP3)}) {
+                for (const qreal dpr : {1.0, 1.5, 2.0}) {
+                    auto source = palettedImage(format, transparent);
+                    source.setColorSpace(space);
+                    source.setDevicePixelRatio(dpr);
+                    const auto palette = source.colorTable();
+                    const auto sourceKey = source.cacheKey();
+                    const auto expected = referencePrintImage(source);
+                    const auto actual = Service::opaqueImage(source);
+                    require(actual == expected && actual.format() == QImage::Format_RGB32 &&
+                                actual.devicePixelRatio() == 1 &&
+                                actual.colorSpace() == QColorSpace(QColorSpace::SRgb),
+                            "paletted print images preserve every flattened pixel and native "
+                            "output metadata at every source DPR");
+                    require(source.cacheKey() == sourceKey && source.colorTable() == palette &&
+                                source.format() == format && source.colorSpace() == space &&
+                                source.devicePixelRatio() == dpr,
+                            "print preparation must leave source pixels, palette and metadata "
+                            "unchanged");
+                    if (transparent && !space.isValid())
+                        require(actual.pixelColor(0, 0) == QColor(Qt::white) &&
+                                    actual.pixelColor(1, 0) == QColor(139, 173, 236),
+                                "palette alpha composites onto white rather than becoming opaque");
+                    source.setColor(0, qRgb(0, 0, 0));
+                    source.fill(0);
+                    require(actual == expected,
+                            "prepared print pixels survive later palette and index mutations");
+                }
+            }
+        }
+    }
+}
+
+void asynchronousPrintingFreezesPalettedPixels() {
+    for (const auto format :
+         {QImage::Format_Indexed8, QImage::Format_Mono, QImage::Format_MonoLSB}) {
+        auto source = palettedImage(format, true);
+        source.setDevicePixelRatio(2);
+        const auto expected = referencePrintImage(source);
+        QImage received;
+        QWidget owner;
+        Service service([&](QWidget* nativeOwner, QImage prepared, Service::Completion completion) {
+            require(nativeOwner == &owner && prepared == expected,
+                    "the print backend receives the complete frozen palette on white");
+            received = std::move(prepared);
+            completion({Service::Status::Submitted, {}});
+        });
+        int completions = 0;
+        require(service.printImage(&owner, &owner, source,
+                                   [&](auto result) {
+                                       require(result.status == Service::Status::Submitted,
+                                               "paletted printing submits successfully");
+                                       ++completions;
+                                   }),
+                "paletted print requests are accepted");
+        source.setColor(0, qRgb(0, 0, 0));
+        source.fill(0);
+        source = {};
+        processUntil([&] { return completions == 1; });
+        require(!service.busy() && received == expected,
+                "asynchronous printing retains the snapshot after the caller releases its image");
+    }
+}
+
 void immutableWhiteSnapshotAndDuplicateCompletion() {
     const auto idleCount =
         snow_shot::runtime::RuntimeActivityTracker::shared().snapshot().activeCount;
@@ -66,14 +203,16 @@ void immutableWhiteSnapshotAndDuplicateCompletion() {
     QWidget owner;
     QImage source = image();
     int completions = 0;
-    require(service.printImage(&owner, &owner, source,
-                               [&](Service::Result result) {
-                                   require(result.status == Service::Status::Submitted,
-                                           "submission status must be preserved");
-                                   require(QThread::currentThread() == qApp->thread(),
-                                           "completion must return to GUI thread");
-                                   ++completions;
-                               }),
+    require(service.printImage(
+                &owner, &owner, source,
+                [&](Service::Result result) {
+                    require(result.status == Service::Status::Submitted &&
+                                result.submittedImage.constBits() == received.constBits(),
+                            "submitted follow-ups receive the exact white-backed printer image");
+                    require(QThread::currentThread() == qApp->thread(),
+                            "completion must return to GUI thread");
+                    ++completions;
+                }),
             "first print must be accepted");
     source.fill(Qt::black);
     require(!service.printImage(&owner, &owner, source, [](auto) {}),
@@ -255,7 +394,7 @@ void screenshotSubmissionAndStaleCapturePolicy() {
                     ++released;
                     return current;
                 },
-                [&] { ++closed; },
+                [&](auto) { ++closed; },
                 [&](auto result) {
                     require(result.status == status, "restore must receive the native outcome");
                     ++restored;
@@ -386,6 +525,94 @@ void sharedServiceUsesNativeBackendWithLegacyFallback() {
             "shared service must retain its backend selection across requests");
 }
 
+void cancelledPrintWaitsForNativeTeardown() {
+    QWidget owner;
+    QObject receiver;
+    QObject nextReceiver;
+    Service::Completion primary;
+    Service::Completion legacy;
+    int primaryStarts = 0;
+    int nativeCancels = 0;
+    int completions = 0;
+    Service service(
+        [&](QWidget*, QImage, Service::Completion done, Service::CancelNative&) {
+            ++primaryStarts;
+            primary = std::move(done);
+        },
+        [&](QWidget*, QImage, Service::Completion done, Service::CancelNative& cancelNative) {
+            legacy = std::move(done);
+            cancelNative = [&] { ++nativeCancels; };
+        },
+        nullptr);
+    require(service.printImage(&receiver, &owner, image(),
+                               [&](auto result) {
+                                   require(result.status == Service::Status::Cancelled &&
+                                               result.submittedImage.isNull(),
+                                           "explicit cancellation delivers no rendered image");
+                                   ++completions;
+                               }),
+            "start pending print");
+    processUntil([&] { return bool(primary); });
+    primary({Service::Status::Unavailable, {}});
+    processUntil([&] { return bool(legacy); });
+    require(!service.cancel(&nextReceiver) && service.busy(), "cancellation is receiver-scoped");
+    require(service.cancel(&receiver) && nativeCancels == 1 && completions == 1,
+            "the caller receives cancellation immediately");
+    require(!service.cancel(&receiver) && service.busy() && nativeCancels == 1,
+            "native cancellation stays pending and is sent once");
+    primary({Service::Status::Submitted, {}});
+    flush();
+    require(!service.printImage(&nextReceiver, &owner, image(), [](auto) {}) && primaryStarts == 1,
+            "only the active backend's teardown can admit a second print");
+
+    legacy({Service::Status::Submitted, {}});
+    processUntil([&] { return !service.busy(); });
+    require(completions == 1, "native teardown only releases the service after cancellation");
+    require(service.printImage(&nextReceiver, &owner, image(),
+                               [&](auto result) {
+                                   require(result.status == Service::Status::Submitted,
+                                           "second print receives its own outcome");
+                                   ++completions;
+                               }),
+            "a new print can start after native teardown");
+    processUntil([&] { return primaryStarts == 2; });
+    legacy({Service::Status::Failed, {}});
+    flush();
+    require(service.busy() && completions == 1, "ignore native callbacks from the retired print");
+    primary({Service::Status::Submitted, {}});
+    processUntil([&] { return completions == 2; });
+    require(!service.busy(), "the second print completes normally");
+}
+
+void cancellationDuringBackendStartupUsesLateHook() {
+    QWidget owner;
+    QObject receiver;
+    Service::Completion native;
+    int nativeCancels = 0;
+    int completions = 0;
+    Service service(
+        [&](QWidget*, QImage, Service::Completion done, Service::CancelNative& cancelNative) {
+            require(service.cancel(&receiver) && service.busy(),
+                    "backend startup can receive cancellation before installing its hook");
+            native = std::move(done);
+            cancelNative = [&] { ++nativeCancels; };
+        },
+        {}, nullptr);
+    require(service.printImage(&receiver, &owner, image(),
+                               [&](auto result) {
+                                   require(result.status == Service::Status::Cancelled,
+                                           "startup cancellation reaches the caller");
+                                   ++completions;
+                               }),
+            "start print with a late cancellation hook");
+    processUntil([&] { return bool(native); });
+    require(service.busy() && nativeCancels == 1 && completions == 1,
+            "startup installs and invokes the cancellation hook exactly once");
+    native({Service::Status::Cancelled, {}});
+    processUntil([&] { return !service.busy(); });
+    require(!service.busy() && completions == 1, "native acknowledgement releases admission");
+}
+
 void persistedPrintDiagnostics() {
     print_tests::LogSession logs;
     QWidget owner;
@@ -511,9 +738,9 @@ void persistedPrintDiagnostics() {
 }
 } // namespace
 
-ScreenshotPrintService::Backend screenshotNativePrintBackend(bool legacy) {
+ScreenshotPrintService::NativeBackend screenshotNativePrintBackend(bool legacy) {
     sharedBackendSelections.push_back(legacy);
-    return [legacy](QWidget*, QImage, Service::Completion completion) {
+    return [legacy](QWidget*, QImage, Service::Completion completion, Service::CancelNative&) {
         sharedBackendStarts.push_back(legacy);
         completion({legacy && sharedBackendStatus == Service::Status::Unavailable
                         ? Service::Status::HandedOff
@@ -524,6 +751,9 @@ ScreenshotPrintService::Backend screenshotNativePrintBackend(bool legacy) {
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
+    printPreparationSharesOpaquePixelsAndPreservesFlattening();
+    printPreparationPreservesPalettes();
+    asynchronousPrintingFreezesPalettedPixels();
     immutableWhiteSnapshotAndDuplicateCompletion();
     fallbackOnlyWhenUnavailable();
     recoveryRetainsSnapshotAndIgnoresLateModernCallbacks();
@@ -533,6 +763,8 @@ int main(int argc, char** argv) {
     onePagePlacementAndInteraction();
     printingPreservesOwnerAndWindowFlags();
     sharedServiceUsesNativeBackendWithLegacyFallback();
+    cancelledPrintWaitsForNativeTeardown();
+    cancellationDuringBackendStartupUsesLateHook();
     persistedPrintDiagnostics();
     return 0;
 }

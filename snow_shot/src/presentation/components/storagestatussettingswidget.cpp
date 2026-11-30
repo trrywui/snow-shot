@@ -1,4 +1,5 @@
 #include "snow_shot/presentation/components/storagestatussettingswidget.h"
+#include "snow_shot/presentation/components/windowconfirmation.h"
 #include "snow_shot/presentation/components/formfields.h"
 
 #include "snow_shot/presentation/components/pathinput.h"
@@ -134,7 +135,6 @@ StorageStatusSettingsWidget::StorageStatusSettingsWidget(
     m_entryCountValue = createStatusValue(m_descriptions, QStringLiteral("entries"));
     m_pinnedValue = createStatusValue(m_descriptions, QStringLiteral("pinned"));
     m_ocrValue = createStatusValue(m_descriptions, QStringLiteral("ocr"));
-    m_thumbnailsValue = createStatusValue(m_descriptions, QStringLiteral("thumbnails"));
     m_recordingTempValue = createStatusValue(m_descriptions, QStringLiteral("recording-temp"));
     m_otherValue = createStatusValue(m_descriptions, QStringLiteral("other"));
     m_diagnosticsValue = createStatusValue(m_descriptions, QStringLiteral("diagnostics"));
@@ -148,7 +148,6 @@ StorageStatusSettingsWidget::StorageStatusSettingsWidget(
     addStatusItem(m_descriptions, QStringLiteral("entries"), m_entryCountValue);
     addStatusItem(m_descriptions, QStringLiteral("pinned"), m_pinnedValue);
     addStatusItem(m_descriptions, QStringLiteral("ocr"), m_ocrValue);
-    addStatusItem(m_descriptions, QStringLiteral("thumbnails"), m_thumbnailsValue);
     addStatusItem(m_descriptions, QStringLiteral("recordingTemp"), m_recordingTempValue);
     addStatusItem(m_descriptions, QStringLiteral("other"), m_otherValue);
     addStatusItem(m_descriptions, QStringLiteral("diagnostics"), m_diagnosticsValue);
@@ -158,39 +157,6 @@ StorageStatusSettingsWidget::StorageStatusSettingsWidget(
     addStatusItem(m_descriptions, QStringLiteral("mode"), m_modeValue);
     addStatusItem(m_descriptions, QStringLiteral("error"), m_errorValue);
     layout->addWidget(m_descriptions);
-    auto* actions = new QHBoxLayout();
-    actions->setContentsMargins(0, 0, 0, 0);
-    m_copyLogFeedback = new QLabel(this);
-    m_copyLogFeedback->setObjectName(QStringLiteral("settings-storage-log-copy-feedback"));
-    m_copyLogFeedback->setWordWrap(true);
-    m_copyLogButton = new adqt::widgets::AdButton(this);
-    m_copyLogButton->setObjectName(QStringLiteral("settings-storage-copy-today-log"));
-    m_copyLogButton->setIconRef(adqt::icons::antd::outlined::Copy());
-    m_copyLogButton->setSizeClass(adqt::widgets::AdButton::SizeClass::Small);
-    layout->addWidget(m_copyLogFeedback);
-    actions->addStretch(1);
-    actions->addWidget(m_copyLogButton);
-    layout->addLayout(actions);
-    connect(m_copyLogButton, &QAbstractButton::clicked, this, [this] {
-        m_copyLogOutcome = 0;
-        m_copyLogFeedback->clear();
-        static_cast<void>(m_runtimeSession.triggerAction(
-            snow_shot::presentation::settings::SettingsActionBinding::CopyTodayLog));
-        syncStatus(m_runtimeSession.storageStatus());
-    });
-    connect(&m_runtimeSession,
-            &snow_shot::presentation::settings::SettingsRuntimeSession::actionFinished, this,
-            [this](snow_shot::presentation::settings::SettingsActionBinding action, bool success,
-                   const QString& error) {
-                if (action !=
-                    snow_shot::presentation::settings::SettingsActionBinding::CopyTodayLog)
-                    return;
-                m_copyLogOutcome = success ? 1 : -1;
-                m_copyLogError = error;
-                retranslateUi();
-                syncStatus(m_runtimeSession.storageStatus());
-            });
-
     connect(m_refreshButton, &QAbstractButton::clicked, this,
             [this]() { m_runtimeSession.refreshStorageStatus(); });
     connect(&m_runtimeSession,
@@ -205,11 +171,10 @@ StorageStatusSettingsWidget::StorageStatusSettingsWidget(
 void StorageStatusSettingsWidget::applyTheme(
     const snow_shot::presentation::styles::ThemeColorScheme& scheme) {
     m_colorScheme = scheme;
-    const QVector<QLabel*> valueLabels{m_totalValue,         m_historyValue,   m_entryCountValue,
-                                       m_pinnedValue,        m_ocrValue,       m_thumbnailsValue,
-                                       m_recordingTempValue, m_otherValue,     m_locationValue,
-                                       m_modeValue,          m_errorValue,     m_diagnosticsValue,
-                                       m_logLocationValue,   m_logStatusValue, m_copyLogFeedback};
+    const QVector<QLabel*> valueLabels{
+        m_totalValue,         m_historyValue,     m_entryCountValue, m_pinnedValue, m_ocrValue,
+        m_recordingTempValue, m_otherValue,       m_locationValue,   m_modeValue,   m_errorValue,
+        m_diagnosticsValue,   m_logLocationValue, m_logStatusValue};
     QVector<QLabel*> labels = valueLabels;
     if (m_directoryModal)
         labels << m_directoryProgressLabel;
@@ -271,14 +236,6 @@ void StorageStatusSettingsWidget::retranslateUi() {
         m_directoryConfirmation->setAcceptText(tr("Proceed"));
         m_directoryConfirmation->setRejectText(tr("Cancel"));
     }
-    m_copyLogButton->setText(tr("Copy today's log file"));
-    m_copyLogButton->setAccessibleName(tr("Copy today's log file"));
-    m_copyLogFeedback->setText(
-        m_copyLogOutcome > 0   ? tr("Log file copied")
-        : m_copyLogOutcome < 0 ? tr("Could not copy the log file: %1")
-                                     .arg(QCoreApplication::translate(
-                                         "DiagnosticsService", m_copyLogError.toUtf8().constData()))
-                               : QString());
     m_descriptions->setItemLabel(m_descriptions->indexOf(QStringLiteral("diagnostics")),
                                  tr("Logs and crash reports"));
     m_descriptions->setItemLabel(m_descriptions->indexOf(QStringLiteral("logLocation")),
@@ -300,8 +257,6 @@ void StorageStatusSettingsWidget::retranslateUi() {
     m_descriptions->setItemLabel(m_descriptions->indexOf(QStringLiteral("pinned")),
                                  tr("Pinned windows"));
     m_descriptions->setItemLabel(m_descriptions->indexOf(QStringLiteral("ocr")), tr("OCR assets"));
-    m_descriptions->setItemLabel(m_descriptions->indexOf(QStringLiteral("thumbnails")),
-                                 tr("Thumbnail cache"));
     m_descriptions->setItemLabel(m_descriptions->indexOf(QStringLiteral("recordingTemp")),
                                  tr("Recording temporary files"));
     m_descriptions->setItemLabel(m_descriptions->indexOf(QStringLiteral("other")),
@@ -317,7 +272,6 @@ void StorageStatusSettingsWidget::retranslateUi() {
     m_entryCountValue->setAccessibleName(tr("History entry count"));
     m_pinnedValue->setAccessibleName(tr("Pinned windows disk usage"));
     m_ocrValue->setAccessibleName(tr("OCR asset disk usage"));
-    m_thumbnailsValue->setAccessibleName(tr("Thumbnail cache disk usage"));
     m_recordingTempValue->setAccessibleName(tr("Recording temporary disk usage"));
     m_otherValue->setAccessibleName(tr("Other app data disk usage"));
     m_locationValue->setAccessibleName(tr("Effective storage location"));
@@ -353,7 +307,6 @@ void StorageStatusSettingsWidget::syncStatus(const snow_shot::storage::StorageSt
     m_entryCountValue->setText(QString::number(status.historyUsage.entryCount));
     m_pinnedValue->setText(formattedBytes(usage.pinnedWindowBytes));
     m_ocrValue->setText(formattedBytes(usage.ocrAssetBytes));
-    m_thumbnailsValue->setText(formattedBytes(usage.thumbnailCacheBytes));
     m_recordingTempValue->setText(formattedBytes(usage.recordingTempBytes));
     m_otherValue->setText(formattedBytes(usage.otherBytes));
     m_diagnosticsValue->setText(formattedBytes(usage.diagnosticsBytes));
@@ -372,9 +325,6 @@ void StorageStatusSettingsWidget::syncStatus(const snow_shot::storage::StorageSt
             u'\n' + QCoreApplication::translate("DiagnosticsService",
                                                 status.diagnostics.lastError.toUtf8().constData());
     m_logStatusValue->setText(diagnosticsState);
-    const auto copyState = m_runtimeSession.actionState(
-        snow_shot::presentation::settings::SettingsActionBinding::CopyTodayLog);
-    m_copyLogButton->setEnabled(copyState.enabled && !copyState.busy);
     m_locationValue->setText(status.effectiveDirectory.isEmpty() ? tr("Unavailable")
                                                                  : status.effectiveDirectory);
     m_modeValue->setText(modeText(status.effectiveMode));
@@ -500,17 +450,12 @@ void StorageStatusSettingsWidget::openDirectoryDialog() {
         }
         m_directoryError->setText(QString());
         m_directoryError->hide();
-        auto* confirmation = new AdModal(modal->contentWidget());
+        auto* confirmation = snow_shot::presentation::modal_window::createConfirmation(
+            modal->contentWidget(), modal->contentWidget()->window());
         m_directoryConfirmation = confirmation;
         confirmation->setObjectName(QStringLiteral("storage-directory-confirmation"));
-        confirmation->setMode(AdModal::Mode::Window);
-        confirmation->setOwnerWindow(modal->contentWidget()->window());
-        confirmation->setCentered(true);
-        confirmation->setCloseOnMaskClick(false);
-        confirmation->setPreset(AdModal::Preset::Confirm);
+
         confirmation->setAcceptAccentRole(AdButton::AccentRole::Danger);
-        confirmation->setStandardButtons(AdModal::StandardButton::Ok |
-                                         AdModal::StandardButton::Cancel);
         retranslateUi();
         connect(confirmation, &AdModal::accepted, this, [this] {
             const QString directory = m_directoryInput->text();
@@ -524,10 +469,8 @@ void StorageStatusSettingsWidget::openDirectoryDialog() {
                     finishDirectoryChange({false, result.error, {}});
             });
         });
-        connect(confirmation, &AdModal::finished, this, [this, confirmation](AdModal::DialogCode) {
-            m_directoryConfirmation = nullptr;
-            confirmation->deleteLater();
-        });
+        connect(confirmation, &AdModal::finished, this,
+                [this](AdModal::DialogCode) { m_directoryConfirmation = nullptr; });
         confirmation->setOpen(true);
     });
     connect(modal, &AdModal::finished, this, [this, modal](AdModal::DialogCode) {

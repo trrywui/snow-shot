@@ -7,10 +7,15 @@
 #include <QRect>
 #include <QJsonObject>
 
+#include <chrono>
 #include <memory>
 #include <functional>
+#include <optional>
 
 class RecordingEffectsSource;
+namespace snow_shot::presentation {
+struct AppPermissionSnapshot;
+}
 
 class ScreenRecordingController final : public QObject {
     Q_OBJECT
@@ -25,6 +30,10 @@ class ScreenRecordingController final : public QObject {
     void open(const QRect& recordingRegion);
     using PermissionCheck = std::function<bool(bool microphone, bool input, bool notify)>;
     void setPermissionCheck(PermissionCheck check);
+#ifdef Q_OS_MACOS
+    void
+    setPreviewPermissionSnapshot(const snow_shot::presentation::AppPermissionSnapshot& snapshot);
+#endif
     bool isOpen() const;
     bool isRecording() const;
     [[nodiscard]] bool blocksMemoryTrimming() const;
@@ -42,6 +51,12 @@ class ScreenRecordingController final : public QObject {
     [[nodiscard]] bool controlAutomation(const QString& action, const QJsonObject& payload,
                                          QString* error);
     void detachAutomation();
+#ifdef SNOW_SHOT_TEST_HOOKS
+    void setCaptureExclusionSetterForTests(std::function<bool(QWidget*, bool)> setter);
+    void setFollowPointerReaderForTests(std::function<std::optional<QPoint>()> reader);
+    void setFollowClockForTests(std::function<std::chrono::steady_clock::time_point()> clock);
+    void pollCaptureViewportForTests();
+#endif
 
   signals:
     void captureActivityChanged(bool active);

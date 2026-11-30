@@ -46,27 +46,24 @@ class NoOpToolbarCommands final : public ScreenshotToolbarCommandSink {
     int lineToolRequests = 0;
 
     void setMoveTool() override {}
-    void setSelectTool() override {
-        ++selectToolRequests;
+    void setCanvasTool(SnowCanvasTool tool) override {
+        switch (tool) {
+        case SnowCanvasTool::Select:
+            ++selectToolRequests;
+            break;
+        case SnowCanvasTool::Arrow:
+            ++arrowToolRequests;
+            break;
+        case SnowCanvasTool::Line:
+            ++lineToolRequests;
+            break;
+        default:
+            break;
+        }
     }
-    void setShapeTool() override {}
-    void setArrowTool() override {
-        ++arrowToolRequests;
-    }
-    void setLineTool() override {
-        ++lineToolRequests;
-    }
-    void setFreeDrawTool() override {}
-    void setHighlightTool() override {}
-    void setPenHighlightTool() override {}
-    void setEraserTool() override {}
-    void setFilterTool() override {}
-    void setWatermarkTool() override {}
     void setWatermarkConfigFromToolbar(const SnowCanvasWatermarkConfig&) override {}
     void previewWatermarkFromToolbar(const SnowCanvasWatermarkConfig&) override {}
     void setFilterStyleFromToolbar(const SnowCanvasFilterStyle&, quint32) override {}
-    void setTextTool() override {}
-    void setSerialNumberTool() override {}
     void setOcrTool() override {}
     void startScrollingScreenshot() override {}
     void pinSelectionToScreen() override {}
@@ -76,10 +73,10 @@ class NoOpToolbarCommands final : public ScreenshotToolbarCommandSink {
     void setShapeStyleFromToolbar(const SnowCanvasShapeStyle&, quint32,
                                   SnowCanvasShapeKind) override {}
     void setTextStyleFromToolbar(const SnowCanvasTextStyle&, quint32) override {}
-    void setSerialNumberStyleFromToolbar(const SnowCanvasSerialNumberStyle&) override {}
-    void decrementSelectedSerialNumbers() override {}
-    void incrementSelectedSerialNumbers() override {}
-    void createTextForSelectedSerialNumber() override {}
+    void setSequenceNumberStyleFromToolbar(const SnowCanvasSerialNumberStyle&) override {}
+    void decrementSelectedSequenceNumbers() override {}
+    void incrementSelectedSequenceNumbers() override {}
+    void createTextForSelectedSequenceNumber() override {}
     void repositionToolbarForContentChange() override {}
     void hideColorPickersForScreenshotUi() override {}
 };

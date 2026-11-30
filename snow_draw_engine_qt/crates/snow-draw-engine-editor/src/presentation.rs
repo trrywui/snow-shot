@@ -3,11 +3,15 @@ use snow_draw_engine_core::{
     rectangle_intersects_viewport,
 };
 use snow_draw_engine_document::{
-    ArrowData, ArrowSuggestedBinding, ElementId, MIN_TEXT_FONT_SIZE, RectangleData,
-    SerialNumberData, arrow_hit_test, arrow_segment_midpoints,
+    ArrowData, ArrowSuggestedBinding, CanvasFilterType, ElementId, MIN_TEXT_FONT_SIZE,
+    RectangleData, SerialNumberData, arrow_hit_test, arrow_segment_midpoints,
 };
 use snow_draw_engine_model::DocumentModel;
 
+use crate::{
+    ActiveTool, arrow_endpoint_index, arrow_loop_active, point_distance, segment_handle_visible,
+    segment_is_fixed, visible_arrow_focus_points, visible_arrow_point_indices,
+};
 use crate::{
     ArrowHandleKind, ArrowHandleState, BindingHighlightPresentation, Editor,
     EditorPresentationState, EditorViewState, MIN_BINDING_HIGHLIGHT_ZOOM, SelectionArrowState,
@@ -18,10 +22,6 @@ use crate::{
     },
     state::{ArrowHitTarget, InteractionState, ResizeHandle, SelectionEditMode},
     text::text_resize_layout_override_matches_rect,
-};
-use crate::{
-    arrow_endpoint_index, arrow_loop_active, point_distance, segment_handle_visible,
-    segment_is_fixed, visible_arrow_focus_points, visible_arrow_point_indices,
 };
 
 const SERIAL_TOOLBAR_WIDTH: f64 = 72.0;
@@ -182,6 +182,15 @@ impl Editor {
             }
         }
         let selection_elements = self.presentation_selection_elements(document);
+        let selected_filter_rects = selection_elements
+            .iter()
+            .filter(|element| {
+                document
+                    .filter(element.id)
+                    .is_ok_and(|filter| filter.filter_type != CanvasFilterType::RestoreBackground)
+            })
+            .map(|element| element.rect)
+            .collect();
         let selection_arrows = self.presentation_selection_arrows(document);
         let selection_bounds =
             self.presentation_selection_bounds(document, &selection_elements, &selection_arrows);
@@ -244,9 +253,14 @@ impl Editor {
             None
         };
         let copying = duplicate_preview.is_some();
+        let endpoint_snap_marker = self.endpoint_snap_feedback(document);
         EditorPresentationState {
             distance_creation_text: self.distance_creation_text(document),
-            free_draw_endpoint: self.free_draw_endpoint_feedback(document),
+            free_draw_endpoint: endpoint_snap_marker.filter(|_| {
+                self.state.active_tool == ActiveTool::FreeDraw
+                    && matches!(self.state.interaction, InteractionState::Idle)
+            }),
+            endpoint_snap_marker,
             free_draw_replacement: self.free_draw_replacement_preview(document),
             duplicate_preview,
             auto_filter_highlights: self.auto_filter_highlights(document),
@@ -283,6 +297,7 @@ impl Editor {
             hovered_arrow: self.hovered_arrow(document),
             selection_bounds,
             selection_elements,
+            selected_filter_rects,
             selection_arrows,
             selected_single_rect,
             selected_single_text_rect,
@@ -787,20 +802,27 @@ impl Editor {
     ) -> Vec<ArrowHandleState> {
         let mut handles = Vec::new();
         let points = arrow.global_points();
+        let hovered = self
+            .state
+            .ui
+            .hovered_arrow_handle
+            .filter(|_| matches!(self.state.interaction, InteractionState::Idle));
         let loop_threshold = selection_handle_hit_size(self.camera().zoom) * 0.75;
-        let loop_active = arrow_loop_active(arrow, loop_threshold);
+        let loop_active = !arrow.is_bracket() && arrow_loop_active(arrow, loop_threshold);
         if loop_active {
             handles.push(ArrowHandleState {
                 kind: ArrowHandleKind::LoopEnd,
                 center: points[points.len() - 1],
                 anchor: None,
                 fixed_segment: false,
+                hovered: hovered == Some(ArrowHitTarget::Endpoint(ArrowEndpointEdge::End)),
             });
             handles.push(ArrowHandleState {
                 kind: ArrowHandleKind::LoopStart,
                 center: points[0],
                 anchor: None,
                 fixed_segment: false,
+                hovered: hovered == Some(ArrowHitTarget::Endpoint(ArrowEndpointEdge::Start)),
             });
         }
         for index in visible_arrow_point_indices(arrow) {
@@ -808,11 +830,19 @@ impl Editor {
                 continue;
             }
             if let Some(point) = points.get(index).copied() {
+                let target = if index == 0 {
+                    ArrowHitTarget::Endpoint(ArrowEndpointEdge::Start)
+                } else if index + 1 == points.len() {
+                    ArrowHitTarget::Endpoint(ArrowEndpointEdge::End)
+                } else {
+                    ArrowHitTarget::Point(index)
+                };
                 handles.push(ArrowHandleState {
                     kind: ArrowHandleKind::Endpoint,
                     center: point,
                     anchor: None,
                     fixed_segment: false,
+                    hovered: hovered == Some(target),
                 });
             }
         }
@@ -823,6 +853,7 @@ impl Editor {
                 center,
                 anchor: None,
                 fixed_segment: false,
+                hovered: hovered == Some(ArrowHitTarget::AngleArc),
             });
         }
 
@@ -845,15 +876,17 @@ impl Editor {
                 center: focus.point,
                 anchor,
                 fixed_segment: false,
+                hovered: hovered == Some(ArrowHitTarget::FocusPoint(focus.edge)),
             });
         }
 
-        for (_, midpoint, fixed_segment) in self.visible_arrow_segment_midpoints(arrow) {
+        for (index, midpoint, fixed_segment) in self.visible_arrow_segment_midpoints(arrow) {
             handles.push(ArrowHandleState {
                 kind: ArrowHandleKind::Segment,
                 center: midpoint,
                 anchor: None,
                 fixed_segment,
+                hovered: hovered == Some(ArrowHitTarget::Segment(index)),
             });
         }
 
@@ -867,7 +900,8 @@ impl Editor {
         if arrow.is_pen_highlight() {
             return Vec::new();
         }
-        let show_segment_handles = !arrow.is_generated_annotation()
+        let show_segment_handles = !arrow.is_bracket()
+            && !arrow.is_generated_annotation()
             && (arrow.is_line() || arrow.is_elbow() || arrow.points.len() <= 2);
         if show_segment_handles {
             arrow_segment_midpoints(arrow)
@@ -893,7 +927,7 @@ impl Editor {
         let visual_radius = selection_handle_size(self.camera().zoom) * 1.25 / 2.0;
         let points = arrow.global_points();
         let loop_threshold = handle_tolerance * 1.5;
-        let loop_active = arrow_loop_active(arrow, loop_threshold);
+        let loop_active = !arrow.is_bracket() && arrow_loop_active(arrow, loop_threshold);
         if loop_active {
             let center = Point::new(
                 f64::midpoint(points[0].x, points[points.len() - 1].x),
@@ -930,6 +964,16 @@ impl Editor {
             return Some(ArrowHitTarget::Point(index));
         }
 
+        if arrow.is_bracket()
+            && points.len() == 3
+            && snow_draw_engine_document::bracket_segment_distance(
+                canvas_point,
+                points[0],
+                points[2],
+            ) <= handle_tolerance
+        {
+            return Some(ArrowHitTarget::BracketGuide);
+        }
         if let Some(center) = snow_draw_engine_document::angle_arc_control_point(arrow)
             && point_distance(center, canvas_point) <= turning_radius
         {

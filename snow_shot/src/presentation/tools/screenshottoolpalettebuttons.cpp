@@ -17,6 +17,7 @@
 #include <QCoreApplication>
 #include <QEvent>
 #include <QFontMetrics>
+#include <QGridLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPaintEvent>
@@ -1544,6 +1545,8 @@ createScreenshotToolPaletteRadioEditor(QWidget* parent,
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
     editor.group = new adqt::widgets::AdRadioButtonGroup(editor.container);
+    if (config.cycleWithAnnotationShortcut)
+        editor.group->setObjectName(QStringLiteral("screenshotAnnotationOptionGroup"));
     editor.group->setManagedLayout(layout);
     editor.group->setVariant(adqt::widgets::AdRadio::Variant::Button);
     editor.group->setControlSize(adqt::widgets::AdRadio::ControlSize::Small);
@@ -1561,6 +1564,22 @@ createScreenshotToolPaletteRadioEditor(QWidget* parent,
                                                         config.useButtonMetrics);
     editor.group->setCheckedId(config.initialId);
     return editor;
+}
+
+QList<QAbstractButton*>
+screenshotToolPaletteRadioOptions(const adqt::widgets::AdRadioButtonGroup* group) {
+    QList<QAbstractButton*> options;
+    const auto* container = group ? qobject_cast<QWidget*>(group->parent()) : nullptr;
+    const auto* layout = container ? container->layout() : nullptr;
+    if (layout == nullptr)
+        return options;
+
+    for (int index = 0; index < layout->count(); ++index) {
+        auto* button = qobject_cast<QAbstractButton*>(layout->itemAt(index)->widget());
+        if (button && group->id(button) != -1 && button->isEnabled() && !button->isHidden())
+            options.append(button);
+    }
+    return options;
 }
 
 adqt::widgets::AdPopover*
@@ -1616,16 +1635,24 @@ ScreenshotToolPaletteOptionPopoverEditor materializeScreenshotToolPaletteOptionP
     auto* content = new QWidget();
     content->setObjectName(config.contentObjectName);
     content->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    auto* layout = new QHBoxLayout(content);
+    const int columns = config.maximumColumns;
+    auto* grid =
+        columns > 0 && config.options.size() > columns ? new QGridLayout(content) : nullptr;
+    QLayout* layout = grid ? static_cast<QLayout*>(grid) : new QHBoxLayout(content);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(config.optionSpacing);
     for (const ScreenshotToolPaletteOptionPopoverOption& option : config.options) {
         auto* button =
             createScreenshotToolPaletteToolButton(content, nullptr, option.iconRef, metrics);
         configureScreenshotToolPaletteTooltip(button, option.tooltip);
+        if (grid) {
+            const int index = static_cast<int>(editor.buttons.size());
+            grid->addWidget(button, index / columns, index % columns);
+        } else {
+            layout->addWidget(button);
+        }
         editor.buttons.push_back(button);
         editor.values.push_back(option.value);
-        layout->addWidget(button);
         QObject::connect(button, &adqt::widgets::AdButton::clicked, receiver,
                          [popover = QPointer<adqt::widgets::AdPopover>(popover), activateValue,
                           value = option.value]() {
@@ -1653,7 +1680,7 @@ void configureScreenshotToolPaletteOptionPopoverEditor(
         configureScreenshotToolPaletteBaseButton(button, nullptr, metrics);
     }
     if (QWidget* content = popover->contentWidget()) {
-        if (QBoxLayout* layout = qobject_cast<QBoxLayout*>(content->layout())) {
+        if (QLayout* layout = content->layout()) {
             layout->setSpacing(optionSpacing);
             layout->invalidate();
             layout->activate();

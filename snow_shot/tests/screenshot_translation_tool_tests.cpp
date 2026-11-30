@@ -5,6 +5,7 @@
 #include "snow_shot/presentation/screenshotocrcontroller.h"
 #include "snow_shot/presentation/screenshotocrpresentation.h"
 #include "snow_shot/presentation/screenshotrecognitionsessioncontroller.h"
+#include "snow_shot/presentation/screenshotrecognitionwindow.h"
 #include "snow_shot/presentation/screenshotoverlaycoordinator.h"
 #include "snow_shot/presentation/screenshotoverlayeventsink.h"
 #include "snow_shot/presentation/screenshotoverlayinputhandler.h"
@@ -14,12 +15,16 @@
 #include "snow_shot/presentation/screenshottoolbarwindow.h"
 #include "snow_shot/presentation/windowshortcutmanager.h"
 #include "snow_shot/storage/applicationstorage.h"
+#include "snow_shot/storage/configurationstore.h"
 #include "snow_shot/storage/settingsadapters.h"
 #include "snow_draw_engine_qt/snow_canvas_runtime.h"
 #include "snow_draw_engine_qt/snow_canvas_widget.h"
 
 #include <QApplication>
 #include <QClipboard>
+#include <QMimeData>
+#include <QMouseEvent>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTimer>
 
@@ -61,21 +66,10 @@ class ToolbarCommands final : public ScreenshotToolbarCommandSink,
                               public ScreenshotSelectionToolbarCommandSink {
   public:
     void setMoveTool() override {}
-    void setSelectTool() override {}
-    void setShapeTool() override {}
-    void setArrowTool() override {}
-    void setLineTool() override {}
-    void setFreeDrawTool() override {}
-    void setHighlightTool() override {}
-    void setPenHighlightTool() override {}
-    void setEraserTool() override {}
-    void setFilterTool() override {}
-    void setWatermarkTool() override {}
+    void setCanvasTool(SnowCanvasTool) override {}
     void setWatermarkConfigFromToolbar(const SnowCanvasWatermarkConfig&) override {}
     void previewWatermarkFromToolbar(const SnowCanvasWatermarkConfig&) override {}
     void setFilterStyleFromToolbar(const SnowCanvasFilterStyle&, quint32) override {}
-    void setTextTool() override {}
-    void setSerialNumberTool() override {}
     void setOcrTool() override {}
     void startScrollingScreenshot() override {}
     void pinSelectionToScreen() override {}
@@ -85,10 +79,10 @@ class ToolbarCommands final : public ScreenshotToolbarCommandSink,
     void setShapeStyleFromToolbar(const SnowCanvasShapeStyle&, quint32,
                                   SnowCanvasShapeKind) override {}
     void setTextStyleFromToolbar(const SnowCanvasTextStyle&, quint32) override {}
-    void setSerialNumberStyleFromToolbar(const SnowCanvasSerialNumberStyle&) override {}
-    void decrementSelectedSerialNumbers() override {}
-    void incrementSelectedSerialNumbers() override {}
-    void createTextForSelectedSerialNumber() override {}
+    void setSequenceNumberStyleFromToolbar(const SnowCanvasSerialNumberStyle&) override {}
+    void decrementSelectedSequenceNumbers() override {}
+    void incrementSelectedSequenceNumbers() override {}
+    void createTextForSelectedSequenceNumber() override {}
     void repositionToolbarForContentChange() override {}
     void hideColorPickersForScreenshotUi() override {}
     void toggleSelectionAspectRatioLockFromToolbar() override {}
@@ -108,7 +102,17 @@ class Recognition final : public ScreenshotOcrRecognitionPort {
         completions.push_back(std::move(completion));
         return static_cast<RequestToken>(requests.size());
     }
-    void cancel(RequestToken) override {}
+    RequestToken render(ScreenshotOcrRequest request, QObject*, Completion) override {
+        renders.push_back(std::move(request));
+        return deferRenders ? static_cast<RequestToken>(100 + renders.size()) : 0;
+    }
+    bool setRenderFilteredImage(RequestToken token, bool enabled, const QColor&, bool) override {
+        requests[static_cast<qsizetype>(token - 1)].renderFilteredImage = enabled;
+        return true;
+    }
+    void cancel(RequestToken token) override {
+        cancelled.push_back(token);
+    }
     bool reprioritize(RequestToken, ScreenshotOcrRequestPriority) override {
         return true;
     }
@@ -131,18 +135,41 @@ class Recognition final : public ScreenshotOcrRecognitionPort {
     }
     QVector<ScreenshotOcrRequest> requests;
     QVector<Completion> completions;
+    QVector<ScreenshotOcrRequest> renders;
+    QVector<RequestToken> cancelled;
+    bool deferRenders = false;
 };
 
 void copyAfterRecognitionOwnsCompletion() {
-    enum class Scenario { Fresh, Cached, Cancelled, Failed, Empty, Superseded, QueuedCancellation };
-    for (const QString& followUp : {QStringLiteral("no_action"), QStringLiteral("enable_edit_mode"),
-                                    QStringLiteral("copy_text")}) {
+    auto& configuration = snow_shot::storage::ApplicationStorage::instance().configuration();
+    const auto previousFill = configuration.value(QStringLiteral("text_recognition/fill_style"));
+    const auto restore = qScopeGuard([&] {
+        static_cast<void>(
+            configuration.setValue(QStringLiteral("text_recognition/fill_style"), previousFill));
+    });
+    require(configuration.setValue(QStringLiteral("text_recognition/fill_style"),
+                                   QStringLiteral("blur")),
+            "use Blur to verify worker rendering in ordinary activations");
+    enum class Scenario {
+        Fresh,
+        Cached,
+        InFlight,
+        Cancelled,
+        Failed,
+        Empty,
+        Superseded,
+        QueuedCancellation
+    };
+    for (const QString& followUp :
+         {QStringLiteral("no_action"), QStringLiteral("enable_edit_mode"),
+          QStringLiteral("copy_text"), QStringLiteral("copy_text_and_end_screenshot"),
+          QStringLiteral("quick_copy_text_and_end_screenshot")}) {
         require(
             snow_shot::storage::ScreenshotSettings().setAutoExecuteAfterTextRecognition(followUp),
             "configure the general recognition follow-up");
-        for (const auto scenario :
-             {Scenario::Fresh, Scenario::Cached, Scenario::Cancelled, Scenario::Failed,
-              Scenario::Empty, Scenario::Superseded, Scenario::QueuedCancellation}) {
+        for (const auto scenario : {Scenario::Fresh, Scenario::Cached, Scenario::InFlight,
+                                    Scenario::Cancelled, Scenario::Failed, Scenario::Empty,
+                                    Scenario::Superseded, Scenario::QueuedCancellation}) {
             ScreenshotCaptureState capture;
             capture.presentationSuppressed = true;
             ScreenshotInteractionState interaction;
@@ -165,30 +192,52 @@ void copyAfterRecognitionOwnsCompletion() {
             snow_shot::presentation::WindowShortcutManager shortcuts;
             ScreenshotOverlayCoordinator coordinator(events, runtime, shortcuts);
             Recognition recognition;
+            recognition.deferRenders = true;
             int ended = 0;
             int automaticActions = 0;
             ScreenshotOcrController* activeController = nullptr;
-            ScreenshotOcrController controller({capture, interaction, selection, displays, geometry,
-                                                coordinator, recognition, nullptr, nullptr, [] {},
-                                                [&] {
-                                                    ++ended;
-                                                    activeController->invalidateSession();
-                                                }});
+            ScreenshotClipboardCommitScope clipboardScope;
+            ScreenshotOcrControllerContext context{capture,  interaction, selection,  displays,
+                                                   geometry, coordinator, recognition};
+            bool published = false;
+            context.commitCaptureCopy = [&](std::unique_ptr<QMimeData> mime, auto id, bool) {
+                require(QApplication::clipboard()->text() == QStringLiteral("Previous clipboard"),
+                        "the capture detaches before clipboard publication");
+                ++ended;
+                activeController->invalidateSession();
+                const auto handle = clipboardScope.commitMimeData(
+                    QApplication::clipboard(), activeController, mime.release(),
+                    [&](const auto& result) { published = result.published(); }, id);
+                require(handle.isValid(), "the handed-off clipboard copy can be queued");
+                return true;
+            };
+            ScreenshotOcrController controller(std::move(context));
             activeController = &controller;
             QObject::connect(&controller, &ScreenshotOcrController::textResultChanged, &controller,
                              [&](bool available) {
                                  if (available)
                                      ++automaticActions;
                              });
-            if (scenario == Scenario::Cached) {
+            if (scenario == Scenario::Cached || scenario == Scenario::InFlight) {
                 controller.activate();
-                recognition.complete(0);
+                require(recognition.requests[0].renderFilteredImage,
+                        "ordinary recognition enables worker background rendering for Blur");
+                if (scenario == Scenario::Cached)
+                    recognition.complete(0);
                 automaticActions = 0;
             }
+            const auto previousRenders = recognition.renders.size();
             QApplication::clipboard()->setText(QStringLiteral("Previous clipboard"));
             controller.activateAndCopy();
             require(recognition.requests.size() == 1,
                     "copy recognition must start OCR or reuse the existing result");
+            require(
+                recognition.renders.size() == previousRenders &&
+                    (scenario == Scenario::Cached || !recognition.requests[0].renderFilteredImage),
+                "explicit copy-and-end suppresses new and in-flight background work");
+            if (scenario == Scenario::Cached)
+                require(recognition.cancelled.contains(101),
+                        "copying cached text cancels its outstanding background render");
             if (scenario != Scenario::Cached) {
                 require(ended == 0 && QApplication::clipboard()->text() ==
                                           QStringLiteral("Previous clipboard"),
@@ -202,20 +251,22 @@ void copyAfterRecognitionOwnsCompletion() {
                     controller.invalidateSession();
             }
             QCoreApplication::processEvents();
+            QCoreApplication::processEvents();
             const bool copied = scenario == Scenario::Fresh || scenario == Scenario::Cached ||
-                                scenario == Scenario::Empty;
-            require(ended == (copied ? 1 : 0) &&
+                                scenario == Scenario::InFlight || scenario == Scenario::Empty;
+            require(ended == (copied ? 1 : 0) && published == copied &&
                         QApplication::clipboard()->text() ==
                             (scenario == Scenario::Empty ? QString()
                              : copied                    ? QStringLiteral("Recognized text")
                                                          : QStringLiteral("Previous clipboard")),
-                    "only successful active copy recognition may replace the clipboard and end "
-                    "capture");
+                    "only the prepared active recognition may detach and publish");
             require(scenario == Scenario::Superseded ? automaticActions > 0 : automaticActions == 0,
                     "explicit copy recognition must supersede the configurable follow-up");
             controller.invalidateSession();
             QApplication::clipboard()->setText(QStringLiteral("Next capture"));
             controller.activate();
+            require(recognition.requests.constLast().renderFilteredImage,
+                    "a later ordinary activation restores worker background rendering");
             recognition.complete(recognition.requests.size() - 1);
             require(ended == (copied ? 1 : 0) &&
                         QApplication::clipboard()->text() == QStringLiteral("Next capture"),
@@ -237,18 +288,22 @@ void copyAfterRecognitionOwnsCompletion() {
                 const snow_shot::storage::ScreenshotTranslationSettings settings;
                 require(settings.setCopyTranslationResultsAsImage(true), "enable image copying");
                 const int previousEnded = ended;
-                require(!controller.copyRecognitionToClipboard(true) && ended == previousEnded &&
-                            QApplication::clipboard()->text() == QStringLiteral("Next capture"),
-                        "failed translation image generation retains the clipboard and capture");
+                require(
+                    !controller.copyRecognitionAndEndCapture(ScreenshotRecognitionCopy::Result) &&
+                        ended == previousEnded &&
+                        QApplication::clipboard()->text() == QStringLiteral("Next capture"),
+                    "failed translation image generation retains the clipboard and capture");
                 require(settings.setCopyTranslationResultsAsImage(false), "restore copy default");
             }
         }
     }
 }
 
-void translationIdentitySurvivesSelectionResize(bool completeBeforeResize, bool cancelResize) {
+void translationIdentitySurvivesSelectionResize(bool completeBeforeResize, bool cancelResize,
+                                                bool moveWithSpace = false, qreal scale = 1.0,
+                                                bool topLeft = false) {
     ScreenshotCaptureState capture;
-    capture.presentationSuppressed = true;
+    capture.presentationSuppressed = !moveWithSpace;
     ScreenshotInteractionState interaction;
     ScreenshotSelectionModel selection;
     selection.setSelectionRect(QRectF(10, 10, 80, 60));
@@ -261,7 +316,8 @@ void translationIdentitySurvivesSelectionResize(bool completeBeforeResize, bool 
     CapturedDisplayModel display;
     display.stableId = QStringLiteral("translation-resize");
     display.logicalRect = overlay.geometry();
-    display.physicalRect = display.logicalRect;
+    display.physicalRect = QRect(0, 0, qRound(200 * scale), qRound(160 * scale));
+    display.logicalToPhysicalScale = scale;
     display.active = true;
     display.geometryResolved = true;
     display.image = QImage(display.physicalRect.size(), QImage::Format_RGB32);
@@ -275,8 +331,16 @@ void translationIdentitySurvivesSelectionResize(bool completeBeforeResize, bool 
     coordinator.setToolbarCommandSinks(commands, commands);
     coordinator.attachToolbarToOverlay(&overlay);
     Recognition recognition;
+    ScreenshotOverlayInputHandler* input = nullptr;
     ScreenshotOcrController controller(
-        {capture, interaction, selection, displays, geometry, coordinator, recognition});
+        {capture, interaction, selection, displays, geometry, coordinator, recognition, nullptr,
+         nullptr, [] {}, [] {},
+         [&](const QPointF& point) {
+             return input->selectionResizeDragModeAtCanvasPosition(point);
+         },
+         [&](const QPointF& point) { return input->beginSelectionResizeAtCanvasPosition(point); },
+         [&](const QPointF& point) { input->updateSelectionResizeAtCanvasPosition(point); },
+         [&](const QPointF& point) { input->finishSelectionResizeAtCanvasPosition(point); }});
 
     controller.activateTextTranslation();
     const auto requireTranslation = [&] {
@@ -298,7 +362,9 @@ void translationIdentitySurvivesSelectionResize(bool completeBeforeResize, bool 
 
     QVector<ScreenshotActiveTool> activated;
     ScreenshotOverlayInputActions actions;
-    actions.activateToolForSelectionResize = [&](ScreenshotActiveTool tool) {
+    actions.activateTool = [&](ScreenshotActiveTool tool, ScreenshotToolActivationReason reason) {
+        require(reason == ScreenshotToolActivationReason::SelectionResize,
+                "translation resize must preserve its recognition event receiver");
         activated.append(tool);
         if (tool == ScreenshotActiveTool::Move) {
             controller.deactivateForSelectionResize();
@@ -318,8 +384,69 @@ void translationIdentitySurvivesSelectionResize(bool completeBeforeResize, bool 
     };
     ScreenshotOverlayInputHandler handler(
         {capture, interaction, selection, intelligent, geometry, displays, std::move(actions)});
-    require(handler.beginSelectionResizeAtCanvasPosition(QPointF(90, 40)),
-            "translation should allow selection border resizing");
+    input = &handler;
+    if (moveWithSpace) {
+        ScreenshotRecognitionWindow* window = nullptr;
+        for (QWidget* widget : QApplication::topLevelWidgets()) {
+            if (auto* recognitionWindow = qobject_cast<ScreenshotRecognitionWindow*>(widget))
+                window = recognitionWindow;
+        }
+        require(window != nullptr, "translation must present its recognition window");
+        const auto globalPoint = [&](const QPointF& point) {
+            return geometry.logicalPositionForCanvasPoint(
+                *geometry.displayForOverlay(displays, &overlay), point);
+        };
+        const auto localPoint = [&](const QPointF& point) {
+            return window->mapFromGlobal(globalPoint(point));
+        };
+        const auto send = [&](QEvent::Type type, const QPointF& local, const QPointF& global) {
+            const bool move = type == QEvent::MouseMove;
+            QMouseEvent event(type, local, global, move ? Qt::NoButton : Qt::LeftButton,
+                              type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton,
+                              Qt::NoModifier);
+            QApplication::sendEvent(window, &event);
+        };
+        const QPointF pressPoint = topLeft ? QPointF(10, 10) : QPointF(90, 40);
+        const QPointF resizePoint = topLeft ? QPointF(5, 5) : QPointF(110, 40);
+        const QRect resized = topLeft ? QRect(5, 5, 85, 65) : QRect(10, 10, 100, 60);
+        send(QEvent::MouseButtonPress, localPoint(pressPoint), globalPoint(pressPoint));
+        const QPointF resizeLocal = localPoint(resizePoint);
+        send(QEvent::MouseMove, resizeLocal, globalPoint(resizePoint));
+        require(selection.pixelSelection() == resized,
+                "translation border drag must resize before Space is held");
+        send(QEvent::MouseMove, resizeLocal, globalPoint(resizePoint));
+        require(selection.pixelSelection() == resized,
+                "border resizing alone must not feed surface geometry back into pointer input");
+        require(handler.activateMoveEntireSelectionShortcut(),
+                "Space must temporarily move the resized translation selection");
+        // Queued mouse samples can retain local coordinates from before the window moves.
+        const QPointF movePoint = resizePoint + QPointF(10, 10);
+        const QPointF nextGlobal = globalPoint(movePoint);
+        const QRect moved = resized.translated(10, 10);
+        const QPointF queuedLocal = window->mapFromGlobal(nextGlobal);
+        send(QEvent::MouseMove, queuedLocal, nextGlobal);
+        require(selection.pixelSelection() == moved,
+                "Space movement must follow the screen pointer delta");
+        for (int sample = 0; sample < 4; ++sample) {
+            send(QEvent::MouseMove, queuedLocal, nextGlobal);
+            require(selection.pixelSelection() == moved,
+                    "a stationary screen pointer must not feed window movement back into the "
+                    "translation selection");
+        }
+        require(handler.releaseMoveEntireSelectionShortcut(), "Space release resumes resizing");
+        const QPointF resumePoint = movePoint + QPointF(10, 5);
+        send(QEvent::MouseMove, localPoint(resumePoint), globalPoint(resumePoint));
+        require(selection.pixelSelection() ==
+                    (topLeft ? QRect(25, 20, 75, 60) : QRect(20, 20, 110, 60)),
+                "resizing must resume from the translated selection without jumping");
+        const QPointF releasePoint = resumePoint + QPointF(5, 5);
+        const QPointF releaseLocal = localPoint(releasePoint);
+        send(QEvent::MouseMove, releaseLocal, globalPoint(releasePoint));
+        send(QEvent::MouseButtonRelease, releaseLocal, globalPoint(releasePoint));
+    } else {
+        require(handler.beginSelectionResizeAtCanvasPosition(QPointF(90, 40)),
+                "translation should allow selection border resizing");
+    }
     require(!controller.active() && interaction.moveToolActive(),
             "resizing should temporarily leave the recognition tool");
     if (cancelResize) {
@@ -327,7 +454,7 @@ void translationIdentitySurvivesSelectionResize(bool completeBeforeResize, bool 
         interaction.cancelDrag();
         require(selection.pixelSelection() == QRect(10, 10, 80, 60),
                 "canceling an unmodified resize must retain the original selection");
-    } else {
+    } else if (!moveWithSpace) {
         handler.updateSelectionResizeAtCanvasPosition(QPointF(110, 40));
         handler.finishSelectionResizeAtCanvasPosition(QPointF(110, 40));
     }
@@ -337,9 +464,11 @@ void translationIdentitySurvivesSelectionResize(bool completeBeforeResize, bool 
             "finishing or canceling resize must restore translation rather than OCR");
     requireTranslation();
     if (!cancelResize) {
-        require(selection.pixelSelection() == QRect(10, 10, 100, 60) &&
-                    recognition.requests.size() == 2 &&
-                    recognition.requests.constLast().canvasRect == QRectF(10, 10, 100, 60),
+        const QRect expected = moveWithSpace
+                                   ? (topLeft ? QRect(30, 25, 70, 55) : QRect(20, 20, 115, 60))
+                                   : QRect(10, 10, 100, 60);
+        require(selection.pixelSelection() == expected && recognition.requests.size() == 2 &&
+                    recognition.requests.constLast().canvasRect == QRectF(expected),
                 "restored translation must recognize the modified selection");
         if (!completeBeforeResize) {
             recognition.complete(0);
@@ -379,6 +508,10 @@ int main(int argc, char* argv[]) {
         for (const bool cancelResize : {false, true}) {
             translationIdentitySurvivesSelectionResize(completeBeforeResize, cancelResize);
         }
+    }
+    for (const qreal scale : {1.0, 1.25, 1.5, 2.0}) {
+        for (const bool topLeft : {false, true})
+            translationIdentitySurvivesSelectionResize(true, false, true, scale, topLeft);
     }
     copyAfterRecognitionOwnsCompletion();
     storage.shutdown();

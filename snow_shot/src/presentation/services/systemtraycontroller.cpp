@@ -119,6 +119,11 @@ QString normalizedClickAction(const QString& action, const char* defaultAction) 
                    action == QStringLiteral("show_main_window") ||
                    action == QStringLiteral("screenshot_copy") ||
                    action == QStringLiteral("screenshot_fixed") ||
+                   action == QStringLiteral("pin_clipboard_content") ||
+                   action == QStringLiteral("restore_last_closed_windows") ||
+                   action == QStringLiteral("hide_show_all_windows") ||
+                   action == QStringLiteral("open_capture_history") ||
+                   action == QStringLiteral("open_pin_to_screen_management") ||
                    action == QStringLiteral("open_function_settings")
                ? action
                : QString::fromLatin1(defaultAction);
@@ -532,7 +537,7 @@ class SystemTrayController::Impl {
         separatorsBeforeGroup.clear();
         buildMenu();
         retranslateUi();
-        setMenuOptions(menuOptions);
+        setMenuOptions(menuOptions, true);
         return menu;
     }
 
@@ -545,7 +550,17 @@ class SystemTrayController::Impl {
         } else if (action == QStringLiteral("screenshot_copy")) {
             emit q.quickActionRequested(GlobalShortcutAction::ScreenshotCopy);
         } else if (action == QStringLiteral("screenshot_fixed")) {
-            emit q.quickActionRequested(GlobalShortcutAction::ScreenshotFixed);
+            emit q.quickActionRequested(GlobalShortcutAction::ScreenshotPinToScreen);
+        } else if (action == QStringLiteral("pin_clipboard_content")) {
+            emit q.quickActionRequested(GlobalShortcutAction::PinClipboardContent);
+        } else if (action == QStringLiteral("restore_last_closed_windows")) {
+            emit q.quickActionRequested(GlobalShortcutAction::RestoreLastClosedWindows);
+        } else if (action == QStringLiteral("hide_show_all_windows")) {
+            emit q.quickActionRequested(GlobalShortcutAction::HideShowAllWindows);
+        } else if (action == QStringLiteral("open_capture_history")) {
+            emit q.quickActionRequested(GlobalShortcutAction::OpenCaptureHistory);
+        } else if (action == QStringLiteral("open_pin_to_screen_management")) {
+            emit q.quickActionRequested(GlobalShortcutAction::OpenPinToScreenManagement);
         } else if (action == QStringLiteral("open_function_settings")) {
             emit q.openFunctionSettingsRequested();
         } else {
@@ -673,7 +688,7 @@ class SystemTrayController::Impl {
     void updateGroupMenuTitle() {
         if (groupMenuAction)
             groupMenuAction->setText(
-                QCoreApplication::translate("SystemTrayController", "Window Group: %1")
+                QCoreApplication::translate("SystemTrayController", "Window group: %1")
                     .arg(groupManager->displayName(groupManager->activeGroupId())));
     }
 
@@ -708,13 +723,13 @@ class SystemTrayController::Impl {
         }
         groupMenu->addSeparator();
         QAction* newGroup =
-            groupMenu->addItem(QCoreApplication::translate("SystemTrayController", "New Group"),
+            groupMenu->addItem(QCoreApplication::translate("SystemTrayController", "New group"),
                                outlined_icons::FolderAdd());
         newGroup->setObjectName(QStringLiteral("systemTrayNewGroupAction"));
         QObject::connect(newGroup, &QAction::triggered, &q,
                          [this]() { groupManager->openCreateGroupModal(nullptr); });
         QAction* deleteEmpty = groupMenu->addItem(
-            QCoreApplication::translate("SystemTrayController", "Delete Empty Groups"),
+            QCoreApplication::translate("SystemTrayController", "Delete empty groups"),
             outlined_icons::Clear());
         deleteEmpty->setObjectName(QStringLiteral("systemTrayDeleteEmptyGroupsAction"));
         deleteEmpty->setEnabled(hasDeletableEmptyGroups);
@@ -722,7 +737,7 @@ class SystemTrayController::Impl {
                          [this]() { groupManager->openDeleteEmptyGroupsConfirmation(nullptr); });
 
         auto* deleteSpecified = groupMenu->addLazySubMenu(
-            QCoreApplication::translate("SystemTrayController", "Delete Specified Group"),
+            QCoreApplication::translate("SystemTrayController", "Delete specified group"),
             [this](auto* popup) {
                 popup->setObjectName(QStringLiteral("systemTrayDeleteSpecifiedGroupMenu"));
                 popup->setMinimumWidth(300);
@@ -780,8 +795,10 @@ class SystemTrayController::Impl {
         requestGroupMenuRefresh();
     }
 
-    void setMenuOptions(const QStringList& options) {
+    void setMenuOptions(const QStringList& options, bool preserveInputPause = false) {
         const QSet<QString> requested(options.cbegin(), options.cend());
+        const QString mouseToggleId = QStringLiteral("quick.toggle-global-mouse");
+        const bool mouseToggleWasVisible = menuOptions.contains(mouseToggleId);
         QStringList normalized;
         QVector<bool> visibleGroups(groups.size(), false);
         bool toggleVisible = false;
@@ -796,7 +813,7 @@ class SystemTrayController::Impl {
                         snow_shot::storage::ExtendedFeaturesSettings().translationPageEnabled())
 #endif
                     ;
-                if (option.shortcutAction == GlobalShortcutAction::ToggleGlobalHotkeys)
+                if (option.shortcutAction == GlobalShortcutAction::ToggleGlobalShortcuts)
                     toggleVisible = visible;
                 if (action != nullptr) {
                     action->setVisible(visible);
@@ -817,18 +834,21 @@ class SystemTrayController::Impl {
             priorGroupVisible = priorGroupVisible || visibleGroups.at(groupIndex);
         }
 
-        // Session latches must not leave the user without a way back: hiding a
-        // checked ToggleGlobalHotkeys re-enables through the same quick action.
-        // Persisted checkables such as fullscreen suppression must not be
-        // flipped by menu visibility.
-        if (checkedQuickActions.value(GlobalShortcutAction::ToggleGlobalHotkeys) &&
-            !toggleVisible) {
-            checkedQuickActions.insert(GlobalShortcutAction::ToggleGlobalHotkeys, false);
-            if (auto* action =
-                    checkableQuickActions.value(GlobalShortcutAction::ToggleGlobalHotkeys).data())
+        if (preserveInputPause)
+            return;
+
+        const auto clearManualPause = [this](GlobalShortcutAction toggle) {
+            if (!checkedQuickActions.value(toggle))
+                return;
+            checkedQuickActions.insert(toggle, false);
+            if (auto* action = checkableQuickActions.value(toggle).data())
                 action->setChecked(false);
-            emit q.quickActionRequested(GlobalShortcutAction::ToggleGlobalHotkeys);
-        }
+            emit q.quickActionRequested(toggle);
+        };
+        if (mouseToggleWasVisible && !normalized.contains(mouseToggleId))
+            clearManualPause(GlobalShortcutAction::ToggleGlobalMouse);
+        if (!toggleVisible)
+            clearManualPause(GlobalShortcutAction::ToggleGlobalShortcuts);
     }
 
     void updateIcon() {
@@ -1111,8 +1131,8 @@ void SystemTrayController::setGlobalShortcuts(GlobalShortcutAction action,
     m_impl->retranslateUi();
 }
 
-void SystemTrayController::setMenuOptions(const QStringList& options) {
-    m_impl->setMenuOptions(options);
+void SystemTrayController::setMenuOptions(const QStringList& options, bool preserveInputPause) {
+    m_impl->setMenuOptions(options, preserveInputPause);
 }
 
 QStringList SystemTrayController::menuOptions() const {
@@ -1120,7 +1140,7 @@ QStringList SystemTrayController::menuOptions() const {
 }
 
 void SystemTrayController::setQuickActionChecked(GlobalShortcutAction action, bool checked) {
-    if (action == GlobalShortcutAction::ToggleGlobalHotkeys &&
+    if (action == GlobalShortcutAction::ToggleGlobalShortcuts &&
         m_impl->globalShortcutsDisabled != checked) {
         m_impl->globalShortcutsDisabled = checked;
         m_impl->updateIcon();

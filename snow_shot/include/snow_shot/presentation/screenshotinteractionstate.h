@@ -17,18 +17,18 @@ enum class ScreenshotActiveTool {
     Shape,
     Arrow,
     Line,
-    FreeDraw,
+    Brush,
     RectangleHighlight,
-    PenHighlight,
+    BrushHighlight,
     Eraser,
     RectangleFilter,
     Watermark,
     Text,
-    SerialNumber,
+    SequenceNumber,
     Ocr,
     Table,
     Qr,
-    PenFilter,
+    BrushFilter,
     Spotlight,
     Markdown,
     Html,
@@ -41,13 +41,15 @@ enum class ScreenshotActiveTool {
     Angle,
     Magnifier,
     SpeechBubble,
+    Bracket,
+    Document,
 };
 
 [[nodiscard]] inline bool isScreenshotRecognitionTool(ScreenshotActiveTool tool) {
     return tool == ScreenshotActiveTool::Ocr || tool == ScreenshotActiveTool::TextTranslation ||
-           tool == ScreenshotActiveTool::Table || tool == ScreenshotActiveTool::Latex ||
-           tool == ScreenshotActiveTool::Qr || tool == ScreenshotActiveTool::Markdown ||
-           tool == ScreenshotActiveTool::Html;
+           tool == ScreenshotActiveTool::Document || tool == ScreenshotActiveTool::Table ||
+           tool == ScreenshotActiveTool::Latex || tool == ScreenshotActiveTool::Qr ||
+           tool == ScreenshotActiveTool::Markdown || tool == ScreenshotActiveTool::Html;
 }
 
 enum class ScreenshotCaptureMode {

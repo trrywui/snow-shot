@@ -1,4 +1,5 @@
 #include "snow_shot/presentation/translationpagecontroller.h"
+#include "snow_shot/translation/fasttranslation.h"
 
 #include <algorithm>
 #include <utility>
@@ -95,20 +96,20 @@ void TranslationPageController::setComposing(bool composing) {
 
 bool TranslationPageController::setPreferences(const QString& source, const QString& target,
                                                const QString& model) {
-    if (m_service == nullptr)
-        return false;
-    auto next = m_service->preferences();
-    next.sourceLanguage = source;
-    next.targetLanguage = target;
-    next.modelId = model;
-    return m_service->savePreferences(next);
+    return setPreferences({.sourceLanguage = source, .targetLanguage = target, .modelId = model});
+}
+
+bool TranslationPageController::setPreferences(
+    const translation::TranslationPreferenceChanges& changes) {
+    return m_service && m_service->savePreferenceChanges(changes);
 }
 
 void TranslationPageController::swapLanguages() {
     const auto current = preferences();
     if (current.sourceLanguage != QStringLiteral("auto") &&
         current.sourceLanguage != current.targetLanguage)
-        setPreferences(current.targetLanguage, current.sourceLanguage, current.modelId);
+        setPreferences(
+            {.sourceLanguage = current.targetLanguage, .targetLanguage = current.sourceLanguage});
 }
 
 void TranslationPageController::startTranslation() {
@@ -131,9 +132,23 @@ void TranslationPageController::startTranslation() {
 void TranslationPageController::retry() {
     if (!m_active || m_service == nullptr)
         return;
+    const auto job = m_job;
+    if (job && job->preferences().modelId == translation::fastTranslationId &&
+        preferences().modelId == translation::fastTranslationId &&
+        job->state() != translation::TranslationJob::State::Completed) {
+        m_retryRequired = false;
+        if (std::none_of(models().cbegin(), models().cend(), [](const auto& model) {
+                return model.id == translation::fastTranslationId;
+            }))
+            m_service->refreshModels(true);
+        if (job && job == m_job)
+            job->retry();
+        return;
+    }
     invalidateTranslation();
     m_retryRequired = false;
-    if (m_service->models().isEmpty())
+    if (std::none_of(m_service->models().cbegin(), m_service->models().cend(),
+                     [this](const auto& model) { return model.id == preferences().modelId; }))
         m_service->refreshModels(true);
     m_requestDue = !m_source.trimmed().isEmpty();
     startTranslation();

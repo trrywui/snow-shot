@@ -1,4 +1,7 @@
 #include "snow_shot/presentation/pinnedwindowgroupmanager.h"
+#include "snow_shot/presentation/components/windowconfirmation.h"
+#include "snow_shot/presentation/pinnedwindowstackingcoordinator.h"
+#include <QScopeGuard>
 #include "snow_shot/presentation/automationrevision.h"
 
 #include "snow_shot/presentation/screenshotpinnedwindow.h"
@@ -36,6 +39,7 @@ QVector<::ScreenshotPinnedWindow*> PinnedWindowGroupManager::liveWindows() const
             result.append(window.data());
     return result;
 }
+
 namespace {
 constexpr auto kDefaultGroupId = "default";
 constexpr auto kDefaultGroupName = "Default";
@@ -49,23 +53,15 @@ storage::PinnedWindowGroup defaultGroup() {
 
 adqt::widgets::AdModal* createDeletionModal(QWidget* owner, QObject* lifetimeOwner,
                                             const QString& objectName) {
-    auto* modal =
-        new adqt::widgets::AdModal(owner != nullptr ? static_cast<QObject*>(owner) : lifetimeOwner);
+    auto* modal = modal_window::createConfirmation(
+        owner != nullptr ? static_cast<QObject*>(owner) : lifetimeOwner, owner);
     modal->setObjectName(objectName);
-    modal->setOwnerWindow(owner);
-    modal->setMode(adqt::widgets::AdModal::Mode::Window);
     if (owner == nullptr) {
-        modal->setWindowModeDetached(true);
         QScreen* screen = QApplication::screenAt(QCursor::pos());
         modal->setWindowScreen(screen != nullptr ? screen : QApplication::primaryScreen());
     }
-    modal->setWindowModality(owner != nullptr ? Qt::WindowModal : Qt::ApplicationModal);
-    modal->setCentered(true);
-    modal->setPreset(adqt::widgets::AdModal::Preset::Confirm);
+
     modal->setAcceptAccentRole(adqt::widgets::AdButton::AccentRole::Danger);
-    modal->setStandardButtons(adqt::widgets::AdModal::StandardButton::Ok |
-                              adqt::widgets::AdModal::StandardButton::Cancel);
-    QObject::connect(modal, &adqt::widgets::AdModal::finished, modal, &QObject::deleteLater);
     return modal;
 }
 } // namespace
@@ -80,6 +76,7 @@ PinnedWindowGroupManager::PinnedWindowGroupManager(storage::PinnedWindowReposito
             m_repository = &storage.pinnedWindows();
         }
     }
+    m_stacking = new PinnedWindowStackingCoordinator(m_repository, this);
     m_groups =
         m_repository != nullptr ? m_repository->groups() : QVector<storage::PinnedWindowGroup>{};
     if (m_groups.isEmpty()) {
@@ -276,9 +273,12 @@ bool PinnedWindowGroupManager::setActiveGroup(const QString& groupId) {
     if (!contains(groupId) || m_activeGroupId == groupId) {
         return contains(groupId);
     }
+    m_stacking->beginMutation();
+    auto mutation = qScopeGuard([this] { m_stacking->endMutation(); });
     if (m_repository != nullptr && !m_repository->setActiveGroup(groupId).success) {
         return false;
     }
+    m_stacking->cancelGroup(m_activeGroupId);
     m_activeGroupId = groupId;
     m_automationRevision = nextAutomationRevision();
     for (auto it = m_windows.begin(); it != m_windows.end();) {
@@ -297,6 +297,8 @@ bool PinnedWindowGroupManager::setActiveGroup(const QString& groupId) {
         }
         ++it;
     }
+    m_stacking->endMutation();
+    mutation.dismiss();
     emit activeGroupChanged(m_activeGroupId);
     restoreActiveGroupWindows();
     return true;
@@ -381,9 +383,12 @@ bool PinnedWindowGroupManager::deleteSpecifiedGroup(const QString& groupId) {
     if (!contains(groupId)) {
         return false;
     }
+    m_stacking->beginMutation();
+    auto mutation = qScopeGuard([this] { m_stacking->endMutation(); });
     if (m_repository != nullptr && !m_repository->removeGroupAndRecords(groupId).success) {
         return false;
     }
+    m_stacking->cancelGroup(groupId);
 
     const bool removesGroup = groupId != QString::fromLatin1(kDefaultGroupId);
     const bool activeRemoved = removesGroup && m_activeGroupId == groupId;
@@ -406,6 +411,8 @@ bool PinnedWindowGroupManager::deleteSpecifiedGroup(const QString& groupId) {
 
     emit groupDeletionRequested(groupId);
     scheduleGroupsChanged();
+    m_stacking->endMutation();
+    mutation.dismiss();
     if (activeRemoved) {
         emit activeGroupChanged(m_activeGroupId);
         restoreActiveGroupWindows();
@@ -428,7 +435,7 @@ void PinnedWindowGroupManager::openDeleteEmptyGroupsConfirmation(QWidget* owner)
         modal->setText(
             tr("Delete every group with no pinned windows other than closed ones? Closed pinned "
                "windows saved in those groups will also be permanently deleted. This "
-               "action cannot be undone."));
+               "action cannot be undone"));
         modal->setAcceptText(tr("Delete groups"));
         modal->setRejectText(tr("Cancel"));
     };
@@ -454,14 +461,14 @@ void PinnedWindowGroupManager::openDeleteSpecifiedGroupConfirmation(const QStrin
     auto* modal =
         createDeletionModal(owner, this, QStringLiteral("pinnedWindowGroupDeleteSpecifiedModal"));
     const auto updateText = [this, modal, groupId, isDefault]() {
-        modal->setWindowTitle(isDefault ? tr("Clear Default group") : tr("Delete group"));
+        modal->setWindowTitle(isDefault ? tr("Clear default group") : tr("Delete group"));
         modal->setText(
             isDefault
-                ? tr("Delete all pinned windows in \"%1\", including closed windows? The Default "
-                     "group will remain. This action cannot be undone.")
+                ? tr("Delete all pinned windows in \"%1\", including closed windows? The default "
+                     "group will remain. This action cannot be undone")
                       .arg(displayName(groupId))
                 : tr("Delete \"%1\" and all its pinned windows, including closed windows? This "
-                     "action cannot be undone.")
+                     "action cannot be undone")
                       .arg(displayName(groupId)));
         modal->setAcceptText(isDefault ? tr("Clear group") : tr("Delete group"));
         modal->setRejectText(tr("Cancel"));
@@ -489,6 +496,7 @@ bool PinnedWindowGroupManager::showWindow(const QString& id) {
 }
 
 void PinnedWindowGroupManager::markWindowClosing(ScreenshotPinnedWindow* window) {
+    m_stacking->retiring(window);
     const auto key = windowKey(window);
     m_inactiveClosing.insert(key);
     m_pendingGroups.remove(key);
@@ -541,17 +549,27 @@ bool PinnedWindowGroupManager::moveWindows(
             return false;
         seen.insert(window.data());
         targets.append(window);
-        if (!window->persistenceId().isEmpty())
+        if (!window->isLiveWindow() && !window->persistenceId().isEmpty())
             persistenceIds.append(window->persistenceId());
     }
     if (targets.isEmpty())
         return false;
-    if (m_repository != nullptr && !m_repository->setRecordsGroup(persistenceIds, groupId).success)
+    m_stacking->beginMutation();
+    const auto mutation = qScopeGuard([this] { m_stacking->endMutation(); });
+    if (m_repository != nullptr && !persistenceIds.isEmpty() &&
+        !m_repository->setRecordsGroup(persistenceIds, groupId).success)
         return false;
 
     for (const auto& window : targets) {
         if (!window)
             continue;
+        if (window->isLiveWindow()) {
+            if (window->groupId() != groupId) {
+                markWindowClosing(window);
+                QMetaObject::invokeMethod(window, "closeLiveWindow", Qt::DirectConnection);
+            }
+            continue;
+        }
         const QVariant previousMutation = window->property(kGroupManagerMutationProperty);
         window->setProperty(kGroupManagerMutationProperty, true);
         static_cast<void>(QMetaObject::invokeMethod(window, "setGroupId", Qt::DirectConnection,
@@ -588,6 +606,8 @@ void PinnedWindowGroupManager::registerWindow(::ScreenshotPinnedWindow* window,
         return;
     }
     const QString key = windowKey(window);
+    if (!window->isLiveWindow())
+        m_stacking->track(window, window->persistenceId(), groupId);
     if (m_windows.value(key) == window) {
         return;
     }
@@ -694,7 +714,7 @@ void PinnedWindowGroupManager::openCreateGroupModal(
         if (!managerGuard) {
             result.status = adqt::widgets::AdFormItem::ValidateStatus::Error;
             result.errors.push_back(
-                tr("Unable to create the group or move the selected windows. Try again."));
+                tr("Unable to create the group or move the selected windows. Try again"));
             return result;
         }
         const QString name = value.toString().trimmed();
@@ -713,22 +733,15 @@ void PinnedWindowGroupManager::openCreateGroupModal(
         return result;
     });
 
-    auto* modal = new adqt::widgets::AdModal(owner);
+    auto* modal = modal_window::create(owner ? static_cast<QObject*>(owner) : this, owner);
     modal->setObjectName(QStringLiteral("pinnedWindowGroupCreateModal"));
-    modal->setOwnerWindow(owner);
-    modal->setMode(adqt::widgets::AdModal::Mode::Window);
     if (owner == nullptr) {
         // Tray creation belongs to the cursor's screen, independent of visible pinned windows.
-        modal->setWindowModeDetached(true);
         QScreen* screen = QApplication::screenAt(QCursor::pos());
         modal->setWindowScreen(screen != nullptr ? screen : QApplication::primaryScreen());
     }
-    modal->setWindowModality(Qt::ApplicationModal);
-    modal->setWindowTitle(tr("New Group"));
-    modal->setCentered(true);
+    modal->setWindowTitle(tr("New group"));
     modal->setPreferredWidth(400);
-    modal->setMaskVisible(false);
-    modal->setCloseOnMaskClick(false);
     modal->setClosePolicy(adqt::widgets::AdModal::ClosePolicy::Manual);
     modal->setAcceptText(tr("Add"));
     modal->setRejectText(tr("Cancel"));
@@ -743,14 +756,14 @@ void PinnedWindowGroupManager::openCreateGroupModal(
             [managerGuard, modal, itemGuard](const QString&, const QLocale&) {
                 if (!managerGuard || !itemGuard)
                     return;
-                modal->setWindowTitle(tr("New Group"));
+                modal->setWindowTitle(tr("New group"));
                 modal->setAcceptText(tr("Add"));
                 modal->setRejectText(tr("Cancel"));
                 itemGuard->setLabel(tr("Group name"));
                 itemGuard->setRequiredMessage(tr("Please enter a group name"));
                 if (itemGuard->property(kGroupCreateAssignmentFailureProperty).toBool())
-                    itemGuard->setErrorMessages({tr(
-                        "Unable to create the group or move the selected windows. Try again.")});
+                    itemGuard->setErrorMessages(
+                        {tr("Unable to create the group or move the selected windows. Try again")});
             });
     QVector<QString> persistenceIds;
     persistenceIds.reserve(currentWindows.size());
@@ -789,8 +802,8 @@ void PinnedWindowGroupManager::openCreateGroupModal(
                 if (itemGuard) {
                     itemGuard->setProperty(kGroupCreateAssignmentFailureProperty, true);
                     itemGuard->setValidateStatus(adqt::widgets::AdFormItem::ValidateStatus::Error);
-                    itemGuard->setErrorMessages({tr(
-                        "Unable to create the group or move the selected windows. Try again.")});
+                    itemGuard->setErrorMessages(
+                        {tr("Unable to create the group or move the selected windows. Try again")});
                 }
                 return;
             }

@@ -20,19 +20,12 @@ constexpr quint32 kRectangleShapeProperties =
     SnowCanvasShapeStylePropertyStrokeColor | SnowCanvasShapeStylePropertyStrokeWidth |
     SnowCanvasShapeStylePropertyCornerRadius | SnowCanvasShapeStylePropertyStrokeStyle |
     SnowCanvasShapeStylePropertyStrokeRenderingStyle | SnowCanvasShapeStylePropertyShape;
-constexpr quint32 kArrowShapeProperties =
-    SnowCanvasShapeStylePropertyStrokeColor | SnowCanvasShapeStylePropertyStrokeWidth |
-    SnowCanvasShapeStylePropertyStartArrowhead | SnowCanvasShapeStylePropertyEndArrowhead |
-    SnowCanvasShapeStylePropertyStrokeStyle | SnowCanvasShapeStylePropertyArrowType |
-    SnowCanvasShapeStylePropertyStrokeRenderingStyle | SnowCanvasShapeStylePropertyArrowShaftType |
-    SnowCanvasShapeStylePropertyArrowRatio | SnowCanvasShapeStylePropertyArrowOutlineColor |
-    SnowCanvasShapeStylePropertyArrowOutlineWidth;
 constexpr quint32 kLineShapeProperties =
     SnowCanvasShapeStylePropertyFillColor | SnowCanvasShapeStylePropertyFillStyle |
     SnowCanvasShapeStylePropertyStrokeColor | SnowCanvasShapeStylePropertyStrokeWidth |
     SnowCanvasShapeStylePropertyStrokeStyle | SnowCanvasShapeStylePropertyArrowType |
     SnowCanvasShapeStylePropertyStrokeRenderingStyle | SnowCanvasShapeStylePropertyOpacity;
-constexpr quint32 kFreeDrawShapeProperties =
+constexpr quint32 kBrushShapeProperties =
     SnowCanvasShapeStylePropertyFillColor | SnowCanvasShapeStylePropertyFillStyle |
     SnowCanvasShapeStylePropertyStrokeColor | SnowCanvasShapeStylePropertyStrokeWidth |
     SnowCanvasShapeStylePropertyStrokeStyle | SnowCanvasShapeStylePropertyOpacity |
@@ -40,12 +33,12 @@ constexpr quint32 kFreeDrawShapeProperties =
 constexpr quint32 kRectangleHighlightProperties = SnowCanvasShapeStylePropertyFillColor |
                                                   SnowCanvasShapeStylePropertyStrokeColor |
                                                   SnowCanvasShapeStylePropertyStrokeWidth;
-constexpr quint32 kPenHighlightProperties =
+constexpr quint32 kBrushHighlightProperties =
     SnowCanvasShapeStylePropertyStrokeColor | SnowCanvasShapeStylePropertyStrokeWidth;
 constexpr quint32 kAllFilterProperties =
     SnowCanvasFilterStylePropertyType | SnowCanvasFilterStylePropertyStrength |
     SnowCanvasFilterStylePropertyOpacity | SnowCanvasFilterStylePropertyStrokeWidth;
-constexpr quint32 kSerialNumberAppearanceProperties =
+constexpr quint32 kSequenceNumberAppearanceProperties =
     SnowCanvasSerialNumberStyleMixedColor | SnowCanvasSerialNumberStyleMixedFill |
     SnowCanvasSerialNumberStyleMixedFillStyle | SnowCanvasSerialNumberStyleMixedFontSize |
     SnowCanvasSerialNumberStyleMixedFontFamily | SnowCanvasSerialNumberStyleMixedStrokeWidth |
@@ -59,15 +52,32 @@ const QString kArrowKey = QStringLiteral("drawing/arrow_style");
 const QString kLineKey = QStringLiteral("drawing/line_style");
 const QString kDistanceKey = QStringLiteral("drawing/distance_style");
 const QString kAngleKey = QStringLiteral("drawing/angle_style");
+const QString kBracketKey = QStringLiteral("drawing/bracket_style");
 const QString kMagnifierKey = QStringLiteral("drawing/magnifier_style");
-const QString kFreeDrawKey = QStringLiteral("drawing/free_draw_style");
+const QString kBrushKey = QStringLiteral("drawing/free_draw_style");
 const QString kRectangleHighlightKey = QStringLiteral("drawing/rectangle_highlight_style");
-const QString kPenHighlightKey = QStringLiteral("drawing/pen_highlight_style");
+const QString kBrushHighlightKey = QStringLiteral("drawing/pen_highlight_style");
 const QString kRectangleFilterKey = QStringLiteral("drawing/rectangle_filter_style");
-const QString kPenFilterKey = QStringLiteral("drawing/pen_filter_style");
+const QString kBrushFilterKey = QStringLiteral("drawing/pen_filter_style");
 const QString kBrushEraserKey = QStringLiteral("drawing/brush_eraser_style");
 const QString kTextKey = QStringLiteral("drawing/text_style");
-const QString kSerialNumberKey = QStringLiteral("drawing/serial_number_style");
+const QString kSerialArrowKey = QStringLiteral("drawing/serial_number_arrow_style");
+struct BoundTextPreference {
+    QString key;
+    quint32 scenario;
+    SnowCanvasTextStyle SnowCanvasBoundStyles::* style;
+};
+const BoundTextPreference kBoundTextPreferences[] = {
+    {QStringLiteral("drawing/serial_number_text_style"), SnowCanvasSerialNumberText,
+     &SnowCanvasBoundStyles::serialNumberText},
+    {QStringLiteral("drawing/speech_bubble_text_style"), SnowCanvasSpeechBubbleText,
+     &SnowCanvasBoundStyles::speechBubbleText},
+    {QStringLiteral("drawing/shape_text_style"), SnowCanvasShapeText,
+     &SnowCanvasBoundStyles::shapeText},
+    {QStringLiteral("drawing/arrow_text_style"), SnowCanvasArrowText,
+     &SnowCanvasBoundStyles::arrowText},
+};
+const QString kSequenceNumberKey = QStringLiteral("drawing/serial_number_style");
 const QString kWatermarkKey = QStringLiteral("drawing/watermark_style");
 const QString kSpotlightKey = QStringLiteral("drawing/spotlight_style");
 
@@ -255,7 +265,7 @@ void readDistanceValue(const QJsonObject& object, SnowCanvasDistanceStyle* style
     readDouble(object, QStringLiteral("stroke_width"), &style->strokeWidth);
     readDouble(object, QStringLiteral("factor"), &style->factor);
     readDouble(object, QStringLiteral("endpoint_scale"), &style->endpointScale);
-    readEnum(object, QStringLiteral("unit"), static_cast<int>(SnowCanvasDistanceUnit::Mm),
+    readEnum(object, QStringLiteral("unit"), static_cast<int>(SnowCanvasDistanceUnit::Um),
              &style->unit);
     readEnum(object, QStringLiteral("endpoint_style"),
              static_cast<int>(SnowCanvasArrowhead::IndentedTriangle), &style->endpointStyle);
@@ -268,6 +278,21 @@ void readDistanceValue(const QJsonObject& object, SnowCanvasDistanceStyle* style
     style->endpointScale = bounded(style->endpointScale, 0.5, 3.0);
 }
 
+QJsonObject bracketValue(const SnowCanvasBracketStyle& style) {
+    QJsonObject value;
+    value.insert(QStringLiteral("stroke"), colorValue(style.stroke));
+    putDouble(&value, QStringLiteral("stroke_width"), style.strokeWidth);
+    return value;
+}
+void readBracketValue(const QJsonObject& object, SnowCanvasBracketStyle* style) {
+    if (style == nullptr)
+        return;
+    QColor color;
+    if (colorValue(object.value(QStringLiteral("stroke")), &color))
+        style->stroke = color;
+    readDouble(object, QStringLiteral("stroke_width"), &style->strokeWidth);
+    style->strokeWidth = bounded(style->strokeWidth, 1.0, 72.0);
+}
 QJsonObject angleValue(const SnowCanvasAngleStyle& style) {
     QJsonObject value;
     putEnum(&value, QStringLiteral("angle_type"), style.angleType);
@@ -303,7 +328,7 @@ QJsonObject lineValue(const SnowCanvasShapeStyle& style) {
     return value;
 }
 
-QJsonObject freeDrawValue(const SnowCanvasShapeStyle& style) {
+QJsonObject brushValue(const SnowCanvasShapeStyle& style) {
     QJsonObject value = shapeValue(style);
     value.insert(QStringLiteral("brush_mode"),
                  style.brushMode == SnowCanvasBrushMode::PressureSensitive
@@ -435,7 +460,7 @@ void readTextValue(const QJsonObject& object, SnowCanvasTextStyle* style) {
     readDouble(object, QStringLiteral("opacity"), &style->opacity);
 }
 
-QJsonObject serialNumberValue(const SnowCanvasSerialNumberStyle& style) {
+QJsonObject sequenceNumberValue(const SnowCanvasSerialNumberStyle& style) {
     QJsonObject value;
     // The current number belongs to the editing session, not the saved appearance.
     putEnum(&value, QStringLiteral("type"), style.type);
@@ -452,7 +477,7 @@ QJsonObject serialNumberValue(const SnowCanvasSerialNumberStyle& style) {
     return value;
 }
 
-void readSerialNumberValue(const QJsonObject& object, SnowCanvasSerialNumberStyle* style) {
+void readSequenceNumberValue(const QJsonObject& object, SnowCanvasSerialNumberStyle* style) {
     if (style == nullptr)
         return;
     readEnum(object, QStringLiteral("numeric_type"),
@@ -531,29 +556,35 @@ SnowCanvasStyleDefaults screenshotCanvasToolStyleDefaults() {
     auto& storage = storage::ApplicationStorage::instance();
     if (!storage.isInitialized())
         return defaults;
+    auto& bound = defaults.materializeBoundStyles();
     const auto& configuration = storage.configuration();
     readShapeValue(configuration.value(kShapeKey).toObject(), &defaults.rectangle);
     readShapeValue(configuration.value(kSpeechBubbleKey).toObject(), &defaults.speechBubble, true);
     readShapeValue(configuration.value(kArrowKey).toObject(), &defaults.arrow);
+    readShapeValue(configuration.value(kSerialArrowKey).toObject(), &bound.serialNumberArrow);
     readDistanceValue(configuration.value(kDistanceKey).toObject(), &defaults.distance);
     readAngleValue(configuration.value(kAngleKey).toObject(), &defaults.angle);
+    readBracketValue(configuration.value(kBracketKey).toObject(), &defaults.bracket);
     readMagnifierValue(configuration.value(kMagnifierKey).toObject(), &defaults.magnifier);
     readLineValue(configuration.value(kLineKey).toObject(), &defaults.line);
-    readShapeValue(configuration.value(kFreeDrawKey).toObject(), &defaults.freeDraw);
+    readShapeValue(configuration.value(kBrushKey).toObject(), &defaults.freeDraw);
     defaults.freeDraw.brushMode =
-        configuration.value(kFreeDrawKey).toObject().value(QStringLiteral("brush_mode")) ==
+        configuration.value(kBrushKey).toObject().value(QStringLiteral("brush_mode")) ==
                 QStringLiteral("pressure-sensitive")
             ? SnowCanvasBrushMode::PressureSensitive
             : SnowCanvasBrushMode::Regular;
     readShapeValue(configuration.value(kRectangleHighlightKey).toObject(),
                    &defaults.rectangleHighlight);
-    readShapeValue(configuration.value(kPenHighlightKey).toObject(), &defaults.penHighlight);
+    readShapeValue(configuration.value(kBrushHighlightKey).toObject(), &defaults.penHighlight);
     readFilterValue(configuration.value(kRectangleFilterKey).toObject(), &defaults.rectangleFilter);
-    readFilterValue(configuration.value(kPenFilterKey).toObject(), &defaults.penFilter);
+    readFilterValue(configuration.value(kBrushFilterKey).toObject(), &defaults.penFilter);
     readDouble(configuration.value(kBrushEraserKey).toObject(), QStringLiteral("stroke_width"),
                &defaults.brushEraser.strokeWidth);
     readTextValue(configuration.value(kTextKey).toObject(), &defaults.text);
-    readSerialNumberValue(configuration.value(kSerialNumberKey).toObject(), &defaults.serialNumber);
+    for (const auto& preference : kBoundTextPreferences)
+        readTextValue(configuration.value(preference.key).toObject(), &(bound.*preference.style));
+    readSequenceNumberValue(configuration.value(kSequenceNumberKey).toObject(),
+                            &defaults.serialNumber);
     readWatermarkValue(configuration.value(kWatermarkKey).toObject(), &defaults.watermark);
     readSpotlightValue(configuration.value(kSpotlightKey).toObject(), &defaults.spotlight);
     readEnum(configuration.value(kSpotlightKey).toObject(), QStringLiteral("shape"),
@@ -570,7 +601,7 @@ SnowCanvasStyleDefaults screenshotCanvasToolStyleDefaults() {
         return true;
     };
     if (!readStrength(kRectangleFilterKey)) {
-        readStrength(kPenFilterKey);
+        readStrength(kBrushFilterKey);
     }
     defaults.rectangleFilter.strength = defaults.penFilter.strength = sharedStrength;
     const auto normalizeShape = [](SnowCanvasShapeStyle& style, bool rectangle) {
@@ -589,6 +620,7 @@ SnowCanvasStyleDefaults screenshotCanvasToolStyleDefaults() {
     normalizeShape(defaults.rectangle, true);
     normalizeShape(defaults.speechBubble, true);
     normalizeShape(defaults.arrow, false);
+    normalizeShape(bound.serialNumberArrow, false);
     normalizeShape(defaults.line, false);
     normalizeShape(defaults.freeDraw, false);
     normalizeShape(defaults.rectangleHighlight, false);
@@ -600,16 +632,19 @@ SnowCanvasStyleDefaults screenshotCanvasToolStyleDefaults() {
     defaults.penFilter.opacity = bounded(defaults.penFilter.opacity, 0.0, 1.0);
     defaults.penFilter.strokeWidth = bounded(defaults.penFilter.strokeWidth, 1.0, 72.0);
     defaults.brushEraser.strokeWidth = bounded(defaults.brushEraser.strokeWidth, 1.0, 72.0);
-    defaults.text.fontSize =
-        bounded(defaults.text.fontSize, snow_canvas_style_limits::minimumFontSize,
-                snow_canvas_style_limits::maximumTextFontSize);
-    defaults.text.strokeWidth = bounded(defaults.text.strokeWidth, 0.0, 72.0);
-    defaults.text.cornerRadii.topLeft = bounded(defaults.text.cornerRadii.topLeft, 0.0, 83.0);
-    defaults.text.cornerRadii.topRight = bounded(defaults.text.cornerRadii.topRight, 0.0, 83.0);
-    defaults.text.cornerRadii.bottomRight =
-        bounded(defaults.text.cornerRadii.bottomRight, 0.0, 83.0);
-    defaults.text.cornerRadii.bottomLeft = bounded(defaults.text.cornerRadii.bottomLeft, 0.0, 83.0);
-    defaults.text.opacity = bounded(defaults.text.opacity, 0.0, 1.0);
+    const auto normalizeText = [](SnowCanvasTextStyle& style) {
+        style.fontSize = bounded(style.fontSize, snow_canvas_style_limits::minimumFontSize,
+                                 snow_canvas_style_limits::maximumTextFontSize);
+        style.strokeWidth = bounded(style.strokeWidth, 0.0, 72.0);
+        style.cornerRadii.topLeft = bounded(style.cornerRadii.topLeft, 0.0, 83.0);
+        style.cornerRadii.topRight = bounded(style.cornerRadii.topRight, 0.0, 83.0);
+        style.cornerRadii.bottomRight = bounded(style.cornerRadii.bottomRight, 0.0, 83.0);
+        style.cornerRadii.bottomLeft = bounded(style.cornerRadii.bottomLeft, 0.0, 83.0);
+        style.opacity = bounded(style.opacity, 0.0, 1.0);
+    };
+    normalizeText(defaults.text);
+    for (const auto& preference : kBoundTextPreferences)
+        normalizeText(bound.*preference.style);
     defaults.serialNumber.fontSize =
         bounded(defaults.serialNumber.fontSize, snow_canvas_style_limits::minimumFontSize,
                 snow_canvas_style_limits::maximumBadgeFontSize);
@@ -630,44 +665,100 @@ SnowCanvasStyleDefaults screenshotCanvasToolStyleDefaults() {
         bounded(defaults.spotlightCornerRadii.bottomRight, 0.0, 83.0);
     defaults.spotlightCornerRadii.bottomLeft =
         bounded(defaults.spotlightCornerRadii.bottomLeft, 0.0, 83.0);
+    if (storage::DrawingSettings().syncToolColors())
+        snowCanvasSetCreationColor(defaults, storage::DrawingSettings().sharedToolColor());
     return defaults;
 }
 
 namespace {
+// Merge into the stored JSON so another editor's fields and sparse defaults survive.
+struct StyleField {
+    quint32 property;
+    const char* key;
+};
+constexpr StyleField kTextFields[] = {
+    {SnowCanvasTextStyleMixedColor, "color"},
+    {SnowCanvasTextStyleMixedStroke, "stroke"},
+    {SnowCanvasTextStyleMixedFill, "fill"},
+    {SnowCanvasTextStyleMixedBold, "bold"},
+    {SnowCanvasTextStyleMixedItalic, "italic"},
+    {SnowCanvasTextStyleMixedFontSize, "font_size"},
+    {SnowCanvasTextStyleMixedFontFamily, "font_family"},
+    {SnowCanvasTextStyleMixedFillStyle, "fill_style"},
+    {SnowCanvasTextStyleMixedStrokeWidth, "stroke_width"},
+    {SnowCanvasTextStyleMixedCornerRadii, "corner_radii"},
+    {SnowCanvasTextStyleMixedHorizontalAlign, "horizontal_align"},
+    {SnowCanvasTextStyleMixedVerticalAlign, "vertical_align"},
+    {SnowCanvasTextStyleMixedOpacity, "opacity"},
+};
+constexpr StyleField kArrowFields[] = {
+    {SnowCanvasShapeStylePropertyStrokeColor, "stroke"},
+    {SnowCanvasShapeStylePropertyStrokeWidth, "stroke_width"},
+    {SnowCanvasShapeStylePropertyStrokeStyle, "stroke_style"},
+    {SnowCanvasShapeStylePropertyStrokeRenderingStyle, "stroke_rendering_style"},
+    {SnowCanvasShapeStylePropertyStartArrowhead, "start_arrowhead"},
+    {SnowCanvasShapeStylePropertyEndArrowhead, "end_arrowhead"},
+    {SnowCanvasShapeStylePropertyArrowType, "arrow_type"},
+    {SnowCanvasShapeStylePropertyArrowShaftType, "arrow_shaft_type"},
+    {SnowCanvasShapeStylePropertyArrowRatio, "arrow_ratio"},
+    {SnowCanvasShapeStylePropertyArrowOutlineColor, "arrow_outline_color"},
+    {SnowCanvasShapeStylePropertyArrowOutlineWidth, "arrow_outline_width"},
+};
+
+template <size_t N>
+void patchStoredFields(QMap<QString, QJsonValue>& values, const QString& key,
+                       const QJsonObject& patch, quint32 properties,
+                       const StyleField (&fields)[N]) {
+    auto object = storage::ApplicationStorage::instance().configuration().value(key).toObject();
+    for (const auto& field : fields) {
+        if (properties & field.property)
+            object.insert(QLatin1String(field.key), patch.value(QLatin1String(field.key)));
+    }
+    values.insert(key, object);
+}
+
 bool persistToolStyles(const SnowCanvasStyleDefaults& defaults,
-                       const QMap<QString, QJsonValue>& additionalValues = {}) {
+                       const QMap<QString, QJsonValue>& additionalValues = {},
+                       bool includeTextAndArrows = true) {
     auto& storage = storage::ApplicationStorage::instance();
     if (!storage.isInitialized())
         return false;
-    SnowCanvasFilterStyle penFilter = defaults.penFilter;
-    penFilter.strength = defaults.rectangleFilter.strength;
+    SnowCanvasFilterStyle brushFilter = defaults.penFilter;
+    brushFilter.strength = defaults.rectangleFilter.strength;
     QMap<QString, QJsonValue> values{
         {kShapeKey, shapeValue(defaults.rectangle)},
         {kSpeechBubbleKey, shapeValue(defaults.speechBubble)},
-        {kArrowKey, shapeValue(defaults.arrow)},
         {kDistanceKey, distanceValue(defaults.distance)},
         {kAngleKey, angleValue(defaults.angle)},
+        {kBracketKey, bracketValue(defaults.bracket)},
         {kMagnifierKey, magnifierValue(defaults.magnifier)},
         {kLineKey, lineValue(defaults.line)},
-        {kFreeDrawKey, freeDrawValue(defaults.freeDraw)},
+        {kBrushKey, brushValue(defaults.freeDraw)},
         {kRectangleHighlightKey, shapeValue(defaults.rectangleHighlight)},
-        {kPenHighlightKey, shapeValue(defaults.penHighlight)},
+        {kBrushHighlightKey, shapeValue(defaults.penHighlight)},
         {kRectangleFilterKey, filterValue(defaults.rectangleFilter)},
-        {kPenFilterKey, filterValue(penFilter)},
+        {kBrushFilterKey, filterValue(brushFilter)},
         {kBrushEraserKey,
          QJsonObject{{QStringLiteral("stroke_width"), defaults.brushEraser.strokeWidth}}},
-        {kTextKey, textValue(defaults.text)},
-        {kSerialNumberKey, serialNumberValue(defaults.serialNumber)},
+        {kSequenceNumberKey, sequenceNumberValue(defaults.serialNumber)},
         {kWatermarkKey, watermarkValue(defaults.watermark)},
         {kSpotlightKey, spotlightValue(defaults.spotlight, defaults.spotlightShape,
                                        defaults.spotlightCornerRadii)},
     };
+    if (includeTextAndArrows) {
+        const auto bound = defaults.resolvedBoundStyles();
+        values.insert(kTextKey, textValue(defaults.text));
+        values.insert(kArrowKey, shapeValue(defaults.arrow));
+        values.insert(kSerialArrowKey, shapeValue(bound.serialNumberArrow));
+        for (const auto& preference : kBoundTextPreferences)
+            values.insert(preference.key, textValue(bound.*preference.style));
+    }
     storage::ConfigurationStore& configuration = storage.configuration();
     if (QThread::currentThread() != configuration.thread()) {
         return false;
     }
     values.insert(additionalValues);
-    return configuration.setValues(values);
+    return storage::setDrawingStyleValues(std::move(values));
 }
 } // namespace
 
@@ -680,10 +771,39 @@ bool persistScreenshotCanvasStyleEdit(const SnowCanvasStyleEdit& edit) {
         return true;
     if (!storage::ApplicationStorage::instance().isInitialized())
         return false;
-    // Always merge against storage, never an editor's potentially stale snapshot.
-    auto defaults = screenshotCanvasToolStyleDefaults();
-    snowCanvasMergeStyleEdit(defaults, edit);
+    auto& configuration = storage::ApplicationStorage::instance().configuration();
+    if (QThread::currentThread() != configuration.thread())
+        return false;
     QMap<QString, QJsonValue> additionalValues;
+    if (storage::DrawingSettings().syncToolColors()) {
+        if (const auto color = snowCanvasCreationColorEdit(edit)) {
+            if (!color->isValid())
+                return false;
+            additionalValues.insert(QStringLiteral("drawing/shared_tool_color"),
+                                    colorValue(*color));
+        }
+    }
+    if (const auto* text = std::get_if<SnowCanvasTextEdit>(&edit)) {
+        const auto patch = textValue(text->style);
+        if (text->scenarios & SnowCanvasStandaloneText)
+            patchStoredFields(additionalValues, kTextKey, patch, text->properties, kTextFields);
+        for (const auto& preference : kBoundTextPreferences) {
+            if (text->scenarios & preference.scenario)
+                patchStoredFields(additionalValues, preference.key, patch, text->properties,
+                                  kTextFields);
+        }
+        return storage::setDrawingStyleValues(std::move(additionalValues));
+    }
+    if (const auto* arrow = std::get_if<SnowCanvasShapeEdit>(&edit);
+        arrow && arrow->kind == SnowCanvasShapeKind::Arrow) {
+        const auto patch = shapeValue(arrow->style);
+        if (arrow->scenarios & SnowCanvasStandaloneArrow)
+            patchStoredFields(additionalValues, kArrowKey, patch, arrow->properties, kArrowFields);
+        if (arrow->scenarios & SnowCanvasSerialNumberArrow)
+            patchStoredFields(additionalValues, kSerialArrowKey, patch, arrow->properties,
+                              kArrowFields);
+        return storage::setDrawingStyleValues(std::move(additionalValues));
+    }
     if (const auto* watermark = std::get_if<SnowCanvasWatermarkEdit>(&edit);
         watermark != nullptr &&
         (watermark->properties & (SnowCanvasWatermarkText | SnowCanvasWatermarkTemplate)) != 0) {
@@ -697,7 +817,16 @@ bool persistScreenshotCanvasStyleEdit(const SnowCanvasStyleEdit& edit) {
             QJsonObject{{QStringLiteral("text"), content.text},
                         {QStringLiteral("template_value"), content.templateValue}});
     }
-    return persistToolStyles(defaults, additionalValues);
+    auto defaults = screenshotCanvasToolStyleDefaults();
+    snowCanvasMergeStyleEdit(defaults, edit);
+    return persistToolStyles(defaults, additionalValues, false);
+}
+
+bool isScreenshotTextOrArrowStyleKey(const QString& key) {
+    if (key == kTextKey || key == kArrowKey || key == kSerialArrowKey)
+        return true;
+    return std::any_of(std::begin(kBoundTextPreferences), std::end(kBoundTextPreferences),
+                       [&](const auto& preference) { return preference.key == key; });
 }
 
 void applyScreenshotCanvasToolStyles(SnowCanvasWidget& canvas,
@@ -714,27 +843,27 @@ void applyScreenshotCanvasToolStyles(SnowCanvasWidget& canvas,
     };
     applyShape(defaults.rectangle, kRectangleShapeProperties, SnowCanvasShapeKind::Rectangle);
     applyShape(defaults.speechBubble, kRectangleShapeProperties, SnowCanvasShapeKind::SpeechBubble);
-    applyShape(defaults.arrow, kArrowShapeProperties, SnowCanvasShapeKind::Arrow);
+    static_cast<void>(canvas.setTextAndArrowCreationStyles(defaults));
     static_cast<void>(canvas.setCanvasDistanceStyle(defaults.distance));
     static_cast<void>(canvas.setCanvasAngleStyle(defaults.angle));
+    static_cast<void>(canvas.setCanvasBracketStyle(defaults.bracket));
     static_cast<void>(canvas.applyStyleEdit(
         SnowCanvasMagnifierEdit{defaults.magnifier, SnowCanvasMagnifierStyleAllProperties,
                                 SnowCanvasStyleEditTarget::Creation}));
     applyShape(defaults.line, kLineShapeProperties, SnowCanvasShapeKind::Line);
-    applyShape(defaults.freeDraw, kFreeDrawShapeProperties, SnowCanvasShapeKind::FreeDraw);
+    applyShape(defaults.freeDraw, kBrushShapeProperties, SnowCanvasShapeKind::FreeDraw);
     applyShape(defaults.rectangleHighlight, kRectangleHighlightProperties,
                SnowCanvasShapeKind::RectangleHighlight);
-    applyShape(defaults.penHighlight, kPenHighlightProperties, SnowCanvasShapeKind::PenHighlight);
+    applyShape(defaults.penHighlight, kBrushHighlightProperties, SnowCanvasShapeKind::PenHighlight);
     SnowCanvasShapeStyle spotlightStyle;
     spotlightStyle.shape = defaults.spotlightShape;
     spotlightStyle.cornerRadii = defaults.spotlightCornerRadii;
     applyShape(spotlightStyle,
                SnowCanvasShapeStylePropertyShape | SnowCanvasShapeStylePropertyCornerRadius,
                SnowCanvasShapeKind::Spotlight);
-    static_cast<void>(canvas.setCanvasTextStyle(defaults.text));
     // Saved appearance must preserve every numeric type's session sequence.
     static_cast<void>(canvas.applyStyleEdit(
-        SnowCanvasSerialNumberEdit{defaults.serialNumber, kSerialNumberAppearanceProperties}));
+        SnowCanvasSerialNumberEdit{defaults.serialNumber, kSequenceNumberAppearanceProperties}));
     static_cast<void>(canvas.setCanvasFilterCreationStyle(
         defaults.rectangleFilter, kAllFilterProperties, SnowCanvasTool::RectangleFilter));
     static_cast<void>(canvas.setCanvasFilterCreationStyle(defaults.penFilter, kAllFilterProperties,

@@ -85,6 +85,7 @@ std::optional<SnowCursorStyle> baselineCursorForCanvasTool(SnowCanvasTool tool) 
     case SnowCanvasTool::SpeechBubble:
     case SnowCanvasTool::Arrow:
     case SnowCanvasTool::Distance:
+    case SnowCanvasTool::Bracket:
     case SnowCanvasTool::Angle:
     case SnowCanvasTool::Magnifier:
     case SnowCanvasTool::Line:
@@ -92,8 +93,9 @@ std::optional<SnowCursorStyle> baselineCursorForCanvasTool(SnowCanvasTool tool) 
     case SnowCanvasTool::RectangleFilter:
     case SnowCanvasTool::RectangleEraser:
     case SnowCanvasTool::Spotlight:
-    case SnowCanvasTool::SerialNumber:
         return SNOW_CURSOR_STYLE_CROSSHAIR;
+    case SnowCanvasTool::SerialNumber:
+        return SNOW_CURSOR_STYLE_SERIAL_NUMBER;
     case SnowCanvasTool::FreeDraw:
     case SnowCanvasTool::PenHighlight:
     case SnowCanvasTool::PenFilter:
@@ -385,8 +387,10 @@ struct SnowCanvasWidget::Impl : public snow_canvas_runtime::Client {
           inputHandler(widget, cursorController), textInteraction(widget, cursorController) {}
 
     bool stepFontSize(int direction);
-    bool applyStyleEdit(const SnowCanvasStyleEdit& edit);
-    bool rememberDraftStyle(const SnowCanvasStyleEdit& edit);
+    bool applyStyleEdit(const SnowCanvasStyleEdit& edit, bool rememberDraftEdit);
+    bool setSharedCreationColor(const std::optional<QColor>& color);
+    bool resolveCreationTargets(SnowCanvasStyleEdit& edit) const;
+    bool setTextAndArrowCreationStyles(const SnowCanvasStyleDefaults& defaults);
     void initializeWidget();
     void initializeViewport();
     std::uint64_t runtimeViewportId() const override;
@@ -429,12 +433,14 @@ struct SnowCanvasWidget::Impl : public snow_canvas_runtime::Client {
     void setCursorForLayer(SnowCanvasCursorLayer layer, const QCursor& cursor);
     void clearCursorForLayer(SnowCanvasCursorLayer layer);
     void setCrosshairCursorFactory(CrosshairCursorFactory factory);
+    void refreshSerialNumberCursor();
     void refreshCursorDevicePixelRatio() {
         cursorController.refreshDevicePixelRatio(widget.devicePixelRatioF());
     }
     SnowCanvasStyleToolbarState canvasStyleToolbarState() const;
     bool setCanvasDistanceStyle(const SnowCanvasDistanceStyle& style, quint32 properties);
     bool setCanvasAngleStyle(const SnowCanvasAngleStyle& style, quint32 properties);
+    bool setCanvasBracketStyle(const SnowCanvasBracketStyle& style, quint32 properties);
     bool setCanvasMagnifierStyle(const SnowCanvasMagnifierStyle& style, quint32 properties,
                                  bool creationDefaults);
     bool adjustAngleValue(double deltaRadians);
@@ -466,7 +472,8 @@ struct SnowCanvasWidget::Impl : public snow_canvas_runtime::Client {
     std::optional<SnowCanvasAutoFilterRecord> autoFilterRegions() const;
     bool setAutoFilterRegions(const std::optional<SnowCanvasAutoFilterRecord>& record);
     bool fillAutoFilterCategory(const QString& category);
-    bool setCanvasTextStyle(const SnowCanvasTextStyle& style, quint32 properties);
+    bool setCanvasTextStyle(const SnowCanvasTextStyle& style, quint32 properties,
+                            bool rememberDraftEdit);
     bool setCanvasSerialNumberStyle(const SnowCanvasSerialNumberStyle& style);
     SnowCanvasHistoryState canvasHistoryState() const;
     SnowCanvasSnapConfig canvasSnapConfig() const;
@@ -580,6 +587,8 @@ struct SnowCanvasWidget::Impl : public snow_canvas_runtime::Client {
     void clearTextStylePopupInteraction();
     void handleApplicationStateChanged(Qt::ApplicationState state);
 
+    std::function<bool(QMouseEvent*)> unhandledMouse;
+
   private:
     SnowCanvasWidgetInputHandler::Context inputHandlerContext();
     void applyInputProcessResult(const SnowCanvasWidgetInputHandler::ProcessResult& result);
@@ -620,6 +629,7 @@ struct SnowCanvasWidget::Impl : public snow_canvas_runtime::Client {
     }
     void applyCanvasToolCursor(SnowCanvasTool tool);
     void refreshToolCursorStyle();
+    void updateSerialNumberPointer(const SnowInputEvent& input);
     void refocusWidget();
 
     SnowCanvasWidget& widget;
@@ -632,6 +642,8 @@ struct SnowCanvasWidget::Impl : public snow_canvas_runtime::Client {
     std::optional<std::uint64_t> activeStatePublicationEpoch;
     std::uint64_t statePublicationEpoch = 0;
     SnowCanvasCursorController cursorController;
+    std::optional<QPointF> serialNumberPointerPosition;
+    SnowModifiers serialNumberPointerModifiers{};
     SnowCanvasWidgetInputHandler inputHandler;
     SnowCanvasWidgetDisplayState displayState;
     QWidget* serialNumberToolbar = nullptr;
@@ -748,10 +760,12 @@ bool SnowCanvasWidget::Impl::prepareActiveTextResizeMeasurementForPointerUp(
     }
     const auto tool = canvasTool();
     const bool geometryTool = tool == SnowCanvasTool::Select || tool == SnowCanvasTool::Arrow ||
-                              tool == SnowCanvasTool::Distance || tool == SnowCanvasTool::Angle ||
-                              tool == SnowCanvasTool::Shape || tool == SnowCanvasTool::SpeechBubble;
+                              tool == SnowCanvasTool::Distance || tool == SnowCanvasTool::Bracket ||
+                              tool == SnowCanvasTool::Angle || tool == SnowCanvasTool::Shape ||
+                              tool == SnowCanvasTool::SpeechBubble;
     if (!state.active &&
-        (!geometryTool || (tool != SnowCanvasTool::Distance && tool != SnowCanvasTool::Angle &&
+        (!geometryTool || (tool != SnowCanvasTool::Distance && tool != SnowCanvasTool::Bracket &&
+                           tool != SnowCanvasTool::Angle &&
                            snow_runtime_arrow_text_count(runtimeBinding.engine()) == 0 &&
                            snow_runtime_speech_bubble_text_count(runtimeBinding.engine()) == 0))) {
         return true;
@@ -777,6 +791,7 @@ bool SnowCanvasWidget::Impl::prepareActiveTextResizeMeasurementForPointerUp(
 
 bool SnowCanvasWidget::Impl::dispatchInput(QEvent* event, const SnowInputEvent& input) {
     const QPointer<SnowCanvasWidget> lifetime(&widget);
+    updateSerialNumberPointer(input);
     if (isPointerInput(input, SNOW_POINTER_EVENT_DOWN))
         angleWheelSteps.reset();
     if (!isPointerInput(input, SNOW_POINTER_EVENT_MOVE)) {
@@ -800,6 +815,13 @@ bool SnowCanvasWidget::Impl::dispatchInput(QEvent* event, const SnowInputEvent& 
             return false;
         }
         applyInputProcessResult(result.process);
+        if (!lifetime) {
+            return false;
+        }
+        refreshSerialNumberCursor();
+        if (!lifetime) {
+            return false;
+        }
         if (result.process.success && isPointerInput(input, SNOW_POINTER_EVENT_MOVE)) {
             if (!applyActiveTextResizeMeasurementIfNeeded()) {
                 return false;
@@ -811,6 +833,7 @@ bool SnowCanvasWidget::Impl::dispatchInput(QEvent* event, const SnowInputEvent& 
 
 bool SnowCanvasWidget::Impl::processInput(const SnowInputEvent& input) {
     const QPointer<SnowCanvasWidget> lifetime(&widget);
+    updateSerialNumberPointer(input);
     return withPresentationUpdate([&]() {
         if (!prepareActiveTextResizeMeasurementForPointerUp(input)) {
             return false;
@@ -821,6 +844,13 @@ bool SnowCanvasWidget::Impl::processInput(const SnowInputEvent& input) {
             return false;
         }
         applyInputProcessResult(result);
+        if (!lifetime) {
+            return false;
+        }
+        refreshSerialNumberCursor();
+        if (!lifetime) {
+            return false;
+        }
         if (result.success && isPointerInput(input, SNOW_POINTER_EVENT_MOVE)) {
             if (!applyActiveTextResizeMeasurementIfNeeded()) {
                 return false;
@@ -831,8 +861,14 @@ bool SnowCanvasWidget::Impl::processInput(const SnowInputEvent& input) {
 }
 
 void SnowCanvasWidget::Impl::initializeWidget() {
-    QObject::connect(qGuiApp, &QGuiApplication::fontDatabaseChanged, &widget,
-                     [this]() { refreshArrowTextMetrics(); });
+    QObject::connect(qGuiApp, &QGuiApplication::fontDatabaseChanged, &widget, [this]() {
+        const QPointer<SnowCanvasWidget> lifetime(&widget);
+        refreshArrowTextMetrics();
+        if (lifetime) {
+            cursorController.configureSerialNumberCursor(nullptr);
+            refreshSerialNumberCursor();
+        }
+    });
     widget.setAttribute(Qt::WA_OpaquePaintEvent);
     widget.setAttribute(Qt::WA_InputMethodEnabled, false);
     widget.setMouseTracking(true);
@@ -1094,7 +1130,8 @@ SnowCanvasStyleToolbarState SnowCanvasWidget::Impl::canvasStyleToolbarState() co
                              foundArrow != 0;
     if (textInteraction.isActive()) {
         if (!textInteraction.session().isDistanceValue() &&
-            (textInteraction.session().arrowId().generation != 0 ||
+            (textInteraction.session().activeDraftHasExistingElement() ||
+             textInteraction.session().arrowId().generation != 0 ||
              textInteraction.session().bubbleId().generation != 0)) {
             state.source = SnowCanvasStyleToolbarSource::SelectedText;
         }
@@ -1137,13 +1174,27 @@ SnowCanvasAngleStyle SnowCanvasWidget::canvasAngleStyle() const {
     return canvasStyleToolbarState().angleStyle;
 }
 
+SnowCanvasBracketStyle SnowCanvasWidget::canvasBracketStyle() const {
+    return canvasStyleToolbarState().bracketStyle;
+}
+
 bool SnowCanvasWidget::setCanvasAngleStyle(const SnowCanvasAngleStyle& style, quint32 properties) {
     return m_impl->setCanvasAngleStyle(style, properties);
+}
+
+bool SnowCanvasWidget::setCanvasBracketStyle(const SnowCanvasBracketStyle& style,
+                                             quint32 properties) {
+    return m_impl->setCanvasBracketStyle(style, properties);
 }
 
 bool SnowCanvasWidget::setCanvasAngleStylePatch(const SnowCanvasAngleStyle& style,
                                                 quint32 properties) {
     return setCanvasAngleStyle(style, properties);
+}
+
+bool SnowCanvasWidget::setCanvasBracketStylePatch(const SnowCanvasBracketStyle& style,
+                                                  quint32 properties) {
+    return setCanvasBracketStyle(style, properties);
 }
 
 bool SnowCanvasWidget::Impl::setCanvasAngleStyle(const SnowCanvasAngleStyle& style,
@@ -1154,6 +1205,17 @@ bool SnowCanvasWidget::Impl::setCanvasAngleStyle(const SnowCanvasAngleStyle& sty
         return snow_canvas_commands::setAngleStylePatch(
             runtimeBinding.engine(), runtimeBinding.viewportHandle(),
             snow_canvas_types::toEngineAngleStyle(style), properties);
+    });
+}
+
+bool SnowCanvasWidget::Impl::setCanvasBracketStyle(const SnowCanvasBracketStyle& style,
+                                                   quint32 properties) {
+    if (!snow_canvas_types::validBracketStyle(style))
+        return false;
+    return applyMutation([&]() {
+        return snow_canvas_commands::setBracketStylePatch(
+            runtimeBinding.engine(), runtimeBinding.viewportHandle(),
+            snow_canvas_types::toEngineBracketStyle(style), properties);
     });
 }
 
@@ -1535,7 +1597,7 @@ bool SnowCanvasWidget::setCanvasBrushEraserCreationStyle(const SnowCanvasBrushEr
 }
 
 bool SnowCanvasWidget::Impl::setCanvasTextStyle(const SnowCanvasTextStyle& style,
-                                                quint32 properties) {
+                                                quint32 properties, bool rememberDraftEdit) {
     bool toolbarStateChanged = false;
     const bool applied = withPresentationUpdate([&]() {
         const SnowTextStyle engineStyle = snow_canvas_types::toEngineTextStyle(style);
@@ -1546,6 +1608,13 @@ bool SnowCanvasWidget::Impl::setCanvasTextStyle(const SnowCanvasTextStyle& style
             return false;
         }
 
+        if (rememberDraftEdit && textInteraction.isActive()) {
+            auto remembered = snow_canvas_commands::rememberDraftTextStyle(
+                runtimeBinding.engine(), runtimeBinding.viewportHandle(),
+                textInteraction.currentTextStyle(), properties);
+            if (!remembered.success || !syncChangedViewports(remembered.changedViewports.get()))
+                return false;
+        }
         if (!syncChangedViewports(result.changedViewports.get())) {
             return false;
         }
@@ -1561,7 +1630,7 @@ bool SnowCanvasWidget::Impl::setCanvasTextStyle(const SnowCanvasTextStyle& style
 }
 
 bool SnowCanvasWidget::setCanvasTextStyle(const SnowCanvasTextStyle& style, quint32 properties) {
-    return m_impl->setCanvasTextStyle(style, properties);
+    return m_impl->setCanvasTextStyle(style, properties, true);
 }
 
 bool SnowCanvasWidget::Impl::setCanvasSerialNumberStyle(const SnowCanvasSerialNumberStyle& style) {
@@ -2174,6 +2243,9 @@ void SnowCanvasWidget::Impl::clearRenderState() {
 }
 
 void SnowCanvasWidget::Impl::resetDocumentRetainedState() {
+    cursorController.configureSerialNumberCursor(nullptr);
+    serialNumberPointerPosition.reset();
+    serialNumberPointerModifiers = {};
     distanceCreationPixelScale.reset();
     snapGuideTargets.reset();
     paintedBaseImageSamplingFootprints.clear();
@@ -2308,10 +2380,13 @@ bool SnowCanvasWidget::adjustSelectedSerialNumbers(qint64 delta) {
 
 bool SnowCanvasWidget::Impl::createSerialNumberText() {
     const QPointer<SnowCanvasWidget> lifetime(&widget);
-    const SnowStyleToolbarState& styleState = displayState.snapshot().styleToolbarState;
+    SnowTextStyle style{};
+    if (snow_runtime_get_text_creation_style(runtimeBinding.engine(),
+                                             SNOW_TEXT_SCENARIO_SERIAL_NUMBER, &style) != SNOW_OK)
+        return false;
     snow_canvas_commands::CreateSerialNumberTextResult createResult =
-        textInteraction.createSerialNumberText(
-            runtimeBinding.engine(), runtimeBinding.viewportHandle(), styleState.text_style);
+        textInteraction.createSerialNumberText(runtimeBinding.engine(),
+                                               runtimeBinding.viewportHandle(), style);
     if (!createResult.success) {
         return false;
     }
@@ -2647,7 +2722,10 @@ bool SnowCanvasWidget::Impl::beginText(const QPointF& viewPosition, bool allowCr
         return false;
     }
 
-    const SnowTextStyle textStyle = displayState.snapshot().styleToolbarState.text_style;
+    SnowTextStyle textStyle{};
+    if (snow_runtime_get_text_creation_style(runtimeBinding.engine(), SNOW_TEXT_SCENARIO_STANDALONE,
+                                             &textStyle) != SNOW_OK)
+        return false;
     SnowCanvasWidgetTextInteraction::BeginResult result =
         textInteraction.beginAt(runtimeBinding.engine(), runtimeBinding.viewportHandle(),
                                 displayState.displayCache(), viewPosition, textStyle, allowCreate);
@@ -3009,6 +3087,7 @@ void SnowCanvasWidget::Impl::retireStatePublication() {
 }
 
 void SnowCanvasWidget::Impl::refreshToolCursorStyle() {
+    const QPointer<SnowCanvasWidget> lifetime(&widget);
     const auto& cursorStyle = displayState.snapshot().styleToolbarState;
     const bool filterCursor = displayState.snapshot().activeTool == SNOW_ACTIVE_TOOL_PEN_FILTER;
     const bool eraserCursor = displayState.snapshot().activeTool == SNOW_ACTIVE_TOOL_BRUSH_ERASER;
@@ -3023,6 +3102,43 @@ void SnowCanvasWidget::Impl::refreshToolCursorStyle() {
     cursorController.configureStrokeCursor(
         strokeWidth * displayState.displayCache().sceneInfo().camera_zoom,
         filterCursor || eraserCursor ? std::nullopt : std::optional<QColor>(cursorColor));
+    if (lifetime) {
+        refreshSerialNumberCursor();
+    }
+}
+
+void SnowCanvasWidget::Impl::updateSerialNumberPointer(const SnowInputEvent& input) {
+    if (input.kind == SNOW_INPUT_EVENT_POINTER) {
+        serialNumberPointerPosition = QPointF(input.pointer.position_x, input.pointer.position_y);
+        serialNumberPointerModifiers = input.pointer.modifiers;
+    } else if (input.kind == SNOW_INPUT_EVENT_WHEEL) {
+        serialNumberPointerPosition = QPointF(input.wheel.position_x, input.wheel.position_y);
+        serialNumberPointerModifiers = input.wheel.modifiers;
+    } else if (input.kind == SNOW_INPUT_EVENT_KEY) {
+        serialNumberPointerModifiers = input.key.modifiers;
+    }
+}
+
+void SnowCanvasWidget::Impl::refreshSerialNumberCursor() {
+    if (!hasViewport() || !interactionEnabled() ||
+        displayState.snapshot().activeTool != SNOW_ACTIVE_TOOL_SERIAL_NUMBER) {
+        cursorController.configureSerialNumberCursor(nullptr);
+        return;
+    }
+    const QPointF position =
+        serialNumberPointerPosition.value_or(widget.mapFromGlobal(QCursor::pos()));
+    SnowCanvasSceneItem preview;
+    const auto copyPreview = [](void* context, const SnowSceneDisplayItem* item) {
+        *static_cast<SnowCanvasSceneItem*>(context) = *item;
+    };
+    if (snow_viewport_visit_serial_number_cursor_preview(
+            runtimeBinding.engine(), runtimeBinding.viewportHandle(), position.x(), position.y(),
+            serialNumberPointerModifiers, copyPreview, &preview) != SNOW_OK) {
+        cursorController.configureSerialNumberCursor(nullptr);
+        return;
+    }
+    cursorController.configureSerialNumberCursor(
+        &preview, displayState.displayCache().sceneInfo().camera_zoom);
 }
 
 void SnowCanvasWidget::Impl::applyCanvasToolCursor(SnowCanvasTool tool) {
@@ -3300,6 +3416,9 @@ bool SnowCanvasWidget::event(QEvent* event) {
          event->type() == QEvent::DevicePixelRatioChange ||
          event->type() == QEvent::ScreenChangeInternal)) {
         m_impl->refreshArrowTextMetrics();
+        if (lifetime) {
+            m_impl->refreshSerialNumberCursor();
+        }
     }
     return handled;
 }
@@ -3472,7 +3591,10 @@ bool SnowCanvasWidget::Impl::handleMousePress(QMouseEvent* event,
         }
     }
     if (handled && plan.shouldBeginText && plan.allowCreateText) {
-        const SnowTextStyle textStyle = displayState.snapshot().styleToolbarState.text_style;
+        SnowTextStyle textStyle{};
+        if (snow_runtime_get_text_creation_style(
+                runtimeBinding.engine(), SNOW_TEXT_SCENARIO_STANDALONE, &textStyle) != SNOW_OK)
+            return false;
         SnowCanvasWidgetTextInteraction::BeginResult draft =
             textInteraction.beginRequestedNewTextDraft(
                 runtimeBinding.engine(), runtimeBinding.viewportHandle(),
@@ -3485,6 +3607,10 @@ bool SnowCanvasWidget::Impl::handleMousePress(QMouseEvent* event,
         }
     }
     return handled;
+}
+
+void SnowCanvasWidget::setUnhandledMouseHandler(std::function<bool(QMouseEvent*)> handler) {
+    m_impl->unhandledMouse = std::move(handler);
 }
 
 void SnowCanvasWidget::mousePressEvent(QMouseEvent* event) {
@@ -3504,6 +3630,10 @@ void SnowCanvasWidget::mousePressEvent(QMouseEvent* event) {
         m_impl->cancelMiddleClickTracking();
     }
     if (handled) {
+        return;
+    }
+    if (m_impl->unhandledMouse && m_impl->unhandledMouse(event)) {
+        event->accept();
         return;
     }
     QWidget::mousePressEvent(event);
@@ -3621,6 +3751,10 @@ void SnowCanvasWidget::mouseDoubleClickEvent(QMouseEvent* event) {
     if (handled) {
         return;
     }
+    if (m_impl->unhandledMouse && m_impl->unhandledMouse(event)) {
+        event->accept();
+        return;
+    }
     if (event != nullptr && event->button() == Qt::LeftButton) {
         event->accept();
         emit unhandledLeftDoubleClick();
@@ -3710,6 +3844,10 @@ void SnowCanvasWidget::mouseMoveEvent(QMouseEvent* event) {
     if (m_impl->handleMouseMove(event) || !lifetime) {
         return;
     }
+    if (m_impl->unhandledMouse && m_impl->unhandledMouse(event)) {
+        event->accept();
+        return;
+    }
     QWidget::mouseMoveEvent(event);
 }
 
@@ -3767,9 +3905,13 @@ void SnowCanvasWidget::mouseReleaseEvent(QMouseEvent* event) {
     if (!lifetime) {
         return;
     }
+    if (!handled && m_impl->unhandledMouse && m_impl->unhandledMouse(event)) {
+        event->accept();
+        return;
+    }
     if (middleClick && !handled) {
         event->accept();
-        emit unhandledMiddleClick();
+        emit unhandledMiddleClick(event->position());
         return;
     }
     if (handled) {
@@ -4058,7 +4200,26 @@ bool SnowCanvasWidget::stepFontSize(int direction) {
 }
 
 bool SnowCanvasWidget::applyStyleEdit(const SnowCanvasStyleEdit& edit) {
-    return m_impl->applyStyleEdit(edit);
+    return m_impl->applyStyleEdit(edit, false);
+}
+
+bool SnowCanvasWidget::setTextAndArrowCreationStyles(const SnowCanvasStyleDefaults& defaults) {
+    return m_impl->setTextAndArrowCreationStyles(defaults);
+}
+
+bool SnowCanvasWidget::Impl::setTextAndArrowCreationStyles(
+    const SnowCanvasStyleDefaults& defaults) {
+    auto* runtime = runtimeBinding.runtimeOwner();
+    return runtime && runtime->setTextAndArrowCreationStyles(defaults);
+}
+
+bool SnowCanvasWidget::setSharedCreationColor(const std::optional<QColor>& color) {
+    return m_impl->setSharedCreationColor(color);
+}
+
+bool SnowCanvasWidget::Impl::setSharedCreationColor(const std::optional<QColor>& color) {
+    auto* runtime = runtimeBinding.runtimeOwner();
+    return runtime != nullptr && runtime->setSharedCreationColor(color);
 }
 
 bool SnowCanvasWidget::Impl::stepFontSize(int direction) {
@@ -4069,9 +4230,10 @@ bool SnowCanvasWidget::Impl::stepFontSize(int direction) {
                : stepTextFontSize(direction > 0);
 }
 
-bool SnowCanvasWidget::Impl::applyStyleEdit(const SnowCanvasStyleEdit& edit) {
+bool SnowCanvasWidget::Impl::applyStyleEdit(const SnowCanvasStyleEdit& edit,
+                                            bool rememberDraftEdit) {
     return std::visit(
-        [this](const auto& patch) -> bool {
+        [this, rememberDraftEdit](const auto& patch) -> bool {
             if (patch.properties == 0)
                 return false;
             using T = std::decay_t<decltype(patch)>;
@@ -4086,6 +4248,13 @@ bool SnowCanvasWidget::Impl::applyStyleEdit(const SnowCanvasStyleEdit& edit) {
                 if ((patch.target == SnowCanvasStyleEditTarget::Selection) != editsSelection)
                     return false;
                 return widget.setCanvasAngleStyle(patch.style, patch.properties);
+            } else if constexpr (std::is_same_v<T, SnowCanvasBracketStyleEdit>) {
+                const bool editsSelection = canvasStyleToolbarState().source ==
+                                            SnowCanvasStyleToolbarSource::SelectedBracket;
+                // A delayed editor patch must still target the same kind of style.
+                if ((patch.target == SnowCanvasStyleEditTarget::Selection) != editsSelection)
+                    return false;
+                return widget.setCanvasBracketStyle(patch.style, patch.properties);
             } else if constexpr (std::is_same_v<T, SnowCanvasMagnifierEdit>) {
                 if (patch.target == SnowCanvasStyleEditTarget::Selection &&
                     canvasStyleToolbarState().source !=
@@ -4094,7 +4263,7 @@ bool SnowCanvasWidget::Impl::applyStyleEdit(const SnowCanvasStyleEdit& edit) {
                 return setCanvasMagnifierStyle(patch.style, patch.properties,
                                                patch.target == SnowCanvasStyleEditTarget::Creation);
             } else if constexpr (std::is_same_v<T, SnowCanvasTextEdit>) {
-                return setCanvasTextStyle(patch.style, patch.properties);
+                return setCanvasTextStyle(patch.style, patch.properties, rememberDraftEdit);
             } else if constexpr (std::is_same_v<T, SnowCanvasSerialNumberEdit>) {
                 auto style = widget.canvasStyleToolbarState().serialNumberStyle;
                 snowCanvasMergeStyle(style, patch.style, patch.properties);
@@ -4120,19 +4289,25 @@ bool SnowCanvasWidget::Impl::applyStyleEdit(const SnowCanvasStyleEdit& edit) {
         edit);
 }
 
-bool SnowCanvasWidget::Impl::rememberDraftStyle(const SnowCanvasStyleEdit& edit) {
-    const auto* text = std::get_if<SnowCanvasTextEdit>(&edit);
-    if (text == nullptr || !textInteraction.isActive())
-        return true;
-    return applyMutation([&]() {
-        return snow_canvas_commands::setTextCreationStyle(
-            runtimeBinding.engine(), runtimeBinding.viewportHandle(),
-            snow_canvas_types::toEngineTextStyle(text->style), text->properties);
-    });
+bool SnowCanvasWidget::Impl::resolveCreationTargets(SnowCanvasStyleEdit& edit) const {
+    auto* text = std::get_if<SnowCanvasTextEdit>(&edit);
+    auto* shape = std::get_if<SnowCanvasShapeEdit>(&edit);
+    if (text || (shape && shape->kind == SnowCanvasShapeKind::Arrow)) {
+        const auto query = shape                        ? SNOW_CREATION_STYLE_ARROW
+                           : textInteraction.isActive() ? SNOW_CREATION_STYLE_TEXT_DRAFT
+                                                        : SNOW_CREATION_STYLE_TEXT_SELECTION;
+        auto& targets = text ? text->scenarios : shape->scenarios;
+        return snow_viewport_get_creation_style_targets(runtimeBinding.engine(),
+                                                        runtimeBinding.viewportHandle(), query,
+                                                        &targets) == SNOW_OK;
+    }
+    return true;
 }
 
 bool SnowCanvasWidget::commitStyleEdit(const SnowCanvasStyleEdit& edit) {
     auto committedEdit = edit;
+    if (!m_impl->resolveCreationTargets(committedEdit))
+        return false;
     if (auto* filter = std::get_if<SnowCanvasFilterEdit>(&committedEdit)) {
         const auto state = canvasStyleToolbarState();
         if (state.source == SnowCanvasStyleToolbarSource::SelectedPenFilter ||
@@ -4147,8 +4322,7 @@ bool SnowCanvasWidget::commitStyleEdit(const SnowCanvasStyleEdit& edit) {
             filter->bothFamilies = false;
         }
     }
-    if (!interactionEnabled() || !applyStyleEdit(committedEdit) ||
-        !m_impl->rememberDraftStyle(committedEdit))
+    if (!interactionEnabled() || !m_impl->applyStyleEdit(committedEdit, true))
         return false;
     emit styleEditCommitted(committedEdit);
     return true;

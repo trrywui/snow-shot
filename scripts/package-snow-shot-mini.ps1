@@ -7,9 +7,9 @@ function Assert-SnowShotMiniPayload([string]$Stage,
     $binaries = @($files | Where-Object { $_.Extension -in @('.exe', '.dll') } |
         ForEach-Object { [IO.Path]::GetRelativePath($Stage, $_.FullName).Replace('\', '/') })
     $expected = @('bin/snow_shot_mini.exe', 'bin/snow-shot-mini-updater.exe',
-        'bin/snow-shot-mini-mcp.exe', 'bin/crashpad_handler.exe')
+        'bin/snow-shot-mini-mcp.exe', 'bin/crashpad_handler.exe', 'bin/SnowShotExplorerCommand.dll')
     if ((($binaries | Sort-Object) -join "`n") -cne (($expected | Sort-Object) -join "`n")) {
-        throw 'Mini must contain exactly its application, updater, MCP bridge, and crash collector.'
+        throw 'Mini must contain exactly its application, updater, MCP bridge, Explorer command, and crash collector.'
     }
     $allowedBinFiles = $expected + @('bin/assets/ocr/asset-manifest.json',
         'bin/audios/camera_shutter.mp3', 'bin/__mini_data_directory')
@@ -116,6 +116,8 @@ function Invoke-SnowShotMiniPackaging {
             $baseConfig = $config.Replace('\', '/')
             $stagePath = $stage.Replace('\', '/')
             $nsisWork = $nsisWorkDirectory.Replace('\', '/')
+            $nsisPayload = New-SnowShotNsisPayload -BuildDirectory $buildDirectory `
+                -Stage $stage -Archive (Join-Path $nsisWorkDirectory "$base.7z") -Architecture $Architecture
             @"
 include("$baseConfig")
 set(CPACK_INSTALL_CMAKE_PROJECTS "")
@@ -124,6 +126,7 @@ set(CPACK_PACKAGE_DIRECTORY "$nsisWork")
 set(CPACK_PACKAGE_FILE_NAME "$base")
 string(REPLACE "snow-shot-mini-$packageVersion-$ocrPlatform.exe" "$base.exe" CPACK_NSIS_DEFINES "`${CPACK_NSIS_DEFINES}")
 "@ | Set-Content $variantConfig -Encoding utf8NoBOM
+            Add-Content -LiteralPath $variantConfig -Value $nsisPayload.CPackDefinitions -Encoding utf8NoBOM
             & cpack --config $variantConfig -G NSIS -C Release
             if ($LASTEXITCODE -ne 0) { throw 'Mini NSIS packaging failed.' }
             $exe = Join-Path $buildDirectory "$base.exe"
@@ -138,6 +141,7 @@ string(REPLACE "snow-shot-mini-$packageVersion-$ocrPlatform.exe" "$base.exe" CPA
             "$exeHash  $base.exe" | Set-Content "$exe.sha256" -Encoding ascii
             $audit.Remove('Archive')
             $audit.Installer = [ordered]@{ Path = "$base.exe"; Bytes = (Get-Item $exe).Length; Sha256 = $exeHash }
+            $audit.InstallerPayload = $nsisPayload.Report
             $audit.NativeValidation = New-SnowNativeValidation $exe
             $audit | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $buildDirectory "$base.manifest.json") -Encoding utf8NoBOM
         }

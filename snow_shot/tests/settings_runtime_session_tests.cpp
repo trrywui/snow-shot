@@ -42,9 +42,11 @@ enum class WriteMode {
 
 QString globalMouseFieldId(settings::SettingsGlobalMouseAction action) {
     switch (action) {
+    case settings::SettingsGlobalMouseAction::Screenshot:
+        return QStringLiteral("global-mouse.screenshot");
     case settings::SettingsGlobalMouseAction::ScreenshotCopy:
         return QStringLiteral("global-mouse.screenshot-copy");
-    case settings::SettingsGlobalMouseAction::ScreenshotFixed:
+    case settings::SettingsGlobalMouseAction::ScreenshotPinToScreen:
         return QStringLiteral("global-mouse.screenshot-fixed");
     case settings::SettingsGlobalMouseAction::ScreenshotOcr:
         return QStringLiteral("global-mouse.screenshot-ocr");
@@ -56,6 +58,8 @@ QString globalMouseFieldId(settings::SettingsGlobalMouseAction action) {
         return QStringLiteral("global-mouse.screenshot-save");
     case settings::SettingsGlobalMouseAction::ScreenshotQuickSave:
         return QStringLiteral("global-mouse.screenshot-quick-save");
+    case settings::SettingsGlobalMouseAction::RadialMenu:
+        return QStringLiteral("global-mouse.radial-menu");
     case settings::SettingsGlobalMouseAction::ScreenRecording:
         return QStringLiteral("global-mouse.screen-recording");
     }
@@ -155,17 +159,19 @@ class FakeSettingsBackend final : public settings::SettingsBackend {
         if (binding == settings::SettingsMultiSelectBinding::TrayMenuOptions) {
             return m_trayOptions;
         }
-        if (binding == settings::SettingsMultiSelectBinding::ScreenshotAutoSaveAfterExecution) {
-            return m_autoSaveActions;
+        if (binding ==
+            settings::exportTaskBinding(snow_shot::storage::ExportTrigger::ScreenshotCopy)) {
+            return m_exportTasks;
         }
         return {};
     }
 
     bool applyMultiSelectValue(settings::SettingsMultiSelectBinding binding,
                                const QVariantList& value) override {
-        if (binding == settings::SettingsMultiSelectBinding::ScreenshotAutoSaveAfterExecution) {
-            return applyField(QStringLiteral("screenshot.auto-save-after-execution"), value,
-                              [this](const QVariant& next) { m_autoSaveActions = next.toList(); });
+        if (binding ==
+            settings::exportTaskBinding(snow_shot::storage::ExportTrigger::ScreenshotCopy)) {
+            return applyField(QStringLiteral("export_tasks.screenshot_copy"), value,
+                              [this](const QVariant& next) { m_exportTasks = next.toList(); });
         }
         if (binding != settings::SettingsMultiSelectBinding::TrayMenuOptions) {
             return false;
@@ -412,7 +418,8 @@ class FakeSettingsBackend final : public settings::SettingsBackend {
         emit synchronized();
     }
 
-    bool resetSection(settings::SettingsSectionReset reset) override {
+    settings::SettingsResetResult
+    resetSectionWithResults(settings::SettingsSectionReset reset) override {
         if (!m_resetAccepted) {
             m_status.lastConfigurationError = QStringLiteral("reset rejected");
             emit synchronized();
@@ -424,7 +431,9 @@ class FakeSettingsBackend final : public settings::SettingsBackend {
         if (reset == settings::SettingsSectionReset::GlobalMouse) {
             m_globalMouseCombinations.clear();
         }
-        return true;
+        settings::SettingsResetResult result(true);
+        result.fields = m_resetFieldResults;
+        return result;
     }
 
     QString fieldError(const QString& fieldId) const override {
@@ -443,6 +452,10 @@ class FakeSettingsBackend final : public settings::SettingsBackend {
 
     void setResetAccepted(bool accepted) {
         m_resetAccepted = accepted;
+    }
+
+    void setResetFieldResult(const QString& fieldId, settings::SettingsFieldResetResult result) {
+        m_resetFieldResults.insert(fieldId, std::move(result));
     }
 
     void setResetHistoryPending(bool pending) {
@@ -535,8 +548,8 @@ class FakeSettingsBackend final : public settings::SettingsBackend {
             m_delay = value.toInt();
         } else if (fieldId == QStringLiteral("tray-options")) {
             m_trayOptions = value.toList();
-        } else if (fieldId == QStringLiteral("screenshot.auto-save-after-execution")) {
-            m_autoSaveActions = value.toList();
+        } else if (fieldId == QStringLiteral("export_tasks.screenshot_copy")) {
+            m_exportTasks = value.toList();
         } else if (fieldId == QStringLiteral("toolbar")) {
             m_drawingToolbar = value.value<storage::ScreenshotToolbarLayout>();
         } else if (fieldId == QStringLiteral("pinned-toolbar")) {
@@ -547,8 +560,9 @@ class FakeSettingsBackend final : public settings::SettingsBackend {
             m_recordingToolbar = value.value<storage::ScreenshotToolbarLayout>();
         } else if (fieldId.startsWith(QStringLiteral("global-mouse."))) {
             for (const auto action : {
+                     settings::SettingsGlobalMouseAction::Screenshot,
                      settings::SettingsGlobalMouseAction::ScreenshotCopy,
-                     settings::SettingsGlobalMouseAction::ScreenshotFixed,
+                     settings::SettingsGlobalMouseAction::ScreenshotPinToScreen,
                      settings::SettingsGlobalMouseAction::ScreenshotOcr,
                      settings::SettingsGlobalMouseAction::ScreenshotTranslation,
                      settings::SettingsGlobalMouseAction::ScreenshotQuickSave,
@@ -595,7 +609,7 @@ class FakeSettingsBackend final : public settings::SettingsBackend {
     bool m_translationPageEnabled = false;
     int m_delay = 3;
     QVariantList m_trayOptions{QStringLiteral("quick.screenshot")};
-    QVariantList m_autoSaveActions;
+    QVariantList m_exportTasks;
     storage::ScreenshotToolbarLayout m_drawingToolbar{{{QStringLiteral("select")}},
                                                       {QStringLiteral("eraser")}};
     storage::ScreenshotToolbarLayout m_pinnedToolbar;
@@ -611,6 +625,7 @@ class FakeSettingsBackend final : public settings::SettingsBackend {
     QHash<QString, QString> m_fieldErrors;
     QHash<QString, QVector<QVariant>> m_pending;
     bool m_resetAccepted = true;
+    QHash<QString, settings::SettingsFieldResetResult> m_resetFieldResults;
     bool m_resetHistoryPending = false;
     int m_refreshCount = 0;
     QStringList m_importConfigurationPaths;
@@ -762,15 +777,16 @@ void fontOptionsLoadOnlyWhenRequested() {
             "font options are reused across requests and refreshes");
 }
 
-void autoSaveActionsUseMultiSelectRuntimeState() {
+void exportTasksUseMultiSelectRuntimeState() {
     const auto registry = settings::buildBuiltInSettingsRegistry();
     FakeSettingsBackend backend;
     settings::SettingsRuntimeSession session(registry, backend);
-    const QString fieldId = QStringLiteral("screenshot.auto-save-after-execution");
-    constexpr auto binding = settings::SettingsMultiSelectBinding::ScreenshotAutoSaveAfterExecution;
+    const QString fieldId = QStringLiteral("export_tasks.screenshot_copy");
+    constexpr auto binding =
+        settings::exportTaskBinding(snow_shot::storage::ExportTrigger::ScreenshotCopy);
     require(session.multiSelectValue(binding).isEmpty() &&
                 session.state(fieldId).acceptedValue.toList().isEmpty() &&
-                session.options(fieldId).values.size() == 6,
+                session.options(fieldId).values.size() == 15,
             "automatic image saving must start empty with all execution options available");
 
     for (const auto& option : session.options(fieldId).values) {
@@ -780,15 +796,14 @@ void autoSaveActionsUseMultiSelectRuntimeState() {
                     backend.multiSelectValue(binding) == selection && !session.state(fieldId).dirty,
                 "each automatic image saving action must be independently selectable");
     }
-    const QVariantList mixed{QStringLiteral("copy_screenshot"),
-                             QStringLiteral("capture_current_monitor"),
+    const QVariantList mixed{QStringLiteral("auto_save"), QStringLiteral("upload_to_cloud"),
                              QStringLiteral("pin_to_screen")};
     require(session.applyMultiSelectValue(binding, mixed) &&
                 session.state(fieldId).acceptedValue.toList() == mixed,
             "multiple execution scenarios must share one persisted multi-select value");
 
     backend.setMode(fieldId, WriteMode::Pending);
-    const QVariantList pending{QStringLiteral("copy_pinned_image")};
+    const QVariantList pending{QStringLiteral("auto_save")};
     require(session.applyMultiSelectValue(binding, pending) &&
                 session.multiSelectValue(binding) == pending &&
                 session.state(fieldId).acceptedValue.toList() == mixed &&
@@ -1432,6 +1447,46 @@ void rejectedResetRetainsStateAndErrorUntilDiscarded() {
             "discard must clear a rejected reset state");
 }
 
+void partialResetSettlesOnlySuccessfulFields() {
+    const auto registry = testRegistry();
+    FakeSettingsBackend backend;
+    settings::SettingsRuntimeSession session(registry, backend);
+    const QString theme = QStringLiteral("theme");
+    const QString tray = QStringLiteral("tray-enabled");
+    backend.setMode(theme, WriteMode::Reject);
+    require(!session.submitDraft(theme, QStringLiteral("dark")), "prepare a rejected theme draft");
+    backend.setMode(tray, WriteMode::Pending);
+    require(session.submitDraft(tray, false), "prepare an older tray write");
+    backend.setResetFieldResult(theme, {false, QStringLiteral("theme reset rejected")});
+    require(!backend.resetSection(settings::SettingsSectionReset::None),
+            "the aggregate reset result must preserve a field failure");
+    require(!session.reset(settings::SettingsSectionReset::None),
+            "a partial reset must report aggregate failure");
+    const auto rejected = session.state(theme);
+    const auto accepted = session.state(tray);
+    require(rejected.phase == settings::SettingsWritePhase::Rejected && rejected.dirty &&
+                rejected.acceptedValue == QStringLiteral("system") &&
+                rejected.draftValue == QStringLiteral("dark") &&
+                rejected.error == QStringLiteral("theme reset rejected"),
+            "only the rejected field retains its draft and operation-specific reset error");
+    require(accepted.phase == settings::SettingsWritePhase::Clean && !accepted.dirty &&
+                !accepted.busy && accepted.acceptedValue.toBool() && accepted.error.isEmpty(),
+            "successful fields settle even when another reset operation fails");
+    backend.complete(tray);
+    backend.notify();
+    flushEvents();
+    require(session.state(theme).error == rejected.error &&
+                session.state(theme).phase == settings::SettingsWritePhase::Rejected &&
+                session.state(tray).phase == settings::SettingsWritePhase::Clean &&
+                session.state(tray).acceptedValue == accepted.acceptedValue,
+            "later synchronization preserves the rejection and quarantines retired writes");
+    backend.setResetFieldResult(theme, {true, {}});
+    require(session.reset(settings::SettingsSectionReset::None) &&
+                session.state(theme).phase == settings::SettingsWritePhase::Clean &&
+                session.state(theme).error.isEmpty() && !session.state(theme).dirty,
+            "a successful reset retry clears the previous field failure");
+}
+
 void auxiliaryIntegerValuesRemainReactiveWithoutSyntheticFields() {
     const settings::SettingsRegistry registry = registryWithoutStandaloneDelay();
     FakeSettingsBackend backend;
@@ -1467,10 +1522,10 @@ void auxiliaryIntegerValuesRemainReactiveWithoutSyntheticFields() {
 void globalMouseCombinationsUseTypedStateAndRejectDuplicates() {
     using Action = settings::SettingsGlobalMouseAction;
     using Combination = settings::SettingsGlobalMouseCombination;
-    const Action actions[]{Action::ScreenshotCopy,        Action::ScreenshotFixed,
-                           Action::ScreenshotOcr,         Action::ScreenshotOcrCopy,
-                           Action::ScreenshotTranslation, Action::ScreenshotQuickSave,
-                           Action::ScreenshotSave};
+    const Action actions[]{
+        Action::Screenshot,          Action::ScreenshotCopy,    Action::ScreenshotPinToScreen,
+        Action::ScreenshotOcr,       Action::ScreenshotOcrCopy, Action::ScreenshotTranslation,
+        Action::ScreenshotQuickSave, Action::ScreenshotSave,    Action::RadialMenu};
     const Combination combinations[]{
         {{snow_shot::presentation::globalMouseActivationKeys().at(0)}, QStringLiteral("left_drag")},
         {{snow_shot::presentation::globalMouseActivationKeys().at(1)},
@@ -1484,6 +1539,8 @@ void globalMouseCombinationsUseTypedStateAndRejectDuplicates() {
         {{snow_shot::presentation::globalMouseActivationKeys().at(1),
           snow_shot::presentation::globalMouseActivationKeys().at(2)},
          QStringLiteral("left_drag")},
+        {{QStringLiteral("shift")}, QStringLiteral("side_button_2_drag")},
+        {{QStringLiteral("shift")}, QStringLiteral("wheel_drag")},
     };
 
     const settings::SettingsRegistry& registry = settings::builtInSettingsRegistry();
@@ -1517,7 +1574,7 @@ void globalMouseCombinationsUseTypedStateAndRejectDuplicates() {
     require(!session.globalMouseCombinationAvailable(actions[1], {{}, QStringLiteral("left_drag")}),
             "a global binding must require at least one activation key");
 
-    for (int index = 1; index < 6; ++index) {
+    for (std::size_t index = 1; index < std::size(actions); ++index) {
         require(session.applyGlobalMouseCombination(actions[index], combinations[index]),
                 "each global mouse action must accept an independent unique combination");
     }
@@ -1533,6 +1590,12 @@ void globalMouseCombinationsUseTypedStateAndRejectDuplicates() {
                 rejectedState.draftValue.value<Combination>() == rejected &&
                 rejectedState.error == QStringLiteral("rejected"),
             "global mouse persistence failures must use normal field error state");
+    const auto* owner = session.globalMouseCombinationOwner(actions[1], multi);
+    require(owner && owner->id == globalMouseFieldId(actions[0]) &&
+                !session.clearBinding(owner->id) &&
+                session.globalMouseCombination(actions[0]) == multi &&
+                session.globalMouseCombinationOwner(actions[1], multi) == owner,
+            "a rejected unregister keeps the assigned owner visible and the conflict active");
 
     require(session.reset(settings::SettingsSectionReset::GlobalMouse),
             "the Global mouse reset must be accepted");
@@ -1801,7 +1864,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     fontOptionsLoadOnlyWhenRequested();
-    autoSaveActionsUseMultiSelectRuntimeState();
+    exportTasksUseMultiSelectRuntimeState();
     customModelsPreserveAcceptedStateOnRejectedWrites();
     notificationBurstsAreCoalesced();
     categoryResetFailuresRetainAcceptedValues();
@@ -1823,6 +1886,7 @@ int main(int argc, char** argv) {
     asynchronousResetTracksPendingStateAndLateUserEdits();
     discardingAsynchronousResetQuarantinesLateCompletion();
     rejectedResetRetainsStateAndErrorUntilDiscarded();
+    partialResetSettlesOnlySuccessfulFields();
     auxiliaryIntegerValuesRemainReactiveWithoutSyntheticFields();
     globalMouseCombinationsUseTypedStateAndRejectDuplicates();
     configurationImportsDelegateToBackend();

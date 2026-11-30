@@ -13,6 +13,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 
 class QBoxLayout;
 class QObject;
@@ -54,7 +55,7 @@ adqt::widgets::AdColorPicker* createScreenshotToolPaletteColorPicker(
 
 // Non-owning group of identical color preset buttons, whether in a toolbar or popup.
 // Widget ownership remains with the supplied parent; clear() releases the bindings.
-enum class ScreenshotToolPaletteColorPresetSource { Fixed, Stroke, Fill };
+enum class ScreenshotToolPaletteColorPresetSource { Fixed, Stroke, Fill, Highlight };
 
 class ScreenshotToolPaletteColorPresets final {
   public:
@@ -461,6 +462,37 @@ struct ScreenshotToolPaletteIconOption {
     int value = 0;
     ScreenshotToolPaletteTranslationText tooltip;
     adqt::icons::IconRef icon;
+};
+
+class ScreenshotToolPaletteDistanceUnitEditor final
+    : public ScreenshotToolPaletteStyleEditorComponent {
+  public:
+    using Commit = std::function<void(SnowCanvasDistanceUnit)>;
+    ~ScreenshotToolPaletteDistanceUnitEditor() override {
+        release();
+    }
+    void build(QBoxLayout* layout, QWidget* parent, const Commit& commit,
+               const ScreenshotToolPaletteEditorServices& services,
+               const ScreenshotToolPaletteButtonMetrics& metrics);
+    void rebind(const Commit& commit);
+    void update(SnowCanvasDistanceUnit unit, bool mixed);
+    [[nodiscard]] bool canCycleUnit() const;
+    bool cycleUnit();
+    void refreshMetrics(const ScreenshotToolPaletteButtonMetrics& metrics) override;
+    void resetPopupMetrics(const ScreenshotToolPaletteButtonMetrics& metrics) override;
+    void release() override;
+
+  private:
+    [[nodiscard]] std::optional<SnowCanvasDistanceUnit> nextUnit() const;
+    QWidget* createPopupContent(const ScreenshotToolPaletteButtonMetrics& metrics);
+
+    adqt::widgets::AdRadioButtonGroup* m_group = nullptr;
+    adqt::widgets::AdPopover* m_popover = nullptr;
+    QVector<ScreenshotToolPaletteIconOption> m_options;
+    QVector<adqt::widgets::AdButton*> m_buttons;
+    SnowCanvasDistanceUnit m_unit = SnowCanvasDistanceUnit::Cm;
+    bool m_mixed = false;
+    Commit m_commit;
 };
 
 struct ScreenshotToolPaletteIconOptionEditorConfig {

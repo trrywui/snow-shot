@@ -93,6 +93,159 @@ storage::PinnedWindowRecord recordWithId(const QString& id, const QImage& image)
     return value;
 }
 
+void thumbnailSourcesAreBounded() {
+    const QImage original = patternedImage(QSize(1024, 512), 7);
+    for (auto format :
+         {snow::image::Format::png, snow::image::Format::jpeg, snow::image::Format::webp}) {
+        QByteArray bytes;
+        QBuffer buffer(&bytes);
+        require(buffer.open(QIODevice::WriteOnly) &&
+                    snow_shot::image_codec::encodeToDevice(original, &buffer, format, {}),
+                "encode thumbnail fixture");
+        QSize naturalSize;
+        const auto thumbnail =
+            snow_shot::image_codec::decodeThumbnail(bytes, format, QSize(80, 60), &naturalSize);
+        if (thumbnail.size() != QSize(80, 40) || naturalSize != original.size())
+            std::cerr << "thumbnail format=" << static_cast<int>(format)
+                      << " image=" << thumbnail.width() << 'x' << thumbnail.height()
+                      << " natural=" << naturalSize.width() << 'x' << naturalSize.height() << '\n';
+        require(thumbnail.size() == QSize(80, 40) && naturalSize == original.size(),
+                "native thumbnail decoding preserves natural size and aspect ratio");
+        require(snow_shot::image_codec::decodeThumbnail(bytes, format, QSize(80, 60), nullptr,
+                                                        [] { return true; })
+                    .isNull(),
+                "cancelled thumbnails must not decode");
+    }
+    QTemporaryDir directory;
+    const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    storage::PinnedWindowRepository repository(directory.path(), true, 30000);
+    require(repository.upsert(recordWithId(id, original)).success, "seed thumbnail source");
+    const auto resident = repository.loadThumbnailSource(id, QSize(120, 100));
+    require(resident && resident->naturalSize == original.size() &&
+                resident->image.size() == QSize(120, 60),
+            "resident source thumbnails are bounded without modifying the source");
+    require(repository.flush().success, "persist thumbnail source");
+    storage::PinnedWindowRepository reopened(directory.path());
+    const auto persisted = reopened.loadThumbnailSource(id, QSize(120, 100));
+    const auto full = reopened.loadPreviewSource(id);
+    require(persisted && persisted->naturalSize == original.size() &&
+                persisted->image.size() == QSize(120, 60) && full &&
+                full->image.size() == original.size(),
+            "persisted thumbnail requests leave full-resolution source loading intact");
+    require(!reopened.loadThumbnailSource(id, QSize(120, 100), [] { return true; }),
+            "cancelled source requests must not read payloads");
+}
+
+void editablePinCroppedImageRoundTrip() {
+    QTemporaryDir directory;
+    storage::PinnedWindowRepository repository(directory.path(), true, 30000);
+    const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    auto record = recordWithId(id, patternedImage(QSize(12, 6), 3));
+    record.canvasSession = QByteArrayLiteral("full session with undo and redo");
+    require(repository.upsert(record).success && repository.flush().success,
+            "write an editable pin with only its cropped background");
+    auto loaded = repository.loadRecord(id);
+    require(loaded && samePixels(loaded->image, record.image) &&
+                loaded->canvasSession == record.canvasSession,
+            "cropped background and editable session round trip independently");
+    loaded->canvasSession = QByteArrayLiteral("updated undo stack");
+    require(repository.updateState(*loaded).success && repository.flush().success,
+            "document-only updates retain the cropped background");
+    const auto sourcePath = repository.imagePath(id);
+    require(sourcePath.has_value(), "editable pin has a cropped source file");
+    const auto samplingPath =
+        QFileInfo(*sourcePath).dir().filePath(QStringLiteral("canvas_sampling.bin"));
+    require(!QFileInfo::exists(samplingPath), "editable pins do not write sampling images");
+
+    QFile manifest(directory.filePath(QStringLiteral("pinned_windows_v2/index.json")));
+    require(manifest.open(QIODevice::ReadOnly), "read editable pin manifest");
+    auto root = QJsonDocument::fromJson(manifest.readAll()).object();
+    manifest.close();
+    auto records = root.value(QStringLiteral("records")).toArray();
+    auto legacy = records.at(0).toObject();
+    auto payloads = legacy.value(QStringLiteral("payloads")).toObject();
+    require(!payloads.contains(QStringLiteral("canvas_sampling")),
+            "new manifests contain no sampling payload");
+    payloads.insert(QStringLiteral("canvas_sampling"), QStringLiteral("canvas_sampling.bin"));
+    legacy.insert(QStringLiteral("payloads"), payloads);
+    records.replace(0, legacy);
+    root.insert(QStringLiteral("records"), records);
+    require(manifest.open(QIODevice::WriteOnly | QIODevice::Truncate),
+            "write a legacy sampling descriptor");
+    const auto bytes = QJsonDocument(root).toJson();
+    require(manifest.write(bytes) == bytes.size(), "legacy fixture writes");
+    manifest.close();
+    for (const bool withObsoleteFile : {false, true}) {
+        if (withObsoleteFile) {
+            QFile obsolete(samplingPath);
+            require(obsolete.open(QIODevice::WriteOnly) && obsolete.write("invalid") == 7,
+                    "write an unreadable obsolete sampling payload");
+        }
+        storage::PinnedWindowRepository restarted(directory.path(), false);
+        loaded = restarted.loadRecord(id);
+        require(loaded && samePixels(loaded->image, record.image) &&
+                    loaded->canvasSession == QByteArrayLiteral("updated undo stack"),
+                "legacy pins restore without reading missing or corrupt sampling images");
+        require(!restarted.loadRecord(id, [](qint64) { return false; }),
+                "cropped background still obeys allocation admission");
+    }
+}
+
+void imagePathsResolveOnlyPersistedImages() {
+    QTemporaryDir directory;
+    storage::PinnedWindowRepository repository(directory.path(), true, 30000);
+    const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    auto record = recordWithId(id, patternedImage(QSize(12, 6), 3));
+    require(!repository.imagePath(id) && !repository.imagePath(QStringLiteral("../invalid")),
+            "unknown and invalid pins have no image file path");
+    require(repository.upsert(record).success && repository.flush().success,
+            "persist an image for path lookup");
+    const auto path = repository.imagePath(id);
+    require(path && QFileInfo(*path).isAbsolute() && QFileInfo(*path).isFile() &&
+                QFileInfo(*path).fileName() == QStringLiteral("source.png"),
+            "image path lookup returns the complete persisted image filename");
+    repository.suspendWrites(true);
+    require(!repository.imagePath(id), "storage relocation suspends image path resolution");
+    repository.suspendWrites(false);
+    require(repository.imagePath(id) == path, "image path lookup resumes after relocation");
+    require(QFile::remove(*path), "remove the image path fixture");
+    require(!repository.imagePath(id), "a missing image never resolves to its containing folder");
+
+    const auto textId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    auto text = recordWithId(textId, {});
+    text.sourceKind = storage::PinnedWindowSourceKind::ClipboardText;
+    text.originalText = QStringLiteral("Pinned text");
+    text.initialWindowSize = QSize(120, 60);
+    require(repository.create(text).success && repository.flush().success &&
+                !repository.imagePath(textId),
+            "text payloads cannot be copied as image file paths");
+
+    const QString originalPath = directory.filePath(QStringLiteral("selected image.png"));
+    require(record.image.save(originalPath), "write an imported image path fixture");
+    record.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    record.sourceKind = storage::PinnedWindowSourceKind::ClipboardImageFile;
+    record.originalFilePath = originalPath;
+    record.originalFileName = QFileInfo(originalPath).fileName();
+    require(repository.create(record).success && repository.flush().success &&
+                QFile::remove(originalPath),
+            "persist an imported image and remove its original file");
+    const auto importedPath = repository.imagePath(record.id);
+    require(importedPath && *importedPath != originalPath && QFileInfo(*importedPath).isFile(),
+            "imported image paths use the retained file after the original disappears");
+
+    const auto fixture = pinned_animation_fixtures::images().front();
+    const auto animation = snow_shot::image_codec::decodeAnimationSource(fixture.bytes);
+    require(animation && animation->isAnimated(), "decode an animated image path fixture");
+    auto animated =
+        recordWithId(QUuid::createUuid().toString(QUuid::WithoutBraces), animation->firstFrame);
+    animated.animationSource = animation;
+    require(repository.create(animated).success && repository.flush().success,
+            "persist an animation for image path lookup");
+    const auto animatedPath = repository.imagePath(animated.id);
+    require(animatedPath && QFileInfo(*animatedPath).suffix() == animation->format,
+            "animated pins resolve the retained animation rather than a preview frame");
+}
+
 void pinnedTextStyleMetadataRoundTrips() {
     QTemporaryDir directory;
     const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -897,8 +1050,12 @@ void preparedSourceIsWrittenOnceAndStateUpdatesPreserveIt() {
 
     record.nativeGeometry.moveTo(31, 47);
     record.canvasSession = QByteArrayLiteral("canvas-2");
-    require(repository.updateState(record).success,
-            "failed to update pinned metadata and session state");
+    require(repository.updateState(record).success && repository.updateState(record).success &&
+                repository.upsertExisting(record).success,
+            "queue identical updates while the session is pending");
+    const auto pending = repository.loadRecord(id);
+    require(pending && pending->canvasSession == record.canvasSession,
+            "identical updates must keep the pending session until it reaches disk");
     require(repository.flush().success, "failed to flush the pinned state update");
     require(readBytes(sourcePath) == *sharedBytes,
             "a pinned state update rewrote the immutable source image");
@@ -973,6 +1130,176 @@ void committedPayloadsAreServedFromDisk() {
                 reloaded->canvasSession == record.canvasSession &&
                 reloaded->originalHtml == record.originalHtml,
             "the committed lazy record did not survive a repository restart");
+}
+
+void unwrittenPreparedPinsReleaseDecodedPixels() {
+    QTemporaryDir directory;
+    require(directory.isValid(), "temporary storage directory is unavailable");
+    storage::PinnedWindowRepository repository(directory.path(), true, 30000);
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QString blockedPins =
+        QDir(directory.path()).filePath(QStringLiteral("pinned_windows_v2/pins"));
+    QFile blocker(blockedPins);
+    require(blocker.open(QIODevice::WriteOnly), "block the prepared source write");
+    blocker.close();
+
+    std::weak_ptr<int> pixels;
+    auto record = recordWithId(id, trackedImage(&pixels, 9));
+    const auto expected = patternedImage(record.image.size(), 9);
+    auto prepared = storage::PreparedPngImage::fromBytes(expected.size(), pngBytes(expected, 8));
+    repository.reserveCreation(id);
+    require(prepared && repository.createReserved(std::move(record), *prepared).success &&
+                repository.markClosedDeferred(id).success && !repository.flush().success &&
+                pixels.expired(),
+            "a closed pin should retain only encoded source bytes during a write failure");
+
+    const auto loaded = repository.loadRecord(id);
+    require(loaded && loaded->ignored && samePixels(loaded->image, expected),
+            "reopen a closed prepared source before storage recovers");
+    bool rejectedDecode = false;
+    require(!repository.loadRecord(id,
+                                   [&](qint64 bytes) {
+                                       rejectedDecode = bytes >= 2 * expected.sizeInBytes();
+                                       return !rejectedDecode;
+                                   }) &&
+                rejectedDecode,
+            "pending encoded images must respect decoded memory admission");
+    const auto preview = repository.loadThumbnailSource(id, QSize(12, 12));
+    require(preview && !preview->image.isNull() && preview->naturalSize == expected.size() &&
+                preview->image.width() <= 12 && preview->image.height() <= 12,
+            "pending encoded images must support bounded thumbnails");
+
+    require(blocker.remove() && repository.flush().success &&
+                samePixels(repository.loadRecord(id)->image, expected),
+            "recovery must persist the original prepared pixels");
+}
+
+void unwrittenFilePinsPreserveOriginalBytes(const QString& originalName, const QByteArray& encoded,
+                                            QImage image) {
+    QTemporaryDir directory;
+    require(directory.isValid(), "temporary storage directory is unavailable");
+    storage::PinnedWindowRepository repository(directory.path(), true, 30000);
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QFile blocker(directory.filePath(QStringLiteral("pinned_windows_v2/pins")));
+    require(blocker.open(QIODevice::WriteOnly), "block the original file payload write");
+    blocker.close();
+
+    QFile original(directory.filePath(originalName));
+    require(original.open(QIODevice::WriteOnly) && original.write(encoded) == encoded.size(),
+            "write the original file pin fixture");
+    original.close();
+
+    auto* decoded = new TrackedImageOwner{std::move(image)};
+    require(!decoded->image.isNull() && encoded.size() <= decoded->image.sizeInBytes(),
+            "decode a compact static file pin fixture");
+    const std::weak_ptr<int> pixels = decoded->lifetime;
+    const auto expected = decoded->image.copy();
+    auto record = recordWithId(
+        id, QImage(
+                decoded->image.bits(), decoded->image.width(), decoded->image.height(),
+                decoded->image.bytesPerLine(), decoded->image.format(),
+                [](void* data) { delete static_cast<TrackedImageOwner*>(data); }, decoded));
+    record.sourceKind = storage::PinnedWindowSourceKind::ClipboardImageFile;
+    record.originalFilePath = original.fileName();
+    record.originalFileName = originalName;
+    record.originalFileBytes = encoded;
+    repository.reserveCreation(id);
+    require(repository.createReserved(std::move(record)).success && original.remove() &&
+                repository.markClosedDeferred(id).success && !repository.flush().success &&
+                pixels.expired(),
+            "the closed file pin retains original bytes without retaining the decoded raster");
+
+    const auto loaded = repository.loadRecord(id);
+    require(loaded && loaded->ignored && loaded->originalFileBytes.isEmpty() &&
+                samePixels(loaded->image, expected),
+            "a closed file pin can be loaded before storage recovers");
+    const auto preview = repository.loadThumbnailSource(id, QSize(12, 12));
+    require(preview && !preview->image.isNull() && preview->naturalSize == expected.size() &&
+                preview->image.width() <= 12 && preview->image.height() <= 12,
+            "the pending original bytes support bounded thumbnails");
+
+    require(blocker.remove() && repository.flush().success,
+            "write the retained original file after storage recovers");
+    storage::PinnedWindowRepository reopened(directory.path());
+    const auto committed = reopened.loadRecord(id);
+    require(committed && committed->ignored && committed->originalFileBytes.isEmpty() &&
+                committed->originalFilePath != original.fileName() &&
+                readBytes(committed->originalFilePath) == encoded &&
+                samePixels(committed->image, expected),
+            "recovery commits the exact original bytes to the private pin directory");
+    const auto committedPreview = reopened.loadThumbnailSource(id, QSize(12, 12));
+    require(committedPreview && committedPreview->naturalSize == preview->naturalSize &&
+                samePixels(committedPreview->image, preview->image),
+            "the pending thumbnail must show the same pixels as the committed thumbnail");
+}
+
+void unwrittenFilePinsPreserveOriginalBytes() {
+    QImage fixture(64, 64, QImage::Format_RGB32);
+    fixture.fill(Qt::green);
+    for (const auto format : {snow::image::Format::jpeg, snow::image::Format::gif}) {
+        QByteArray encoded;
+        QBuffer buffer(&encoded);
+        require(buffer.open(QIODevice::WriteOnly) &&
+                    snow_shot::image_codec::encodeToDevice(fixture, &buffer, format, {}),
+                "encode the original file pin fixture");
+        buffer.close();
+        const QString originalName = format == snow::image::Format::jpeg
+                                         ? QStringLiteral("original.jpg")
+                                         : QStringLiteral("original.gif");
+        unwrittenFilePinsPreserveOriginalBytes(
+            originalName, encoded, snow_shot::image_codec::decode(encoded, format, nullptr));
+    }
+
+    // A blue 64x64 poster is excluded from playback. The single playback frame
+    // has a red pixel at (8, 8) on an otherwise transparent canvas.
+    const auto apng = QByteArray::fromBase64(
+        "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAACGFjVEwAAAABAAAAALQt6aAAAACo"
+        "SURBVHic5c4hAQAADASh61/6FwMxgafafuMBjQc0HtB4QOMBjQc0HtB4QOMBjQc0HtB4QOMBjQc0"
+        "HtB4QOMBjQc0HtB4QOMBjQc0HtB4QOMBjQc0HtB4QOMBjQc0HtB4QOMBjQc0HtB4QOMBjQc0HtB4"
+        "QOMBjQc0HtB4QOMBjQc0HtB4QOMBjQc0HtB4QOMBjQc0HtB4QOMBjQc0HtB4QOMBjQc0HrAOYajh"
+        "0m1y8tcAAAAaZmNUTAAAAAAAAAABAAAAAQAAAAgAAAAIAAEACgAA01Of8gAAABFmZEFUAAAAAXic"
+        "Y/jPwPAfAAUAAf/m9La/AAAAAElFTkSuQmCC");
+    const auto source = snow_shot::image_codec::decodeAnimationSource(apng);
+    require(source && !source->isAnimated() && source->firstFrame.pixelColor(0, 0).alpha() == 0 &&
+                source->firstFrame.pixelColor(8, 8) == Qt::red,
+            "the single-frame APNG fixture composes its playback frame");
+    unwrittenFilePinsPreserveOriginalBytes(QStringLiteral("poster.png"), apng, source->firstFrame);
+}
+
+void failedWritesBoundThePendingPayloadBacklog() {
+    QTemporaryDir directory;
+    require(directory.isValid(), "temporary storage directory is unavailable");
+    storage::PinnedWindowRepository repository(directory.path(), true, 30000);
+    QFile blocker(QDir(directory.path()).filePath(QStringLiteral("pinned_windows_v2/pins")));
+    require(blocker.open(QIODevice::WriteOnly), "block pending payload writes");
+    blocker.close();
+
+    // Sharing the buffer keeps the fixture small while exercising accounting across records.
+    const QByteArray payload(24 * 1024 * 1024, 'x');
+    auto record = recordWithId(QUuid::createUuid().toString(QUuid::WithoutBraces),
+                               patternedImage(QSize(33, 17), 11));
+    record.canvasSession = payload;
+    record.recognitionResults = payload;
+    record.resultStyle = payload;
+    record.textAnnotations = payload;
+    const auto first = record.id;
+    require(repository.upsert(record).success && repository.markClosedDeferred(first).success &&
+                !repository.flush().success,
+            "keep the first closed record pending after a write error");
+    record.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const auto second = record.id;
+    require(repository.upsert(record).success, "admit a second record within the byte budget");
+    record.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const auto third = record.id;
+    repository.reserveCreation(third);
+    require(!repository.upsert(record).success && repository.summaries().size() == 2 &&
+                repository.pendingSummaries().size() == 1,
+            "a rejected write must leave the records and reservation intact");
+    require(repository.remove(first).success && repository.upsert(record).success &&
+                repository.pendingSummaries().isEmpty(),
+            "releasing a pending record makes room for the reserved write");
+    require(repository.removeMany({second, third}).success && blocker.remove(),
+            "remove the test backlog before shutdown");
 }
 
 void manifestFailuresReleaseWrittenPayloadsAndRetryMetadata() {
@@ -1239,6 +1566,55 @@ void missingOptionalPayloadDoesNotHideRestorableImage() {
 // Invariant: demotion must not corrupt payload identity. A metadata-only
 // update after a commit reuses the committed payload instead of re-encoding
 // and re-writing it.
+void textAnnotationsSurviveLazyUpdatesAndClear() {
+    QTemporaryDir directory;
+    require(directory.isValid(), "text annotation temporary storage is unavailable");
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    auto record = recordWithId(id, patternedImage(QSize(24, 12), 9));
+    record.canvasSession = QByteArrayLiteral("ordinary annotations");
+    record.textAnnotations = QByteArrayLiteral("first text annotations");
+    {
+        storage::PinnedWindowRepository repository(directory.path(), true, 30000);
+        require(repository.upsert(record).success && repository.flush().success,
+                "text annotations commit with the source");
+        const auto loaded = repository.loadRecord(id);
+        require(loaded && loaded->textAnnotations == record.textAnnotations,
+                "committed text annotations reload after source demotion");
+        record.textAnnotations = QByteArrayLiteral("recoloured text annotations");
+        require(repository.updateState(record).success && repository.flush().success,
+                "changing text marks updates a demoted mutable payload");
+    }
+    {
+        storage::PinnedWindowRepository repository(directory.path(), true, 30000);
+        auto loaded = repository.loadRecord(id);
+        require(loaded && loaded->textAnnotations == record.textAnnotations &&
+                    loaded->canvasSession == record.canvasSession,
+                "reopening retains text marks independently of ordinary drawing content");
+        loaded->opacityPercent = 83;
+        require(repository.updateState(*loaded).success && repository.flush().success,
+                "metadata-only saves retain text marks");
+        loaded->textAnnotations.clear();
+        require(repository.updateState(*loaded).success && repository.flush().success,
+                "clearing text marks removes the lazy payload descriptor");
+        const auto cleared = repository.loadRecord(id);
+        require(cleared && cleared->textAnnotations.isEmpty() &&
+                    cleared->canvasSession == record.canvasSession,
+                "clearing text marks retains the image and ordinary drawing document");
+        require(
+            !QFileInfo::exists(
+                QDir(directory.path())
+                    .filePath(
+                        QStringLiteral("pinned_windows_v2/pins/%1/text_annotations.bin").arg(id))),
+            "cleared text annotation payload files are pruned");
+    }
+    {
+        storage::PinnedWindowRepository repository(directory.path(), true, 30000);
+        const auto loaded = repository.loadRecord(id);
+        require(loaded && loaded->textAnnotations.isEmpty(),
+                "records without a text annotation payload remain restorable");
+    }
+}
+
 void metadataOnlyUpdatesDoNotRewriteCommittedPayloads() {
     QTemporaryDir directory;
     require(directory.isValid(), "temporary storage directory is unavailable");
@@ -1434,6 +1810,59 @@ void recognitionVisibilityRoundTripsAndDefaultsToHidden() {
     require(loaded.has_value() && !loaded->recognitionVisible && !loaded->translationVisible,
             "records without recognition visibility must default to hidden");
 }
+void textTypeRoundTripsAndMigratesLegacyVisibility() {
+    QTemporaryDir directory;
+    require(directory.isValid(), "create text type storage fixture");
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    auto record = recordWithId(id, patternedImage({24, 12}, 9));
+    record.textType = storage::PinnedTextType::TranslationResults;
+    {
+        storage::PinnedWindowRepository repository(directory.path());
+        require(repository.upsert(record).success && repository.flush().success,
+                "persist hidden translation selection");
+    }
+    {
+        storage::PinnedWindowRepository repository(directory.path());
+        const auto loaded = repository.loadRecord(id);
+        require(loaded && loaded->textType == storage::PinnedTextType::TranslationResults &&
+                    !loaded->recognitionVisible && !loaded->translationVisible,
+                "text type survives reopening independently of visibility");
+        record.textType = storage::PinnedTextType::RecognitionResults;
+        record.recognitionVisible = true;
+        record.translationVisible = true;
+        require(repository.updateState(record).success && repository.flush().success &&
+                    repository.loadRecord(id)->textType ==
+                        storage::PinnedTextType::RecognitionResults,
+                "explicit recognition selection overrides legacy translation visibility");
+    }
+    const QString manifest =
+        QDir(directory.path()).filePath(QStringLiteral("pinned_windows_v2/index.json"));
+    auto root = QJsonDocument::fromJson(readBytes(manifest)).object();
+    auto records = root.value(QStringLiteral("records")).toArray();
+    require(records.size() == 1, "one text type record is saved");
+    for (int scenario : {0, 1, 2}) {
+        auto legacy = records[0].toObject();
+        legacy.remove(QStringLiteral("text_type"));
+        legacy.insert(QStringLiteral("translation_visible"), scenario == 0);
+        if (scenario == 2)
+            legacy.insert(QStringLiteral("text_type"), QStringLiteral("unknown"));
+        records[0] = legacy;
+        root.insert(QStringLiteral("records"), records);
+        QFile file(manifest);
+        require(file.open(QIODevice::WriteOnly | QIODevice::Truncate),
+                "write legacy text type fixture");
+        const auto bytes = QJsonDocument(root).toJson();
+        require(file.write(bytes) == bytes.size(), "save legacy text type fixture");
+        file.close();
+        storage::PinnedWindowRepository repository(directory.path());
+        const auto loaded = repository.loadRecord(id);
+        require(loaded && loaded->textType == (scenario == 0
+                                                   ? storage::PinnedTextType::TranslationResults
+                                                   : storage::PinnedTextType::RecognitionResults),
+                "legacy records infer translation and invalid text types default to recognition");
+    }
+}
+
 void clickThroughStateRoundTripsAndRecoversLegacyOrConflictingMetadata() {
     QTemporaryDir directory;
     require(directory.isValid(), "temporary click-through storage is unavailable");
@@ -1740,6 +2169,59 @@ void borderAndShadowStatesRoundTripWithLegacyDefaults() {
                 !loaded->borderAppearance,
             "legacy records must restore with the border visible and shadow hidden");
 }
+void transparentLayerModesRoundTrip() {
+    using Mode = storage::PinnedTransparentLayerMode;
+    QTemporaryDir directory;
+    require(directory.isValid(), "transparent layer fixture storage must exist");
+    auto record = recordWithId(QUuid::createUuid().toString(QUuid::WithoutBraces),
+                               patternedImage(QSize(200, 100), 5));
+    {
+        storage::PinnedWindowRepository repository(directory.path());
+        require(repository.upsert(record).success && repository.flush().success,
+                "save the initial pinned record");
+    }
+    const auto manifest = directory.filePath(QStringLiteral("pinned_windows_v2/index.json"));
+    const auto modeKey = QStringLiteral("transparent_layer_mode");
+    for (const auto& [mode, key] :
+         {std::pair{Mode::ClickThrough, QStringLiteral("click_through")},
+          std::pair{Mode::KeepTransparent, QStringLiteral("keep_transparent")},
+          std::pair{Mode::Checkerboard, QStringLiteral("checkerboard")}}) {
+        {
+            storage::PinnedWindowRepository repository(directory.path());
+            record.transparentLayerMode = mode;
+            require(repository.updateState(record).success && repository.flush().success,
+                    "save the transparent layer mode as presentation state");
+        }
+        const auto root = QJsonDocument::fromJson(readBytes(manifest)).object();
+        require(root.value(QStringLiteral("records")).toArray().first().toObject().value(modeKey) ==
+                    key,
+                "persist each mode with its stable string value");
+        storage::PinnedWindowRepository repository(directory.path());
+        const auto loaded = repository.loadRecord(record.id);
+        require(loaded && loaded->transparentLayerMode == mode, "load the saved mode from disk");
+    }
+
+    auto root = QJsonDocument::fromJson(readBytes(manifest)).object();
+    auto records = root.value(QStringLiteral("records")).toArray();
+    auto item = records.first().toObject();
+    for (const auto& value :
+         {QJsonValue(QJsonValue::Undefined), QJsonValue(QStringLiteral("future")), QJsonValue(1)}) {
+        item.insert(modeKey, value);
+        records.replace(0, item);
+        root.insert(QStringLiteral("records"), records);
+        const auto bytes = QJsonDocument(root).toJson();
+        QFile file(manifest);
+        require(file.open(QIODevice::WriteOnly | QIODevice::Truncate) &&
+                    file.write(bytes) == bytes.size(),
+                "write missing or invalid transparent layer metadata");
+        file.close();
+        storage::PinnedWindowRepository repository(directory.path());
+        const auto loaded = repository.loadRecord(record.id);
+        require(loaded && !loaded->transparentLayerMode,
+                "older or invalid layer metadata retains the source's default");
+    }
+}
+
 void malformedCustomBorderRejectsRecord() {
     QTemporaryDir directory;
     const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -2995,6 +3477,25 @@ void closeRestoreAndRetentionRevealHiddenSiblings() {
 
 int main(int argc, char* argv[]) {
     QCoreApplication application(argc, argv);
+    if (application.arguments().contains(QStringLiteral("--transparent-layer-only"))) {
+        transparentLayerModesRoundTrip();
+        return 0;
+    }
+    thumbnailSourcesAreBounded();
+    if (application.arguments().contains(QStringLiteral("--thumbnail-only")))
+        return EXIT_SUCCESS;
+    if (application.arguments().contains(QStringLiteral("--editable-pin-only"))) {
+        editablePinCroppedImageRoundTrip();
+        return 0;
+    }
+    if (application.arguments().contains(QStringLiteral("--text-annotations-only"))) {
+        textAnnotationsSurviveLazyUpdatesAndClear();
+        return 0;
+    }
+    if (application.arguments().contains(QStringLiteral("--image-path-only"))) {
+        imagePathsResolveOnlyPersistedImages();
+        return 0;
+    }
     if (application.arguments().contains(QStringLiteral("--source-limit-only"))) {
         persistedSourceLoadsShareTheDecodedRasterLimit();
         return 0;
@@ -3017,6 +3518,9 @@ int main(int argc, char* argv[]) {
     }
     if (application.arguments().contains(QStringLiteral("--memory-activity-only"))) {
         committedPayloadsAreServedFromDisk();
+        unwrittenPreparedPinsReleaseDecodedPixels();
+        unwrittenFilePinsPreserveOriginalBytes();
+        failedWritesBoundThePendingPayloadBacklog();
         require(snow_shot::runtime::RuntimeActivityTracker::shared().snapshot().activeCount == 0,
                 "idle pinned repositories must not retain runtime activity");
         return 0;
@@ -3027,6 +3531,11 @@ int main(int argc, char* argv[]) {
         membershipChangesRevealOnlyAffectedGroups();
         pendingVisibilityDoesNotReplayAfterSourcePersistence();
         closeRestoreAndRetentionRevealHiddenSiblings();
+        return 0;
+    }
+    if (application.arguments().contains(QStringLiteral("--text-type-only"))) {
+        recognitionVisibilityRoundTripsAndDefaultsToHidden();
+        textTypeRoundTripsAndMigratesLegacyVisibility();
         return 0;
     }
     if (application.arguments().contains(QStringLiteral("--batch-group-only"))) {
@@ -3042,6 +3551,8 @@ int main(int argc, char* argv[]) {
         markdownFormatMetadataRoundTrips();
         return 0;
     }
+    editablePinCroppedImageRoundTrip();
+    imagePathsResolveOnlyPersistedImages();
     pinnedTextStyleMetadataRoundTrips();
     mislabeledImageFilesSurviveRestart();
     markdownFormatMetadataRoundTrips();
@@ -3076,6 +3587,9 @@ int main(int argc, char* argv[]) {
     animationSourceIdentityIncludesEncodedBytes();
     animationStateUpdatesDoNotInspectOrRetainImmutableSources();
     committedPayloadsAreServedFromDisk();
+    unwrittenPreparedPinsReleaseDecodedPixels();
+    unwrittenFilePinsPreserveOriginalBytes();
+    failedWritesBoundThePendingPayloadBacklog();
     manifestFailuresReleaseWrittenPayloadsAndRetryMetadata();
     partialPayloadFailuresDemoteOnlyCompleteRevisions();
     failedManifestSourceReplacementsKeepCurrentPayloadDescriptors();
@@ -3087,14 +3601,17 @@ int main(int argc, char* argv[]) {
     sourceOnlyAdmissionAndCancellationExcludeDocumentPayloads();
     persistedSourceLoadsShareTheDecodedRasterLimit();
     metadataOnlyUpdatesDoNotRewriteCommittedPayloads();
+    textAnnotationsSurviveLazyUpdatesAndClear();
     changedPayloadsRecommitAndStayLazy();
     removedRecordsPruneTheirPayloads();
     specifiedGroupRemovalIsAtomicAndPersistent();
     recognitionVisibilityRoundTripsAndDefaultsToHidden();
+    textTypeRoundTripsAndMigratesLegacyVisibility();
     clickThroughStateRoundTripsAndRecoversLegacyOrConflictingMetadata();
     alwaysOnTopStateRoundTripsAndDefaultsToEnabledForLegacyRecords();
     pinSourceIdentitySurvivesRestart();
     borderAndShadowStatesRoundTripWithLegacyDefaults();
+    transparentLayerModesRoundTrip();
     malformedCustomBorderRejectsRecord();
     thumbnailStateSurvivesRestartAndExit();
     hideToTopRoundTripsAndRecoversLegacyMetadata();

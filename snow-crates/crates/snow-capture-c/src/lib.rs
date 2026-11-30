@@ -12,17 +12,19 @@ use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+#[cfg(all(test, any(windows, target_os = "macos")))]
+use snow_capture::backend::AutoBackendPolicy;
 use snow_capture::color_effect::{ColorCorrection, PendingScreenColorTransform};
 use snow_capture::cursor_snapshot::ScreenshotCursorSnapshot;
 use snow_capture::frame::{CaptureEvent, CapturePixelFormat, CapturedFrame, Frame};
 use snow_capture::{
     CaptureOptions, CaptureRegion, CaptureSession, CaptureStream, CaptureStreamConfig,
-    CaptureSystem, CaptureTarget, CaptureWorkload, MonitorId, MonitorLayout, WgcUpdateMode,
-    WindowId,
-    backend::{AutoBackendPolicy, CaptureBackendKind},
+    CaptureSystem, CaptureTarget, CaptureWorkload, MonitorId, MonitorLayout,
+    ScreenshotBackendPreference, WgcUpdateMode, WindowId, backend::CaptureBackendKind,
 };
+
 use snow_core::cancellation::CancellationToken;
 use snow_core::error::RecvTimeoutError;
 
@@ -31,10 +33,6 @@ pub struct SnowCaptureDesktopSessionImpl {
     options: CaptureOptions,
     workers: Vec<MonitorWorker>,
     prepared: bool,
-    // Diagnostic observations only; zero means no registered macOS callback was observable.
-    cached_topology_before: u64,
-    cached_topology_after: u64,
-    validated_topology: Option<u64>,
 }
 
 #[repr(C)]
@@ -372,6 +370,37 @@ pub struct SnowCaptureStreamConfig {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SnowCaptureWindowStreamConfig {
+    pub version: u32,
+    pub struct_size: u32,
+    pub window_id: isize,
+    pub target_fps: u32,
+    pub buffer_depth: u32,
+    pub max_consecutive_errors: u32,
+    pub reserved0: u32,
+    pub capture_retry_count: usize,
+    pub pixel_format: u8,
+    pub reserved: [u8; 31],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SnowCaptureWindowGeometry {
+    pub version: u32,
+    pub struct_size: u32,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub generation: u64,
+    pub units: u8,
+    pub reserved: [u8; 7],
+}
+
+#[repr(C)]
 pub struct SnowCaptureStreamEvent {
     pub kind: SnowCaptureStreamEventKind,
     pub frame: *mut SnowCaptureStreamFrameImpl,
@@ -441,6 +470,12 @@ struct SnapshotWindowFrame {
     frame: Arc<Frame>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayoutRefresh {
+    Reconcile,
+    Recover,
+}
+
 enum WorkerCommand {
     Prepare(mpsc::Sender<Result<(), String>>),
     Capture(
@@ -465,6 +500,37 @@ pub const STREAM_CONFIG_VERSION: u32 = 2;
 const STREAM_CONFIG_SIZE: u32 = std::mem::size_of::<SnowCaptureStreamConfig>() as u32;
 pub const STREAM_FRAME_INFO_VERSION: u32 = 1;
 const STREAM_FRAME_INFO_SIZE: u32 = std::mem::size_of::<SnowCaptureStreamFrameInfo>() as u32;
+pub const WINDOW_STREAM_CONFIG_VERSION: u32 = 1;
+const WINDOW_STREAM_CONFIG_SIZE: u32 = std::mem::size_of::<SnowCaptureWindowStreamConfig>() as u32;
+pub const WINDOW_GEOMETRY_VERSION: u32 = 1;
+
+unsafe fn read_window_stream_config(
+    config: *const SnowCaptureWindowStreamConfig,
+) -> Result<SnowCaptureWindowStreamConfig, String> {
+    if config.is_null() {
+        return Err("window stream config is null".into());
+    }
+    let header = unsafe { &*config.cast::<SnowCaptureScreenshotRequestHeader>() };
+    if header.version != WINDOW_STREAM_CONFIG_VERSION {
+        return Err("unsupported window stream config version".into());
+    }
+    if header.struct_size < WINDOW_STREAM_CONFIG_SIZE {
+        return Err("window stream config is too small".into());
+    }
+    let config = unsafe { *config };
+    if config.window_id == 0 {
+        return Err("window stream requires a nonzero window ID".into());
+    }
+    native_window_id(config.window_id)?;
+    if !(1..=30).contains(&config.target_fps) || !(1..=3).contains(&config.buffer_depth) {
+        return Err("window stream frame rate must be 1..30 and buffer depth 1..3".into());
+    }
+    if config.max_consecutive_errors == 0 {
+        return Err("window stream max_consecutive_errors must be greater than zero".into());
+    }
+    parse_pixel_format(config.pixel_format)?;
+    Ok(config)
+}
 
 unsafe fn read_stream_config(
     config: *const SnowCaptureStreamConfig,
@@ -624,10 +690,20 @@ fn platform_tuning(
     }
 }
 
+const SCREENSHOT_BACKEND_DISPLAY_AUTO: u8 = 5;
+
+fn parse_screenshot_backend(value: u8) -> Result<ScreenshotBackendPreference, String> {
+    if value == SCREENSHOT_BACKEND_DISPLAY_AUTO {
+        Ok(ScreenshotBackendPreference::DisplayAuto)
+    } else {
+        parse_capture_backend(value).map(ScreenshotBackendPreference::Backend)
+    }
+}
+
 #[allow(clippy::needless_update)] // Optional stage-timing adds another field.
 fn default_options(
     config: *const SnowCaptureDesktopSessionConfig,
-) -> Result<(CaptureOptions, CaptureBackendKind), String> {
+) -> Result<(CaptureOptions, ScreenshotBackendPreference), String> {
     let (
         capture_retry_count,
         wgc_update_mode,
@@ -639,7 +715,7 @@ fn default_options(
         (
             1,
             WgcUpdateMode::Auto,
-            CaptureBackendKind::Auto,
+            ScreenshotBackendPreference::Backend(CaptureBackendKind::Auto),
             CapturePixelFormat::Rgba8,
             Arc::from(Vec::<u32>::new()),
             Arc::from(Vec::<i32>::new()),
@@ -650,7 +726,7 @@ fn default_options(
         (
             config.capture_retry_count.max(1),
             parse_wgc_update_mode(config.wgc_update_mode)?,
-            parse_capture_backend(config.capture_backend)?,
+            parse_screenshot_backend(config.capture_backend)?,
             parse_pixel_format(config.pixel_format)?,
             excluded_windows,
             excluded_processes,
@@ -678,14 +754,10 @@ fn default_options(
     ))
 }
 
-fn desktop_backend_policy(preferred: CaptureBackendKind) -> Option<AutoBackendPolicy> {
-    if preferred == CaptureBackendKind::Auto {
-        return None;
-    }
-    let mut policy = AutoBackendPolicy::default();
-    policy.priority.retain(|kind| *kind != preferred);
-    policy.priority.insert(0, preferred);
-    Some(policy)
+fn screenshot_capture_system(
+    preferred: ScreenshotBackendPreference,
+) -> Result<CaptureSystem, String> {
+    CaptureSystem::for_screenshots(preferred).map_err(|error| error.to_string())
 }
 
 #[allow(clippy::needless_update)] // needed when snow-capture enables its `stage-timing` feature
@@ -751,6 +823,13 @@ fn with_capture_autoreleasepool<T>(work: impl FnOnce() -> T) -> T {
     work()
 }
 
+fn capture_stage_error(stage: &str, started: Instant, error: impl std::fmt::Display) -> String {
+    format!(
+        "{stage} failed after {} ms: {error}",
+        started.elapsed().as_millis()
+    )
+}
+
 impl MonitorWorker {
     fn start(
         system: CaptureSystem,
@@ -764,9 +843,12 @@ impl MonitorWorker {
             .spawn(move || {
                 snow_core::qos::apply_current_thread();
                 let mut session = with_capture_autoreleasepool(|| {
+                    let started = Instant::now();
                     system
                         .open_session(CaptureTarget::Monitor(worker_entry.id), options)
-                        .map_err(|err| err.to_string())
+                        .map_err(|error| {
+                            capture_stage_error("monitor session initialization", started, error)
+                        })
                 });
 
                 while let Ok(command) = rx.recv() {
@@ -777,16 +859,19 @@ impl MonitorWorker {
                     // temporary objects after each request, including error paths.
                     with_capture_autoreleasepool(|| match command {
                         WorkerCommand::Prepare(reply) => {
+                            let started = Instant::now();
                             let result = match session.as_mut() {
-                                Ok(capture_session) => capture_session
-                                    .prewarm_environment()
+                                Ok(capture_session) => capture_session.prewarm_environment()
                                     .map(|_| ())
-                                    .map_err(|err| err.to_string()),
+                                    .map_err(|error| {
+                                        capture_stage_error("monitor preparation", started, error)
+                                    }),
                                 Err(error) => Err(error.clone()),
                             };
                             let _ = reply.send(result);
                         }
                         WorkerCommand::Capture(reply, correction, include_cursor, cancellation) => {
+                            let started = Instant::now();
                             let result = match session.as_mut() {
                                 Ok(session) => {
                                     let captured = match correction {
@@ -808,7 +893,11 @@ impl MonitorWorker {
                                             "capture access remained active after one-shot monitor capture"
                                                 .to_owned(),
                                         ),
-                                        Err(error) => Err(error.to_string()),
+                                        Err(error) => Err(capture_stage_error(
+                                            "monitor frame acquisition",
+                                            started,
+                                            error,
+                                        )),
                                     }
                                 }
                                 Err(error) => Err(error.clone()),
@@ -917,10 +1006,33 @@ fn session_mut<'a>(
     }
 }
 
+// Dispatch to every monitor before waiting, so independent displays prepare concurrently.
+fn prepare_workers<'a>(workers: impl IntoIterator<Item = &'a MonitorWorker>) -> Result<(), String> {
+    let receivers = workers
+        .into_iter()
+        .map(MonitorWorker::request_prepare)
+        .collect::<Vec<_>>();
+    let mut result = Ok(());
+    for receiver in receivers {
+        let prepared = receiver.and_then(|reply| {
+            reply
+                .recv()
+                .map_err(|_| "capture worker stopped before prepare completed".to_owned())?
+        });
+        result = result.and(prepared);
+    }
+    result
+}
+
 fn reconcile_workers(
     session: &mut SnowCaptureDesktopSessionImpl,
     entries: Vec<MonitorEntry>,
+    refresh: LayoutRefresh,
 ) -> Result<(), String> {
+    let recover = refresh == LayoutRefresh::Recover;
+    if recover && entries.is_empty() {
+        return Err("no active displays are available".to_owned());
+    }
     let old_workers = std::mem::take(&mut session.workers);
     let was_prepared = session.prepared;
     let mut unmatched = old_workers;
@@ -953,43 +1065,19 @@ fn reconcile_workers(
         }
     }
 
-    if was_prepared {
-        let receivers = match created
-            .iter()
-            .map(MonitorWorker::request_prepare)
-            .collect::<Result<Vec<_>, _>>()
-        {
-            Ok(receivers) => receivers,
-            Err(error) => {
-                for worker in created.drain(..) {
-                    worker.stop();
-                }
-                retained.extend(unmatched);
-                session.workers = retained;
-                return Err(error);
-            }
-        };
-        for receiver in receivers {
-            match receiver.recv() {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    for worker in created.drain(..) {
-                        worker.stop();
-                    }
-                    retained.extend(unmatched);
-                    session.workers = retained;
-                    return Err(error);
-                }
-                Err(_) => {
-                    for worker in created.drain(..) {
-                        worker.stop();
-                    }
-                    retained.extend(unmatched);
-                    session.workers = retained;
-                    return Err("capture worker stopped before prepare completed".to_owned());
-                }
-            }
+    let revalidate = if recover { retained.as_slice() } else { &[] };
+    if (was_prepared || recover)
+        && let Err(error) = prepare_workers(created.iter().chain(revalidate))
+    {
+        for worker in created {
+            worker.stop();
         }
+        retained.extend(unmatched);
+        session.workers = retained;
+        if recover {
+            session.prepared = false;
+        }
+        return Err(error);
     }
 
     for worker in unmatched {
@@ -1000,112 +1088,31 @@ fn reconcile_workers(
     }
     retained.extend(created);
     session.workers = retained;
-    session.prepared = was_prepared;
+    session.prepared = was_prepared || recover;
     Ok(())
 }
 
-fn observed_layout_topology() -> u64 {
-    #[cfg(target_os = "macos")]
-    {
-        snow_macos::desktop::observed_display_topology().unwrap_or(0)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        0
-    }
-}
-
-fn current_layout_topology() -> Result<Option<u64>, String> {
-    #[cfg(target_os = "macos")]
-    {
-        snow_macos::desktop::display_topology()
-            .map(Some)
-            .map_err(|error| error.to_string())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Ok(None)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LayoutSource {
-    CacheReuse = 0,
-    RefreshRequested = 1,
-    EmptyCache = 2,
-    TopologyChanged = 3,
-}
-
-fn update_monitor_workers(session: &mut SnowCaptureDesktopSessionImpl) -> Result<(), String> {
+fn rebuild_workers(
+    session: &mut SnowCaptureDesktopSessionImpl,
+    refresh: LayoutRefresh,
+) -> Result<(), String> {
+    let started = Instant::now();
     session
         .system
         .refresh_display_configuration()
-        .map_err(|error| error.to_string())?;
-    let entries = build_monitor_entries(&session.system)?;
-    reconcile_workers(session, entries)
+        .map_err(|error| capture_stage_error("display configuration refresh", started, error))?;
+    reconcile_current_layout(session, refresh)
 }
 
-fn rebuild_workers_with(
+// Creation and explicit refresh both validate the current snapshot before assigning workers.
+fn reconcile_current_layout(
     session: &mut SnowCaptureDesktopSessionImpl,
-    topology: &impl Fn() -> Result<Option<u64>, String>,
-    update: impl FnOnce(&mut SnowCaptureDesktopSessionImpl) -> Result<(), String>,
+    refresh: LayoutRefresh,
 ) -> Result<(), String> {
-    session.validated_topology = None;
-    session.cached_topology_before = 0;
-    session.cached_topology_after = 0;
-    let before = topology()?;
-    session.cached_topology_before = before.unwrap_or(0);
-    update(session)?;
-    let after = topology()?;
-    session.cached_topology_after = after.unwrap_or(0);
-    if before != after {
-        return Err("desktop layout changed while refreshing".to_owned());
-    }
-    session.validated_topology = after;
-    Ok(())
-}
-
-fn rebuild_workers(session: &mut SnowCaptureDesktopSessionImpl) -> Result<(), String> {
-    rebuild_workers_with(session, &current_layout_topology, update_monitor_workers)
-}
-
-fn ensure_layout_current_with(
-    session: &mut SnowCaptureDesktopSessionImpl,
-    refresh: bool,
-    topology: &impl Fn() -> Result<Option<u64>, String>,
-    update: impl FnOnce(&mut SnowCaptureDesktopSessionImpl) -> Result<(), String>,
-) -> Result<LayoutSource, String> {
-    let current = match topology() {
-        Ok(current) => current,
-        Err(error) => {
-            session.validated_topology = None;
-            return Err(error);
-        }
-    };
-    let source = if refresh {
-        LayoutSource::RefreshRequested
-    } else if session.workers.is_empty() {
-        LayoutSource::EmptyCache
-    } else if current.is_some() && session.validated_topology != current {
-        LayoutSource::TopologyChanged
-    } else {
-        return Ok(LayoutSource::CacheReuse);
-    };
-    rebuild_workers_with(session, topology, update)?;
-    Ok(source)
-}
-
-#[cfg(target_os = "macos")]
-fn ensure_layout_current(
-    session: &mut SnowCaptureDesktopSessionImpl,
-    refresh: bool,
-) -> Result<LayoutSource, String> {
-    ensure_layout_current_with(
-        session,
-        refresh,
-        &current_layout_topology,
-        update_monitor_workers,
-    )
+    let started = Instant::now();
+    let entries = build_monitor_entries(&session.system)
+        .map_err(|error| capture_stage_error("display enumeration", started, error))?;
+    reconcile_workers(session, entries, refresh)
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -1210,7 +1217,9 @@ fn capture_all_frames_with_layout_retry(
             if same_monitor_layout(&entries, &current_entries) {
                 return Err(first_error);
             }
-            if let Err(refresh_error) = reconcile_workers(session, entries) {
+            if let Err(refresh_error) =
+                reconcile_workers(session, entries, LayoutRefresh::Reconcile)
+            {
                 return Err(format!(
                     "{first_error}; layout refresh failed: {refresh_error}"
                 ));
@@ -1437,14 +1446,12 @@ fn native_window_id(value: isize) -> Result<WindowId, String> {
 fn capture_window_snapshot(
     hwnd: isize,
     options: CaptureOptions,
+    preferred: ScreenshotBackendPreference,
     include_cursor: bool,
     cancellation: CancellationToken,
     correction: Option<PendingScreenColorTransform>,
 ) -> Result<SnapshotWindowFrame, String> {
-    let system = CaptureSystem::builder()
-        .with_backend_kind(CaptureBackendKind::Auto)
-        .build()
-        .map_err(|error| error.to_string())?;
+    let system = screenshot_capture_system(preferred)?;
     let mut session = system
         .open_session(CaptureTarget::Window(native_window_id(hwnd)?), options)
         .map_err(|error| error.to_string())?;
@@ -1566,22 +1573,15 @@ pub extern "C" fn snow_capture_desktop_session_create(
         }
     };
     // Desktop screenshots treat the configured API as a preference, with per-target fallback.
-    let mut builder = CaptureSystem::builder();
-    if let Some(policy) = desktop_backend_policy(capture_backend) {
-        builder = builder.with_auto_backend_policy(policy);
-    }
-    match builder.build() {
+    match screenshot_capture_system(capture_backend) {
         Ok(system) => {
             let mut session = SnowCaptureDesktopSessionImpl {
                 system,
                 options,
                 workers: Vec::new(),
                 prepared: false,
-                cached_topology_before: 0,
-                cached_topology_after: 0,
-                validated_topology: None,
             };
-            if let Err(error) = rebuild_workers(&mut session) {
+            if let Err(error) = reconcile_current_layout(&mut session, LayoutRefresh::Reconcile) {
                 set_last_error(error);
             } else {
                 clear_last_error();
@@ -1612,38 +1612,7 @@ pub extern "C" fn snow_capture_desktop_session_prepare(
         return 0;
     };
 
-    let receivers = match session
-        .workers
-        .iter()
-        .map(MonitorWorker::request_prepare)
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(receivers) => receivers,
-        Err(error) => {
-            set_last_error(error);
-            return 0;
-        }
-    };
-
-    let mut first_error = None;
-    for receiver in receivers {
-        match receiver.recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-            }
-            Err(_) => {
-                if first_error.is_none() {
-                    first_error =
-                        Some("capture worker stopped before prepare completed".to_owned());
-                }
-            }
-        }
-    }
-
-    if let Some(error) = first_error {
+    if let Err(error) = prepare_workers(&session.workers) {
         set_last_error(error);
         return 0;
     }
@@ -1699,11 +1668,25 @@ pub unsafe extern "C" fn snow_capture_desktop_session_state(
 pub extern "C" fn snow_capture_desktop_session_refresh_layout(
     session: *mut SnowCaptureDesktopSessionImpl,
 ) -> u8 {
+    refresh_desktop_layout(session, LayoutRefresh::Reconcile)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn snow_capture_desktop_session_recover(
+    session: *mut SnowCaptureDesktopSessionImpl,
+) -> u8 {
+    refresh_desktop_layout(session, LayoutRefresh::Recover)
+}
+
+fn refresh_desktop_layout(
+    session: *mut SnowCaptureDesktopSessionImpl,
+    refresh: LayoutRefresh,
+) -> u8 {
     let Some(session) = session_mut(session) else {
         return 0;
     };
 
-    match rebuild_workers(session) {
+    match rebuild_workers(session, refresh) {
         Ok(()) => {
             clear_last_error();
             1
@@ -1767,14 +1750,6 @@ pub unsafe extern "C" fn snow_capture_desktop_session_capture(
     session: *mut SnowCaptureDesktopSessionImpl,
     request: *const SnowCaptureScreenshotRequest,
 ) -> *mut SnowCaptureScreenshotResultImpl {
-    unsafe { capture_desktop_session(session, request, None) }
-}
-
-unsafe fn capture_desktop_session(
-    session: *mut SnowCaptureDesktopSessionImpl,
-    request: *const SnowCaptureScreenshotRequest,
-    layout: Option<&SnowCaptureDesktopLayoutImpl>,
-) -> *mut SnowCaptureScreenshotResultImpl {
     let Some(session) = session_mut(session) else {
         return ptr::null_mut();
     };
@@ -1816,62 +1791,23 @@ unsafe fn capture_desktop_session(
     #[cfg(not(windows))]
     let correction = None;
 
-    #[cfg(target_os = "macos")]
-    if let Some(layout) = layout {
-        if request.flags & SCREENSHOT_REQUEST_REFRESH_LAYOUT != 0 {
-            set_last_error("cannot refresh a fixed desktop layout");
+    if session.workers.is_empty() {
+        if let Err(error) = rebuild_workers(session, LayoutRefresh::Reconcile) {
+            set_last_error(error);
             return ptr::null_mut();
         }
-        match desktop_layout::layout_matches_session(layout, session) {
-            Ok(true) => {}
-            Ok(false) => {
-                set_last_error("desktop layout changed before capture");
-                return ptr::null_mut();
-            }
-            Err(error) => {
-                set_last_error(error);
-                return ptr::null_mut();
-            }
-        }
-    } else if let Err(error) = ensure_layout_current(
-        session,
-        request.flags & SCREENSHOT_REQUEST_REFRESH_LAYOUT != 0,
-    ) {
-        set_last_error(error);
-        return ptr::null_mut();
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    let _ = layout;
-    if session.workers.is_empty() {
-        #[cfg(target_os = "macos")]
-        {
+        if session.workers.is_empty() {
             set_last_error("no active displays are available");
             return ptr::null_mut();
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            if let Err(error) = rebuild_workers(session) {
-                set_last_error(error);
-                return ptr::null_mut();
-            }
-            if session.workers.is_empty() {
-                set_last_error("no active displays are available");
-                return ptr::null_mut();
-            }
-        }
     }
-
-    #[cfg(target_os = "macos")]
-    let capture_topology = session.validated_topology;
 
     if !session.prepared && snow_capture_desktop_session_prepare(session as *mut _) == 0 {
         return ptr::null_mut();
     }
 
-    #[cfg(not(target_os = "macos"))]
     if request.flags & SCREENSHOT_REQUEST_REFRESH_LAYOUT != 0
-        && let Err(error) = rebuild_workers(session)
+        && let Err(error) = rebuild_workers(session, LayoutRefresh::Reconcile)
     {
         set_last_error(error);
         return ptr::null_mut();
@@ -1899,6 +1835,7 @@ unsafe fn capture_desktop_session(
                 let result = capture_window_snapshot(
                     hwnd,
                     options,
+                    ScreenshotBackendPreference::Backend(CaptureBackendKind::Auto),
                     include_cursor,
                     canceled.clone().unwrap_or_default(),
                     correction,
@@ -1956,19 +1893,6 @@ unsafe fn capture_desktop_session(
         }
         None => None,
     };
-
-    #[cfg(target_os = "macos")]
-    match current_layout_topology() {
-        Ok(current) if current.is_some() && current == capture_topology => {}
-        Ok(_) => {
-            set_last_error("desktop layout changed during capture");
-            return ptr::null_mut();
-        }
-        Err(error) => {
-            set_last_error(error);
-            return ptr::null_mut();
-        }
-    }
 
     session.prepared = true;
     clear_last_error();
@@ -2197,6 +2121,136 @@ fn stream_capture_options(
     }
 }
 
+fn window_stream_options(config: SnowCaptureWindowStreamConfig) -> Result<CaptureOptions, String> {
+    Ok(CaptureOptions {
+        backend_tuning: platform_tuning(snow_capture::tuning::windows::WindowsCaptureOptions {
+            color_correction: ColorCorrection::Disabled,
+            gpu_hdr_conversion: true,
+            hdr_tonemap_lut: true,
+            wgc_update_mode: WgcUpdateMode::CompleteOnly,
+        }),
+        capture_retry_count: config.capture_retry_count.max(1),
+        workload: CaptureWorkload::Continuous,
+        output_pixel_format: parse_pixel_format(config.pixel_format)?,
+        live_window_fps: Some(config.target_fps),
+        ..Default::default()
+    })
+}
+
+fn window_stream_backend() -> CaptureBackendKind {
+    #[cfg(target_os = "macos")]
+    {
+        CaptureBackendKind::ScreenCaptureKit
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        CaptureBackendKind::WindowsGraphicsCapture
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_capture_stream_create_window(
+    config: *const SnowCaptureWindowStreamConfig,
+) -> *mut SnowCaptureStreamImpl {
+    let result = (|| -> Result<_, String> {
+        let config = unsafe { read_window_stream_config(config) }?;
+        let system = CaptureSystem::builder()
+            .with_backend_kind(window_stream_backend())
+            .build()
+            .map_err(|error| error.to_string())?;
+        let target = CaptureTarget::Window(native_window_id(config.window_id)?);
+        let session = system
+            .open_session(target.clone(), window_stream_options(config)?)
+            .map_err(|error| error.to_string())?;
+        let stream = CaptureStream::spawn(
+            session,
+            CaptureStreamConfig {
+                target_fps: config.target_fps,
+                buffer_depth: config.buffer_depth as usize,
+                max_consecutive_errors: config.max_consecutive_errors as usize,
+                adaptive_fps: true,
+                min_fps: config.target_fps.min(15),
+                pause_on_resolution_change: false,
+                include_cursor: false,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(SnowCaptureStreamImpl {
+            stream,
+            origin_x: 0,
+            origin_y: 0,
+            window_target: Some((system, target)),
+        })
+    })();
+    match result {
+        Ok(stream) => {
+            clear_last_error();
+            Box::into_raw(Box::new(stream))
+        }
+        Err(error) => {
+            set_last_error(error);
+            ptr::null_mut()
+        }
+    }
+}
+
+fn stream_window_geometry(
+    frame: &CapturedFrame,
+    source: Option<&(CaptureSystem, CaptureTarget)>,
+) -> Option<SnowCaptureWindowGeometry> {
+    let (system, target) = source?;
+    let transform = frame.metadata().capture_transform();
+    let (x, y, width, height, units) = if let Some(transform) = transform {
+        (
+            transform.source.x,
+            transform.source.y,
+            transform.source.width,
+            transform.source.height,
+            u8::from(cfg!(target_os = "macos")),
+        )
+    } else {
+        let info = system.inspect_target(target).ok()?;
+        (
+            f64::from(info.origin_x),
+            f64::from(info.origin_y),
+            f64::from(frame.width()),
+            f64::from(frame.height()),
+            0,
+        )
+    };
+    Some(SnowCaptureWindowGeometry {
+        version: WINDOW_GEOMETRY_VERSION,
+        struct_size: std::mem::size_of::<SnowCaptureWindowGeometry>() as u32,
+        x,
+        y,
+        width,
+        height,
+        pixel_width: frame.width(),
+        pixel_height: frame.height(),
+        generation: frame.metadata().configuration_generation(),
+        units,
+        reserved: [0; 7],
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_capture_stream_frame_window_geometry(
+    frame: *const SnowCaptureStreamFrameImpl,
+    out_geometry: *mut SnowCaptureWindowGeometry,
+) -> u8 {
+    if out_geometry.is_null() || frame.is_null() {
+        set_last_error("window frame or geometry output is null");
+        return 0;
+    }
+    let Some(geometry) = (unsafe { &*frame }).window_geometry else {
+        set_last_error("frame has no window geometry");
+        return 0;
+    };
+    unsafe { *out_geometry = geometry };
+    clear_last_error();
+    1
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn snow_capture_stream_create_region(
     config: *const SnowCaptureStreamConfig,
@@ -2286,6 +2340,7 @@ pub unsafe extern "C" fn snow_capture_stream_create_region(
         stream,
         origin_x: config.x,
         origin_y: config.y,
+        window_target: None,
     }))
 }
 
@@ -2316,7 +2371,17 @@ pub unsafe extern "C" fn snow_capture_stream_set_target_fps(
         set_last_error("stream is null");
         return 0;
     }
-    unsafe { &*stream }.stream.set_target_fps(target_fps);
+    let stream = unsafe { &*stream };
+    let target_fps = if stream.window_target.is_some() {
+        if target_fps == 0 {
+            30
+        } else {
+            target_fps.min(30)
+        }
+    } else {
+        target_fps
+    };
+    stream.stream.set_target_fps(target_fps);
     clear_last_error();
     1
 }
@@ -2342,10 +2407,14 @@ pub unsafe extern "C" fn snow_capture_stream_receive(
         .recv_timeout(Duration::from_millis(u64::from(timeout_ms)))
     {
         Ok(CaptureEvent::Frame(frame)) => {
+            let window_geometry = stream_window_geometry(&frame, stream.window_target.as_ref());
             let frame = Box::new(SnowCaptureStreamFrameImpl {
                 frame,
-                origin_x: stream.origin_x,
-                origin_y: stream.origin_y,
+                origin_x: window_geometry
+                    .map_or(stream.origin_x, |geometry| geometry.x.round() as i32),
+                origin_y: window_geometry
+                    .map_or(stream.origin_y, |geometry| geometry.y.round() as i32),
+                window_geometry,
             });
             unsafe {
                 (*out_event).kind = SnowCaptureStreamEventKind::Frame;
@@ -2792,12 +2861,14 @@ pub struct SnowCaptureStreamImpl {
     stream: CaptureStream,
     origin_x: i32,
     origin_y: i32,
+    window_target: Option<(CaptureSystem, CaptureTarget)>,
 }
 
 pub struct SnowCaptureStreamFrameImpl {
     frame: CapturedFrame,
     origin_x: i32,
     origin_y: i32,
+    window_geometry: Option<SnowCaptureWindowGeometry>,
 }
 
 #[cfg(target_os = "macos")]
@@ -2807,6 +2878,162 @@ pub mod macos;
 mod tests {
 
     use super::*;
+
+    fn live_window_config() -> SnowCaptureWindowStreamConfig {
+        SnowCaptureWindowStreamConfig {
+            version: WINDOW_STREAM_CONFIG_VERSION,
+            struct_size: WINDOW_STREAM_CONFIG_SIZE,
+            window_id: 42,
+            target_fps: 30,
+            buffer_depth: 1,
+            max_consecutive_errors: 30,
+            reserved0: 0,
+            capture_retry_count: 1,
+            pixel_format: 0,
+            reserved: [0; 31],
+        }
+    }
+
+    #[test]
+    fn live_window_stream_rejects_invalid_admission_before_native_capture() {
+        let valid = live_window_config();
+        assert!(unsafe { read_window_stream_config(&valid) }.is_ok());
+        assert!(unsafe { read_window_stream_config(ptr::null()) }.is_err());
+        for invalid in [
+            SnowCaptureWindowStreamConfig {
+                version: 2,
+                ..valid
+            },
+            SnowCaptureWindowStreamConfig {
+                struct_size: WINDOW_STREAM_CONFIG_SIZE - 1,
+                ..valid
+            },
+            SnowCaptureWindowStreamConfig {
+                window_id: 0,
+                ..valid
+            },
+            SnowCaptureWindowStreamConfig {
+                target_fps: 0,
+                ..valid
+            },
+            SnowCaptureWindowStreamConfig {
+                target_fps: 31,
+                ..valid
+            },
+            SnowCaptureWindowStreamConfig {
+                buffer_depth: 0,
+                ..valid
+            },
+            SnowCaptureWindowStreamConfig {
+                buffer_depth: 4,
+                ..valid
+            },
+            SnowCaptureWindowStreamConfig {
+                max_consecutive_errors: 0,
+                ..valid
+            },
+            SnowCaptureWindowStreamConfig {
+                pixel_format: 255,
+                ..valid
+            },
+        ] {
+            assert!(unsafe { snow_capture_stream_create_window(&invalid) }.is_null());
+        }
+    }
+
+    #[test]
+    fn live_window_stream_uses_native_independent_capture_without_color_edits() {
+        let options = window_stream_options(live_window_config()).unwrap();
+        assert_eq!(options.workload, CaptureWorkload::Continuous);
+        assert_eq!(options.live_window_fps, Some(30));
+        assert!(options.excluded_windows.is_empty() && options.excluded_processes.is_empty());
+        assert_eq!(options.output_pixel_format, CapturePixelFormat::Rgba8);
+        assert_eq!(
+            options.backend_tuning.windows_or_default().color_correction,
+            ColorCorrection::Disabled
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            window_stream_backend(),
+            CaptureBackendKind::WindowsGraphicsCapture
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            window_stream_backend(),
+            CaptureBackendKind::ScreenCaptureKit
+        );
+    }
+
+    #[test]
+    fn live_window_geometry_is_owned_by_frame_and_keeps_fractional_desktop_points() {
+        let geometry = SnowCaptureWindowGeometry {
+            version: WINDOW_GEOMETRY_VERSION,
+            struct_size: std::mem::size_of::<SnowCaptureWindowGeometry>() as u32,
+            x: -100.25,
+            y: 50.75,
+            width: 1.0,
+            height: 1.5,
+            pixel_width: 2,
+            pixel_height: 3,
+            generation: 17,
+            units: 1,
+            reserved: [0; 7],
+        };
+        let owned = SnowCaptureStreamFrameImpl {
+            frame: Frame::from_rgba8(2, 3, vec![17; 24]).unwrap().into(),
+            origin_x: -100,
+            origin_y: 51,
+            window_geometry: Some(geometry),
+        };
+        let mut output = std::mem::MaybeUninit::uninit();
+        assert_eq!(
+            unsafe { snow_capture_stream_frame_window_geometry(&owned, output.as_mut_ptr()) },
+            1
+        );
+        let output = unsafe { output.assume_init() };
+        assert_eq!(
+            (output.x, output.y, output.width, output.height),
+            (-100.25, 50.75, 1.0, 1.5)
+        );
+        assert_eq!(
+            (output.pixel_width, output.pixel_height, output.generation),
+            (2, 3, 17)
+        );
+        assert_eq!(output.units, 1);
+        let mut sentinel = geometry;
+        sentinel.version = 99;
+        assert_eq!(
+            unsafe { snow_capture_stream_frame_window_geometry(ptr::null(), &mut sentinel) },
+            0
+        );
+        assert_eq!(sentinel.version, 99);
+        assert_eq!(
+            unsafe { snow_capture_stream_frame_window_geometry(&owned, ptr::null_mut()) },
+            0
+        );
+    }
+
+    #[test]
+    fn live_window_stream_abi_layout() {
+        assert_eq!(
+            std::mem::offset_of!(SnowCaptureWindowStreamConfig, window_id),
+            8
+        );
+        assert_eq!(
+            std::mem::offset_of!(SnowCaptureWindowStreamConfig, target_fps),
+            8 + std::mem::size_of::<isize>()
+        );
+        assert_eq!(
+            std::mem::size_of::<SnowCaptureWindowStreamConfig>(),
+            56 + 2 * std::mem::size_of::<usize>()
+        );
+        assert_eq!(std::mem::size_of::<SnowCaptureWindowGeometry>(), 64);
+        assert_eq!(std::mem::offset_of!(SnowCaptureWindowGeometry, x), 8);
+        assert_eq!(
+            std::mem::offset_of!(SnowCaptureWindowGeometry, generation),
+            48
+        );
+    }
 
     #[test]
     fn crosshair_image_view_exposes_shared_immutable_artwork() {
@@ -2876,6 +3103,35 @@ mod tests {
             }],
             focused_window: None,
         }))
+    }
+
+    #[test]
+    fn recovery_prepares_new_and_retained_workers_once_each() {
+        fn observed_worker() -> (MonitorWorker, mpsc::Receiver<()>) {
+            let (tx, rx) = mpsc::channel();
+            let (record, observed) = mpsc::channel();
+            let join = thread::spawn(move || {
+                while let Ok(WorkerCommand::Prepare(reply)) = rx.recv() {
+                    record.send(()).unwrap();
+                    reply.send(Ok(())).unwrap();
+                }
+            });
+            (
+                MonitorWorker {
+                    entry: test_entry(),
+                    tx,
+                    join: Some(join),
+                },
+                observed,
+            )
+        }
+        let (new, warmed) = observed_worker();
+        let (retained, revalidated) = observed_worker();
+        prepare_workers([&new, &retained]).unwrap();
+        new.stop();
+        retained.stop();
+        assert!(warmed.into_iter().eq([()]));
+        assert!(revalidated.into_iter().eq([()]));
     }
 
     #[test]
@@ -3276,9 +3532,6 @@ mod tests {
             options: CaptureOptions::default(),
             workers: Vec::new(),
             prepared: true,
-            cached_topology_before: 0,
-            cached_topology_after: 0,
-            validated_topology: None,
         };
         let mut state = SnowCaptureDesktopSessionState {
             worker_count: usize::MAX,
@@ -3299,6 +3552,23 @@ mod tests {
             SNOW_CAPTURE_RESOURCE_BYTES_UNKNOWN
         );
         assert!(!state.backend_kind.is_null());
+    }
+
+    #[test]
+    fn recovery_rejects_an_empty_layout_without_retiring_the_last_monitor() {
+        let (tx, _rx) = mpsc::channel();
+        let mut session = SnowCaptureDesktopSessionImpl {
+            system: CaptureSystem::builder().build().unwrap(),
+            options: CaptureOptions::default(),
+            workers: vec![MonitorWorker {
+                entry: test_entry(),
+                tx,
+                join: None,
+            }],
+            prepared: true,
+        };
+        assert!(reconcile_workers(&mut session, vec![], LayoutRefresh::Recover).is_err());
+        assert_eq!(session.workers.len(), 1);
     }
 
     #[test]
@@ -3434,6 +3704,7 @@ mod tests {
             frame: frame.into(),
             origin_x: -100,
             origin_y: 50,
+            window_geometry: None,
         };
         let mut output = std::mem::MaybeUninit::<SnowCaptureStreamFrameInfo>::uninit();
         write_stream_frame_info(&owned, output.as_mut_ptr()).unwrap();
@@ -3511,7 +3782,10 @@ mod tests {
             WgcUpdateMode::CompleteOnly
         );
         assert_eq!(options.output_pixel_format, CapturePixelFormat::Rgba8);
-        assert_eq!(backend, CaptureBackendKind::WindowsGraphicsCapture);
+        assert_eq!(
+            backend,
+            ScreenshotBackendPreference::Backend(CaptureBackendKind::WindowsGraphicsCapture)
+        );
     }
 
     #[test]
@@ -3528,18 +3802,26 @@ mod tests {
                 WindowsGraphicsCapture,
                 [WindowsGraphicsCapture, DxgiDuplication, Gdi],
             ),
-            (Gdi, [Gdi, DxgiDuplication, WindowsGraphicsCapture]),
+            (Gdi, [Gdi, WindowsGraphicsCapture, DxgiDuplication]),
         ] {
-            let policy = desktop_backend_policy(preferred).unwrap();
+            let policy = AutoBackendPolicy::prefer(preferred);
             assert_eq!(policy.normalized_priority(), expected);
+            assert_eq!(
+                screenshot_capture_system(ScreenshotBackendPreference::Backend(preferred))
+                    .unwrap()
+                    .backend_kind(),
+                CaptureBackendKind::Auto
+            );
         }
     }
 
     #[test]
     fn desktop_auto_preserves_default_target_priorities() {
-        assert_eq!(desktop_backend_policy(CaptureBackendKind::Auto), None);
         let (_, backend) = default_options(ptr::null()).unwrap();
-        assert_eq!(backend, CaptureBackendKind::Auto);
+        assert_eq!(
+            backend,
+            ScreenshotBackendPreference::Backend(CaptureBackendKind::Auto)
+        );
     }
 
     #[test]

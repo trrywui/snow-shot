@@ -1,4 +1,5 @@
 #include "snow_shot/presentation/apppermissionservice.h"
+#include "snow_shot/presentation/globalactiontraits.h"
 #include "snow_shot/diagnostics/diagnostics.h"
 #include <QCoreApplication>
 #include <QPointer>
@@ -38,51 +39,27 @@ QString appPermissionName(AppPermission permission) {
     return {};
 }
 AppPermissions requiredPermissions(GlobalShortcutAction action, bool /*microphoneEnabled*/) {
-    using Action = GlobalShortcutAction;
-    using P = AppPermission;
-    switch (action) {
-    case Action::Screenshot:
-    case Action::ScreenshotDelay:
-    case Action::ScreenshotFixed:
-    case Action::ScreenshotOcr:
-    case Action::ScreenshotOcrCopy:
-    case Action::ScreenshotTranslation:
-    case Action::ScreenshotCopy:
-    case Action::ScreenshotSave:
-    case Action::ScreenshotQuickSave:
-    case Action::ScreenshotFullScreen:
-    case Action::ScreenshotFocusedWindow:
-        return {P::ScreenRecording};
-    case Action::ScreenRecord:
-    case Action::ScreenRecordCopy:
-        // This action opens selection. The recording controller checks microphone
-        // and effect permissions against the final toolbar settings at start.
-        return {P::ScreenRecording};
-    case Action::TranslateSelectedText:
-        return {P::Accessibility};
-    case Action::OpenScreenRecordingFolder:
-    case Action::OpenCaptureHistory:
-    case Action::GlobalCanvas:
-    case Action::StitchSelectedImages:
-    case Action::SplitSelectedImages:
-    case Action::SwitchWindowGroup:
-    case Action::OpenPinToScreenManagement:
-    case Action::OpenSettings:
-    case Action::PinClipboardContent:
-    case Action::RestoreLastClosedWindows:
-    case Action::HideShowAllWindows:
-    case Action::PinSelectedFiles:
-    case Action::ToggleGlobalHotkeys:
-    case Action::ToggleDisableOnFocusedFullscreenWindow:
+    const auto* traits = globalActionTraits(action);
+    if (!traits)
+        return {};
+    switch (traits->permission) {
+    case InitialActionPermission::ScreenRecording:
+        // Selection is admitted here. The recording owner checks microphone and
+        // effects against final toolbar options immediately before starting.
+        return {AppPermission::ScreenRecording};
+    case InitialActionPermission::Accessibility:
+        return {AppPermission::Accessibility};
+    case InitialActionPermission::None:
         return {};
     }
     return {};
 }
-AppPermissions requiredPermissions(settings::SettingsGlobalMouseAction /*action*/,
+AppPermissions requiredPermissions(settings::SettingsGlobalMouseAction action,
                                    bool /*microphoneEnabled*/) {
-    AppPermissions result{AppPermission::ScreenRecording, AppPermission::Accessibility,
-                          AppPermission::InputMonitoring};
-    return result;
+    if (action == settings::SettingsGlobalMouseAction::RadialMenu)
+        return {AppPermission::Accessibility, AppPermission::InputMonitoring};
+    return {AppPermission::ScreenRecording, AppPermission::Accessibility,
+            AppPermission::InputMonitoring};
 }
 AppPermissions pagePermissions(bool mousePage, bool microphoneEnabled, bool selectedTextEnabled) {
     AppPermissions result{AppPermission::ScreenRecording};
@@ -123,10 +100,26 @@ AppPermissions AppPermissionService::takeStartupMissing() {
     return startupMissing();
 }
 bool AppPermissionService::allow(const AppPermissions& requirements,
-                                 const std::function<void(const AppPermissions&)>& blocked) {
+                                 const std::function<void(const AppPermissions&)>& blocked,
+                                 Admission admission) {
     if (requirements.isEmpty())
         return true;
-    refreshNow();
+    const bool checking = std::find(m_snapshot.statuses.cbegin(), m_snapshot.statuses.cend(),
+                                    AppPermissionStatus::Checking) != m_snapshot.statuses.cend();
+    if (checking || m_refreshTimer.isActive()) {
+        refreshNow();
+    } else if (admission == Admission::Fresh) {
+        auto next = m_snapshot;
+        std::array<bool, std::tuple_size_v<decltype(next.statuses)>> queried{};
+        for (const auto permission : requirements) {
+            const auto index = static_cast<size_t>(permission);
+            if (!queried.at(index)) {
+                next.statuses[index] = m_backend->queryPermission(permission);
+                queried[index] = true;
+            }
+        }
+        publishSnapshot(next);
+    }
     const auto unavailable = missing(requirements);
     if (unavailable.isEmpty())
         return true;
@@ -149,7 +142,10 @@ void AppPermissionService::refresh() {
 }
 void AppPermissionService::refreshNow() {
     m_refreshTimer.stop();
-    const auto next = m_backend->query();
+    publishSnapshot(m_backend->query());
+    emit refreshed();
+}
+void AppPermissionService::publishSnapshot(const AppPermissionSnapshot& next) {
     if (next != m_snapshot) {
         for (const auto permission : {AppPermission::ScreenRecording, AppPermission::Accessibility,
                                       AppPermission::InputMonitoring, AppPermission::Microphone}) {
@@ -186,7 +182,6 @@ void AppPermissionService::refreshNow() {
         m_snapshot = next;
         emit changed();
     }
-    emit refreshed();
 }
 void AppPermissionService::request(AppPermission permission) {
     if (requestPending())

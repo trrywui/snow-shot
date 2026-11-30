@@ -15,6 +15,7 @@
 #include "widgets/button_style.h"
 #include "theme/theme.h"
 #include "widgets/modal.h"
+#include "widgets/popover.h"
 #include "widgets/tooltip.h"
 
 #include <QApplication>
@@ -44,6 +45,7 @@
 #include <iostream>
 #include <memory>
 #include <utility>
+#include <tuple>
 
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
@@ -179,7 +181,7 @@ void sharedShortcutFieldTracksDraftAndCommitsOnAcceptance() {
             if (QByteArray(context) != QByteArrayLiteral("QObject")) {
                 return {};
             }
-            if (QByteArray(source) == QByteArrayLiteral("Add key config")) {
+            if (QByteArray(source) == QByteArrayLiteral("Add key configuration")) {
                 return QStringLiteral("Translated add key");
             }
             if (QByteArray(source) ==
@@ -572,7 +574,7 @@ void statusPresentationUsesSemanticTokens() {
     require(shortcutButton->accentRole() == adqt::widgets::AdButton::AccentRole::Orange,
             "partial registrations should use the reference orange dashed-button role");
     require(statusTrigger->tooltipText().contains(QStringLiteral("Some shortcuts")) &&
-                statusTrigger->tooltipText().contains(QStringLiteral("already used")),
+                statusTrigger->tooltipText().contains(QStringLiteral("Already used")),
             "partial state should display an explanatory tooltip");
     require(statusTrigger->geometry().left() > 0 &&
                 statusTrigger->geometry().right() < shortcutButton->width(),
@@ -707,7 +709,7 @@ void disabledStatusPreservesKeysAndRetranslates() {
                 QStringLiteral("Global shortcut status: Temporarily disabled") &&
             statusTrigger->tooltipText().contains(QStringLiteral("released for use")) &&
             statusTrigger->tooltipText().contains(QStringLiteral("will be restored")) &&
-            !statusTrigger->tooltipText().contains(QStringLiteral("registration did not")) &&
+            !statusTrigger->tooltipText().contains(QStringLiteral("Registration did not")) &&
             statusTrigger->accessibleDescription() == statusTrigger->tooltipText() &&
             shortcutButton->accessibleDescription() == statusTrigger->tooltipText(),
         "disabled status must explain released registrations through tooltip and accessibility");
@@ -728,9 +730,10 @@ void disabledStatusPreservesKeysAndRetranslates() {
                 return QStringLiteral("Localized disabled status");
             }
             if (QByteArray(source) ==
-                QByteArrayLiteral("This shortcut is temporarily disabled and released for use by "
-                                  "other applications. It will be restored when global hotkeys are "
-                                  "enabled and the focused window allows them.")) {
+                QByteArrayLiteral(
+                    "This shortcut is temporarily disabled and released for use by "
+                    "other applications. It will be restored when global shortcuts are "
+                    "enabled and the focused window allows them")) {
                 return QStringLiteral("Localized disabled explanation");
             }
             return {};
@@ -969,7 +972,7 @@ void recorderAcceptsOnlyBackendSupportedShortcuts() {
 void guideShortcutRecorderAcceptsStandaloneAlt() {
     const auto scheme = styles::ThemeManager::instance().themeColorScheme();
     ShortcutKeyRowConfig config;
-    config.title = QStringLiteral("Toggle Guides");
+    config.title = QStringLiteral("Toggle guides");
     config.validationScope = ShortcutKeyRowConfig::ValidationScope::ScreenshotShortcut;
     config.allowModifierOnlyAlt = true;
     config.shortcutValidator = [](const auto& candidate) {
@@ -1783,18 +1786,18 @@ void nativePrintScreenRecordingPreservesModifiers() {
 #endif
 }
 
-void printScreenHookRecordsBeforeRegisteredHotkeys() {
+void printScreenHookRecordsBeforeRegisteredShortcuts() {
 #ifdef Q_OS_WIN
     require(QGuiApplication::platformName() == QStringLiteral("windows"),
             "the native input test requires the Windows platform");
-    class RegisteredHotkey final : public QAbstractNativeEventFilter {
+    class RegisteredShortcut final : public QAbstractNativeEventFilter {
       public:
-        RegisteredHotkey() {
+        RegisteredShortcut() {
             require(RegisterHotKey(nullptr, id, MOD_CONTROL | MOD_NOREPEAT, VK_SNAPSHOT) != FALSE,
                     "Ctrl+Print Screen must be available for the native registration test");
             QCoreApplication::instance()->installNativeEventFilter(this);
         }
-        ~RegisteredHotkey() override {
+        ~RegisteredShortcut() override {
             UnregisterHotKey(nullptr, id);
             QCoreApplication::instance()->removeNativeEventFilter(this);
         }
@@ -1807,7 +1810,7 @@ void printScreenHookRecordsBeforeRegisteredHotkeys() {
         }
         enum { id = 0x5A71 };
         int activations = 0;
-    } registeredHotkey;
+    } registeredShortcut;
 
     const auto waitUntil = [](auto condition) {
         QElapsedTimer timer;
@@ -1868,24 +1871,24 @@ void printScreenHookRecordsBeforeRegisteredHotkeys() {
     require(waitUntil([&]() { return !session.validated.isEmpty(); }),
             "the keyboard hook must capture Print Screen even when RegisterHotKey owns it");
     require(session.validated == QStringList{QStringLiteral("Ctrl+Print")} &&
-                registeredHotkey.activations == 0,
+                registeredShortcut.activations == 0,
             "the hook must snapshot modifiers once and suppress the existing global action");
     sendChord(VK_RCONTROL, false, false);
     require(waitUntil([&]() { return session.validated.size() == 2; }) &&
                 session.validated.last() == QStringLiteral("Ctrl+Print") &&
-                registeredHotkey.activations == 0,
-            "right-hand modifiers must be captured without activating existing hotkeys");
+                registeredShortcut.activations == 0,
+            "right-hand modifiers must be captured without activating existing shortcuts");
 
     QWidget otherWindow;
     foreground(&otherWindow);
     sendChord(VK_LCONTROL, false, false);
-    require(waitUntil([&]() { return registeredHotkey.activations == 1; }) &&
+    require(waitUntil([&]() { return registeredShortcut.activations == 1; }) &&
                 session.validated.size() == 2,
             "a background recorder must not intercept Print Screen from another window");
     foreground(window);
     sendChord(VK_LCONTROL, false, false);
     require(waitUntil([&]() { return session.validated.size() == 3; }) &&
-                registeredHotkey.activations == 1,
+                registeredShortcut.activations == 1,
             "returning to the recorder must restore scoped Print Screen capture");
 
     session.flush();
@@ -1895,7 +1898,7 @@ void printScreenHookRecordsBeforeRegisteredHotkeys() {
     commit->click();
     session.flush();
     sendChord(VK_LCONTROL, false, false);
-    require(waitUntil([&]() { return registeredHotkey.activations == 2; }) &&
+    require(waitUntil([&]() { return registeredShortcut.activations == 2; }) &&
                 session.validated.size() == 3,
             "finishing a row must restore normal global hotkey delivery immediately");
     session.modal->acceptButton()->click();
@@ -2026,6 +2029,173 @@ void drawingRecorderUsesLocalValidationLanguage() {
             "a conflicting drawing shortcut must keep the busy recording indicator while editing");
 }
 
+void shortcutConflictCanBeClearedWithoutAcceptingDraft() {
+    using shortcuts::GlobalShortcutFailureReason;
+    using shortcuts::ShortcutConflictOwner;
+    const ShortcutConflictOwner owner{QStringLiteral("drawing_shortcuts/line")};
+    ShortcutConflictOwner currentOwner = owner;
+    const auto occupied = binding(QStringLiteral("S"));
+    QString validated;
+    bool rejectWrite = false;
+    int clearAttempts = 0;
+    ShortcutKeyRowConfig config;
+    config.validationScope = ShortcutKeyRowConfig::ValidationScope::ScreenshotShortcut;
+    config.shortcutValidator = [&](const shortcut_domain::ShortcutBinding& shortcut) {
+        validated = shortcut.portableText;
+        const bool available =
+            shortcut != occupied || std::holds_alternative<std::monostate>(currentOwner);
+        return shortcuts::GlobalShortcutValidationResult{
+            shortcut.portableText, available,
+            available ? GlobalShortcutFailureReason::None
+                      : GlobalShortcutFailureReason::AlreadyInUse,
+            shortcut, available ? ShortcutConflictOwner{} : currentOwner};
+    };
+    config.conflictTitle = [&](const ShortcutConflictOwner& conflict) {
+        return conflict == owner ? QStringLiteral("Line <tool>") : QStringLiteral("Arrow");
+    };
+    config.clearConflict = [&](const ShortcutConflictOwner& conflict, const auto& shortcut) {
+        require(conflict == owner && currentOwner == owner && shortcut == occupied,
+                "clear only the displayed binding on its owner");
+        ++clearAttempts;
+        if (rejectWrite) {
+            return false;
+        }
+        currentOwner = {};
+        return true;
+    };
+    const auto scheme = styles::ThemeManager::instance().themeColorScheme();
+    ShortcutKeyRow row(config, scheme.metricAlias,
+                       styles::buildMainWindowComponentMetricToken(scheme));
+    row.show();
+    int commits = 0;
+    QObject::connect(&row, &ShortcutKeyRow::shortcutsChanged, &row,
+                     [&](const auto&) { ++commits; });
+    row.findChild<adqt::widgets::AdButton*>(QStringLiteral("shortcutKeyButton"))->click();
+    PrintScreenRecordingSession::flush();
+    auto* content = row.findChild<QWidget*>(QStringLiteral("shortcutConfigContent"));
+    auto* modal = row.findChild<adqt::widgets::AdModal*>();
+    require(content && modal, "open the conflict fixture");
+    content->window()->activateWindow();
+    content->setFocus();
+    PrintScreenRecordingSession::flush();
+    QKeyEvent press(QEvent::KeyPress, Qt::Key_S, Qt::NoModifier);
+    QApplication::sendEvent(content, &press);
+    auto* feedback =
+        modal->contentWidget()->findChild<QLabel*>(QStringLiteral("ad-form-item-explain"));
+    require(feedback &&
+                feedback->text().contains(QStringLiteral("assigned to Line &lt;tool&gt;")) &&
+                feedback->text().endsWith(QStringLiteral("Unregister</a>")) &&
+                !modal->acceptButton()->isEnabled() && QWidget::keyboardGrabber() != content,
+            "a named conflict uses accessible link feedback while keeping the recording invalid");
+
+    for (const auto& [key, modifiers, expected] :
+         {std::tuple{Qt::Key_Tab, Qt::NoModifier, "Tab"},
+          std::tuple{Qt::Key_Tab, Qt::ShiftModifier, "Shift+Tab"},
+          std::tuple{Qt::Key_Shift, Qt::ShiftModifier, "Shift"}}) {
+        QKeyEvent replacement(QEvent::KeyPress, key, modifiers);
+        QApplication::sendEvent(content, &replacement);
+        require(validated == QString::fromLatin1(expected) && content->hasFocus() &&
+                    modal->acceptButton()->isEnabled(),
+                "a named conflict must keep supported replacement keys recordable");
+        QApplication::sendEvent(content, &press);
+    }
+
+#ifdef Q_OS_MACOS
+    constexpr auto controlKey = Qt::Key_Meta;
+    constexpr auto controlModifier = Qt::MetaModifier;
+#else
+    constexpr auto controlKey = Qt::Key_Control;
+    constexpr auto controlModifier = Qt::ControlModifier;
+#endif
+    QKeyEvent controlPress(QEvent::KeyPress, controlKey, controlModifier);
+    QKeyEvent controlRelease(QEvent::KeyRelease, controlKey, Qt::NoModifier);
+    QApplication::sendEvent(content, &controlPress);
+    require(content->hasFocus(), "starting a Control chord must leave input with the recorder");
+    QKeyEvent chord(QEvent::KeyPress, Qt::Key_F8, controlModifier);
+    QApplication::sendEvent(content, &chord);
+    QApplication::sendEvent(content, &controlRelease);
+    require(content->hasFocus() && modal->acceptButton()->isEnabled(),
+            "a Control chord must record without moving focus to the action");
+    QApplication::sendEvent(content, &press);
+    QApplication::sendEvent(content, &controlPress);
+    QApplication::sendEvent(content, &controlRelease);
+    require(feedback->hasFocus() && clearAttempts == 0,
+            "tapping Control must focus the Unregister link without activating it");
+
+    QKeyEvent unregister(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+    currentOwner = QStringLiteral("drawing_shortcuts/arrow");
+    QApplication::sendEvent(feedback, &unregister);
+    require(clearAttempts == 0 && feedback->text().contains(QStringLiteral("Arrow")),
+            "a stale link must revalidate before clearing another action");
+
+    currentOwner = owner;
+    QApplication::sendEvent(content, &press);
+    rejectWrite = true;
+    QApplication::sendEvent(feedback, &unregister);
+    require(clearAttempts == 1 && !modal->acceptButton()->isEnabled() &&
+                feedback->text().contains(QStringLiteral("could not be cleared")),
+            "a failed write retains the conflict and explains the failure");
+    rejectWrite = false;
+    QApplication::sendEvent(feedback, &unregister);
+    require(clearAttempts == 2 && modal->acceptButton()->isEnabled() && commits == 0 &&
+                !feedback->isVisible(),
+            "clearing the owner reuses the recorded key and waits for confirmation");
+    modal->rejectButton()->click();
+    PrintScreenRecordingSession::flush();
+    require(commits == 0 && std::holds_alternative<std::monostate>(currentOwner),
+            "cancelling the recording does not undo unregistering another action");
+}
+
+void savedGlobalConflictExposesActionInStatusPopup() {
+    using shortcuts::GlobalShortcutAction;
+    using shortcuts::GlobalShortcutFailureReason;
+    using shortcuts::ShortcutConflictOwner;
+    const auto owner = GlobalShortcutAction::ScreenshotCopy;
+    const auto key = binding(QStringLiteral("Ctrl+F9"));
+    ShortcutKeyRowConfig config;
+    config.registrationState.shortcuts = {key};
+    config.registrationState.status = shortcuts::GlobalShortcutStatus::Failed;
+    config.registrationState.bindings = {
+        {key.portableText, false, GlobalShortcutFailureReason::AlreadyInUse, 0, key, owner}};
+    config.shortcutValidator = [&](const shortcut_domain::ShortcutBinding& shortcut) {
+        return shortcuts::GlobalShortcutValidationResult{shortcut.portableText, false,
+                                                         GlobalShortcutFailureReason::AlreadyInUse,
+                                                         shortcut, owner};
+    };
+    config.conflictTitle = [owner](const ShortcutConflictOwner& conflict) {
+        return conflict == ShortcutConflictOwner{owner} ? QStringLiteral("Copy to clipboard")
+                                                        : QString();
+    };
+    bool cleared = false;
+    config.clearConflict = [&](const ShortcutConflictOwner& conflict, const auto& shortcut) {
+        cleared = conflict == ShortcutConflictOwner{owner} && shortcut == key;
+        return cleared;
+    };
+    const auto scheme = styles::ThemeManager::instance().themeColorScheme();
+    ShortcutKeyRow row(config, scheme.metricAlias,
+                       styles::buildMainWindowComponentMetricToken(scheme));
+    row.resize(720, row.height());
+    row.show();
+    PrintScreenRecordingSession::flush();
+    auto* trigger =
+        row.findChild<InfoTooltipIcon*>(QStringLiteral("shortcutRegistrationStatusTooltipTrigger"));
+    require(trigger &&
+                trigger->tooltipText().contains(QStringLiteral("Assigned to Copy to clipboard")),
+            "the status tooltip names the occupying action");
+    QKeyEvent open(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+    QApplication::sendEvent(trigger, &open);
+    auto* popover = trigger->findChild<adqt::widgets::AdPopover*>();
+    require(popover && popover->isVisible(),
+            "the registration status icon opens its interactive popup");
+    auto* message = popover->contentWidget()->findChild<QLabel*>(
+        QStringLiteral("shortcutRegistrationConflictMessage"));
+    require(message && message->text().contains(QStringLiteral("Unregister</a>")) &&
+                QMetaObject::invokeMethod(message, "linkActivated",
+                                          Q_ARG(QString, QStringLiteral("0"))) &&
+                cleared && !row.findChild<adqt::widgets::AdModal*>(),
+            "the status popup can clear the owner without opening the configuration modal");
+}
+
 void compactTitleAndKeyButtonStylesMatchReference() {
     const styles::ThemeColorScheme scheme = styles::ThemeManager::instance().themeColorScheme();
     const auto mainWindowMetric = styles::buildMainWindowComponentMetricToken(scheme);
@@ -2107,7 +2277,7 @@ void adjustableDelayUsesWheelAndClampsRange() {
     int changeSignals = 0;
     bool acceptWrites = true;
     ShortcutKeyRowConfig config;
-    config.title = QStringLiteral("Delay %1s to execute");
+    config.title = QStringLiteral("Run after %1 seconds");
     config.adjustableDelay = true;
     config.delaySeconds = 3;
     config.delaySetter = [&persistedDelay, &setterCalls, &acceptWrites](int seconds) {
@@ -2133,7 +2303,7 @@ void adjustableDelayUsesWheelAndClampsRange() {
     auto* delayTitleWrap = delayTitleLabel != nullptr ? delayTitleLabel->parentWidget() : nullptr;
     bool titleShowsDefaultDelay = false;
     for (const QLabel* label : row.findChildren<QLabel*>()) {
-        if (label->text() == QStringLiteral("Delay 3s to execute")) {
+        if (label->text() == QStringLiteral("Run after 3 seconds")) {
             titleShowsDefaultDelay = true;
             break;
         }
@@ -2242,7 +2412,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (nativePrintScreenOnly) {
-        printScreenHookRecordsBeforeRegisteredHotkeys();
+        printScreenHookRecordsBeforeRegisteredShortcuts();
         return 0;
     }
     if (titleAndKeyButtonOnly) {
@@ -2271,6 +2441,8 @@ int main(int argc, char** argv) {
     shortcutRecordersOwnFocusNavigationKeysWhileRecording();
     nativePrintScreenRecordingPreservesModifiers();
     drawingRecorderUsesLocalValidationLanguage();
+    shortcutConflictCanBeClearedWithoutAcceptingDraft();
+    savedGlobalConflictExposesActionInStatusPopup();
     cancellingDuplicateScreenshotShortcutReleasesKeyboard();
     closedShortcutEditorCannotReacquireKeyboard();
     compactTitleAndKeyButtonStylesMatchReference();

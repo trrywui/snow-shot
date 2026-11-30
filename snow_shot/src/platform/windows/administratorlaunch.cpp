@@ -46,6 +46,7 @@ AdministratorResult failure(const QString& detail) {
 }
 #ifdef Q_OS_WIN
 using Microsoft::WRL::ComPtr;
+constexpr auto kEnableElevatedStartupAndRestart = "enable-elevated-startup-and-restart";
 struct Handle {
     HANDLE value = nullptr;
     ~Handle() {
@@ -443,7 +444,7 @@ AdministratorResult withHelper(const QByteArray& operation, const std::function<
         QStringLiteral("snow-shot-admin-") + QUuid::createUuid().toString(QUuid::Id128);
     if (!server.listen(pipe))
         return failure(text(QT_TRANSLATE_NOOP("AdministratorLaunch",
-                                              "Could not create the administrator handoff.")));
+                                              "Could not create the administrator handoff")));
     auto future = std::async(std::launch::async, [pipe] {
         ComApartment apartment;
         return launchHelper(pipe);
@@ -463,17 +464,17 @@ AdministratorResult withHelper(const QByteArray& operation, const std::function<
         return {false, launched.error == ERROR_CANCELLED,
                 launched.error == ERROR_CANCELLED
                     ? text(QT_TRANSLATE_NOOP("AdministratorLaunch",
-                                             "Administrator authorization was declined."))
+                                             "Administrator authorization was declined"))
                     : text(QT_TRANSLATE_NOOP("AdministratorLaunch",
-                                             "Could not start the administrator helper."))};
+                                             "Could not start the administrator helper"))};
     if (!server.hasPendingConnections() && !server.waitForNewConnection(30000))
         return failure(text(QT_TRANSLATE_NOOP("AdministratorLaunch",
-                                              "The administrator helper did not become ready.")));
+                                              "The administrator helper did not become ready")));
     std::unique_ptr<QLocalSocket> socket(server.nextPendingConnection());
     if (!socket || !peerMatches(*socket, GetProcessId(child.value), false) ||
         !sameProcessIdentity(child.value))
         return failure(text(QT_TRANSLATE_NOOP("AdministratorLaunch",
-                                              "The administrator handoff could not be verified.")));
+                                              "The administrator handoff could not be verified")));
     try {
         send(*socket, operation);
         const auto ready = receive(*socket);
@@ -488,7 +489,7 @@ AdministratorResult withHelper(const QByteArray& operation, const std::function<
             return failure(
                 text(QT_TRANSLATE_NOOP(
                     "AdministratorLaunch",
-                    "Settings could not be saved. The administrator operation was cancelled.")) +
+                    "Settings could not be saved. The administrator operation was cancelled")) +
                 (result == "done" ? QString() : u' ' + QString::fromUtf8(result)));
         if (result != "done")
             return failure(text(QT_TRANSLATE_NOOP("AdministratorLaunch",
@@ -500,6 +501,20 @@ AdministratorResult withHelper(const QByteArray& operation, const std::function<
             text(QT_TRANSLATE_NOOP("AdministratorLaunch", "The administrator operation failed: %1"))
                 .arg(text(e.what())));
     }
+}
+
+AdministratorResult restartWithHelper(const QByteArray& operation,
+                                      const std::function<bool()>& flush) {
+    return runRestartTransaction(
+        [&operation](const std::function<bool()>& save) { return withHelper(operation, save); },
+        restartGuard, flush, [] { QCoreApplication::quit(); });
+}
+
+int finishAdministratorHandoff(QLocalSocket& socket, HANDLE parent, bool restart) {
+    send(socket, QByteArrayLiteral("done"));
+    if (!restart)
+        return 0;
+    return WaitForSingleObject(parent, 45000) == WAIT_OBJECT_0 ? -1 : 23;
 }
 #endif
 } // namespace
@@ -548,8 +563,14 @@ void reconcileStartupRunValue(const QString& usersRunKey, const QString& expecte
 
 AdministratorResult runRestartTransaction(
     const std::function<AdministratorResult(const std::function<bool()>&)>& prepare,
-    const std::function<bool()>& flush, const std::function<void()>& quit) {
-    const auto result = prepare(flush);
+    const std::function<bool()>& guard, const std::function<bool()>& flush,
+    const std::function<void()>& quit) {
+    const auto allowed = [&guard] { return !guard || guard(); };
+    if (!allowed())
+        return failure(text(QT_TRANSLATE_NOOP(
+            "AdministratorLaunch",
+            "Finish capturing, recording, exporting, or updating before restarting")));
+    const auto result = prepare([&] { return allowed() && flush() && allowed(); });
     if (result.success)
         quit();
     return result;
@@ -588,12 +609,11 @@ AdministratorPresentation administratorPresentation(AdministratorState state, bo
                               ? text(QT_TRANSLATE_NOOP("AdministratorLaunch", "Elevated"))
                               : text(QT_TRANSLATE_NOOP("AdministratorLaunch", "Restart"));
     if (!allowed)
-        result.launchHint = text(
-            QT_TRANSLATE_NOOP("AdministratorLaunch",
-                              "This feature requires membership in the Administrators group."));
+        result.launchHint = text(QT_TRANSLATE_NOOP(
+            "AdministratorLaunch", "This feature requires membership in the Administrators group"));
     else if (!autoStart)
         result.launchHint =
-            text(QT_TRANSLATE_NOOP("AdministratorLaunch", "Turn on Auto start at boot first."));
+            text(QT_TRANSLATE_NOOP("AdministratorLaunch", "Turn on auto start at boot first"));
     if (!allowed && !result.elevated)
         result.restartHint = result.launchHint;
     return result;
@@ -653,12 +673,13 @@ bool administratorOperationPending() {
 void setAdministratorRestartGuard(std::function<bool()> guard) {
     restartGuard = std::move(guard);
 }
-AdministratorResult changeStartupMode(StartupMode mode, const std::function<bool()>& persist) {
+AdministratorResult changeStartupMode(StartupMode mode, const std::function<bool()>& persist,
+                                      const std::function<bool()>& flushBeforeRestart) {
     if (app::distribution::isStoreManaged()) {
         if (mode == StartupMode::ElevatedTask)
             return failure(text(QT_TRANSLATE_NOOP(
                 "AdministratorLaunch",
-                "Administrator launch is unavailable in the Microsoft Store version.")));
+                "Administrator launch is unavailable in the Microsoft Store version")));
         const auto previous = AutoStartRegistration::snapshot();
         if (!previous.valid)
             return failure(previous.error);
@@ -669,11 +690,11 @@ AdministratorResult changeStartupMode(StartupMode mode, const std::function<bool
             return {true, false, {}};
         static_cast<void>(AutoStartRegistration::restore(previous, &error));
         return failure(
-            text(QT_TRANSLATE_NOOP("AdministratorLaunch", "Settings could not be saved.")));
+            text(QT_TRANSLATE_NOOP("AdministratorLaunch", "Settings could not be saved")));
     }
     if (operationPending)
         return failure(text(QT_TRANSLATE_NOOP("AdministratorLaunch",
-                                              "Another administrator operation is in progress.")));
+                                              "Another administrator operation is in progress")));
     QScopedValueRollback<bool> pending(operationPending, true);
 #ifdef Q_OS_WIN
     try {
@@ -683,7 +704,11 @@ AdministratorResult changeStartupMode(StartupMode mode, const std::function<bool
             if (!state.valid || !state.member)
                 return failure(text(QT_TRANSLATE_NOOP(
                     "AdministratorLaunch",
-                    "This feature requires membership in the Administrators group.")));
+                    "This feature requires membership in the Administrators group")));
+            if (mode == StartupMode::ElevatedTask && !state.elevated && flushBeforeRestart) {
+                return restartWithHelper(kEnableElevatedStartupAndRestart,
+                                         [&] { return flushBeforeRestart() && persist(); });
+            }
             // Even elevated callers use the same isolated transaction lifetime and protocol.
             return withHelper(QByteArray::number(static_cast<int>(mode)), persist);
         }
@@ -700,7 +725,7 @@ AdministratorResult changeStartupMode(StartupMode mode, const std::function<bool
                  if (persist())
                      return true;
                  *error =
-                     text(QT_TRANSLATE_NOOP("AdministratorLaunch", "Settings could not be saved."));
+                     text(QT_TRANSLATE_NOOP("AdministratorLaunch", "Settings could not be saved"));
                  return false;
              },
              [&previous](QString* error) {
@@ -714,41 +739,33 @@ AdministratorResult changeStartupMode(StartupMode mode, const std::function<bool
 #else
     Q_UNUSED(mode);
     Q_UNUSED(persist);
+    Q_UNUSED(flushBeforeRestart);
     return failure(text(QT_TRANSLATE_NOOP("AdministratorLaunch",
-                                          "Administrator launch is only supported on Windows.")));
+                                          "Administrator launch is only supported on Windows")));
 #endif
 }
 AdministratorResult restartAsAdministrator(const std::function<bool()>& flush) {
     if (app::distribution::isStoreManaged())
         return failure(text(QT_TRANSLATE_NOOP(
             "AdministratorLaunch",
-            "Administrator launch is unavailable in the Microsoft Store version.")));
+            "Administrator launch is unavailable in the Microsoft Store version")));
     const auto state = administratorState();
     if (state.elevated)
         return {true, false, {}};
     if (!state.valid || !state.member)
         return failure(text(
             QT_TRANSLATE_NOOP("AdministratorLaunch",
-                              "This feature requires membership in the Administrators group.")));
+                              "This feature requires membership in the Administrators group")));
     if (operationPending)
         return failure(text(QT_TRANSLATE_NOOP("AdministratorLaunch",
-                                              "Another administrator operation is in progress.")));
+                                              "Another administrator operation is in progress")));
     QScopedValueRollback<bool> pending(operationPending, true);
 #ifdef Q_OS_WIN
-    if (restartGuard && !restartGuard())
-        return failure(text(QT_TRANSLATE_NOOP(
-            "AdministratorLaunch",
-            "Finish capturing, recording, exporting, or updating before restarting.")));
-    return runRestartTransaction(
-        [](const std::function<bool()>& save) {
-            return withHelper(QByteArrayLiteral("restart"), save);
-        },
-        [&] { return (!restartGuard || restartGuard()) && flush(); },
-        [] { QCoreApplication::quit(); });
+    return restartWithHelper(QByteArrayLiteral("restart"), flush);
 #else
     Q_UNUSED(flush);
     return failure(text(QT_TRANSLATE_NOOP("AdministratorLaunch",
-                                          "Administrator launch is only supported on Windows.")));
+                                          "Administrator launch is only supported on Windows")));
 #endif
 }
 int dispatchAdministratorHelper(const QStringList& arguments) {
@@ -774,15 +791,13 @@ int dispatchAdministratorHelper(const QStringList& arguments) {
         const QByteArray operation = receive(socket);
         if (operation == "restart") {
             send(socket, QByteArrayLiteral("ready"));
-            if (receive(socket) != "commit") {
-                send(socket, QByteArrayLiteral("done"));
-                return 0;
-            }
-            send(socket, QByteArrayLiteral("done"));
-            return WaitForSingleObject(parent.value, 45000) == WAIT_OBJECT_0 ? -1 : 23;
+            return finishAdministratorHandoff(socket, parent.value, receive(socket) == "commit");
         }
-        if (operation != "0" && operation != "1" && operation != "2")
+        const bool restart = operation == kEnableElevatedStartupAndRestart;
+        if (!restart && operation != "0" && operation != "1" && operation != "2")
             return 24;
+        const auto mode =
+            restart ? StartupMode::ElevatedTask : static_cast<StartupMode>(operation.toInt());
         // A previous interrupted operation is reconciled to the parent's persisted selection.
         // The journal contains no executable, command line, or task XML to trust across elevation.
         if (QFile::exists(journalPath()) && !QFile::remove(journalPath()))
@@ -796,8 +811,6 @@ int dispatchAdministratorHelper(const QStringList& arguments) {
                                        return true;
                                    },
                                    [&](QString* error) {
-                                       const auto mode =
-                                           static_cast<StartupMode>(operation.toInt());
                                        if (mode == StartupMode::ElevatedTask)
                                            transaction.tasks.create();
                                        else if (mode == StartupMode::Registry)
@@ -816,8 +829,7 @@ int dispatchAdministratorHelper(const QStringList& arguments) {
             send(socket, result.error.toUtf8());
             return 26;
         }
-        send(socket, QByteArrayLiteral("done"));
-        return 0;
+        return finishAdministratorHandoff(socket, parent.value, restart && result.success);
     } catch (const std::exception& e) {
         try {
             send(socket, QByteArray(e.what()));
@@ -841,7 +853,7 @@ AdministratorResult reconcileStartupMode(StartupMode mode) {
         if (QFile::exists(journalPath()))
             return failure(text(QT_TRANSLATE_NOOP(
                 "AdministratorLaunch", "An interrupted startup change needs administrator "
-                                       "authorization. Reapply your startup setting.")));
+                                       "authorization. Reapply your startup setting")));
         if (mode == StartupMode::ElevatedTask) {
             QString error;
             if (!AutoStartRegistration::setEnabled(false, &error))
@@ -849,12 +861,12 @@ AdministratorResult reconcileStartupMode(StartupMode mode) {
             return task ? AdministratorResult{true, false, {}}
                         : failure(text(QT_TRANSLATE_NOOP(
                               "AdministratorLaunch", "Elevated auto-start needs repair. Turn "
-                                                     "Launch as administrator off and on again.")));
+                                                     "launch as administrator off and on again")));
         }
         if (task)
             return failure(text(QT_TRANSLATE_NOOP("AdministratorLaunch",
-                                                  "Elevated auto-start needs repair. Turn Launch "
-                                                  "as administrator off and on again.")));
+                                                  "Elevated auto-start needs repair. Turn launch "
+                                                  "as administrator off and on again")));
         QString error;
         if (mode == StartupMode::Registry && AutoStartRegistration::matchesExpectedCommand())
             return {true, false, {}};

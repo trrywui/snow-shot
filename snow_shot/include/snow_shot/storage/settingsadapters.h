@@ -1,6 +1,7 @@
 #ifndef SNOW_SHOT_STORAGE_SETTINGSADAPTERS_H
 #define SNOW_SHOT_STORAGE_SETTINGSADAPTERS_H
 
+#include "snow_shot/storage/exporttasks.h"
 #include "snow_shot/app/edition.h"
 #include "snow_shot/clouduploadconfiguration.h"
 #if SNOW_SHOT_ENABLE_API_CONFIGURATION
@@ -15,6 +16,7 @@
 #include <QColor>
 #include <QPoint>
 #include <QByteArray>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QMap>
@@ -26,6 +28,8 @@
 #include <optional>
 
 namespace snow_shot::storage {
+class ConfigurationStore;
+enum class ConfigurationWriteOrigin;
 class CloudUploadConfigurationSettings final {
   public:
     [[nodiscard]] CloudUploadSettings settings() const;
@@ -95,6 +99,8 @@ class ScreenshotColorPresetSettings final {
     bool setStrokeColors(const QVector<QColor>& colors) const;
     [[nodiscard]] QVector<QColor> fillColors() const;
     bool setFillColors(const QVector<QColor>& colors) const;
+    [[nodiscard]] QVector<QColor> highlightColors() const;
+    bool setHighlightColors(const QVector<QColor>& colors) const;
 };
 
 #if SNOW_SHOT_ENABLE_API_CONFIGURATION
@@ -167,8 +173,8 @@ class ShortcutSettings final {
     bool setScreenshot(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList screenshotDelay() const;
     bool setScreenshotDelay(const shortcuts::ShortcutBindingList& bindings) const;
-    [[nodiscard]] shortcuts::ShortcutBindingList screenshotFixed() const;
-    bool setScreenshotFixed(const shortcuts::ShortcutBindingList& bindings) const;
+    [[nodiscard]] shortcuts::ShortcutBindingList screenshotPinToScreen() const;
+    bool setScreenshotPinToScreen(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList screenshotOcr() const;
     bool setScreenshotOcr(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList screenshotOcrCopy() const;
@@ -178,12 +184,16 @@ class ShortcutSettings final {
     bool setScreenshotTranslation(const shortcuts::ShortcutBindingList& bindings) const;
 #endif
 
+    [[nodiscard]] shortcuts::ShortcutBindingList screenshotScrolling() const;
+    bool setScreenshotScrolling(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList screenshotCopy() const;
     bool setScreenshotCopy(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList screenshotSave() const;
     bool setScreenshotSave(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList screenshotQuickSave() const;
     bool setScreenshotQuickSave(const shortcuts::ShortcutBindingList& bindings) const;
+    shortcuts::ShortcutBindingList screenshotPinWindowToScreen() const;
+    bool setScreenshotPinWindowToScreen(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList screenshotFullScreen() const;
     bool setScreenshotFullScreen(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList screenshotFocusedWindow() const;
@@ -198,12 +208,18 @@ class ShortcutSettings final {
     bool setOpenCaptureHistory(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList switchWindowGroup() const;
     bool setSwitchWindowGroup(const shortcuts::ShortcutBindingList& bindings) const;
+    [[nodiscard]] shortcuts::ShortcutBindingList radialMenu() const;
+    bool setRadialMenu(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList globalCanvas() const;
     bool setGlobalCanvas(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList stitchSelectedImages() const;
     bool setStitchSelectedImages(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList splitSelectedImages() const;
     bool setSplitSelectedImages(const shortcuts::ShortcutBindingList& bindings) const;
+    [[nodiscard]] shortcuts::ShortcutBindingList editSelectedImages() const;
+    bool setEditSelectedImages(const shortcuts::ShortcutBindingList& bindings) const;
+    [[nodiscard]] shortcuts::ShortcutBindingList compressSelectedImages() const;
+    bool setCompressSelectedImages(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList openPinToScreenManagement() const;
     bool setOpenPinToScreenManagement(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList openSettings() const;
@@ -221,8 +237,13 @@ class ShortcutSettings final {
     bool setTranslateSelectedText(const shortcuts::ShortcutBindingList& bindings) const;
 #endif
 
-    [[nodiscard]] shortcuts::ShortcutBindingList toggleGlobalHotkeys() const;
-    bool setToggleGlobalHotkeys(const shortcuts::ShortcutBindingList& bindings) const;
+    [[nodiscard]] shortcuts::ShortcutBindingList toggleWindowUnderCursorAlwaysOnTop() const;
+    bool
+    setToggleWindowUnderCursorAlwaysOnTop(const shortcuts::ShortcutBindingList& bindings) const;
+    [[nodiscard]] shortcuts::ShortcutBindingList toggleGlobalShortcuts() const;
+    bool setToggleGlobalShortcuts(const shortcuts::ShortcutBindingList& bindings) const;
+    [[nodiscard]] shortcuts::ShortcutBindingList toggleGlobalMouse() const;
+    bool setToggleGlobalMouse(const shortcuts::ShortcutBindingList& bindings) const;
     [[nodiscard]] shortcuts::ShortcutBindingList toggleDisableOnFocusedFullscreenWindow() const;
     bool
     setToggleDisableOnFocusedFullscreenWindow(const shortcuts::ShortcutBindingList& bindings) const;
@@ -232,14 +253,16 @@ class GlobalShortcutSettings final {
   public:
     [[nodiscard]] bool disableOnFocusedFullscreenWindow() const;
     bool setDisableOnFocusedFullscreenWindow(bool disabled) const;
+    [[nodiscard]] QString fullscreenWindowFilter() const;
+    bool setFullscreenWindowFilter(const QString& filter) const;
+    [[nodiscard]] QStringList fullscreenDisableScope() const;
+    bool setFullscreenDisableScope(const QStringList& scope) const;
 };
 
 class ScreenshotSettings final {
   public:
-    [[nodiscard]] bool shutterSoundNotification() const;
-    bool setShutterSoundNotification(bool enabled) const;
-    [[nodiscard]] bool screenshotSoundNotification() const;
-    bool setScreenshotSoundNotification(bool enabled) const;
+    [[nodiscard]] QStringList shutterSoundTargets() const;
+    bool setShutterSoundTargets(const QStringList& targets) const;
 #if SNOW_SHOT_ENABLE_QR_RECOGNITION
     [[nodiscard]] bool autoRecognizeQrCode() const;
     bool setAutoRecognizeQrCode(bool enabled) const;
@@ -268,13 +291,19 @@ class ScreenshotSettings final {
     bool setMiddleMouseButtonAction(const QString& action) const;
     [[nodiscard]] bool quickSelectionModification() const;
     bool setQuickSelectionModification(bool enabled) const;
+    [[nodiscard]] QString hiDpiImageScaling() const;
+    bool setHiDpiImageScaling(const QString& mode) const;
     [[nodiscard]] QString selectionResizeMode() const;
     bool setSelectionResizeMode(const QString& mode) const;
-    [[nodiscard]] QStringList autoSaveAfterExecutionActions() const;
-    bool setAutoSaveAfterExecutionActions(const QStringList& actions) const;
-    [[nodiscard]] bool autoSaveAfterExecution(const QString& action) const;
+    [[nodiscard]] QStringList selectedExportTaskIds(ExportTrigger trigger) const;
+    bool setSelectedExportTaskIds(ExportTrigger trigger, const QStringList& ids) const;
+    [[nodiscard]] ExportTasks exportTasks(ExportTrigger trigger,
+                                          ScreenshotType type = ScreenshotType::All) const;
+    bool setExportTasks(ExportTrigger trigger, ExportTasks tasks) const;
     [[nodiscard]] bool copyImageFileToClipboard() const;
     bool setCopyImageFileToClipboard(bool enabled) const;
+    [[nodiscard]] bool keepAnnotationsEditableAfterPinningToScreen() const;
+    bool setKeepAnnotationsEditableAfterPinningToScreen(bool enabled) const;
     [[nodiscard]] QString imageSaveDirectory() const;
     bool setImageSaveDirectory(const QString& directory) const;
     [[nodiscard]] QString lastManualSaveDirectory() const;
@@ -306,6 +335,10 @@ class ScreenshotSettings final {
 
 class DrawingSettings final {
   public:
+    [[nodiscard]] bool syncToolColors() const;
+    bool setSyncToolColors(bool enabled) const;
+    // The remembered shared color, or the Shape creation stroke before first use.
+    [[nodiscard]] QColor sharedToolColor() const;
     [[nodiscard]] bool automaticallySelectNewlyCreatedElements() const;
     bool setAutomaticallySelectNewlyCreatedElements(bool enabled) const;
     [[nodiscard]] QStringList automaticSelectionExcludedTools() const;
@@ -323,10 +356,27 @@ class DrawingSettings final {
 // Applies partial updates across local shortcut scopes in one commit. Each affected
 // scope is validated against its complete resulting assignment before any values change.
 [[nodiscard]] bool setLocalShortcutValuesAtomic(const QMap<QString, QJsonValue>& values);
+[[nodiscard]] bool setLocalShortcutValuesAtomic(const QMap<QString, QJsonValue>& values,
+                                                ConfigurationWriteOrigin origin);
+[[nodiscard]] QString localShortcutConflictKey(const QMap<QString, QJsonValue>& current,
+                                               const QString& key,
+                                               const shortcuts::ShortcutBinding& binding);
+[[nodiscard]] bool localShortcutChangesValid(const QMap<QString, QJsonValue>& current,
+                                             const QMap<QString, QJsonValue>& changes,
+                                             bool validateUnchanged = false);
+
+// Keeps the shared color and per-tool appearance preferences consistent in one commit.
+// Also accepts drawing section reset values; disabling materializes the current color.
+[[nodiscard]] bool setDrawingStyleValues(QMap<QString, QJsonValue> values);
+[[nodiscard]] bool setDrawingStyleValues(QMap<QString, QJsonValue> values,
+                                         ConfigurationWriteOrigin origin);
+[[nodiscard]] bool applyDrawingColorPolicy(const ConfigurationStore& configuration,
+                                           QMap<QString, QJsonValue>& values);
 
 class ScreenshotShortcutSettings final {
   public:
-    [[nodiscard]] static bool isReservedShortcut(const shortcuts::ShortcutBinding& shortcut);
+    [[nodiscard]] static bool isReservedShortcut(const shortcuts::ShortcutBinding& shortcut,
+                                                 const QString& actionId = {});
     [[nodiscard]] static bool isReservedShortcutAllowed(const QString& actionId,
                                                         const shortcuts::ShortcutBinding& shortcut);
 
@@ -356,6 +406,7 @@ class ScreenshotShortcutSettings final {
     [[nodiscard]] shortcuts::ShortcutBindingList shortcuts(const QString& actionId) const;
     bool setShortcuts(const QString& actionId,
                       const shortcuts::ShortcutBindingList& bindings) const;
+    [[nodiscard]] shortcuts::ShortcutBindingMap activeShortcuts() const;
     [[nodiscard]] shortcuts::ShortcutBindingMap allShortcuts() const;
     bool setAllShortcutsAtomic(const shortcuts::ShortcutBindingMap& shortcutsByAction) const;
 };
@@ -383,7 +434,9 @@ class DrawingShortcutSettings final {
 
 class PinToScreenShortcutSettings final {
   public:
+    [[nodiscard]] static bool isReservedShortcut(const shortcuts::ShortcutBinding& shortcut);
     [[nodiscard]] static bool actionsMayConflict(const QString& first, const QString& second);
+    [[nodiscard]] shortcuts::ShortcutBindingList screenshotShortcuts(const QString& actionId) const;
     [[nodiscard]] shortcuts::ShortcutBindingList shortcuts(const QString& actionId) const;
     bool setShortcuts(const QString& actionId,
                       const shortcuts::ShortcutBindingList& bindings) const;
@@ -482,10 +535,14 @@ class ScreenshotUiSettings final {
     bool setScreenshotAreaTypeHintEnabled(bool enabled) const;
     [[nodiscard]] bool showGuidesByDefault() const;
     bool setShowGuidesByDefault(bool enabled) const;
+    [[nodiscard]] bool adaptiveGuideColors() const;
+    bool setAdaptiveGuideColors(bool enabled) const;
     [[nodiscard]] QColor cursorGuideLineColor() const;
     bool setCursorGuideLineColor(const QColor& color) const;
     [[nodiscard]] QColor selectionCenterGuideLineColor() const;
     bool setSelectionCenterGuideLineColor(const QColor& color) const;
+    [[nodiscard]] QColor selectionGridGuideLineColor() const;
+    bool setSelectionGridGuideLineColor(const QColor& color) const;
     [[nodiscard]] QColor monitorCenterGuideLineColor() const;
     bool setMonitorCenterGuideLineColor(const QColor& color) const;
     [[nodiscard]] QColor colorPickerCenterGuideLineColor() const;
@@ -538,6 +595,12 @@ class RecordingSettings final {
     bool setMouseTrailColor(const QColor& color) const;
     [[nodiscard]] QColor mouseClickColor() const;
     bool setMouseClickColor(const QColor& color) const;
+    [[nodiscard]] bool followMouse() const;
+    bool setFollowMouse(bool enabled) const;
+    [[nodiscard]] bool followMouseSmoothMovement() const;
+    bool setFollowMouseSmoothMovement(bool enabled) const;
+    [[nodiscard]] bool followMouseReduceJitter() const;
+    bool setFollowMouseReduceJitter(bool enabled) const;
     [[nodiscard]] bool webcamEnabled() const;
     bool setWebcamEnabled(bool enabled) const;
     [[nodiscard]] int webcamSize() const;
@@ -551,6 +614,14 @@ class RecordingSettings final {
     bool setWebcamOrientation(int orientation) const;
     [[nodiscard]] bool showKeyboard() const;
     bool setShowKeyboard(bool show) const;
+    [[nodiscard]] bool recordNumberKeys() const;
+    bool setRecordNumberKeys(bool enabled) const;
+    [[nodiscard]] bool recordLettersAndSymbols() const;
+    bool setRecordLettersAndSymbols(bool enabled) const;
+    [[nodiscard]] bool recordControlKeys() const;
+    bool setRecordControlKeys(bool enabled) const;
+    [[nodiscard]] bool preserveKeyboardShortcuts() const;
+    bool setPreserveKeyboardShortcuts(bool enabled) const;
     [[nodiscard]] bool mouseHighlightEnabled() const;
     bool setMouseHighlightEnabled(bool enabled) const;
     [[nodiscard]] bool recordMouseClicks() const;
@@ -642,8 +713,12 @@ struct DrawTemplate {
 
 class DrawTemplateSettings final {
   public:
+    [[nodiscard]] QJsonArray encodedTemplates() const;
+    [[nodiscard]] static QByteArray decodePayload(const QJsonObject& record);
     [[nodiscard]] QVector<DrawTemplate> templates() const;
     bool setTemplates(const QVector<DrawTemplate>& templates) const;
+    bool appendTemplate(const DrawTemplate& drawTemplate) const;
+    bool removeTemplate(qsizetype index, const QJsonObject& expected) const;
 };
 
 class PinToScreenSettings final {
@@ -665,6 +740,8 @@ class PinToScreenSettings final {
     bool setShowShadowByDefault(bool enabled) const;
     [[nodiscard]] bool showWindowButtons() const;
     bool setShowWindowButtons(bool enabled) const;
+    [[nodiscard]] bool shakeWindowToHideOthers() const;
+    bool setShakeWindowToHideOthers(bool enabled) const;
     [[nodiscard]] bool exitAnnotationModeBeforeClosing() const;
     bool setExitAnnotationModeBeforeClosing(bool enabled) const;
     [[nodiscard]] bool confirmBeforeClosingWindow() const;
@@ -697,6 +774,8 @@ class PinToScreenSettings final {
     bool setDuplicateContentAction(const QString& value) const;
     [[nodiscard]] QString textSelectionOnRecognitionResults() const;
     [[nodiscard]] bool setTextSelectionOnRecognitionResults(const QString& mode) const;
+    [[nodiscard]] bool quickAnnotationForSelectedText() const;
+    bool setQuickAnnotationForSelectedText(bool enabled) const;
     [[nodiscard]] bool automaticTextRecognition() const;
     bool setAutomaticTextRecognition(bool enabled) const;
     [[nodiscard]] bool autoResizeWindow() const;
@@ -737,6 +816,8 @@ class NetworkSettings final {
   public:
     [[nodiscard]] QString proxy() const;
     bool setProxy(const QString& proxy) const;
+    [[nodiscard]] QString httpProxy() const;
+    bool setHttpProxy(const QString& address) const;
 };
 } // namespace snow_shot::storage
 

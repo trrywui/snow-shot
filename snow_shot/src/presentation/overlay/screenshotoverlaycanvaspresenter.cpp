@@ -1,6 +1,7 @@
 #include "snow_shot/presentation/screenshotcursorimagesource.h"
 #include "snow_shot/presentation/screenshotoverlaycanvaspresenter.h"
 
+#include "snow_shot/platform/screenshotnative.h"
 #include "snow_shot/presentation/screenshotcanvastoolstyles.h"
 #include "snow_shot/presentation/screenshotcanvasrenderer.h"
 #include "snow_draw_engine_qt/snow_canvas_widget.h"
@@ -37,6 +38,9 @@ void ScreenshotOverlayCanvasPresenter::clearOverlayCanvas(ScreenshotOverlayWindo
     }
 
     overlay->resetScreenshotRendering();
+    if (m_selectionGridGuideOwner == overlay) {
+        m_selectionGridGuideOwner.clear();
+    }
     overlay->canvas()->cancelActiveTextEditing();
     overlay->canvas()->clearRenderState();
     overlay->canvas()->clearCursorForLayer(SnowCanvasCursorLayer::Host);
@@ -234,9 +238,18 @@ void showCapturedImageOverlayNow(ScreenshotOverlayWindow& overlay, bool framePac
     if (!showOverlayWindow(overlay, framePaced, generation)) {
         return;
     }
+    const QPointer<ScreenshotOverlayWindow> currentOverlay(&overlay);
     raiseOverlayWindow(overlay);
+#ifdef Q_OS_MACOS
+    // The initial image and selection have been painted. Submit the Cocoa
+    // transaction now so WindowServer can present the overlay this turn.
+    if (!framePaced && currentOverlay && currentOverlay->isPresentationCurrent(generation) &&
+        currentOverlay->isVisible()) {
+        snow_shot::platform::flushScreenshotPresentationTransactions(*currentOverlay);
+    }
+#endif
     // Cursor ownership follows the live pointer, independently of keyboard ownership.
-    commitInitialSelectionCursorOn(&overlay, generation);
+    commitInitialSelectionCursorOn(currentOverlay.data(), generation);
 }
 
 void showCapturedImageOverlayDeferred(ScreenshotOverlayWindow* overlay, bool framePaced,
@@ -506,6 +519,7 @@ void ScreenshotOverlayCanvasPresenter::updateGuideLinesAtGlobalPosition(
 
 void ScreenshotOverlayCanvasPresenter::clearGuideLines(
     const ScreenshotDisplaySession& displaySession) const {
+    updateSelectionGridGuide(nullptr, {}, Qt::transparent);
     const QPointer<ScreenshotOverlayWindow> previousOwner = m_guideLineOwner;
     m_guideLineOwner = nullptr;
     if (previousOwner != nullptr) {
@@ -519,6 +533,18 @@ void ScreenshotOverlayCanvasPresenter::clearGuideLines(
             overlay->canvas()->setCanvasSnapGuideTargets({});
         }
     });
+}
+
+void ScreenshotOverlayCanvasPresenter::updateSelectionGridGuide(ScreenshotOverlayWindow* owner,
+                                                                const QRectF& bounds,
+                                                                const QColor& color) const {
+    if (m_selectionGridGuideOwner && m_selectionGridGuideOwner != owner) {
+        m_selectionGridGuideOwner->setSelectionGridGuide({}, Qt::transparent);
+    }
+    m_selectionGridGuideOwner = owner;
+    if (owner != nullptr) {
+        owner->setSelectionGridGuide(bounds, color);
+    }
 }
 
 void ScreenshotOverlayCanvasPresenter::setOverlayCursor(
@@ -572,7 +598,7 @@ void ScreenshotOverlayCanvasPresenter::setOverlayEffectCursor(
         handle == ScreenshotSelectionEffectHandle::Width
             ? adqt::icons::makeCursor(
                   snow_shot::presentation::icons::custom::cursor::SelectionShadowCursor(),
-                  QSize(32, 32), QPoint(3, 3), dpr)
+                  QSize(32, 32), QPoint(14, 10), dpr)
             : snowCanvasCornerRadiusCursor(dpr);
     canvas->setCursorForLayer(SnowCanvasCursorLayer::Host, cursor);
 }
@@ -749,7 +775,7 @@ void ScreenshotOverlayCanvasPresenter::setTextStyle(const ScreenshotDisplaySessi
         });
 }
 
-void ScreenshotOverlayCanvasPresenter::setSerialNumberStyle(
+void ScreenshotOverlayCanvasPresenter::setSequenceNumberStyle(
     const ScreenshotDisplaySession& displaySession, const SnowCanvasSerialNumberStyle& style,
     std::optional<quint32> properties) const {
     displaySession.forEachOverlay(
@@ -766,8 +792,8 @@ void ScreenshotOverlayCanvasPresenter::setSerialNumberStyle(
 }
 
 namespace {
-void adjustSelectedSerialNumbersForDisplaySession(const ScreenshotDisplaySession& displaySession,
-                                                  qint64 delta) {
+void adjustSelectedSequenceNumbersForDisplaySession(const ScreenshotDisplaySession& displaySession,
+                                                    qint64 delta) {
     displaySession.forEachOverlay([delta](qsizetype, ScreenshotOverlayWindow* overlay) {
         if (overlay->canvas() != nullptr) {
             overlay->canvas()->adjustSelectedSerialNumbers(delta);
@@ -776,13 +802,13 @@ void adjustSelectedSerialNumbersForDisplaySession(const ScreenshotDisplaySession
 }
 } // namespace
 
-void ScreenshotOverlayCanvasPresenter::adjustSelectedSerialNumbers(
+void ScreenshotOverlayCanvasPresenter::adjustSelectedSequenceNumbers(
     const ScreenshotDisplaySession& displaySession, qint64 delta) const {
-    adjustSelectedSerialNumbersForDisplaySession(displaySession, delta);
+    adjustSelectedSequenceNumbersForDisplaySession(displaySession, delta);
 }
 
 namespace {
-void createTextForSelectedSerialNumberForDisplaySession(
+void createTextForSelectedSequenceNumberForDisplaySession(
     const ScreenshotDisplaySession& displaySession) {
     displaySession.forEachOverlay([](qsizetype, ScreenshotOverlayWindow* overlay) {
         if (overlay->canvas() != nullptr) {
@@ -792,9 +818,9 @@ void createTextForSelectedSerialNumberForDisplaySession(
 }
 } // namespace
 
-void ScreenshotOverlayCanvasPresenter::createTextForSelectedSerialNumber(
+void ScreenshotOverlayCanvasPresenter::createTextForSelectedSequenceNumber(
     const ScreenshotDisplaySession& displaySession) const {
-    createTextForSelectedSerialNumberForDisplaySession(displaySession);
+    createTextForSelectedSequenceNumberForDisplaySession(displaySession);
 }
 
 void ScreenshotOverlayCanvasPresenter::reorderSelectedElements(

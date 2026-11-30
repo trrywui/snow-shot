@@ -7,6 +7,7 @@
 #include "mcpreplayregistry_p.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/capturehistoryrepository.h"
+#include "snow_shot/storage/cloudsyncconfiguration.h"
 #include "snow_shot/storage/configurationarchive.h"
 #if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
 #include "snow_shot/translation/translationservice.h"
@@ -27,6 +28,7 @@
 #include <QScreen>
 #include <QSysInfo>
 #include <QThreadPool>
+#include <QTimer>
 #include <algorithm>
 #include <atomic>
 
@@ -117,14 +119,10 @@ QJsonObject updateJson(update::UpdateService* service) {
             {QStringLiteral("version"), status.version},
             {QStringLiteral("received_bytes"), status.received},
             {QStringLiteral("total_bytes"), status.total},
-#ifdef Q_OS_MACOS
-            {QStringLiteral("installation"), QStringLiteral("official_website")}
-#else
-            {QStringLiteral("installation"), service->managedByStore()
-                                                 ? QStringLiteral("microsoft_store")
-                                                 : QStringLiteral("native_updater")}
-#endif
-    };
+            {QStringLiteral("installation"),
+             service->managedByStore()         ? QStringLiteral("microsoft_store")
+             : service->capabilities().install ? QStringLiteral("native_updater")
+                                               : QStringLiteral("official_website")}};
 }
 } // namespace
 
@@ -575,6 +573,8 @@ void McpApplicationService::Impl::handle(const ScreenshotMcpRequest& request,
     } else if (method == u"snow_shot_settings_update") {
         const auto values = params.value(QStringLiteral("values")).toObject();
         QMap<QString, QVariant> drafts;
+        QMap<QString, QJsonValue> bindingValues;
+        QStringList bindingFields;
         QHash<QString, AuxiliaryIntegerSetting> auxiliaries;
         for (const auto& field : ports.settings->registry().fields())
             if (const auto auxiliary = auxiliaryIntegerSetting(field))
@@ -598,11 +598,22 @@ void McpApplicationService::Impl::handle(const ScreenshotMcpRequest& request,
                 return;
             }
             drafts.insert(it.key(), value);
+            if (field &&
+                (field->kind == settings::SettingsFieldKind::ShortcutAction ||
+                 field->kind == settings::SettingsFieldKind::LocalShortcut) &&
+                storage::cloudSettingSupported(field->configurationKey)) {
+                bindingValues.insert(field->configurationKey, settingsJson(value));
+                bindingFields.append(it.key());
+            }
         }
         if (drafts.isEmpty()) {
             error(QStringLiteral("invalid_parameters"), QStringLiteral("values"));
             return;
         }
+        const bool hasContextMenuShortcut =
+            std::any_of(bindingValues.keyBegin(), bindingValues.keyEnd(), [](const QString& key) {
+                return key.startsWith(u"context_menu_shortcuts/");
+            });
         if (!expected) {
             error(QStringLiteral("revision_required"));
             return;
@@ -623,12 +634,32 @@ void McpApplicationService::Impl::handle(const ScreenshotMcpRequest& request,
         const bool accepted = configuration().mutateIfRevision(
             *expected,
             [&] {
+                bool bindingsApplied = false;
                 for (auto it = drafts.cbegin(); it != drafts.cend(); ++it) {
+                    if (bindingValues.size() > 1 && bindingFields.contains(it.key())) {
+                        if (bindingsApplied)
+                            continue;
+                        auto& store = configuration();
+                        if (!storage::cloudSettingShortcutChangesValid(store.snapshot(),
+                                                                       bindingValues) ||
+                            !(hasContextMenuShortcut
+                                  ? ports.settings->applyContextMenuShortcutBatch(bindingValues)
+                                  : store.setValues(bindingValues))) {
+                            rejected = it.key();
+                            return false;
+                        }
+                        for (const auto& id : bindingFields)
+                            ports.settings->refreshField(id);
+                        applied.append(bindingFields);
+                        bindingsApplied = true;
+                        continue;
+                    }
                     const auto auxiliary = auxiliaries.constFind(it.key());
-                    const bool submitted = auxiliary == auxiliaries.cend()
-                                               ? ports.settings->submitDraft(it.key(), it.value())
-                                               : ports.settings->applyIntegerValue(
-                                                     auxiliary->binding, it.value().toInt());
+                    const bool submitted =
+                        auxiliary == auxiliaries.cend()
+                            ? ports.settings->submitExplicitDraft(it.key(), it.value())
+                            : ports.settings->applyIntegerValue(auxiliary->binding,
+                                                                it.value().toInt());
                     if (!submitted) {
                         rejected = it.key();
                         return false;
@@ -783,19 +814,18 @@ void McpApplicationService::Impl::handle(const ScreenshotMcpRequest& request,
     } else if (method == u"snow_shot_updates_status") {
         finish(updateJson(ports.updates));
     } else if (method == u"snow_shot_updates_action") {
-        if (!ports.updates || ports.updates->managedByStore()) {
+        if (!ports.updates || !ports.updates->capabilities().check) {
             error(QStringLiteral("unsupported"));
             return;
         }
         const auto action = params.value(QStringLiteral("action")).toString();
         if (action == u"check" || action == u"download") {
-#ifdef Q_OS_MACOS
-            if (action == u"download") {
+            if (action == u"download" && !ports.updates->capabilities().download) {
                 error(QStringLiteral("unsupported"));
                 return;
             }
-#endif
-            if (ports.updates->busy() || !activeUpdateJob.isEmpty()) {
+            if (ports.updates->busy() || !activeUpdateJob.isEmpty() ||
+                (action == u"check" && !ports.updates->canCheck())) {
                 error(QStringLiteral("busy"));
                 return;
             }
@@ -868,6 +898,10 @@ void McpApplicationService::Impl::handle(const ScreenshotMcpRequest& request,
             if (!lifetime)
                 return;
         } else if (action == u"apply") {
+            if (!ports.updates->capabilities().install) {
+                error(QStringLiteral("unsupported"));
+                return;
+            }
             if (ports.updates->status().state != update::UpdateState::Ready) {
                 error(QStringLiteral("invalid_state"));
                 return;
@@ -1081,24 +1115,33 @@ void McpApplicationService::Impl::handle(const ScreenshotMcpRequest& request,
                 const bool ok = configuration().mutateIfRevision(
                     revision,
                     [&] {
-                        read.preserveOmittedCredentials(configuration().snapshot());
+                        const auto current = configuration().snapshot();
+                        read.preserveOmittedDirectories(current);
+                        read.preserveOmittedCredentials(current);
                         return ports.settings->importConfigurationSnapshot(
-                            read.values, read.schemaVersion, &runtimeCompletion);
+                            read.values, read.schemaVersion, &runtimeCompletion,
+                            &read.explicitlyImported);
                     },
                     &conflict);
                 if (!guard)
                     return;
                 if (runtimeCompletion.valid()) {
                     ++admittedWork;
-                    auto* runtimeWatcher = new QFutureWatcher<storage::StorageResult>(&q);
+                    // Native login-item completion needs the GUI event loop. A pool worker
+                    // waiting on get() would deadlock shutdown's waitForDone().
+                    auto* poll = new QTimer(&q);
+                    poll->setInterval(16);
                     QObject::connect(
-                        runtimeWatcher, &QFutureWatcher<storage::StorageResult>::finished, &q,
-                        [this, runtimeWatcher, id, ok] {
-                            const auto result = runtimeWatcher->result();
-                            runtimeWatcher->deleteLater();
+                        poll, &QTimer::timeout, &q, [this, poll, runtimeCompletion, id, ok] {
+                            if (!stopping && runtimeCompletion.wait_for(std::chrono::milliseconds(
+                                                 0)) != std::future_status::ready)
+                                return;
+                            poll->stop();
+                            poll->deleteLater();
                             --admittedWork;
                             if (stopping)
                                 return;
+                            const auto result = runtimeCompletion.get();
                             if (ok && result.success)
                                 ports.jobs->complete(
                                     id, {{QStringLiteral("revision"),
@@ -1106,8 +1149,7 @@ void McpApplicationService::Impl::handle(const ScreenshotMcpRequest& request,
                             else
                                 ports.jobs->fail(id, QStringLiteral("storage_failed"));
                         });
-                    runtimeWatcher->setFuture(runMcpWork(
-                        &workers, [runtimeCompletion] { return runtimeCompletion.get(); }));
+                    poll->start();
                 } else if (ok)
                     ports.jobs->complete(id, {{QStringLiteral("revision"),
                                                static_cast<qint64>(configuration().revision())}});
@@ -1115,24 +1157,32 @@ void McpApplicationService::Impl::handle(const ScreenshotMcpRequest& request,
                     ports.jobs->fail(id, conflict ? QStringLiteral("stale_revision")
                                                   : QStringLiteral("storage_failed"));
             });
-        watcher->setFuture(runMcpWork(&workers, [path = file.absoluteFilePath()] {
-            return storage::ConfigurationArchive::read(path);
-        }));
+        watcher->setFuture(runMcpWork(
+            &workers, [path = file.absoluteFilePath(),
+                       scope = configuration()
+                                   .defaultValue(QStringLiteral("system/context_menu_mode"))
+                                   .toString()] {
+                return storage::ConfigurationArchive::read(path, scope);
+            }));
         finish({{QStringLiteral("job_id"), id}});
     } else if (method == u"snow_shot_settings_action" || method == u"snow_shot_storage_cleanup") {
         settings::SettingsActionBinding binding;
         if (method == u"snow_shot_settings_action") {
-            const auto* field = ports.settings->registry().field(
-                params.value(QStringLiteral("field_id")).toString());
+            const QString fieldId = params.value(QStringLiteral("field_id")).toString();
+            const auto* field = ports.settings->registry().field(fieldId);
             const auto* action =
                 field && field->definition
                     ? std::get_if<settings::SettingsActionDefinition>(&field->definition->payload)
                     : nullptr;
-            if (!action) {
+            if (action) {
+                binding = action->binding;
+            } else if (fieldId == u"storage.clear-thumbnails") {
+                // Preserve cleanup callers after retiring the visible settings row.
+                binding = settings::SettingsActionBinding::ClearThumbnailCache;
+            } else {
                 error(QStringLiteral("invalid_parameters"), QStringLiteral("field_id"));
                 return;
             }
-            binding = action->binding;
         } else {
             const auto kind = params.value(QStringLiteral("kind")).toString();
             if (kind == u"history")
@@ -1186,10 +1236,6 @@ void McpApplicationService::Impl::handle(const ScreenshotMcpRequest& request,
             completion(std::move(response));
             return;
         }
-        if (binding == settings::SettingsActionBinding::OpenLoginItemSettings) {
-            change([&] { return ports.settings->triggerAction(binding); });
-            return;
-        }
         const auto id = ports.jobs->start(request.connectionId, method);
         if (!lifetime)
             return;
@@ -1216,7 +1262,7 @@ void McpApplicationService::Impl::handle(const ScreenshotMcpRequest& request,
             if (observation)
                 observation->deleteLater();
         };
-        if (binding == settings::SettingsActionBinding::CopyTodayLog) {
+        if (binding == settings::SettingsActionBinding::ExportLogs) {
             QObject::connect(
                 ports.settings, &settings::SettingsRuntimeSession::actionFinished, observation,
                 [this, observation = QPointer<QObject>(observation), id,
@@ -1268,7 +1314,7 @@ void McpApplicationService::Impl::handle(const ScreenshotMcpRequest& request,
                 {QStringLiteral("revision"), static_cast<qint64>(configuration().revision())}});
         if (!lifetime)
             return;
-        if (binding != settings::SettingsActionBinding::CopyTodayLog && !cache)
+        if (binding != settings::SettingsActionBinding::ExportLogs && !cache)
             observe();
     } else if (method == u"snow_shot_templates_list") {
         const auto kind = params.value(QStringLiteral("kind")).toString();

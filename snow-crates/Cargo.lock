@@ -2135,6 +2135,7 @@ name = "snow-capture"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "cc",
  "criterion",
  "crossbeam-channel",
  "half",
@@ -2265,7 +2266,7 @@ dependencies = [
 
 [[package]]
 name = "snow-ocr-process"
-version = "1.2.1"
+version = "1.5.3"
 dependencies = [
  "memmap2",
  "num_cpus",
@@ -2728,6 +2729,7 @@ dependencies = [
  "serde",
  "serde_json",
  "snow-core",
+ "snow-memory",
 ]
 
 [[package]]

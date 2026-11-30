@@ -1,39 +1,39 @@
 #include "screenshotcaptureworker.h"
+#include "snow_shot/diagnostics/diagnostics.h"
 #include "snow_shot/presentation/capture/screenshotcapturepolicy.h"
 #include "snow_shot/presentation/screenshotcapturecoordinator.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/settingsadapters.h"
-#include "snow_shot/diagnostics/diagnostics.h"
 
 #include "snow_capture.h"
 
 #include <QCoreApplication>
-#include <QEventLoop>
 #include <QDir>
+#include <QFileInfo>
+#include <QEventLoop>
 #include <QFile>
 #include <QJsonDocument>
 #include <QSemaphore>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QThread>
 
 #include <array>
 #include <atomic>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <optional>
 
 struct SnowCaptureDesktopLayoutImpl {
-    std::uint32_t displayId = 1;
-    std::uint8_t source = 0;
+    uint32_t displayId = 1;
 };
 
 struct SnowCaptureDesktopSessionImpl {
     SnowCaptureDesktopSessionConfig config{};
     bool prepared = false;
     QVector<std::uint32_t> excludedWindowIds;
-    std::uint32_t cachedDisplayId = 1;
-    std::uint64_t cachedTopologyBefore = 1;
-    std::uint64_t cachedTopologyAfter = 1;
+    uint32_t cachedDisplayId = 1;
 };
 
 struct SnowCaptureFrameLeaseImpl {
@@ -45,7 +45,7 @@ struct SnowCaptureScreenshotResultImpl {
     uint8_t backend = SNOW_CAPTURE_BACKEND_AUTO;
     uint8_t pixelFormat = SNOW_CAPTURE_PIXEL_FORMAT_RGBA8;
     SnowCaptureFrameLease frame;
-    std::uint32_t displayId = 1;
+    uint32_t displayId = 1;
 };
 
 struct SnowCaptureCancellationTokenImpl {
@@ -60,17 +60,21 @@ namespace {
 int created = 0;
 int destroyed = 0;
 int captured = 0;
+int layoutRefreshes = 0;
+uint32_t actualDisplayId = 1;
+int preparations = 0;
+bool failLayoutRefresh = false;
 int leases = 0;
 bool failCreation = false;
 bool failCapture = false;
+bool failPreparation = false;
+bool failReset = false;
+thread_local const char* lastError = "injected native capture failure";
 bool invalidLayout = false;
-bool failLayoutRefresh = false;
-std::uint32_t initialDisplayId = 1;
-std::uint32_t refreshedDisplayId = 1;
-std::uint64_t observedTopology = 1;
-int layoutRefreshes = 0;
 uint8_t preparedBackend = SNOW_CAPTURE_BACKEND_AUTO;
 uint8_t refreshedBackend = SNOW_CAPTURE_BACKEND_AUTO;
+std::optional<uint8_t> secondDisplayBackend;
+uint8_t displayAutoBackend = SNOW_CAPTURE_BACKEND_GDI;
 uint32_t capturedFlags = 0;
 QVector<std::uint32_t> capturedWindowIds;
 std::atomic<uint8_t> liveCursorPixel{71};
@@ -81,6 +85,9 @@ bool failCursorComposition = false;
 bool blockCapture = false;
 QSemaphore captureEntered;
 QSemaphore resumeCapture;
+bool blockSessionDestroy = false;
+QSemaphore sessionDestroyEntered;
+QSemaphore resumeSessionDestroy;
 
 void require(bool condition, const char* message) {
     if (!condition) {
@@ -94,20 +101,24 @@ void setMode(const char* mode) {
             "failed to update screenshot API mode");
 }
 
-ScreenshotCaptureResult capture(ScreenshotCaptureWorker& worker, bool restoreColors = false,
-                                bool captureCursor = false,
-                                std::shared_ptr<SnowCaptureCursorSnapshot> cursorSnapshot = {},
-                                const QVector<std::uint32_t>& excludedWindowIds = {}) {
+ScreenshotCaptureResult
+capture(ScreenshotCaptureWorker& worker, bool restoreColors = false, bool captureCursor = false,
+        std::shared_ptr<SnowCaptureCursorSnapshot> cursorSnapshot = {},
+        const QVector<std::uint32_t>& excludedWindowIds = {}, quint64 layoutRevision = 0,
+        ScreenshotCapturePurpose purpose = ScreenshotCapturePurpose::Initial) {
     ScreenshotCaptureCoordinator coordinator;
     ScreenshotCaptureResult result;
     bool received = false;
     int layouts = 0;
+    quint32 layoutDisplayId = 0;
+    const qsizetype displayCount = secondDisplayBackend ? 2 : 1;
     QObject::connect(
         &coordinator, &ScreenshotCaptureCoordinator::layoutReady, &coordinator,
         [&](const ScreenshotCaptureLayout& layout) {
             require(!received && layout.requestId == 42 && layout.generation == 42 &&
-                        layout.displays.size() == 1,
+                        layout.displays.size() == displayCount,
                     "native layout must be queued before frames with the same request identity");
+            layoutDisplayId = layout.displays.first().nativeDisplayId;
             ++layouts;
         });
     QObject::connect(&coordinator, &ScreenshotCaptureCoordinator::captureFinished, &coordinator,
@@ -121,11 +132,22 @@ ScreenshotCaptureResult capture(ScreenshotCaptureWorker& worker, bool restoreCol
     request.captureCursor = captureCursor;
     request.cursorSnapshot = std::move(cursorSnapshot);
     request.excludedWindowIds = excludedWindowIds;
+    request.layoutRevision = layoutRevision;
+    request.purpose = purpose;
     worker.capture(request, &coordinator, nullptr);
     QCoreApplication::sendPostedEvents(&coordinator);
-    require(received && result.requestId == request.requestId, "capture result was not delivered");
-    require(!result.succeeded || layouts == 1,
-            "successful initial capture must publish exactly one layout");
+    require(received && result.requestId == request.requestId &&
+                result.layoutRevision == layoutRevision,
+            "capture result lost its request or layout revision");
+    require(!result.succeeded || layouts == (purpose == ScreenshotCapturePurpose::Initial ? 1 : 0),
+            "only an initial capture publishes a layout before the frames");
+#ifdef Q_OS_MACOS
+    if (result.succeeded && purpose == ScreenshotCapturePurpose::Initial)
+        require(result.displays.first().nativeDisplayId == layoutDisplayId,
+                "the first frame and published layout must use the same refreshed display ID");
+#else
+    Q_UNUSED(layoutDisplayId)
+#endif
     return result;
 }
 
@@ -165,22 +187,65 @@ void invalidLayoutDoesNotAcquireFrames() {
     require(capture(worker).succeeded, "valid layout must recover on the next invocation");
 }
 
+uint8_t actualBackend(uint8_t preference) {
+    return preference == SNOW_CAPTURE_SCREENSHOT_BACKEND_DISPLAY_AUTO ? displayAutoBackend
+                                                                      : preference;
+}
+
 void requireBackend(ScreenshotCaptureWorker& worker, uint8_t expected) {
     const auto result = capture(worker);
     require(result.succeeded && result.displays.size() == 1, "capture did not return a display");
-    require(static_cast<uint8_t>(result.displays.front().backend) == expected,
+    require(static_cast<uint8_t>(result.displays.front().backend) == actualBackend(expected),
             "regular screenshot used the previous API mode's backend");
     require(!result.displays.front().image.isNull(), "capture did not retain the frame");
 }
 
 uint8_t backendFor(const char* mode) {
     namespace policy = snow_shot::presentation::capture;
-    auto requested = policy::screenshotApiModeFromValue(mode);
-    if (requested == policy::ScreenshotApiMode::Auto) {
-        requested = policy::resolveAutoScreenshotApiMode();
-    }
+    const auto requested = policy::screenshotApiModeFromValue(mode);
     return policy::nativeBackendForNormalScreenshot(requested);
 }
+
+#ifdef Q_OS_WIN
+void captureLogRecordsActualBackendPerDisplay(const QString& logDirectory) {
+    using namespace snow_shot::diagnostics;
+    DiagnosticsOptions options;
+    options.directories = {logDirectory};
+    options.enableCrashCapture = false;
+    options.installMessageHandler = false;
+    options.mirrorToConsole = false;
+    auto& diagnostics = DiagnosticsService::instance();
+    require(diagnostics.initialize(options), "capture diagnostics did not initialize");
+
+    setMode("wgc");
+    ScreenshotCaptureWorker worker;
+    secondDisplayBackend = SNOW_CAPTURE_BACKEND_GDI;
+    const auto result = capture(worker);
+    secondDisplayBackend.reset();
+    require(result.succeeded && result.displays.size() == 2,
+            "capture did not return both displays");
+    require(diagnostics.flush(), "capture diagnostics did not flush");
+
+    QFile file(diagnostics.status().currentFile);
+    require(file.open(QIODevice::ReadOnly), "capture diagnostics log could not be read");
+    QJsonObject finished;
+    while (!file.atEnd()) {
+        const auto event = QJsonDocument::fromJson(file.readLine()).object();
+        if (event.value(QStringLiteral("event")) == QStringLiteral("capture.finished")) {
+            finished = event.value(QStringLiteral("fields")).toObject();
+            break;
+        }
+    }
+    require(finished.value(QStringLiteral("operation")).toString() == QStringLiteral("42") &&
+                finished.value(QStringLiteral("preferred_backend")).toInt() ==
+                    SNOW_CAPTURE_BACKEND_WGC &&
+                finished.value(QStringLiteral("display_backends")).toString() ==
+                    QStringLiteral("2,3"),
+            "capture log must contain the preferred and actual backend codes in display order");
+    file.close();
+    diagnostics.shutdown();
+}
+#endif
 
 void changedModeReplacesPrewarmedSession() {
     setMode("dxgi");
@@ -205,13 +270,30 @@ void allModeTransitionsApplyWithoutRestart() {
             const int replacements = backendFor(before) == backendFor(after) ? 0 : 1;
             require(created == previousCreated + replacements &&
                         destroyed == previousDestroyed + replacements,
-                    "session reuse must depend on the resolved capture backend");
+                    "session reuse must depend on the requested capture policy");
             requireBackend(worker, backendFor(after));
             require(created == previousCreated + replacements,
                     "unchanged API mode discarded the warm capture session");
         }
     }
 }
+
+#ifdef Q_OS_WIN
+void autoModeKeepsTheSessionWhenTheNativeBackendChanges() {
+    setMode("auto");
+    ScreenshotCaptureWorker worker;
+    worker.prepare(1, {});
+    require(preparedBackend == SNOW_CAPTURE_SCREENSHOT_BACKEND_DISPLAY_AUTO,
+            "Auto must be passed through during prewarming");
+    const int previousCreated = created;
+    requireBackend(worker, SNOW_CAPTURE_BACKEND_GDI);
+    displayAutoBackend = SNOW_CAPTURE_BACKEND_WGC;
+    requireBackend(worker, SNOW_CAPTURE_BACKEND_WGC);
+    displayAutoBackend = SNOW_CAPTURE_BACKEND_GDI;
+    requireBackend(worker, SNOW_CAPTURE_BACKEND_GDI);
+    require(created == previousCreated, "native Auto changes must reuse the prewarmed session");
+}
+#endif
 
 void colorRestorationAppliesAcrossBackendChanges() {
     ScreenshotCaptureWorker worker;
@@ -273,6 +355,121 @@ void failedReplacementDoesNotCaptureWithOldBackend() {
     requireBackend(worker, backendFor("gdi"));
 }
 
+#ifdef Q_OS_WIN
+void displayRecoveryMovesPreparationOffTheHotkey() {
+    setMode("gdi");
+    ScreenshotCaptureWorker worker;
+    const int initialCaptures = captured;
+    const int initialPreparations = preparations;
+    worker.refreshLayout(8, {});
+    require(captured == initialCaptures && preparations == initialPreparations + 1,
+            "idle recovery must prepare the backend without sampling the screen");
+    int before = layoutRefreshes;
+    require(capture(worker, false, false, {}, {}, 8).succeeded && layoutRefreshes == before &&
+                captured == initialCaptures + 1,
+            "the queued hotkey must use the refreshed layout and acquire its own frame");
+    worker.refreshLayout(9, {});
+    before = layoutRefreshes;
+    const int beforeCapturing = preparations;
+    require(capture(worker, false, false, {}, {}, 10).succeeded && layoutRefreshes == before + 1 &&
+                preparations == beforeCapturing + 1,
+            "a newer display change must force another layout snapshot");
+    require(capture(worker, false, false, {}, {}, 10).succeeded && layoutRefreshes == before + 1,
+            "successive captures of an applied revision must reuse the session layout");
+    require(
+        capture(worker, false, false, {}, {}, 10, ScreenshotCapturePurpose::Recapture).succeeded &&
+            (capturedFlags & SNOW_CAPTURE_SCREENSHOT_REQUEST_REFRESH_LAYOUT),
+        "recapture must force native enumeration even for an already applied revision");
+    failLayoutRefresh = true;
+    worker.refreshLayout(11, {});
+    failLayoutRefresh = false;
+    before = layoutRefreshes;
+    require(capture(worker, false, false, {}, {}, 11).succeeded && layoutRefreshes == before + 1,
+            "failed background enumeration must be retried at capture");
+    worker.refreshLayout(12, {});
+    setMode("wgc");
+    before = layoutRefreshes;
+    require(capture(worker, false, false, {}, {}, 12).succeeded && layoutRefreshes == before + 1,
+            "a replacement session must not inherit another session's refresh");
+    failPreparation = true;
+    worker.refreshLayout(13, {});
+    failPreparation = false;
+    const int oldSessions = created;
+    require(capture(worker, false, false, {}, {}, 13).succeeded && created == oldSessions + 1,
+            "failed backend recovery must allow capture to create a usable session");
+}
+#elif defined(Q_OS_MACOS)
+void nativeLayoutTracePreservesIdsAndOriginalErrors() {
+    const QString temporaryRoot = QFileInfo(QDir::tempPath()).canonicalFilePath();
+    QTemporaryDir directory(
+        QDir(temporaryRoot).filePath(QStringLiteral("snow-native-trace-XXXXXX")));
+    require(directory.isValid(), "native trace directory");
+    auto& diagnostics = snow_shot::diagnostics::DiagnosticsService::instance();
+    snow_shot::diagnostics::DiagnosticsOptions options;
+    options.directories = {directory.path()};
+    options.enableCrashCapture = false;
+    options.installMessageHandler = false;
+    options.mirrorToConsole = false;
+    require(diagnostics.initialize(options), "native trace logger initializes");
+    ScreenshotCaptureWorker worker;
+    actualDisplayId = 43;
+    worker.refreshLayout(1, {});
+    require(capture(worker, false, false, {}, {}, 1).succeeded, "traced capture succeeds");
+    failCapture = true;
+    require(!capture(worker, false, false, {}, {}, 1).succeeded,
+            "traced native failure is delivered");
+    failCapture = false;
+    actualDisplayId = 1;
+    require(diagnostics.flush(), "native trace flushes");
+    QFile log(diagnostics.status().currentFile);
+    require(log.open(QIODevice::ReadOnly), "native trace opens");
+    bool nativeId = false, originalError = false;
+    for (const auto& line : log.readAll().split('\n')) {
+        const auto record = QJsonDocument::fromJson(line).object();
+        const auto event = record.value(QStringLiteral("event")).toString();
+        const auto fields = record.value(QStringLiteral("fields")).toObject();
+        nativeId |=
+            event == u"capture.native_layout" && fields.value(QStringLiteral("display_id")) == 43;
+        originalError |=
+            event == u"capture.finished" && record.value(QStringLiteral("message")).toString() ==
+                                                u"injected native capture failure";
+    }
+    require(nativeId && originalError, "native ID and original failure must survive in the log");
+    diagnostics.shutdown();
+}
+
+void displayWakeRefreshesLayoutBeforeCapture() {
+    ScreenshotCaptureWorker worker;
+    worker.prepare(1, {});
+    const int initialCaptures = captured;
+    const int initialRefreshes = layoutRefreshes;
+    actualDisplayId = 43; // Same count, dimensions, position and scale; only the ID changes.
+    worker.refreshLayout(1, {});
+    require(layoutRefreshes == initialRefreshes + 1 && captured == initialCaptures,
+            "display wake must refresh the layout without acquiring a frame");
+    const auto first = capture(worker, false, false, {}, {}, 1);
+    require(first.succeeded && first.displays.first().nativeDisplayId == 43 &&
+                layoutRefreshes == initialRefreshes + 1 && captured == initialCaptures + 1,
+            "the first capture must use the refreshed layout and acquire its own frame");
+
+    actualDisplayId = 44;
+    failLayoutRefresh = true;
+    worker.refreshLayout(2, {});
+    failLayoutRefresh = false;
+    const int refreshesAfterFailure = layoutRefreshes;
+    const auto afterFailedRefresh = capture(worker, false, false, {}, {}, 2);
+    require(afterFailedRefresh.succeeded &&
+                afterFailedRefresh.displays.first().nativeDisplayId == 44 &&
+                layoutRefreshes == refreshesAfterFailure + 1 && captured == initialCaptures + 2,
+            "failed wake refresh must update the ID before the first and only acquisition");
+    const int refreshesBeforeNext = layoutRefreshes;
+    require(capture(worker, false, false, {}, {}, 2).succeeded &&
+                layoutRefreshes == refreshesBeforeNext && captured == initialCaptures + 3,
+            "unchanged revisions must reuse the layout without extra enumeration");
+    actualDisplayId = 1;
+}
+#endif
+
 void modeChangeAfterCaptureFailurePreservesRetainedFrame() {
     setMode("dxgi");
     ScreenshotCaptureWorker worker;
@@ -285,6 +482,63 @@ void modeChangeAfterCaptureFailurePreservesRetainedFrame() {
     requireBackend(worker, backendFor("gdi"));
     require(retained.displays.front().image.constBits()[0] == 10,
             "replacing a session invalidated an already delivered image");
+}
+
+void failedPreparationRebuildsSessionForCapture() {
+    ScreenshotCaptureWorker worker;
+    const int before = created;
+    failPreparation = true;
+    worker.prepare(1, {});
+    failPreparation = false;
+    require(capture(worker).succeeded && created == before + 2,
+            "capture must replace the session after failed preparation");
+}
+
+void failedResetRebuildsSessionForNextCapture() {
+    ScreenshotCaptureWorker worker;
+    require(capture(worker).succeeded, "initial capture failed");
+    const int before = created;
+    const int beforeCapture = captured;
+    failCapture = true;
+    failReset = true;
+    const auto failed = capture(worker);
+    failCapture = false;
+    failReset = false;
+    require(!failed.succeeded &&
+                failed.errorMessage == QStringLiteral("injected native capture failure") &&
+                created == before && captured == beforeCapture + 1,
+            "failed capture must report its original error and finish the request");
+    require(capture(worker).succeeded && created == before + 1,
+            "next capture must replace the session that failed to reset");
+    require(capture(worker).succeeded && created == before + 1,
+            "a recovered session must be reusable");
+}
+
+void failedCaptureIsReportedBeforeSessionTeardownCompletes() {
+    ScreenshotCaptureCoordinator coordinator;
+    ScreenshotCaptureResult result;
+    QObject::connect(&coordinator, &ScreenshotCaptureCoordinator::captureFinished, &coordinator,
+                     [&](const ScreenshotCaptureResult& value) { result = value; });
+
+    ScreenshotCaptureRequest request;
+    request.requestId = 92;
+    request.purpose = ScreenshotCapturePurpose::Recapture;
+    failCapture = true;
+    failReset = true;
+    blockSessionDestroy = true;
+    coordinator.captureAsync(request);
+    require(sessionDestroyEntered.tryAcquire(1, 3000), "session did not reach teardown");
+    QCoreApplication::sendPostedEvents(&coordinator);
+    resumeSessionDestroy.release();
+    coordinator.shutdown();
+    blockSessionDestroy = false;
+    failReset = false;
+    failCapture = false;
+
+    require(result.requestId == request.requestId && result.purpose == request.purpose &&
+                !result.succeeded &&
+                result.errorMessage == QStringLiteral("injected native capture failure"),
+            "the original capture failure must reach the coordinator while teardown is blocked");
 }
 
 #if defined(Q_OS_WIN) || defined(_WIN32)
@@ -306,9 +560,21 @@ void captureOwnsCursorBeforeDispatch(ScreenshotCapturePurpose purpose, bool canc
         request.requestId = 91;
         request.purpose = purpose;
         request.captureCursor = true;
+        QSemaphore fenceEntered;
+        QSemaphore finishFence;
+        const auto* guiThread = QThread::currentThread();
+        request.beforeAcquisition = [&] {
+            require(QThread::currentThread() != guiThread,
+                    "composition wait ran on the GUI thread");
+            fenceEntered.release();
+            finishFence.acquire();
+        };
         liveCursorPixel = 71;
         blockCapture = true;
         coordinator.captureAsync(request);
+        require(fenceEntered.tryAcquire(1, 3000) && !captureEntered.tryAcquire(),
+                "input must remain available while acquisition waits for hidden windows");
+        finishFence.release();
         require(cursorSnapshots == 1, "capture must own its cursor before returning to the UI");
         require(captureEntered.tryAcquire(1, 3000), "capture worker did not reach the barrier");
         require((capturedFlags & SNOW_CAPTURE_SCREENSHOT_REQUEST_INCLUDE_CURSOR) == 0,
@@ -338,7 +604,7 @@ void captureOwnsCursorBeforeDispatch(ScreenshotCapturePurpose purpose, bool canc
     }
 }
 
-void cursorSnapshotFailureDoesNotDispatchCapture() {
+void cursorSnapshotFailureStillCapturesCleanImage() {
     for (const auto purpose :
          {ScreenshotCapturePurpose::Initial, ScreenshotCapturePurpose::Recapture}) {
         ScreenshotCaptureCoordinator coordinator;
@@ -369,7 +635,7 @@ void cursorSnapshotFailureDoesNotDispatchCapture() {
 
 #endif
 
-void cursorCompositionFailureDoesNotPublishAnImage() {
+void cursorCompositionFailureStillPublishesCleanImage() {
     ScreenshotCaptureWorker worker;
     auto snapshot = std::shared_ptr<SnowCaptureCursorSnapshot>(
         snow_capture_cursor_snapshot_create(), snow_capture_cursor_snapshot_destroy);
@@ -383,100 +649,6 @@ void cursorCompositionFailureDoesNotPublishAnImage() {
             "disabled cursor capture must ignore an attached snapshot");
     failCursorComposition = false;
 }
-
-void cachedLayoutDiagnosticsRecordRefreshWithoutExtraEnumeration() {
-    const QString tempRoot = QDir(QDir::tempPath()).canonicalPath();
-    QTemporaryDir directory(QDir(tempRoot).filePath(QStringLiteral("snow-worker-diag-XXXXXX")));
-    require(directory.isValid(), "worker diagnostic directory");
-    auto& diagnostics = snow_shot::diagnostics::DiagnosticsService::instance();
-    snow_shot::diagnostics::DiagnosticsOptions options;
-    options.directories = {directory.path()};
-    options.enableCrashCapture = false;
-    options.installMessageHandler = false;
-    options.mirrorToConsole = false;
-    require(diagnostics.initialize(options), "worker diagnostics initialize");
-
-    initialDisplayId = 42;
-    refreshedDisplayId = 43;
-    observedTopology = 7;
-    {
-        ScreenshotCaptureWorker worker;
-        worker.prepare(1, {});
-        const int refreshesBefore = layoutRefreshes;
-        require(capture(worker).succeeded && layoutRefreshes == refreshesBefore,
-                "diagnostic reads must not trigger a layout refresh");
-        observedTopology = 8;
-        worker.refreshLayout(101, {}, 42);
-        require(layoutRefreshes == refreshesBefore + 1, "exactly one explicit refresh");
-        require(capture(worker).succeeded && layoutRefreshes == refreshesBefore + 1,
-                "cached snapshot after refresh must not enumerate again");
-        observedTopology = 9;
-        const int capturesBefore = captured;
-        require(capture(worker).succeeded && layoutRefreshes == refreshesBefore + 2 &&
-                    captured == capturesBefore + 1,
-                "topology change refreshes once before the original capture");
-        failLayoutRefresh = true;
-        worker.refreshLayout(102, {});
-        failLayoutRefresh = false;
-        require(layoutRefreshes == refreshesBefore + 3, "failed refresh is attempted once");
-    }
-    require(diagnostics.flush(), "worker diagnostics flush");
-    QFile log(diagnostics.status().currentFile);
-    require(log.open(QIODevice::ReadOnly), "worker diagnostic log opens");
-    bool oldBefore = false, newAfter = false, topologyBefore = false, topologyAfter = false;
-    bool reused = false, automaticRefresh = false, refreshSucceeded = false, refreshFailed = false;
-    for (const auto& line : log.readAll().split('\n')) {
-        const auto record = QJsonDocument::fromJson(line).object();
-        const auto event = record.value(QStringLiteral("event")).toString();
-        const auto fields = record.value(QStringLiteral("fields")).toObject();
-        const auto stage = fields.value(QStringLiteral("stage")).toString();
-        if (event == QStringLiteral("capture.cache_display") &&
-            fields.value(QStringLiteral("refresh_id")) == QStringLiteral("101") &&
-            fields.value(QStringLiteral("operation")) == QStringLiteral("42")) {
-            oldBefore |= stage == QStringLiteral("before_refresh") &&
-                         fields.value(QStringLiteral("display_id")) == 42;
-            newAfter |= stage == QStringLiteral("after_refresh") &&
-                        fields.value(QStringLiteral("display_id")) == 43;
-            topologyBefore |=
-                stage == QStringLiteral("before_refresh") &&
-                fields.value(QStringLiteral("cached_topology_after")) == QStringLiteral("7") &&
-                fields.value(QStringLiteral("current_topology")) == QStringLiteral("8");
-            topologyAfter |=
-                stage == QStringLiteral("after_refresh") &&
-                fields.value(QStringLiteral("cached_topology_after")) == QStringLiteral("8");
-        }
-        if (event == QStringLiteral("capture.layout_snapshot")) {
-            reused |=
-                fields.value(QStringLiteral("layout_source")) == QStringLiteral("cache_reuse") &&
-                fields.contains(QStringLiteral("duration_ms"));
-            automaticRefresh |=
-                fields.value(QStringLiteral("layout_source")) == QStringLiteral("topology_changed");
-        }
-        if (event == QStringLiteral("capture.layout_refresh_finished")) {
-            refreshSucceeded |=
-                fields.value(QStringLiteral("refresh_id")) == QStringLiteral("101") &&
-                fields.value(QStringLiteral("operation")) == QStringLiteral("42") &&
-                fields.value(QStringLiteral("outcome")) == QStringLiteral("succeeded") &&
-                fields.contains(QStringLiteral("duration_ms"));
-            refreshFailed |= fields.value(QStringLiteral("refresh_id")) == QStringLiteral("102") &&
-                             fields.value(QStringLiteral("outcome")) == QStringLiteral("failed") &&
-                             record.value(QStringLiteral("message")) ==
-                                 QStringLiteral("injected native capture failure");
-        }
-        if (qEnvironmentVariableIsSet("SNOW_SHOT_CAPTURE_EVIDENCE") &&
-            (event == QStringLiteral("capture.cache_display") ||
-             event == QStringLiteral("capture.layout_snapshot") ||
-             event == QStringLiteral("capture.layout_refresh_finished")))
-            std::cout << "WORKER_EVIDENCE " << line.constData() << '\n';
-    }
-    require(oldBefore && newAfter && topologyBefore && topologyAfter && reused &&
-                automaticRefresh && refreshSucceeded && refreshFailed,
-            "cache IDs, generation, source, duration and refresh error must reach the log");
-    diagnostics.shutdown();
-    initialDisplayId = 1;
-    refreshedDisplayId = 1;
-    observedTopology = 1;
-}
 } // namespace
 
 // Substitute only the native API; settings, policy, worker, and result delivery are production
@@ -484,42 +656,21 @@ void cachedLayoutDiagnosticsRecordRefreshWithoutExtraEnumeration() {
 extern "C" {
 SnowCaptureDesktopLayout*
 snow_capture_desktop_session_layout_snapshot(SnowCaptureDesktopSession* session, uint8_t refresh) {
-    const uint8_t source = refresh ? 1 : session->cachedTopologyAfter != observedTopology ? 3 : 0;
-    if (source != 0 && !snow_capture_desktop_session_refresh_layout(session))
+    if (refresh && !snow_capture_desktop_session_refresh_layout(session))
         return nullptr;
-    return new SnowCaptureDesktopLayout{session->cachedDisplayId, source};
-}
-uint8_t snow_capture_desktop_layout_source(const SnowCaptureDesktopLayout* layout) {
-    return layout ? layout->source : UINT8_MAX;
-}
-uint8_t snow_capture_desktop_session_layout_diagnostics(const SnowCaptureDesktopSession* session,
-                                                        SnowCaptureLayoutDiagnostics* info) {
-    if (!session || !info || info->version != 1 || info->struct_size != sizeof(*info))
-        return 0;
-    info->worker_count = 1;
-    info->cached_topology_before = session->cachedTopologyBefore;
-    info->cached_topology_after = session->cachedTopologyAfter;
-    info->current_topology = observedTopology;
-    return 1;
-}
-uint8_t snow_capture_desktop_session_cached_display_id(const SnowCaptureDesktopSession* session,
-                                                       size_t index, uint32_t* id) {
-    if (!session || index != 0 || !id)
-        return 0;
-    *id = session->cachedDisplayId;
-    return 1;
+    return new SnowCaptureDesktopLayout{session->cachedDisplayId};
 }
 void snow_capture_desktop_layout_destroy(SnowCaptureDesktopLayout* layout) {
     delete layout;
 }
 size_t snow_capture_desktop_layout_count(const SnowCaptureDesktopLayout*) {
-    return 1;
+    return secondDisplayBackend ? 2 : 1;
 }
-uint8_t snow_capture_desktop_layout_display(const SnowCaptureDesktopLayout* layout, size_t,
+uint8_t snow_capture_desktop_layout_display(const SnowCaptureDesktopLayout* layout, size_t index,
                                             SnowCaptureDisplayDescriptor* d) {
     d->stable_id = "test";
     d->name = "test";
-    d->x = 0;
+    d->x = static_cast<double>(index);
     d->y = 0;
     d->width = 1;
     d->height = 1;
@@ -541,14 +692,15 @@ snow_capture_desktop_session_capture_with_layout(SnowCaptureDesktopSession* sess
 
 SnowCaptureDesktopSession*
 snow_capture_desktop_session_create(const SnowCaptureDesktopSessionConfig* config) {
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
+    require(config->pixel_format == SNOW_CAPTURE_PIXEL_FORMAT_BGRA8,
+            "desktop capture should request the native byte order");
+#endif
     if (failCreation) {
         return nullptr;
     }
     ++created;
     auto* session = new SnowCaptureDesktopSession{*config, false, {}};
-    session->cachedDisplayId = initialDisplayId;
-    session->cachedTopologyBefore = observedTopology;
-    session->cachedTopologyAfter = observedTopology;
     for (size_t index = 0; index < config->exclusions.window_count; ++index) {
         session->excludedWindowIds.push_back(config->exclusions.windows[index]);
     }
@@ -556,12 +708,21 @@ snow_capture_desktop_session_create(const SnowCaptureDesktopSessionConfig* confi
 }
 
 void snow_capture_desktop_session_destroy(SnowCaptureDesktopSession* session) {
+    if (blockSessionDestroy) {
+        sessionDestroyEntered.release();
+        resumeSessionDestroy.acquire();
+    }
     ++destroyed;
     delete session;
 }
 
 uint8_t snow_capture_desktop_session_prepare(SnowCaptureDesktopSession* session) {
+    ++preparations;
     preparedBackend = session->config.capture_backend;
+    if (failPreparation) {
+        lastError = "injected native preparation failure";
+        return 0;
+    }
     session->prepared = true;
     return 1;
 }
@@ -578,13 +739,20 @@ uint8_t snow_capture_desktop_session_refresh_layout(SnowCaptureDesktopSession* s
     refreshedBackend = session->config.capture_backend;
     if (failLayoutRefresh)
         return 0;
-    session->cachedDisplayId = refreshedDisplayId;
-    session->cachedTopologyBefore = observedTopology;
-    session->cachedTopologyAfter = observedTopology;
+    session->cachedDisplayId = actualDisplayId;
     return 1;
 }
 
+uint8_t snow_capture_desktop_session_recover(SnowCaptureDesktopSession* session) {
+    return snow_capture_desktop_session_refresh_layout(session) &&
+           snow_capture_desktop_session_prepare(session);
+}
+
 uint8_t snow_capture_desktop_session_reset_to_prepared(SnowCaptureDesktopSession* session) {
+    if (failReset) {
+        lastError = "injected native reset failure";
+        return 0;
+    }
     session->prepared = true;
     return 1;
 }
@@ -595,6 +763,7 @@ snow_capture_desktop_session_capture(SnowCaptureDesktopSession* session,
     capturedFlags = request->flags;
     capturedWindowIds = session->excludedWindowIds;
     ++captured;
+    lastError = "injected native capture failure";
     if (blockCapture) {
         captureEntered.release();
         resumeCapture.acquire();
@@ -603,7 +772,7 @@ snow_capture_desktop_session_capture(SnowCaptureDesktopSession* session,
         (request->cancellation_token != nullptr && request->cancellation_token->canceled)) {
         return nullptr;
     }
-    return new SnowCaptureScreenshotResult{session->config.capture_backend,
+    return new SnowCaptureScreenshotResult{actualBackend(session->config.capture_backend),
                                            session->config.pixel_format,
                                            {},
                                            session->cachedDisplayId};
@@ -651,18 +820,20 @@ uint8_t snow_capture_screenshot_result_cursor_patch(const SnowCaptureScreenshotR
 }
 
 size_t snow_capture_screenshot_result_display_count(const SnowCaptureScreenshotResult*) {
-    return 1;
+    return secondDisplayBackend ? 2 : 1;
 }
 
 uint8_t snow_capture_screenshot_result_display_info(const SnowCaptureScreenshotResult* result,
-                                                    size_t, SnowCaptureFrameInfo* info) {
+                                                    size_t index, SnowCaptureFrameInfo* info) {
     *info = {};
+    info->x = static_cast<int32_t>(index);
     info->width = 1;
     info->height = 1;
     info->stride_bytes = 4;
     info->rgba_bytes = result->frame.pixels->data();
     info->rgba_len = result->frame.pixels->size();
-    info->backend_kind = result->backend;
+    info->backend_kind =
+        index == 1 ? secondDisplayBackend.value_or(result->backend) : result->backend;
     info->pixel_format = result->pixelFormat;
     return 1;
 }
@@ -671,8 +842,9 @@ uint8_t snow_capture_screenshot_result_display_geometry(const SnowCaptureScreens
                                                         size_t index,
                                                         SnowCaptureFrameGeometry* geometry) {
     geometry->coordinate_space = 1;
-    geometry->display_id = result ? result->displayId : static_cast<uint32_t>(index + 1);
-    geometry->x = 0;
+    geometry->display_id = result ? result->displayId + static_cast<uint32_t>(index)
+                                  : static_cast<uint32_t>(index + 1);
+    geometry->x = static_cast<double>(index);
     geometry->y = 0;
     geometry->width = 1;
     geometry->height = 1;
@@ -700,7 +872,7 @@ void snow_capture_screenshot_result_destroy(SnowCaptureScreenshotResult* result)
 }
 
 const char* snow_capture_last_error_message() {
-    return "injected native capture failure";
+    return lastError;
 }
 
 SnowCaptureCancellationToken* snow_capture_cancellation_token_create() {
@@ -721,6 +893,10 @@ int main(int argc, char** argv) {
     auto& storage = snow_shot::storage::ApplicationStorage::instance();
     static_cast<void>(storage.initialize({temporary.filePath(QStringLiteral("bin")),
                                           temporary.filePath(QStringLiteral("data")), 60000}));
+#ifdef Q_OS_WIN
+    captureLogRecordsActualBackendPerDisplay(temporary.filePath(QStringLiteral("logs")));
+    autoModeKeepsTheSessionWhenTheNativeBackendChanges();
+#endif
     recaptureExclusionsReplaceSessionAndDoNotLeak();
     invalidLayoutDoesNotAcquireFrames();
     changedModeReplacesPrewarmedSession();
@@ -728,17 +904,25 @@ int main(int argc, char** argv) {
     colorRestorationAppliesAcrossBackendChanges();
     cursorCaptureAppliesAcrossBackendChanges();
     preparationAndLayoutRefreshUseCurrentMode();
+#ifdef Q_OS_WIN
+    displayRecoveryMovesPreparationOffTheHotkey();
+#elif defined(Q_OS_MACOS)
+    nativeLayoutTracePreservesIdsAndOriginalErrors();
+    displayWakeRefreshesLayoutBeforeCapture();
+#endif
     failedReplacementDoesNotCaptureWithOldBackend();
     modeChangeAfterCaptureFailurePreservesRetainedFrame();
+    failedPreparationRebuildsSessionForCapture();
+    failedResetRebuildsSessionForNextCapture();
+    failedCaptureIsReportedBeforeSessionTeardownCompletes();
 #if defined(Q_OS_WIN) || defined(_WIN32)
     captureOwnsCursorBeforeDispatch(ScreenshotCapturePurpose::Initial, false);
     captureOwnsCursorBeforeDispatch(ScreenshotCapturePurpose::Initial, true);
     captureOwnsCursorBeforeDispatch(ScreenshotCapturePurpose::Recapture, false);
     captureOwnsCursorBeforeDispatch(ScreenshotCapturePurpose::Recapture, true);
-    cursorSnapshotFailureDoesNotDispatchCapture();
+    cursorSnapshotFailureStillCapturesCleanImage();
 #endif
-    cursorCompositionFailureDoesNotPublishAnImage();
-    cachedLayoutDiagnosticsRecordRefreshWithoutExtraEnumeration();
+    cursorCompositionFailureStillPublishesCleanImage();
     require(cursorSnapshots == 0, "worker leaked a cursor snapshot");
     require(created == destroyed, "worker leaked a native capture session");
     require(leases == 0, "worker leaked a native frame lease");

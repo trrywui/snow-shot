@@ -10,19 +10,35 @@
 #endif
 
 #include <QHash>
+#include <QJsonObject>
 #include <QElapsedTimer>
 #include <QImage>
 #include <QObject>
 #include <QPointer>
 #include <QString>
+#include <QStringList>
+#include <QStringView>
 #include <QVector>
 
 #include <functional>
+#include <memory>
+#include <optional>
 
 class QNetworkAccessManager;
 class QJsonObject;
+class QJsonValue;
 class QTimer;
 class SnowShotApiClient;
+
+struct SnowShotDocumentResult {
+    QJsonObject raw;
+    QString error;
+    QString code;
+    int httpStatus = 0;
+    [[nodiscard]] bool succeeded() const {
+        return !raw.isEmpty() && error.isEmpty();
+    }
+};
 
 struct SnowShotTableResult {
     QString html;
@@ -45,6 +61,10 @@ struct SnowShotLatexResult {
         return !latex.trimmed().isEmpty() && error.isEmpty();
     }
 };
+
+[[nodiscard]] inline bool snowShotExpertModelId(QStringView id) {
+    return id == QStringLiteral("expert-model");
+}
 
 struct SnowShotChatModel {
     QString id;
@@ -119,6 +139,16 @@ struct SnowShotImageConversionRequest {
 
 using SnowShotImageConversionResult = SnowShotTranslationResult;
 
+// Immutable after preparation. Corrections append turns without re-encoding the image or
+// changing the model's cached conversation prefix. Never persist this image-bearing context.
+class SnowShotTableVisionConversation final {
+    friend class SnowShotApiClient;
+    QByteArray m_body;
+    QString m_reasoningContent;
+    QString m_model;
+    QString m_fingerprint;
+};
+
 #if SNOW_SHOT_ENABLE_TEXT_TRANSLATION || SNOW_SHOT_ENABLE_TABLE_RECOGNITION ||                     \
     SNOW_SHOT_ENABLE_LATEX_RECOGNITION || SNOW_SHOT_ENABLE_IMAGE_CONVERSION ||                     \
     SNOW_SHOT_ENABLE_API_CONFIGURATION
@@ -128,10 +158,14 @@ class SnowShotApiClient final : public QObject {
   public:
     using RequestToken = quint64;
     using Completion = std::function<void(SnowShotTableResult)>;
+    using DocumentCompletion = std::function<void(SnowShotDocumentResult)>;
     using LatexCompletion = std::function<void(SnowShotLatexResult)>;
     using ChatModelsCompletion = std::function<void(SnowShotChatModelsResult)>;
     using TranslationDelta = std::function<void(const QString&)>;
     using TranslationCompletion = std::function<void(SnowShotTranslationResult)>;
+    // Reports when a streamed reasoning phase starts or ends.
+    using ReasoningProgress = std::function<void(bool)>;
+    using BatchTranslationCompletion = std::function<void(SnowShotTranslationResult, QStringList)>;
 
     enum class ChatModelsCachePolicy { UseCached, Refresh };
 
@@ -146,18 +180,36 @@ class SnowShotApiClient final : public QObject {
 
     [[nodiscard]] bool usesSystemProxy() const;
     void setUseSystemProxy(bool enabled);
+    // Applies only to official requests; custom provider credentials remain independent.
+    void setAccountAccessToken(const QByteArray& token, bool sameAccountRefresh = false);
+    void setProxyConfiguration(const QString& mode, const QString& address);
+    void configureNetworkProxy(QNetworkAccessManager& manager) const;
     [[nodiscard]] const QVector<SnowShotChatModel>& cachedChatModels() const;
     [[nodiscard]] QString cachedChatModelsLocale() const {
         return m_cachedChatModelsLocale;
     }
+    [[nodiscard]] RequestToken extractDocument(const QImage& image, QObject* receiver,
+                                               DocumentCompletion completion);
     [[nodiscard]] RequestToken extractTable(const QImage& image, QObject* receiver,
                                             Completion completion);
     [[nodiscard]] RequestToken extractLatex(const QImage& image, QObject* receiver,
                                             LatexCompletion completion);
     [[nodiscard]] RequestToken extractTableVision(const QImage& image, const QString& model,
                                                   QObject* receiver, Completion completion);
+    [[nodiscard]] RequestToken
+    streamTableVision(const QImage& image, const QString& model,
+                      std::shared_ptr<SnowShotTableVisionConversation> conversation,
+                      QObject* receiver, TranslationDelta delta, TranslationCompletion completion,
+                      ReasoningProgress reasoningProgress = {});
+    [[nodiscard]] RequestToken
+    correctTableVision(std::shared_ptr<SnowShotTableVisionConversation> conversation,
+                       const QString& source, QObject* receiver, TranslationDelta delta,
+                       TranslationCompletion completion, ReasoningProgress reasoningProgress = {});
+    // Optional progress receives raw content chunks; only completion publishes validated LaTeX.
     [[nodiscard]] RequestToken extractLatexVision(const QImage& image, const QString& model,
-                                                  QObject* receiver, LatexCompletion completion);
+                                                  QObject* receiver, LatexCompletion completion,
+                                                  TranslationDelta delta = {},
+                                                  ReasoningProgress reasoningProgress = {});
     [[nodiscard]] RequestToken fetchChatModels(const QString& locale, QObject* receiver,
                                                ChatModelsCompletion completion);
     // Discovery reuses the cache unless refreshing. Concurrent subscribers, including normal
@@ -165,13 +217,20 @@ class SnowShotApiClient final : public QObject {
     [[nodiscard]] RequestToken
     ensureChatModels(const QString& locale, QObject* receiver, ChatModelsCompletion completion,
                      ChatModelsCachePolicy cachePolicy = ChatModelsCachePolicy::UseCached);
+    [[nodiscard]] RequestToken
+    fetchFastTranslationAvailability(QObject* receiver,
+                                     std::function<void(std::optional<bool>)> completion);
+    [[nodiscard]] RequestToken translateFastBatch(const QStringList& texts, const QString& source,
+                                                  const QString& target, QObject* receiver,
+                                                  BatchTranslationCompletion completion);
     [[nodiscard]] RequestToken streamTranslation(const SnowShotTranslationRequest& request,
                                                  QObject* receiver, TranslationDelta delta,
                                                  TranslationCompletion completion);
     [[nodiscard]] RequestToken
     streamImageConversion(const SnowShotImageConversionRequest& request, QObject* receiver,
                           TranslationDelta delta,
-                          std::function<void(SnowShotImageConversionResult)> completion);
+                          std::function<void(SnowShotImageConversionResult)> completion,
+                          ReasoningProgress reasoningProgress = {});
     void cancel(RequestToken token);
     [[nodiscard]] bool isQueued(RequestToken token) const;
     void setTextTranslationConfigurations(const snow_shot::TextTranslationConfigurations& values);
@@ -185,17 +244,22 @@ class SnowShotApiClient final : public QObject {
     [[nodiscard]] QString modelFingerprint(const QString& id) const;
 
   signals:
+    void proxyConfigurationChanged();
     void baseUrlChanged();
     void chatModelsChanged();
+    void officialCallSettled();
+    void accountIdentityChanged();
     void customModelInvalidated(const QString& id, bool translation, bool vision);
 
   public:
     [[nodiscard]] static QImage prepareImage(const QImage& image);
     [[nodiscard]] static QByteArray encodeWebp(const QImage& image);
     [[nodiscard]] static QString formatFailure(int httpStatus, const QString& failureCode,
-                                               const QString& description);
+                                               const QString& description, QStringView model = {});
 
   private:
+    void startDocumentUpload(RequestToken token, const QByteArray& png);
+    void finishDocument(RequestToken token, SnowShotDocumentResult result);
     friend class SnowShotApiClientTestAccess;
     std::function<QByteArray(const QImage&)> m_tableImagePreparation;
     int m_latexTimeoutMs = 65000;
@@ -214,6 +278,10 @@ class SnowShotApiClient final : public QObject {
     void finish(RequestToken token, SnowShotTableResult result);
     void finishChatModels(RequestToken token, SnowShotChatModelsResult result);
     void finishTranslation(RequestToken token, SnowShotTranslationResult result);
+    RequestToken requestTranslationJson(const QString& path, const QByteArray& body,
+                                        QObject* receiver,
+                                        std::function<bool(const QJsonValue&)> decode,
+                                        TranslationCompletion completion);
     bool finishExpiredImageRequest(RequestToken token);
     void submitChatStream(RequestToken token, QByteArray body);
     void pumpCustomChatStreams();
@@ -222,10 +290,13 @@ class SnowShotApiClient final : public QObject {
     void startChatStream(RequestToken token, const QByteArray& body);
     void drainChatStream(RequestToken token);
     void completeChatStream(RequestToken token);
-    RequestToken streamImageRequest(const QString& model, const QImage& image,
-                                    const QString& format, const QString& prompt, QObject* receiver,
-                                    TranslationDelta delta, TranslationCompletion completion,
-                                    bool absoluteDeadline);
+    RequestToken
+    streamImageRequest(const QString& model, const QImage& image, const QString& format,
+                       const QString& prompt, QObject* receiver, TranslationDelta delta,
+                       TranslationCompletion completion, bool absoluteDeadline,
+                       ReasoningProgress reasoningProgress = {},
+                       std::shared_ptr<SnowShotTableVisionConversation> conversation = {},
+                       std::optional<QString> correction = std::nullopt);
     void finishModelCatalogSubscribers(RequestToken owner, SnowShotChatModelsResult result);
     void noteChatModelsLocale(const QString& locale);
 
@@ -246,13 +317,16 @@ class SnowShotApiClient final : public QObject {
     void appendLocalModels(QVector<SnowShotChatModel>& models) const;
     const snow_shot::CustomAiModelConfiguration* customModel(const QString& id) const;
     QString m_baseUrl;
+    QString m_freeTranslationBaseUrl;
     quint64 m_serverGeneration = 0;
     quint64 m_chatModelsLocaleGeneration = 0;
     QString m_requestedChatModelsLocale;
     snow_shot::CustomAiModels m_customModels;
     QVector<SnowShotChatModel> m_availableModels;
 
-    bool m_useSystemProxy = false;
+    QByteArray m_accountAccessToken;
+    QString m_proxyMode = QStringLiteral("none");
+    QString m_proxyAddress;
     RequestToken m_nextToken = 0;
     QHash<RequestToken, Request*> m_requests;
     QHash<QString, RequestToken> m_pendingModelCatalogs;

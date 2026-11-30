@@ -88,72 +88,55 @@ int main(int argc, char** argv) {
             "Store shell registration still belongs to the manifest");
     require(packaged_context_menu::isEnabled(preferencePath),
             "a new installation enables the command before the app first runs");
-    require(!shell.changeEnabled(false, [] { return false; }).success &&
+    ShellMenuPreferences prefs;
+    prefs.mode = ShellContextMenuMode::Disabled;
+    require(!shell.change(prefs, [] { return false; }).success &&
                 !QFile::exists(options.packagedPreferencePath),
-            "a rejected first change restores the absent preference");
-    require(shell.changeEnabled(false, QString(),
-                                [&] {
-                                    preferenceChanged = true;
-                                    return true;
-                                })
-                    .success &&
-                preferenceChanged && !packaged_context_menu::isEnabled(preferencePath),
-            "disabling persists a preference readable by the Qt-free Explorer command");
-    require(!shell.changeEnabled(true, [] { return false; }).success &&
-                !packaged_context_menu::isEnabled(preferencePath),
-            "configuration save failure rolls back the Explorer preference");
-    require(shell.setEnabled(true) && packaged_context_menu::isEnabled(preferencePath) &&
-                shell.refreshLabels(),
-            "reenabling and startup reconciliation restore the command");
-    require(registry.writes == 0 && registry.notifications == 2 && registry.keys.isEmpty(),
-            "packaged changes notify Explorer without writing classic registry entries");
-    require(shell.setEnabled(true, QStringLiteral("e")) &&
-                packaged_context_menu::readPreference(preferencePath) ==
-                    packaged_context_menu::Preference{true, L'E'},
-            "packaged preferences persist a canonical classic menu access key");
-    preferenceChanged = false;
-    require(!shell.changeEnabled(true, QStringLiteral("Ctrl+E"),
-                                 [&] {
-                                     preferenceChanged = true;
-                                     return true;
-                                 })
-                    .success &&
-                !preferenceChanged &&
-                packaged_context_menu::readPreference(preferencePath) ==
-                    packaged_context_menu::Preference{true, L'E'},
-            "invalid access keys cannot change either packaged preference");
-    require(!shell.changeEnabled(false, QStringLiteral("7"), [] { return false; }).success &&
-                packaged_context_menu::readPreference(preferencePath) ==
-                    packaged_context_menu::Preference{true, L'E'},
-            "failed commits restore the menu mode and access key together");
-    require(shell.setEnabled(false, QStringLiteral("7")) &&
-                packaged_context_menu::readPreference(preferencePath) ==
-                    packaged_context_menu::Preference{false, L'7'} &&
-                shell.setEnabled(true, QStringLiteral("7")) &&
-                packaged_context_menu::readPreference(preferencePath) ==
-                    packaged_context_menu::Preference{true, L'7'},
-            "disabled menus retain their assigned access keys when reenabled");
-    require(shell.setEnabled(true) && packaged_context_menu::readPreference(preferencePath) ==
-                                          packaged_context_menu::Preference{true},
-            "clearing the assignment leaves the menu enabled without an access key");
+            "failed first write restores absent packaged preference");
+    require(shell.change(prefs).success && !packaged_context_menu::isEnabled(preferencePath),
+            "disabling the scope hides all packaged commands");
+    prefs.mode = ShellContextMenuMode::ImageFiles;
+    prefs.actions = {'P', '-', 'S', '.', '-', '7'};
+    require(shell.change(prefs).success &&
+                packaged_context_menu::readPreference(preferencePath) == prefs,
+            "every action persists its own visibility and key");
+    const auto before = prefs;
+    prefs.actions.fill('-');
+    require(!shell.change(prefs, [] { return false; }).success &&
+                packaged_context_menu::readPreference(preferencePath) == before &&
+                registry.writes == 0,
+            "failed commits restore packaged labels and visibility without registry changes");
     QFile malformed(options.packagedPreferencePath);
+    for (const QByteArray bytes : {QByteArray("0"), QByteArray("1"), QByteArray("2"),
+                                   QByteArray("0E"), QByteArray("1E"), QByteArray("2E")}) {
+        require(malformed.open(QIODevice::WriteOnly) && malformed.write(bytes) == bytes.size(),
+                "create legacy or scoped packaged preferences");
+        malformed.close();
+        const auto preference = packaged_context_menu::readPreference(preferencePath);
+        const auto expected = bytes[0] == '0'   ? ShellContextMenuMode::Disabled
+                              : bytes[0] == '2' ? ShellContextMenuMode::ImageFiles
+                                                : ShellContextMenuMode::ImageAndDocumentFiles;
+        require(preference.mode == expected &&
+                    preference.actions[1] == (bytes.size() == 2 ? 'E' : '.'),
+                "legacy and image-only payloads preserve scope and optional access keys");
+    }
     for (const QByteArray bytes : {QByteArray(), QByteArray("invalid"), QByteArray("1Eextra"),
-                                   QByteArray("1&"), QByteArray("1e"), QByteArray("2E")}) {
+                                   QByteArray("1&"), QByteArray("1e"), QByteArray("3E")}) {
         require(malformed.open(QIODevice::WriteOnly) && malformed.write(bytes) == bytes.size(),
                 "create an invalid preference");
         malformed.close();
         require(packaged_context_menu::readPreference(preferencePath) ==
-                    packaged_context_menu::Preference{false},
+                    packaged_context_menu::Preference{ShellContextMenuMode::Disabled},
                 "invalid data cannot enable the command or supply a menu mnemonic");
     }
     options.packagedPreferencePath += QStringLiteral("/blocked");
     preferenceChanged = false;
     require(!ShellContextMenuRegistration(options)
-                    .changeEnabled(false,
-                                   [&] {
-                                       preferenceChanged = true;
-                                       return true;
-                                   })
+                    .change({ShellContextMenuMode::Disabled},
+                            [&] {
+                                preferenceChanged = true;
+                                return true;
+                            })
                     .success &&
                 !preferenceChanged,
             "a native preference write failure never commits application settings");

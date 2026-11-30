@@ -6,6 +6,7 @@
 #include "snow_shot/presentation/pinnedgeometry.h"
 #include "snow_shot/presentation/screenshotautofiltercontroller.h"
 #include "snow_shot/presentation/screenshotpinnededitcontroller.h"
+#include "snow_shot/shortcuts/annotationoptionshortcut.h"
 #include <utility>
 
 #include "snow_shot/presentation/screenshotcanvascolorsamplerwindow.h"
@@ -146,7 +147,8 @@ ScreenshotPinnedEditController::ScreenshotPinnedEditController(
                         }
                     } else if (key.startsWith(QStringLiteral("drawing_shortcuts/"))) {
                         reloadDrawingShortcuts();
-                    } else if (key.startsWith(QStringLiteral("screenshot_shortcuts/"))) {
+                    } else if (key.startsWith(QStringLiteral("screenshot_shortcuts/")) ||
+                               key.startsWith(QStringLiteral("pin_to_screen_shortcuts/"))) {
                         reloadScreenshotShortcuts();
                     }
                 });
@@ -300,18 +302,20 @@ bool ScreenshotPinnedEditController::eventFilter(QObject* watched, QEvent* event
 }
 
 void ScreenshotPinnedEditController::registerDrawingShortcuts() {
+    using ShortcutManager = snow_shot::presentation::WindowShortcutManager;
     const auto shortcuts = snow_shot::storage::DrawingShortcutSettings().allShortcuts();
     for (auto tool = shortcuts.cbegin(); tool != shortcuts.cend(); ++tool) {
-        snow_shot::presentation::WindowShortcutManager::Binding binding;
+        ShortcutManager::Binding binding;
         binding.id = QStringLiteral("pinned.drawing.") + tool.key();
-        binding.priority =
-            snow_shot::presentation::WindowShortcutManager::StandardPriority::DrawingShortcut;
-        binding.canActivate = [this](const auto& context) {
-            return m_editMode &&
-                   !snow_shot::presentation::WindowShortcutManager::focusAcceptsTextInput(
-                       context.focusWidget) &&
-                   !m_canvas.hasActiveTextEditing() && m_toolbarWindow != nullptr &&
-                   m_toolbarWindow->palette() != nullptr;
+        binding.priority = ShortcutManager::StandardPriority::DrawingShortcut;
+        binding.canActivate = [this, toolId = tool.key()](const auto& context) {
+            if (!m_editMode || ShortcutManager::focusAcceptsTextInput(context.focusWidget) ||
+                m_canvas.hasActiveTextEditing() || !m_toolbarWindow || !m_toolbarWindow->palette())
+                return false;
+            if (toolId != snow_shot::shortcuts::kCycleAnnotationToolOptions)
+                return true;
+            return !canvasColorSamplingActive() && !ShortcutManager::inputTargetsPopup(context) &&
+                   m_toolbarWindow->palette()->canActivateDrawingShortcut(toolId);
         };
         binding.activate = [this, toolId = tool.key()](const auto&) {
             ScreenshotToolPalette* toolbar =
@@ -335,8 +339,8 @@ void ScreenshotPinnedEditController::reloadDrawingShortcuts() {
 void ScreenshotPinnedEditController::registerScreenshotShortcuts() {
     const auto shortcuts = snow_shot::storage::ScreenshotShortcutSettings().allShortcuts();
     for (const QString& actionId :
-         {QStringLiteral("table_recognition"), QStringLiteral("qr_code_recognition"),
-          QStringLiteral("text_recognition"), QStringLiteral("text_translation")}) {
+         {QStringLiteral("text_recognition_copy"), QStringLiteral("table_recognition"),
+          QStringLiteral("qr_code_recognition"), QStringLiteral("text_translation")}) {
         if (!shortcuts.contains(actionId)) {
             continue;
         }
@@ -344,14 +348,22 @@ void ScreenshotPinnedEditController::registerScreenshotShortcuts() {
         binding.id = QStringLiteral("pinned.screenshot.") + actionId;
         binding.priority =
             snow_shot::presentation::WindowShortcutManager::StandardPriority::ScreenshotShortcut;
-        binding.canActivate = [this](const auto& context) {
-            return m_editMode &&
+        const bool copySource = actionId == QStringLiteral("text_recognition_copy");
+        binding.canActivate = [this, copySource](const auto& context) {
+            return m_editMode && !m_pinnedWindow.m_closing && !m_pinnedWindow.m_printPending &&
+                   !m_pinnedWindow.property("saveDialogOpen").toBool() &&
                    !snow_shot::presentation::WindowShortcutManager::focusAcceptsTextInput(
                        context.focusWidget) &&
                    !m_canvas.hasActiveTextEditing() && m_toolbarWindow != nullptr &&
-                   m_toolbarWindow->palette() != nullptr;
+                   m_toolbarWindow->palette() != nullptr &&
+                   (!copySource || m_toolbarWindow->palette()->canActivateScreenshotShortcut(
+                                       QStringLiteral("text_recognition")));
         };
-        binding.activate = [this, actionId](const auto&) {
+        binding.activate = [this, actionId, copySource](const auto&) {
+            if (copySource) {
+                m_pinnedWindow.copyRecognizedSourceText();
+                return true;
+            }
             return m_toolbarWindow->palette()->activateScreenshotShortcut(actionId);
         };
         m_screenshotShortcutBindings.insert(actionId,
@@ -360,11 +372,11 @@ void ScreenshotPinnedEditController::registerScreenshotShortcuts() {
 }
 
 void ScreenshotPinnedEditController::reloadScreenshotShortcuts() {
-    const snow_shot::storage::ScreenshotShortcutSettings settings;
+    const snow_shot::storage::PinToScreenShortcutSettings settings;
     for (auto binding = m_screenshotShortcutBindings.cbegin();
          binding != m_screenshotShortcutBindings.cend(); ++binding) {
-        static_cast<void>(
-            m_shortcutManager.setShortcuts(binding.value(), settings.shortcuts(binding.key())));
+        static_cast<void>(m_shortcutManager.setShortcuts(
+            binding.value(), settings.screenshotShortcuts(binding.key())));
     }
 }
 
@@ -397,24 +409,10 @@ void ScreenshotPinnedEditController::ensureToolbar() {
                                                          QRectF(m_canvas.rect()).center()));
             });
         toolbar->setHistoryState(m_canvas.canvasHistoryState());
-        connect(toolbar, &ScreenshotToolPalette::undoRequested, this, [this]() {
-            auto* session = m_pinnedWindow.m_recognitionSession.get();
-            if (session && session->active() &&
-                session->mode() == ScreenshotRecognitionSessionController::Mode::Latex) {
-                session->undoTextEdit();
-                return;
-            }
-            static_cast<void>(m_canvas.undo());
-        });
-        connect(toolbar, &ScreenshotToolPalette::redoRequested, this, [this]() {
-            auto* session = m_pinnedWindow.m_recognitionSession.get();
-            if (session && session->active() &&
-                session->mode() == ScreenshotRecognitionSessionController::Mode::Latex) {
-                session->redoTextEdit();
-                return;
-            }
-            static_cast<void>(m_canvas.redo());
-        });
+        connect(toolbar, &ScreenshotToolPalette::undoRequested, this,
+                [this]() { applyHistory(false); });
+        connect(toolbar, &ScreenshotToolPalette::redoRequested, this,
+                [this]() { applyHistory(true); });
         connect(toolbar, &ScreenshotToolPalette::moveRequested, this,
                 &ScreenshotPinnedEditController::activateResizeWindowTool);
         snow_shot::presentation::bindScreenshotCanvasToolRequests(
@@ -466,8 +464,6 @@ void ScreenshotPinnedEditController::ensureToolbar() {
 
         connect(toolbar, &ScreenshotToolPalette::canvasColorSamplingRequested, this,
                 &ScreenshotPinnedEditController::beginCanvasColorSampling);
-        connect(toolbar, &ScreenshotToolPalette::confirmRequested, this,
-                [this]() { QTimer::singleShot(0, this, [this]() { setEditMode(false); }); });
     }
 
     connect(m_toolbarWindow, &ScreenshotFloatingToolPaletteWindow::dragFinished, this,
@@ -487,7 +483,26 @@ void ScreenshotPinnedEditController::ensureToolbar() {
     emit toolbarCreated(m_toolbarWindow);
 }
 
-void ScreenshotPinnedEditController::setEditMode(bool enabled) {
+void ScreenshotPinnedEditController::applyHistory(bool redo) {
+    auto* session = m_pinnedWindow.m_recognitionSession.get();
+    if (session && session->active()) {
+        if (session->tableModeActive()) {
+            if (redo)
+                session->redoTableEdit();
+            else
+                session->undoTableEdit();
+        } else {
+            if (redo)
+                session->redoTextEdit();
+            else
+                session->undoTextEdit();
+        }
+        return;
+    }
+    static_cast<void>(redo ? m_canvas.redo() : m_canvas.undo());
+}
+
+void ScreenshotPinnedEditController::applyEditMode(bool enabled) {
     if (m_editMode == enabled) {
         return;
     }
@@ -784,7 +799,6 @@ void ScreenshotPinnedEditController::activateCanvasTool(SnowCanvasTool tool) {
 }
 
 bool ScreenshotPinnedEditController::automationSetTool(SnowCanvasTool tool) {
-    setEditMode(true);
     if (!m_editMode)
         return false;
     activateCanvasTool(tool);

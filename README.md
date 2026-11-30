@@ -1,7 +1,7 @@
 # Snow Shot
 
 由 **trrywui** 维护的 Snow Shot Intel macOS 兼容分支，基于
-[mg-chao/snow-apps](https://github.com/mg-chao/snow-apps)，保留截图、标注、贴图及完整版本的其他功能。
+[mg-chao/snow-shot](https://github.com/mg-chao/snow-shot)，保留截图、标注、贴图及完整版本的其他功能。
 本分支独立发布，不是上游官方发行版。
 
 ## 下载和安装
@@ -10,10 +10,10 @@
 **Snow Shot.app** 拖到“应用程序”。首次启动按提示授予屏幕录制、辅助功能等所需权限。
 
 - 支持 **Intel / x86_64，macOS 14.4 及以上**。
-- 当前版本：**1.1.3+up.1.4.3**；上游基线为 `17fad782a3f9`（Snow Apps 1.4.3）。
+- 当前版本：**1.1.8+up.1.6.9**；上游基线为 `16e874fd8a07`（Snow Shot 1.6.9）。
 - Bundle ID：`io.github.trrywui.snowshot`。
 - Apple Silicon 不在当前发布包的支持范围内；不声明其他机器已经过交互验证。
-- 使用 ad-hoc 签名，未进行 Apple 公证；重建或升级后可能需要重新授予权限。
+- 复用固定维护版签名身份，未进行 Apple 公证；正常覆盖升级保持应用身份，权限继承仍由系统决定。
 
 应用使用独立配置和历史，不自动迁移旧个人兼容版或官方版数据。
 首次从旧个人兼容版或官方版切换时，由用户自行处理旧版。维护版之间升级可正常退出后替换应用，无需清理现有配置和历史。
@@ -24,7 +24,7 @@
 采用手动更新，请从本仓库 Release 下载新版。应用不会查询上游安装包，避免安装要求更高系统版本的官方包。
 
 - 保留手动 OCR、二维码识别，默认关闭自动贴图 OCR 和截图自动二维码识别，可在设置中开启。
-- 开机启动恢复上游默认值，可在设置中关闭；是否允许注册取决于安装位置、签名和系统批准。
+- 新配置默认不启用登录时启动；现有登录项以系统状态为准，可在设置中管理。
 - 本地 MCP 桥接未编入此发布配置。
 - 保留 macOS 截图交互 30 Hz 上限及放大镜装饰缓存。
 - macOS 14 不调用 macOS 15 新增的鼠标点击圆圈设置；HDR 仍受系统和硬件限制。
@@ -60,7 +60,7 @@ git submodule update --init --recursive
 ## 来源与许可证
 
 原作者：**mg-chao**；本分支兼容修改和维护：**trrywui**，2026 年。
-原始项目见 [上游仓库](https://github.com/mg-chao/snow-apps/tree/17fad782a3f9)。
+原始项目见 [上游仓库](https://github.com/mg-chao/snow-shot/tree/16e874fd8a07)。
 
 这是多许可证仓库，范围见 [LICENSE.md](LICENSE.md)：
 
@@ -72,7 +72,6 @@ git submodule update --init --recursive
 | `snow_rust_ffi/` | [GNU GPL v3.0 or later](snow_rust_ffi/COPYRIGHT) |
 | `snow-crates/crates/simd-paddle-ocr-rs/` | [Apache License 2.0](snow-crates/crates/simd-paddle-ocr-rs/LICENSE) |
 | `snow_image/` | [GNU GPL v3.0 or later](snow_image/COPYRIGHT) |
-| `snow_image_viewer/` | [GNU GPL v3.0 or later](snow_image_viewer/COPYRIGHT) |
 | `snow_shot/` | [GNU GPL v3.0 or later](snow_shot/COPYRIGHT) |
 
 第三方材料继续遵循各自许可证，参见 [Snow Shot 第三方声明](snow_shot/THIRD_PARTY_NOTICES.md)

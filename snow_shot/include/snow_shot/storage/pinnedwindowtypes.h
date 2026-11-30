@@ -55,8 +55,14 @@ enum class PinnedWindowCreationSource {
 };
 enum class PinnedWindowCloseIntent { Preserve, Hide, Close, Destroy };
 
+enum class PinnedTextType { RecognitionResults, TranslationResults };
+enum class PinnedTransparentLayerMode { ClickThrough, KeepTransparent, Checkerboard };
+
 // These limits govern ignored records only.
-using PinnedWindowPolicy = CaptureHistoryPolicy;
+struct PinnedWindowPolicy : HistoryRetentionLimits {
+    bool enabled = true;
+    friend bool operator==(const PinnedWindowPolicy&, const PinnedWindowPolicy&) = default;
+};
 
 struct PinnedWindowRecord final {
     PinnedSourceIdentity sourceIdentity;
@@ -75,6 +81,8 @@ struct PinnedWindowRecord final {
     bool animationPlaying = true;
     QString originalFilePath;
     QString originalFileName;
+    // A pending imported file can be written or restored without its decoded raster.
+    QByteArray originalFileBytes{};
     QString originalHtml;
     QString originalText;
     PinnedTextFormat textFormat = PinnedTextFormat::PlainText;
@@ -84,6 +92,7 @@ struct PinnedWindowRecord final {
     QRectF contentCanvasRect;
     QRectF surfaceCanvasRect;
     QSize initialWindowSize;
+    QSizeF exactInitialWindowSize;
     PinnedWindowPlacement placement;
     PinnedWindowPlacement preThumbnailPlacement;
     PinnedWindowPlacement hideToTopPlacement;
@@ -101,6 +110,8 @@ struct PinnedWindowRecord final {
     double scalePercent = 100.0;
     int opacityPercent = 100;
     int clickThroughOpacityPercent = 50;
+    std::optional<QRectF> cropRect;
+    QRect animationCropRect;
     QTransform imageTransform;
     int quarterTurns = 0;
     bool hideToTopMode = false;
@@ -112,12 +123,15 @@ struct PinnedWindowRecord final {
     bool alwaysOnTop = true;
     bool showBorder = true;
     bool showShadow = false;
+    std::optional<PinnedTransparentLayerMode> transparentLayerMode;
     std::optional<PinnedBorderAppearance> borderAppearance;
     std::optional<bool> checkerboardEnabled;
     QRect preThumbnailNativeGeometry;
     QByteArray resultStyle;
     QByteArray canvasSession;
     QByteArray recognitionResults;
+    QByteArray textAnnotations;
+    PinnedTextType textType = PinnedTextType::RecognitionResults;
     bool recognitionVisible = false;
     bool translationVisible = false;
     QDateTime updatedUtc;

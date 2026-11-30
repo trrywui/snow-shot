@@ -22,6 +22,12 @@ globalMouseBinding(settings::SettingsGlobalMouseAction action,
 struct GlobalMouseConfiguration {
     QVector<GlobalMouseBinding> bindings;
     bool captureAvailable = false;
+    bool radialMenuAvailable = false;
+
+    [[nodiscard]] bool allows(settings::SettingsGlobalMouseAction action) const {
+        return action == settings::SettingsGlobalMouseAction::RadialMenu ? radialMenuAvailable
+                                                                         : captureAvailable;
+    }
 };
 
 struct GlobalMouseInput {
@@ -42,6 +48,7 @@ struct GlobalMouseDragEvent {
         settings::SettingsGlobalMouseAction::ScreenshotCopy;
     QPointF position;
     GlobalMouseCoordinateSpace coordinateSpace = GlobalMouseCoordinateSpace::PhysicalPixels;
+    bool fromSettingsButton = false;
 };
 
 struct GlobalMouseInputResult {

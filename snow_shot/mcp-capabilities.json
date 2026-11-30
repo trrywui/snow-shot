@@ -163,7 +163,7 @@
         "ClearPinnedHistory",
         "ClearThumbnailCache",
         "ClearRecordingTemp",
-        "CopyTodayLog",
+        "ExportLogs",
         "ExportConfiguration",
         "ImportConfiguration"
       ]
@@ -226,7 +226,9 @@
         "DefaultMagnifier",
         "SelectedMagnifier",
         "DefaultSpeechBubble",
-        "SelectedSpeechBubble"
+        "SelectedSpeechBubble",
+        "DefaultBracket",
+        "SelectedBracket"
       ]
     },
     "canvas_tools": {
@@ -236,6 +238,7 @@
         "Shape": "Rectangle",
         "Arrow": "Arrow",
         "Angle": "Angle",
+        "Bracket": "Bracket",
         "Distance": "Distance",
         "Line": "Line",
         "FreeDraw": "Freehand",
@@ -277,8 +280,13 @@
         "quality",
         "loop",
         "capture_toolbar",
+        "follow_mouse",
         "show_cursor",
         "show_keyboard",
+        "record_number_keys",
+        "record_letters_and_symbols",
+        "record_control_keys",
+        "preserve_keyboard_shortcuts",
         "webcam",
         "webcam_size",
         "webcam_shape",
@@ -405,10 +413,25 @@
         "capture_toolbar": {
           "type": "boolean"
         },
+        "follow_mouse": {
+          "type": "boolean"
+        },
         "show_cursor": {
           "type": "boolean"
         },
         "show_keyboard": {
+          "type": "boolean"
+        },
+        "record_number_keys": {
+          "type": "boolean"
+        },
+        "record_letters_and_symbols": {
+          "type": "boolean"
+        },
+        "record_control_keys": {
+          "type": "boolean"
+        },
+        "preserve_keyboard_shortcuts": {
           "type": "boolean"
         },
         "webcam": {

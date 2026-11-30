@@ -1,4 +1,6 @@
 #include "physical_key_test_support.h"
+#include "widgets/detail/window_modality.h"
+#include "../src/presentation/recording/screenshotrecordingworkflow.h"
 #include <QLineEdit>
 #include <QWheelEvent>
 #include "snow_shot/image/screenshotregionpoints.h"
@@ -6,6 +8,8 @@
 #include "snow_shot/presentation/screenshotregionpreferences.h"
 #include "snow_shot/shortcuts/screenshotregiontypeshortcut.h"
 #include "snow_shot/presentation/screenshothistoryservice.h"
+#include "snow_shot/presentation/screenshotshortcuthints.h"
+#include "snow_shot/shortcuts/annotationoptionshortcut.h"
 #include "snow_shot/presentation/directcapturehistory.h"
 #include "snowimageqtcodec.h"
 
@@ -599,6 +603,7 @@ void directImagesPersistWithoutTouchingTheEditor(
     const QRect& physicalBounds, bool legacy = false) {
     using namespace snow_shot::presentation;
     DirectCaptureRequest request;
+    request.historyMode = snow_shot::storage::CaptureHistoryMode::Full;
     request.target = target;
     request.requestedAt = QDateTime::currentDateTimeUtc();
     request.encoding = {35, ScreenshotCompressionLevel::High};
@@ -607,11 +612,31 @@ void directImagesPersistWithoutTouchingTheEditor(
     DirectCaptureFrame frame{image, physicalBounds, QStringLiteral("target:123"), 2, {}};
     const QByteArray png = snow_shot::image_codec::encodePng(image, 9);
     frame.displays.push_back({image, physicalBounds, frame.identity, frame.identity});
+    auto targetRequest = request;
+    targetRequest.historyMode = storage::CaptureHistoryMode::ResultsOnly;
+    auto targetFrame = frame;
+    targetFrame.displays.clear();
+    const auto resultOnly = directCaptureHistoryDraft(targetRequest, targetFrame);
+    require(resultOnly.contentKind == storage::CaptureHistoryContentKind::ResultOnly &&
+                resultOnly.displays.isEmpty() && resultOnly.canvasHistory.isEmpty() &&
+                resultOnly.desktopGeometry &&
+                resultOnly.desktopGeometry->canvasOrigin == physicalBounds.topLeft() &&
+                resultOnly.selection.rectangle == image.rect() && resultOnly.resultImage == image,
+            "target-only direct capture must retain its true desktop position without a session");
     QString id;
     {
         auto repository = storage::makeCaptureHistoryRepository(root);
         auto draft = directCaptureHistoryDraft(
             request, frame, storage::PreparedPngImage::fromBytes(image.size(), png));
+        const QImage scaled = solidImage(QSize(20, 10), qRgb(24, 50, 70));
+        const auto scaledDraft = directCaptureHistoryDraft(
+            request, frame,
+            storage::PreparedPngImage::fromBytes(scaled.size(),
+                                                 snow_shot::image_codec::encodePng(scaled, 9)));
+        require(!scaledDraft.resultImage && scaledDraft.preparedResultImage &&
+                    scaledDraft.preparedResultImage->pixelSize() == scaled.size() &&
+                    scaledDraft.displays.front().image == image && frame.isValid(),
+                "downscaled direct output must retain native capture geometry and source pixels");
         require(draft.desktopGeometry &&
                     draft.desktopGeometry->canvasOrigin == physicalBounds.topLeft() &&
                     !draft.desktopGeometry->canvasUsesPoints,
@@ -676,46 +701,12 @@ void directImagesPersistWithoutTouchingTheEditor(
     ScreenshotIntelligentSelectionModel intelligent;
     ScreenshotHistoryService history({displays, runtime, selection, interaction, intelligent},
                                      *repository);
-    require(history.navigateToRecord(id), "direct image history could not be opened");
-    // A publication during the asynchronous load must not invalidate its target index.
-    request.requestedAt = request.requestedAt.addSecs(1);
-    request.target = DirectCaptureTarget::CurrentMonitor;
-    require(repository->publish(directCaptureHistoryDraft(request, frame)).get().storage.success,
-            "second direct capture failed to publish");
-    history.refreshMetadata();
-    waitForNavigation(history, "direct image navigation timed out");
-    const QRect expectedBounds = legacy ? QRect(QPoint(-100, -50), image.size()) : physicalBounds;
-    require(selection.pixelSelection() == expectedBounds, "direct image selection was misplaced");
-    for (int i = 0; i < 2; ++i) {
-        require(equalPixels(displays.displayAt(i).image, image) &&
-                    displays.displayAt(i).imageSourceCanvasRect == expectedBounds,
-                "direct image pixels and selection use different canvas origins");
-    }
-    const QRect editedSelection = expectedBounds.adjusted(3, 3, -3, -3);
-    selection.setSelectionRect(editedSelection);
-    interaction.confirmSelection();
-    auto edited = takeSnapshot(history.snapshotCurrent(true), "direct history could not be edited");
-    const QString editedId = edited.id;
-    history.commit(std::move(edited));
-    history.drainPendingWrites();
-    require(history.returnToCurrentScreenshot(),
-            "direct image history lost the live editor endpoint");
-    require(selection.pixelSelection() == liveSelection && displays.displayAt(0).image == liveImage,
-            "direct image history changed the live editor");
-    require(history.navigateToRecord(editedId), "edited direct history could not be reopened");
-    waitForNavigation(history, "edited direct image navigation timed out");
-    require(selection.pixelSelection() == editedSelection,
-            "edited direct history lost the selection");
-    for (int i = 0; i < 2; ++i) {
-        require(displays.displayAt(i).imageSourceCanvasRect == expectedBounds,
-                "saving an edited direct capture lost its image origin");
-    }
-    const auto& restoredDisplay = displays.displayAt(0);
-    const QImage rendered =
-        runtime.renderToImage(editedSelection, editedSelection.size(),
-                              {{restoredDisplay.image, restoredDisplay.imageSourceCanvasRect}});
-    require(equalPixels(rendered, image.copy(QRect(QPoint(3, 3), editedSelection.size()))),
-            "edited direct capture exported pixels from the wrong region");
+    require(!history.navigateToRecord(id) && !history.navigatePrevious() &&
+                selection.pixelSelection() == liveSelection &&
+                displays.displayAt(0).image == liveImage,
+            "legacy target-only records must leave the screenshot window unchanged");
+    require(repository->loadResultImagePreservingRecord(records.front()).has_value(),
+            "the legacy result must remain available for Image editing");
 }
 
 void editorHistoryUsesConfiguredDisplayCompression(const QString& root) {
@@ -839,6 +830,7 @@ void snapshotsRetainTheLiveDesktopGeometry() {
         auto entry = takeSnapshot(history.snapshotCurrent(true), "desktop snapshot failed");
         const storage::CaptureHistoryDesktopGeometry expected{QPoint(-1920, -1080), points};
         snow_shot::presentation::DirectCaptureRequest request;
+        request.historyMode = snow_shot::storage::CaptureHistoryMode::Full;
         request.requestedAt = QDateTime::currentDateTimeUtc();
         snow_shot::presentation::DirectCaptureFrame frame;
         frame.image = solidImage(QSize(200, 120), qRgb(10, 20, 30));
@@ -887,6 +879,7 @@ void explicitHistoryEditSeesExternalPublications(const QString& root) {
     ScreenshotHistoryService history({displays, runtime, selection, interaction, intelligent},
                                      *repository);
     DirectCaptureRequest request;
+    request.historyMode = snow_shot::storage::CaptureHistoryMode::Full;
     request.requestedAt = QDateTime::currentDateTimeUtc();
     DirectCaptureFrame frame{solidImage(QSize(80, 60), qRgb(40, 50, 60)),
                              QRect(20, 30, 80, 60),
@@ -916,6 +909,7 @@ void directCaptureRetainsTheWholeDesktop(const QString& root) {
          {DirectCaptureTarget::FocusedWindow, DirectCaptureTarget::CurrentMonitor}) {
         const QString directory = QDir(root).filePath(QString::number(static_cast<int>(target)));
         DirectCaptureRequest request;
+        request.historyMode = snow_shot::storage::CaptureHistoryMode::Full;
         request.target = target;
         request.requestedAt = QDateTime::currentDateTimeUtc();
         DirectCaptureFrame frame;
@@ -990,6 +984,7 @@ void directCaptureRetainsTheWholeDesktop(const QString& root) {
                 "direct history could not be edited beyond the original capture target");
     }
     DirectCaptureRequest request;
+    request.historyMode = snow_shot::storage::CaptureHistoryMode::Full;
     DirectCaptureFrame incomplete;
     incomplete.image = capturedDisplays.front().image;
     incomplete.physicalBounds = capturedDisplays.front().physicalBounds;
@@ -1017,6 +1012,7 @@ void navigationMatchesDisplaysAndRestoresLiveEndpoint(const QString& root) {
     ScreenshotInteractionState interaction;
     interaction.enterOverlayVisible(true);
     ScreenshotIntelligentSelectionModel intelligent;
+    intelligent.beginCaptureSession(snow_shot::SmartSelectionMode::WindowSubElement);
     require(intelligent.applyCanvasHitPath({QRectF(10, 10, 170, 60)}, QRectF(0, 0, 200, 80), 1.0),
             "failed to initialize intelligent selection");
 
@@ -1670,6 +1666,43 @@ void selectionHistoryRestartsAfterEditsAndModeChanges(const QString& root) {
             "a synchronous capture reset must not reinstall an obsolete browse position");
 }
 
+void resultsOnlySelectionAndNavigation(const QString& root) {
+    SelectionHistoryFixture fixture(root);
+    const auto old =
+        fixture.entry(selectionHistoryParams(QRect(10, 10, 20, 20), 0, 0, Qt::black), 0);
+    fixture.commit(old);
+    auto policy = fixture.repository->policy();
+    policy.mode = storage::CaptureHistoryMode::ResultsOnly;
+    require(fixture.repository->updatePolicy(policy).get().success, "set results-only policy");
+    const auto params = selectionHistoryParams(QRect(60, 25, 40, 20), 3, 0, Qt::black);
+    auto flat = fixture.entry(params, 1);
+    require(flat.displays.isEmpty() && flat.canvasHistory.isEmpty() &&
+                flat.contentKind == storage::CaptureHistoryContentKind::ResultOnly,
+            "a results-only snapshot must not retain desktop pixels or serialize a canvas");
+    flat.desktopGeometry = storage::CaptureHistoryDesktopGeometry{QPoint(-100, 0), false};
+    flat.resultImage = solidImage(QSize(40, 72), qRgb(1, 2, 3));
+    fixture.commit(std::move(flat));
+    for (const auto mode :
+         {storage::CaptureHistoryMode::Disabled, storage::CaptureHistoryMode::Full}) {
+        policy.mode = mode;
+        require(fixture.repository->updatePolicy(policy).get().success,
+                "apply changed retention mode");
+        const auto before = fixture.selection.pixelSelection();
+        require(!fixture.history->navigatePrevious() &&
+                    fixture.selection.pixelSelection() == before &&
+                    !fixture.history->navigationInProgress(),
+                "history navigation must stop before the flat record");
+        auto expected = params;
+        expected.selection.translate(-10, 0);
+        require(
+            fixture.history->latestSelectionParams(fixture.target(QPoint(-90, 0))) == expected,
+            "flat-record selection uses desktop coordinates independently of output dimensions");
+    }
+    require(fixture.history->navigateToRecord(old.id),
+            "explicitly opening an older full record must work");
+    waitForNavigation(*fixture.history, "explicit full history open timed out");
+}
+
 void selectionHistoryMapsCoordinatesAndSkipsUnavailableRecords(const QString& root) {
     SelectionHistoryFixture fixture(root);
     auto legacy = selectionHistoryParams(QRect(10, 15, 40, 25), 5, 6, QColor(10, 20, 30));
@@ -1746,7 +1779,7 @@ void selectionHistorySharesRepositoryLifecycle(const QString& root) {
     const auto target = fixture.target();
     const auto apply = [&](const auto& params) { return fixture.apply(params); };
     auto policy = fixture.repository->policy();
-    policy.enabled = false;
+    policy.mode = snow_shot::storage::CaptureHistoryMode::Disabled;
     require(fixture.repository->updatePolicy(policy).get().success &&
                 !fixture.history->snapshotCurrent(true) &&
                 fixture.history->latestSelectionParams(target) == newest &&
@@ -1763,7 +1796,7 @@ void selectionHistorySharesRepositoryLifecycle(const QString& root) {
                 !fixture.history->browseNextSelection(target, apply),
             "clearing screenshot history must clear available previous selections");
 
-    policy.enabled = true;
+    policy.mode = snow_shot::storage::CaptureHistoryMode::Full;
     policy.maxEntries = 1;
     require(fixture.repository->updatePolicy(policy).get().success,
             "could not enable constrained selection history");
@@ -1857,6 +1890,7 @@ void selectionHistoryBrowserTests(const QString& root) {
     const QDir directory(root);
     selectionHistoryBrowsesRegionsAndEffects(directory.filePath(QStringLiteral("regions")));
     selectionHistoryRestartsAfterEditsAndModeChanges(directory.filePath(QStringLiteral("edits")));
+    resultsOnlySelectionAndNavigation(directory.filePath(QStringLiteral("results-only")));
     selectionHistoryMapsCoordinatesAndSkipsUnavailableRecords(
         directory.filePath(QStringLiteral("coordinates")));
     selectionHistorySharesRepositoryLifecycle(directory.filePath(QStringLiteral("lifecycle")));
@@ -2150,8 +2184,8 @@ void manualSelectionUsesSharedMarqueeTransaction() {
     require((handler.handleRightClick(nullptr, {}) == ScreenshotOverlayRightClickResult::Handled) &&
                 handler.handleWheel(nullptr, wheelInput({0, 120})),
             "external drags must consume ordinary right-click and wheel commands");
-    handler.handleUnhandledMiddleClick();
-    handler.handleUnhandledLeftDoubleClick();
+    handler.handleMouseCompletion(snow_shot::mouse::Action::ShotPin, nullptr, {});
+    handler.handleMouseCompletion(snow_shot::mouse::Action::ShotCopy, nullptr, {});
     require(!selection.hasPixelSelection() && !interaction.dragging() &&
                 selectionConfirmedCount == 0 && handler.shouldBlockUnhandledKeyInput(),
             "ordinary overlay input must not create or confirm an external drag selection");
@@ -2279,7 +2313,7 @@ void quickSelectionModificationControlsBorderResize() {
     require(settings.quickSelectionModification(), "quick selection modification defaults on");
     require(settings.setQuickSelectionModification(false), "disable quick selection modification");
     for (const auto tool :
-         {ScreenshotActiveTool::Shape, ScreenshotActiveTool::FreeDraw, ScreenshotActiveTool::Select,
+         {ScreenshotActiveTool::Shape, ScreenshotActiveTool::Brush, ScreenshotActiveTool::Select,
           ScreenshotActiveTool::Text, ScreenshotActiveTool::Ocr,
           ScreenshotActiveTool::TextTranslation, ScreenshotActiveTool::Table,
           ScreenshotActiveTool::Qr, ScreenshotActiveTool::Latex, ScreenshotActiveTool::Markdown,
@@ -2344,8 +2378,10 @@ void nonMoveToolPermanentlySwitchesForSelectionResize() {
                                           ScreenshotSelectionDragMode dragMode) {
         cursors.push_back(dragMode);
     };
-    actions.activateToolForSelectionResize = [&interaction,
-                                              &activatedTools](ScreenshotActiveTool tool) {
+    actions.activateTool = [&interaction, &activatedTools](ScreenshotActiveTool tool,
+                                                           ScreenshotToolActivationReason reason) {
+        require(reason == ScreenshotToolActivationReason::SelectionResize,
+                "selection resize must use its gesture-specific activation reason");
         activatedTools.push_back(tool);
         if (tool == ScreenshotActiveTool::Move) {
             interaction.setMoveTool(true, false);
@@ -2419,16 +2455,23 @@ void recognitionAndScrollingToolsResizeSelectionBorder() {
                 "recognition tools must hide selection control points");
         QVector<ScreenshotActiveTool> activatedTools;
         ScreenshotOverlayInputActions actions;
-        actions.activateToolForSelectionResize =
-            [&interaction, &activatedTools](ScreenshotActiveTool activeTool) {
-                activatedTools.push_back(activeTool);
-                if (activeTool == ScreenshotActiveTool::Move) {
-                    interaction.setMoveTool(true, false);
-                } else {
-                    interaction.setCanvasTool(activeTool);
-                }
-                return true;
-            };
+        actions.activateTool = [&interaction,
+                                &activatedTools](ScreenshotActiveTool activeTool,
+                                                 ScreenshotToolActivationReason reason) {
+            require(reason == ScreenshotToolActivationReason::SelectionResize,
+                    "recognition resize must preserve the current gesture receiver");
+            activatedTools.push_back(activeTool);
+            if (activeTool == ScreenshotActiveTool::Move) {
+                interaction.setMoveTool(true, false);
+            } else {
+                interaction.setCanvasTool(activeTool);
+            }
+            return true;
+        };
+        actions.showToolbar = [&] {
+            require(interaction.activeTool() == tool && interaction.editing(),
+                    "resized recognition must be restored before toolbar presentation");
+        };
         ScreenshotOverlayInputHandler handler({
             captureState,
             interaction,
@@ -2473,6 +2516,10 @@ void recognitionAndScrollingToolsResizeSelectionBorder() {
     actions.resumeScrollingCapture = [&resumeCount, &interaction]() {
         ++resumeCount;
         interaction.enterScrollingCapture();
+    };
+    actions.showToolbar = [&] {
+        require(interaction.scrollingCapture(),
+                "scrolling must resume before toolbar presentation after a resize");
     };
     ScreenshotOverlayInputHandler handler({
         captureState,
@@ -2551,7 +2598,7 @@ void eraserWheelUsesBrushCreationWidthOnly() {
     interaction.confirmSelection();
     QList<int> directions;
     ScreenshotOverlayInputActions actions;
-    actions.stepPenFilterStrokeWidth = [&](int direction) {
+    actions.stepBrushFilterStrokeWidth = [&](int direction) {
         directions.append(direction);
         return true;
     };
@@ -2585,12 +2632,7 @@ void eraserWheelUsesBrushCreationWidthOnly() {
 }
 
 void completionGesturesUseSharedEligibilityAcrossTools() {
-    const storage::ScreenshotSettings settings;
-    const QString originalDoubleClick = settings.doubleClickAction();
-    const QString originalMiddleClick = settings.middleMouseButtonAction();
-    require(settings.setDoubleClickAction(QStringLiteral("copy")) &&
-                settings.setMiddleMouseButtonAction(QStringLiteral("save")),
-            "failed to configure completion gestures");
+    using enum snow_shot::mouse::Action;
     ScreenshotCaptureState captureState;
     ScreenshotDisplaySession displays;
     ScreenshotGeometryMapper geometry;
@@ -2601,15 +2643,30 @@ void completionGesturesUseSharedEligibilityAcrossTools() {
 
     QStringList dispatched;
     bool commandEnabled = true;
+    bool shortcutInputAllowed = true;
+    QString availableCommand;
+    int selectionPreparations = 0;
     int directCopies = 0;
+    auto sessionStateAtDispatch = captureState.sessionState;
     ScreenshotOverlayInputActions actions;
+    actions.localShortcutInputAllowed = [&] { return shortcutInputAllowed; };
+    actions.canActivateScreenshotShortcut = [&](const QString& actionId) {
+        return commandEnabled && actionId == availableCommand;
+    };
+    actions.prepareSelection = [&](ScreenshotSelectionIntent intent) {
+        require(intent == ScreenshotSelectionIntent::SupersedeWithCommand,
+                "a smart selection middle click must supersede the capture launch action");
+        ++selectionPreparations;
+    };
     actions.activateScreenshotShortcut = [&](const QString& actionId) {
         if (!commandEnabled) {
             return false;
         }
+        sessionStateAtDispatch = captureState.sessionState;
         dispatched.append(actionId);
         return true;
     };
+    actions.cancelCapture = [&] { dispatched.append(QStringLiteral("cancel_screenshot")); };
     actions.copySelectionToClipboard = [&]() { ++directCopies; };
     ScreenshotOverlayInputHandler handler({
         captureState,
@@ -2621,56 +2678,51 @@ void completionGesturesUseSharedEligibilityAcrossTools() {
         std::move(actions),
     });
 
-    handler.handleUnhandledLeftDoubleClick();
-    handler.handleUnhandledMiddleClick();
+    handler.handleMouseCompletion(ShotCopy, nullptr, {});
+    handler.handleMouseCompletion(ShotSave, nullptr, {});
     require(dispatched.isEmpty(),
             "completion gestures must not run while the initial selection is active");
 
     selection.setSelectionRect(QRectF(1, 2, 20, 21));
     interaction.confirmSelection();
-    handler.handleUnhandledLeftDoubleClick();
+    handler.handleMouseCompletion(ShotCopy, nullptr, {});
     require(dispatched == QStringList{QStringLiteral("copy_to_clipboard")},
             "double-click must use the Copy toolbar command for the confirmed Move tool");
 
     interaction.setCanvasTool(ScreenshotActiveTool::Shape);
-    handler.handleUnhandledMiddleClick();
+    handler.handleMouseCompletion(ShotSave, nullptr, {});
     require(dispatched ==
                 QStringList{QStringLiteral("copy_to_clipboard"), QStringLiteral("save_as_file")},
             "middle-click must use its configured toolbar command for a drawing tool");
 
-    const std::pair<QString, QString> commands[] = {
-        {QStringLiteral("copy"), QStringLiteral("copy_to_clipboard")},
-        {QStringLiteral("save"), QStringLiteral("save_as_file")},
-        {QStringLiteral("quick_save"), QStringLiteral("quick_save")},
-        {QStringLiteral("pin"), QStringLiteral("pin_to_screen")},
-        {QStringLiteral("ocr"), QStringLiteral("text_recognition")},
-        {QStringLiteral("ocr_copy"), QStringLiteral("text_recognition_copy")},
-        {QStringLiteral("none"), QString()},
-    };
-    for (const auto& [setting, command] : commands) {
-        require(settings.setDoubleClickAction(setting) &&
-                    settings.setMiddleMouseButtonAction(setting),
-                "failed to configure toolbar completion action");
+    const std::pair<snow_shot::mouse::Action, QString> commands[] = {
+        {ShotCopy, QStringLiteral("copy_to_clipboard")},
+        {ShotSave, QStringLiteral("save_as_file")},
+        {ShotQuickSave, QStringLiteral("quick_save")},
+        {ShotPin, QStringLiteral("pin_to_screen")},
+        {ShotOcr, QStringLiteral("text_recognition")},
+        {ShotOcrCopy, QStringLiteral("text_recognition_copy")}};
+    for (const auto& [action, command] : commands) {
         const ScreenshotActiveTool tools[] = {
             ScreenshotActiveTool::Move,
             ScreenshotActiveTool::Select,
             ScreenshotActiveTool::Shape,
             ScreenshotActiveTool::Arrow,
             ScreenshotActiveTool::Line,
-            ScreenshotActiveTool::FreeDraw,
+            ScreenshotActiveTool::Brush,
             ScreenshotActiveTool::RectangleHighlight,
-            ScreenshotActiveTool::PenHighlight,
+            ScreenshotActiveTool::BrushHighlight,
             ScreenshotActiveTool::Eraser,
             ScreenshotActiveTool::RectangleEraser,
             ScreenshotActiveTool::BrushEraser,
             ScreenshotActiveTool::RectangleFilter,
             ScreenshotActiveTool::Watermark,
             ScreenshotActiveTool::Text,
-            ScreenshotActiveTool::SerialNumber,
+            ScreenshotActiveTool::SequenceNumber,
             ScreenshotActiveTool::Ocr,
             ScreenshotActiveTool::Table,
             ScreenshotActiveTool::Qr,
-            ScreenshotActiveTool::PenFilter,
+            ScreenshotActiveTool::BrushFilter,
             ScreenshotActiveTool::Spotlight,
             ScreenshotActiveTool::Markdown,
             ScreenshotActiveTool::Html,
@@ -2685,13 +2737,9 @@ void completionGesturesUseSharedEligibilityAcrossTools() {
             } else {
                 interaction.setCanvasTool(tools[mode]);
             }
-            for (const bool middleClick : {false, true}) {
-                const auto trigger = [&]() {
-                    if (middleClick) {
-                        handler.handleUnhandledMiddleClick();
-                    } else {
-                        handler.handleUnhandledLeftDoubleClick();
-                    }
+            {
+                const auto trigger = [&] {
+                    handler.handleMouseCompletion(action, nullptr, {10, 10});
                 };
                 dispatched.clear();
                 trigger();
@@ -2712,75 +2760,99 @@ void completionGesturesUseSharedEligibilityAcrossTools() {
             }
         }
         dispatched.clear();
+        selectionPreparations = 0;
+        captureState.sessionState = ScreenshotSessionState::OverlayVisible;
         interaction.enterOverlayVisible(true);
-        handler.handleUnhandledLeftDoubleClick();
-        handler.handleUnhandledMiddleClick();
-        require(dispatched.isEmpty(),
-                "every mouse action requires a confirmed screenshot selection");
+        selection.setRegionType(ScreenshotRegionType::Rectangle);
+        const QRect preview = selection.pixelSelection();
+        const auto activatePreview = [&](QPointF position = {10, 10}) {
+            handler.handleMouseCompletion(action, nullptr, position);
+        };
+        availableCommand = command;
+        shortcutInputAllowed = false;
+        activatePreview();
+        shortcutInputAllowed = true;
+        require(dispatched.isEmpty() && selectionPreparations == 0 &&
+                    interaction.intelligentSelecting(),
+                "text input must retain ownership during smart selection");
+        commandEnabled = false;
+        activatePreview();
+        commandEnabled = true;
+        require(dispatched.isEmpty() && selectionPreparations == 0 &&
+                    interaction.intelligentSelecting(),
+                "an unavailable command must leave the smart selection preview intact");
+        activatePreview(QPointF(preview.right() + 1, preview.center().y()));
+        require(dispatched.isEmpty() && selectionPreparations == 0 &&
+                    interaction.intelligentSelecting(),
+                "a release outside the preview leaves it unconfirmed");
+        activatePreview();
+        require(dispatched == QStringList{command} && selectionPreparations == 1 &&
+                    !interaction.intelligentSelecting() && selection.pixelSelection() == preview &&
+                    sessionStateAtDispatch == ScreenshotSessionState::Editing,
+                "every selection action can complete the smart preview under the pointer");
+        dispatched.clear();
+        interaction.enterOverlayVisible(false);
+        handler.handleMouseCompletion(ShotSave, nullptr, {});
+        require(dispatched.isEmpty(), "middle-click must defer to unfinished manual selection");
         interaction.confirmSelection();
         interaction.setCanvasTool(ScreenshotActiveTool::Ocr);
         require(interaction.enterSelectionDrag(ScreenshotSelectionDragMode::All),
                 "begin a selection drag before testing mouse action eligibility");
-        handler.handleUnhandledLeftDoubleClick();
-        handler.handleUnhandledMiddleClick();
+        handler.handleMouseCompletion(ShotCopy, nullptr, {});
+        handler.handleMouseCompletion(ShotSave, nullptr, {});
         require(dispatched.isEmpty(), "mouse actions must defer to unfinished selection drags");
         interaction.finishDrag();
         interaction.confirmSelection();
         selection.setRegionType(ScreenshotRegionType::Polyline);
         selection.beginRegionOperation(ScreenshotSelectionModel::RegionOperation::Add);
-        handler.handleUnhandledLeftDoubleClick();
-        handler.handleUnhandledMiddleClick();
+        handler.handleMouseCompletion(ShotCopy, nullptr, {});
+        handler.handleMouseCompletion(ShotSave, nullptr, {});
         require(dispatched.isEmpty(), "mouse actions must defer to region construction");
         selection.cancelRegionOperation();
-        handler.handleUnhandledLeftDoubleClick();
-        handler.handleUnhandledMiddleClick();
-        require(dispatched == (command.isEmpty() ? QStringList{} : QStringList{command, command}),
+        handler.handleMouseCompletion(ShotCopy, nullptr, {});
+        handler.handleMouseCompletion(ShotSave, nullptr, {});
+        require(dispatched == QStringList{QStringLiteral("copy_to_clipboard"),
+                                          QStringLiteral("save_as_file")},
                 "each mouse action must resume after region construction ends");
         dispatched.clear();
         selection.clearSelection();
-        handler.handleUnhandledLeftDoubleClick();
-        handler.handleUnhandledMiddleClick();
+        handler.handleMouseCompletion(ShotCopy, nullptr, {});
+        handler.handleMouseCompletion(ShotSave, nullptr, {});
         require(dispatched.isEmpty(), "mouse actions require a nonempty screenshot selection");
         selection.setSelectionRect(QRectF(1, 2, 20, 21));
     }
 
-    require(settings.setDoubleClickAction(QStringLiteral("copy")) &&
-                settings.setMiddleMouseButtonAction(QStringLiteral("copy")),
-            "failed to configure selection transaction regression");
     dispatched.clear();
     interaction.setCanvasTool(ScreenshotActiveTool::Ocr);
     require(interaction.enterSelectionDrag(ScreenshotSelectionDragMode::All),
             "begin a selection drag with a non-drawing tool");
-    handler.handleUnhandledLeftDoubleClick();
-    handler.handleUnhandledMiddleClick();
+    handler.handleMouseCompletion(ShotCopy, nullptr, {});
+    handler.handleMouseCompletion(ShotSave, nullptr, {});
     require(dispatched.isEmpty(), "neither gesture may complete an unfinished selection drag");
     interaction.finishDrag();
     interaction.confirmSelection();
 
     selection.setRegionType(ScreenshotRegionType::Polyline);
     selection.beginRegionOperation(ScreenshotSelectionModel::RegionOperation::Add);
-    handler.handleUnhandledLeftDoubleClick();
-    handler.handleUnhandledMiddleClick();
+    handler.handleMouseCompletion(ShotCopy, nullptr, {});
+    handler.handleMouseCompletion(ShotSave, nullptr, {});
     require(dispatched.isEmpty(), "both completion gestures must defer to region construction");
     selection.cancelRegionOperation();
-    handler.handleUnhandledLeftDoubleClick();
-    handler.handleUnhandledMiddleClick();
-    require(dispatched == QStringList{QStringLiteral("copy_to_clipboard"),
-                                      QStringLiteral("copy_to_clipboard")},
+    handler.handleMouseCompletion(ShotCopy, nullptr, {});
+    handler.handleMouseCompletion(ShotSave, nullptr, {});
+    require(dispatched ==
+                QStringList{QStringLiteral("copy_to_clipboard"), QStringLiteral("save_as_file")},
             "both gestures resume after the region transaction ends");
     dispatched.clear();
     interaction.enterScrollingCapture();
 
-    require(settings.setDoubleClickAction(QStringLiteral("copy")) &&
-                settings.setMiddleMouseButtonAction(QStringLiteral("copy")),
-            "failed to configure empty selection regression");
     selection.clearSelection();
-    handler.handleUnhandledLeftDoubleClick();
-    handler.handleUnhandledMiddleClick();
+    handler.handleMouseCompletion(ShotCopy, nullptr, {});
+    handler.handleMouseCompletion(ShotSave, nullptr, {});
     require(dispatched.isEmpty(), "scrolling completion requires a nonempty selection");
-    require(settings.setDoubleClickAction(originalDoubleClick) &&
-                settings.setMiddleMouseButtonAction(originalMiddleClick),
-            "failed to restore completion gesture settings");
+    handler.handleMouseCompletion(ShotCancel, nullptr, {});
+    require(dispatched == QStringList{QStringLiteral("cancel_screenshot")},
+            "Cancel works without any selection");
 }
 
 void colorCopyEndsCaptureOnlyAfterSuccessfulCopy() {
@@ -3017,7 +3089,7 @@ void selectAllShortcutSelectsCurrentScreenThenDesktop() {
                 ScreenshotRegionGeometry::fromPath(triangle, ScreenshotRegionType::Polyline));
         }
         ScreenshotIntelligentSelectionModel intelligent;
-        intelligent.beginCaptureSession(true);
+        intelligent.beginCaptureSession(snow_shot::SmartSelectionMode::WindowSubElement);
         ScreenshotInteractionState interaction;
         interaction.enterOverlayVisible(stage == 0);
         if (stage >= 2)
@@ -3028,12 +3100,18 @@ void selectAllShortcutSelectsCurrentScreenThenDesktop() {
         int preparations = 0;
         int confirmations = 0;
         int presentations = 0;
+        int replacements = 0;
         bool inputAllowed = true;
         QPoint cursor(120, 80);
         ScreenshotOverlayInputActions actions;
         actions.currentLogicalCursorPosition = [&] { return cursor; };
         actions.localShortcutInputAllowed = [&] { return inputAllowed; };
-        actions.prepareExplicitSelectionCommand = [&] { ++preparations; };
+        actions.prepareSelection = [&](ScreenshotSelectionIntent intent) {
+            if (intent == ScreenshotSelectionIntent::SupersedeWithCommand)
+                ++preparations;
+            else
+                ++replacements;
+        };
         actions.showToolbar = [&] { ++presentations; };
         actions.selectionConfirmed = [&] { ++confirmations; };
         ScreenshotOverlayInputHandler handler(
@@ -3069,8 +3147,9 @@ void selectAllShortcutSelectsCurrentScreenThenDesktop() {
                         !intelligent.pressActive(),
                     "full-screen selection must replace the old region with exact display bounds");
             const int count = slot == 1 ? 1 : 2;
-            require(preparations == count && confirmations == count && presentations == count,
-                    "full-screen selection must prepare and confirm exactly once");
+            require(preparations == 0 && replacements == count && confirmations == count &&
+                        presentations == count,
+                    "full-screen selection must confirm without replacing the capture action");
             static_cast<void>(dispatchShortcut(receiver, Qt::Key_A, Qt::ControlModifier, true));
             require(confirmations == count, "held Ctrl+A must not repeat selection confirmation");
             static_cast<void>(dispatchShortcutRelease(receiver, Qt::Key_A, Qt::ControlModifier));
@@ -3082,7 +3161,8 @@ void selectAllShortcutSelectsCurrentScreenThenDesktop() {
             require(dispatchShortcut(receiver, Qt::Key_A, Qt::ControlModifier),
                     "a fresh Ctrl+A press must select a screen or expand to the desktop");
             require(selection.pixelSelection() == expected && selection.rectangular() &&
-                        preparations == count && confirmations == count && presentations == count,
+                        preparations == 0 && replacements == count && confirmations == count &&
+                        presentations == count,
                     "Ctrl+A must confirm the exact target once, excluding inactive displays");
             static_cast<void>(dispatchShortcut(receiver, Qt::Key_A, Qt::ControlModifier, true));
             require(selection.pixelSelection() == expected && confirmations == count,
@@ -3197,6 +3277,74 @@ void selectAllShortcutWithSingleScreen() {
     }
 }
 
+void selectAllShortcutHandsConfirmedRegionToPendingRecording() {
+    for (const bool smartSelection : {false, true}) {
+        ScreenshotCaptureState capture;
+        capture.sessionState = ScreenshotSessionState::OverlayVisible;
+        ScreenshotDisplaySession displays;
+        auto screen = display(QStringLiteral("recording"), QStringLiteral("Recording"),
+                              QRect(-1200, -300, 1200, 600), {});
+        screen.logicalRect = QRect(-800, -200, 800, 400);
+        screen.logicalToPhysicalScale = 1.5;
+        screen.geometryResolved = true;
+        displays.appendDisplay(screen);
+        ScreenshotGeometryMapper geometry;
+        geometry.rebuild(displays);
+        ScreenshotSelectionModel selection;
+        selection.setSelectionRect(QRect(10, 20, 80, 60));
+        ScreenshotIntelligentSelectionModel intelligent;
+        ScreenshotInteractionState interaction;
+        interaction.enterOverlayVisible(smartSelection);
+        QObject recordingOwner;
+        bool pendingRecording = true;
+        int confirmations = 0;
+        int toolbarShows = 0;
+        int recordingOpens = 0;
+        QRect recordingRegion;
+        ScreenshotOverlayInputActions actions;
+        actions.currentLogicalCursorPosition = [&] { return screen.logicalRect.center(); };
+        actions.prepareSelection = [&](ScreenshotSelectionIntent intent) {
+            if (intent == ScreenshotSelectionIntent::SupersedeWithCommand)
+                pendingRecording = false;
+        };
+        actions.showToolbar = [&] { ++toolbarShows; };
+        actions.selectionConfirmed = [&] {
+            ++confirmations;
+            if (!std::exchange(pendingRecording, false))
+                return;
+            const auto noOp = [] {};
+            snow_shot::presentation::recording::startScreenshotRecording(
+                selection.pixelSelection(), geometry.canvasOrigin(),
+                {recordingOwner, [] { return true; }, noOp, noOp, noOp,
+                 [&] {
+                     interaction.reset();
+                     selection.clearSelection();
+                     capture.sessionState = ScreenshotSessionState::IdlePrepared;
+                 },
+                 noOp,
+                 [&](const QRect& region) {
+                     ++recordingOpens;
+                     recordingRegion = region;
+                 }});
+        };
+        ScreenshotOverlayInputHandler handler(
+            {capture, interaction, selection, intelligent, geometry, displays, actions});
+        QWidget receiver;
+        snow_shot::presentation::WindowShortcutManager manager;
+        manager.addScopeWindow(&receiver);
+        ScreenshotOverlayShortcutController shortcuts(manager, handler, interaction, intelligent,
+                                                      actions);
+        require(dispatchShortcut(receiver, Qt::Key_A, Qt::ControlModifier) && confirmations == 1 &&
+                    interaction.inactive() && selection.pixelSelection().isEmpty() &&
+                    toolbarShows == 0 && recordingOpens == 0,
+                "Ctrl+A must hand off the pending recording before presenting screenshot tools");
+        static_cast<void>(dispatchShortcutRelease(receiver, Qt::Key_A, Qt::ControlModifier));
+        QCoreApplication::processEvents();
+        require(recordingOpens == 1 && recordingRegion == screen.physicalRect && toolbarShows == 0,
+                "recording must open once with the full display's physical bounds after cleanup");
+    }
+}
+
 void previousSelectionShortcutUsesSharedConfirmation() {
     const storage::ScreenshotShortcutSettings settings;
     const auto original = settings.allShortcuts();
@@ -3223,7 +3371,8 @@ void previousSelectionShortcutUsesSharedConfirmation() {
                             "seed remembered aspect ratio before restoring selection");
                     selection.setSelectionRect(QRectF(10, 10, 50, 50));
                     ScreenshotIntelligentSelectionModel intelligent;
-                    intelligent.beginCaptureSession(true);
+                    intelligent.beginCaptureSession(
+                        snow_shot::SmartSelectionMode::WindowSubElement);
                     ScreenshotInteractionState interaction;
                     interaction.enterOverlayVisible(stage == 0);
                     if (stage == 2) {
@@ -3247,7 +3396,9 @@ void previousSelectionShortcutUsesSharedConfirmation() {
                     int presentations = 0;
                     int preparations = 0;
                     ScreenshotOverlayInputActions actions;
-                    actions.prepareExplicitSelectionCommand = [&] {
+                    actions.prepareSelection = [&](ScreenshotSelectionIntent intent) {
+                        require(intent == ScreenshotSelectionIntent::SupersedeWithCommand,
+                                "toolbar commands explicitly supersede the launch action");
                         ++preparations;
                         pending = false;
                     };
@@ -3442,7 +3593,7 @@ void smartSelectionWheelAccumulatesMovement() {
     ScreenshotIntelligentSelectionModel intelligent;
     ScreenshotInteractionState interaction;
     interaction.enterOverlayVisible(true);
-    intelligent.beginCaptureSession(true);
+    intelligent.beginCaptureSession(snow_shot::SmartSelectionMode::WindowSubElement);
     QVector<QRectF> layers;
     for (int i = 0; i < 16; ++i)
         layers.append(QRectF(50 - i, 50 - i, 20 + i * 2, 20 + i * 2));
@@ -3552,6 +3703,11 @@ void smartSelectionWheelAccumulatesMovement() {
 }
 
 void configuredSelectionShortcutsRouteTabHistoryAndColorActions(bool targetSwitchOnly = false) {
+    using snow_shot::SmartSelectionMode;
+    auto& appStorage = storage::ApplicationStorage::instance();
+    const auto originalMode = appStorage.smartSelectionMode();
+    require(appStorage.requestSmartSelectionMode(SmartSelectionMode::Window),
+            "failed to configure window-only smart selection");
     const storage::ScreenshotShortcutSettings shortcutSettings;
     const snow_shot::shortcuts::ShortcutBindingMap originalShortcuts =
         shortcutSettings.allShortcuts();
@@ -3575,11 +3731,7 @@ void configuredSelectionShortcutsRouteTabHistoryAndColorActions(bool targetSwitc
     ScreenshotIntelligentSelectionModel intelligent;
     ScreenshotInteractionState interaction;
     interaction.enterOverlayVisible(true);
-    intelligent.beginCaptureSession(true);
-    require(intelligent.selectionTarget() ==
-                    ScreenshotIntelligentSelectionTarget::WindowSubElement &&
-                intelligent.toggleSelectionTarget(),
-            "an enabled screenshot must initially use child-element mode");
+    intelligent.beginCaptureSession(appStorage.smartSelectionMode());
     const QRectF windowSelection(10, 10, 40, 30);
     const QRectF childSelection(15, 15, 20, 12);
     const QRectF nestedChildSelection(17, 17, 12, 8);
@@ -3601,22 +3753,15 @@ void configuredSelectionShortcutsRouteTabHistoryAndColorActions(bool targetSwitc
     int coordinateCancelCalls = 0;
     int printCalls = 0;
     int brushCalls = 0;
+    int annotationOptionCycles = 0;
     bool coordinateInputAllowed = true;
     int selectorHitTestRequests = 0;
-    int persistedTargetChanges = 0;
-    ScreenshotIntelligentSelectionTarget persistedTarget =
-        ScreenshotIntelligentSelectionTarget::Window;
     bool previousSelectionAvailable = true;
     ScreenshotOverlayInputActions actions;
     actions.updateOverlayState = [&overlayUpdates]() { ++overlayUpdates; };
     actions.requestUiSelectorHitTest = [&selectorHitTestRequests](const QPoint&) {
         ++selectorHitTestRequests;
     };
-    actions.persistSelectionTarget =
-        [&persistedTargetChanges, &persistedTarget](ScreenshotIntelligentSelectionTarget target) {
-            ++persistedTargetChanges;
-            persistedTarget = target;
-        };
     actions.navigateHistoryPrevious = [&previousHistoryCalls]() {
         ++previousHistoryCalls;
         return true;
@@ -3647,6 +3792,10 @@ void configuredSelectionShortcutsRouteTabHistoryAndColorActions(bool targetSwitc
         return false;
     };
     actions.activateDrawingShortcut = [&](const QString& id) {
+        if (id == QStringLiteral("cycle_annotation_tool_options")) {
+            ++annotationOptionCycles;
+            return true;
+        }
         if (id == QStringLiteral("brush")) {
             ++brushCalls;
             return true;
@@ -3673,9 +3822,8 @@ void configuredSelectionShortcutsRouteTabHistoryAndColorActions(bool targetSwitc
                 selection.normalizedSelection() == nestedChildSelection &&
                 !intelligent.pressActive() && selectorHitTestRequests == 1,
             "Tab did not switch intelligent selection to window sub-elements");
-    require(persistedTargetChanges == 1 &&
-                persistedTarget == ScreenshotIntelligentSelectionTarget::WindowSubElement,
-            "Tab did not persist the selected window sub-element mode");
+    require(appStorage.smartSelectionMode() == SmartSelectionMode::Window,
+            "switching to window sub-elements must preserve the saved smart selection setting");
     require(intelligent.setIndex(1) && intelligent.index() == 1 &&
                 intelligent.currentSelection() == childSelection,
             "window sub-element mode did not retain full-path navigation");
@@ -3694,9 +3842,6 @@ void configuredSelectionShortcutsRouteTabHistoryAndColorActions(bool targetSwitc
                 selection.normalizedSelection() == nextWindowSelection &&
                 selectorHitTestRequests == 2,
             "Tab did not switch intelligent selection back to windows");
-    require(persistedTargetChanges == 2 &&
-                persistedTarget == ScreenshotIntelligentSelectionTarget::Window,
-            "Tab did not persist the selected window mode");
     require(intelligent.setIndex(0) && intelligent.index() == 2,
             "window mode allowed a window sub-element selection level");
     require(intelligent.applyCanvasHitPath({nestedChildSelection, childSelection, windowSelection},
@@ -3722,26 +3867,34 @@ void configuredSelectionShortcutsRouteTabHistoryAndColorActions(bool targetSwitc
     require(selectorHitTestRequests == 5,
             "switching back to window mode did not request a fresh hit test");
 
-    intelligent.beginCaptureSession(false);
-    require(intelligent.applyCanvasHitPath({nestedChildSelection, childSelection, windowSelection},
-                                           QRectF(0, 0, 100, 100), 1.0),
-            "failed to seed disabled intelligent-selection candidates");
+    require(dispatchShortcut(shortcutWindow, Qt::Key_Tab) &&
+                intelligent.smartSelectionMode() == SmartSelectionMode::WindowSubElement &&
+                selectorHitTestRequests == 6,
+            "Tab must switch to sub-elements before starting another capture");
+    intelligent.beginCaptureSession(appStorage.smartSelectionMode());
+    require(intelligent.smartSelectionMode() == SmartSelectionMode::Window,
+            "the next capture must start in the saved window mode");
+
+    intelligent.beginCaptureSession(SmartSelectionMode::Disabled);
+    require(!intelligent.applyCanvasHitPath({nestedChildSelection, childSelection, windowSelection},
+                                            QRectF(0, 0, 100, 100), 1.0),
+            "disabled intelligent selection must reject candidates");
     selection.setSelectionRect(intelligent.currentSelection());
     require(!dispatchShortcut(shortcutWindow, Qt::Key_Tab) &&
                 !intelligent.smartSelectionEnabled() &&
                 intelligent.selectionTarget() == ScreenshotIntelligentSelectionTarget::Window &&
-                intelligent.currentSelection() == windowSelection &&
-                selection.normalizedSelection() == windowSelection && selectorHitTestRequests == 5,
-            "disabled Smart selection must reject Tab and remain in window mode");
-    require(persistedTargetChanges == 4,
-            "disabled Smart selection must not persist a rejected Tab shortcut");
+                !intelligent.hasCurrentSelection() && selection.normalizedSelection().isEmpty() &&
+                selectorHitTestRequests == 6,
+            "disabled Smart selection must reject Tab and remain manual");
+    require(appStorage.requestSmartSelectionMode(originalMode),
+            "failed to restore the smart selection setting");
     if (targetSwitchOnly) {
         require(shortcutSettings.setAllShortcutsAtomic(originalShortcuts),
                 "failed to restore selection shortcuts after target-switch test");
         return;
     }
 
-    intelligent.beginCaptureSession(true);
+    intelligent.beginCaptureSession(snow_shot::SmartSelectionMode::WindowSubElement);
     intelligent.beginPress(QPointF(18, 18), windowSelection);
     previousSelectionAvailable = false;
     require(!dispatchShortcut(shortcutWindow, Qt::Key_R) && previousSelectionCalls == 1 &&
@@ -3772,6 +3925,25 @@ void configuredSelectionShortcutsRouteTabHistoryAndColorActions(bool targetSwitc
             "C did not copy the color-picker color in Move mode");
 
     interaction.setCanvasTool(ScreenshotActiveTool::Shape);
+    require(annotationOptionCycles == 0 && dispatchShortcut(shortcutWindow, Qt::Key_Tab) &&
+                annotationOptionCycles == 1,
+            "Tab must cycle the annotation only after entering capture editing");
+    static_cast<void>(dispatchShortcut(shortcutWindow, Qt::Key_Tab, Qt::NoModifier, true));
+    require(annotationOptionCycles == 1 &&
+                !dispatchShortcut(shortcutWindow, Qt::Key_Backtab, Qt::ShiftModifier),
+            "annotation cycling must ignore auto-repeat and Shift+Tab");
+    const snow_shot::storage::DrawingShortcutSettings drawingShortcuts;
+    const QString cycleId = QStringLiteral("cycle_annotation_tool_options");
+    const auto originalPrint = shortcutSettings.shortcuts(QStringLiteral("print"));
+    const auto originalCycle = drawingShortcuts.shortcuts(cycleId);
+    require(shortcutSettings.setShortcuts(QStringLiteral("print"), {QStringLiteral("F6")}) &&
+                drawingShortcuts.setShortcuts(cycleId, {QStringLiteral("F6")}) &&
+                dispatchShortcut(shortcutWindow, Qt::Key_F6) && printCalls == 2 &&
+                annotationOptionCycles == 1,
+            "the applicable Screenshot binding must outrank annotation cycling");
+    require(shortcutSettings.setShortcuts(QStringLiteral("print"), originalPrint) &&
+                drawingShortcuts.setShortcuts(cycleId, originalCycle),
+            "restore the shortcuts after testing priority");
     require(!dispatchShortcut(shortcutWindow, Qt::Key_P, Qt::ShiftModifier) &&
                 coordinateToggles == 1,
             "coordinate toggle must be inactive in drawing modes");
@@ -3804,7 +3976,7 @@ void configuredSelectionShortcutsRouteTabHistoryAndColorActions(bool targetSwitc
             "failed to restore intelligent-selection candidates after remapping");
     selection.setSelectionRect(windowSelection);
     require(!dispatchShortcut(shortcutWindow, Qt::Key_Tab) &&
-                dispatchShortcut(shortcutWindow, Qt::Key_J) && selectorHitTestRequests == 6,
+                dispatchShortcut(shortcutWindow, Qt::Key_J) && selectorHitTestRequests == 7,
             "remapped Tab shortcut did not replace the default key");
     interaction.confirmSelection();
     require(!dispatchShortcut(shortcutWindow, Qt::Key_P, Qt::ShiftModifier) &&
@@ -3828,6 +4000,35 @@ void configuredSelectionShortcutsRouteTabHistoryAndColorActions(bool targetSwitc
                 dispatchShortcut(shortcutWindow, Qt::Key_U) && previousHistoryCalls == 2 &&
                 nextHistoryCalls == 2,
             "remapped history shortcuts did not replace comma and period");
+    const auto originalPolicy = appStorage.captureHistoryPolicy();
+    for (const auto mode :
+         {storage::CaptureHistoryMode::ResultsOnly, storage::CaptureHistoryMode::Disabled}) {
+        auto policy = originalPolicy;
+        policy.mode = mode;
+        require(appStorage.requestCaptureHistoryPolicyAsync(policy).get().success &&
+                    !dispatchShortcut(shortcutWindow, Qt::Key_Y) &&
+                    !dispatchShortcut(shortcutWindow, Qt::Key_U) &&
+                    shortcutSettings.allShortcuts().value(
+                        QStringLiteral("previous_screenshot_history")) ==
+                        remapped.value(QStringLiteral("previous_screenshot_history")) &&
+                    !shortcutSettings.activeShortcuts()
+                         .value(QStringLiteral("select_previously_selected_area"))
+                         .isEmpty(),
+                "suspending screenshot history retains stored bindings and selection commands");
+        ScreenshotShortcutHintContext hints;
+        hints.activeTool = ScreenshotActiveTool::Move;
+        hints.captureMode = interaction.mode();
+        hints.configuredShortcuts = shortcutSettings.activeShortcuts();
+        const auto rows = screenshotShortcutHintRows(hints);
+        require(
+            std::none_of(rows.cbegin(), rows.cend(),
+                         [](const auto& row) { return row.label == u"Switch screenshot history"; }),
+            "suspended history shortcuts must disappear from the screenshot hints");
+    }
+    require(appStorage.requestCaptureHistoryPolicyAsync(originalPolicy).get().success &&
+                dispatchShortcut(shortcutWindow, Qt::Key_Y) &&
+                dispatchShortcut(shortcutWindow, Qt::Key_U),
+            "returning to full history immediately reactivates both custom bindings");
 
     interaction.setMoveTool(true, false);
     selection.setSelectionRect(QRectF(10, 10, 40, 20));
@@ -4441,6 +4642,9 @@ void shortcutExitConfirmationGatesCancellation() {
     require(settings.setConfirmBeforeExitingViaShortcut(true), "enable exit confirmation");
     QWidget owner;
     owner.show();
+    QWidget otherDisplayOverlay;
+    otherDisplayOverlay.show();
+    otherDisplayOverlay.winId();
     snow_shot::presentation::WindowShortcutManager shortcutManager;
     shortcutManager.addScopeWindow(&owner);
 
@@ -4475,24 +4679,20 @@ void shortcutExitConfirmationGatesCancellation() {
     auto* modal = owner.findChild<adqt::widgets::AdModal*>(
         QStringLiteral("screenshotShortcutExitConfirmation"));
     require(modal != nullptr && modal->ownerWindow() == &owner &&
-#ifdef Q_OS_MACOS
+                modal->windowModality() == Qt::ApplicationModal &&
+                adqt::widgets::detail::blockingModalWindow(otherDisplayOverlay.windowHandle()) &&
                 modal->mode() == adqt::widgets::AdModal::Mode::Window &&
-#else
-                modal->mode() == adqt::widgets::AdModal::Mode::Overlay &&
-#endif
                 modal->windowTitle() == QStringLiteral("Exit screenshot?") &&
-                modal->text() == QStringLiteral("Your current screenshot will be discarded.") &&
+                modal->text() == QStringLiteral("Your current screenshot will be discarded") &&
                 modal->acceptButton() != nullptr &&
                 modal->acceptButton()->text() == QStringLiteral("Exit") &&
                 modal->acceptAccentRole() == adqt::widgets::AdButton::AccentRole::Danger &&
                 modal->rejectButton() != nullptr &&
                 modal->rejectButton()->text() == QStringLiteral("Cancel") && exits == 0,
             "enabled confirmation must show the configured destructive modal on its owner");
-#ifdef Q_OS_MACOS
     require(modal->acceptButton()->window()->isWindow() &&
                 modal->acceptButton()->window() != &owner,
-            "macOS confirmation must use a native window that can cover floating toolbars");
-#endif
+            "confirmation must use a native window that can cover floating screenshot tools");
     require(confirmation.request(true, &owner) &&
                 owner.findChildren<adqt::widgets::AdModal*>(
                          QStringLiteral("screenshotShortcutExitConfirmation"))
@@ -4530,9 +4730,10 @@ void shortcutExitConfirmationGatesCancellation() {
     require(!modal->isOpen(), "Escape must close the confirmation modal");
     require(exits == 0, "Escape must not exit capture");
     require(restores == 2, "Escape must restore the capture owner");
-    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-
     require(confirmation.request(true, &owner), "acceptance confirmation request was declined");
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    require(!dispatchShortcut(owner, Qt::Key_F11) && unrelatedActivations == 1,
+            "deleting an older confirmation must preserve the new input suspension");
     modal = owner.findChild<adqt::widgets::AdModal*>(
         QStringLiteral("screenshotShortcutExitConfirmation"));
     require(modal != nullptr, "acceptance confirmation modal did not open");
@@ -4679,6 +4880,358 @@ void areaTypesExitFromPreselectionButKeepDraftCancellation() {
             "manual rectangle fallback must also exit from the initial selection phase");
 }
 
+struct RightClickReselectionFixture {
+    ScreenshotCaptureState capture;
+    ScreenshotDisplaySession displays;
+    ScreenshotGeometryMapper geometry;
+    ScreenshotSelectionModel selection;
+    ScreenshotIntelligentSelectionModel intelligent;
+    ScreenshotInteractionState interaction;
+    bool smart = false;
+    bool returningFromHistory = false;
+    bool historyConfirmed = true;
+    bool historyHasSelection = true;
+    int reselections = 0;
+    int historyChecks = 0;
+    int confirmations = 0;
+    int cancellations = 0;
+    QVector<ScreenshotActiveTool> activatedTools;
+    ScreenshotOverlayInputHandler input{
+        {capture, interaction, selection, intelligent, geometry, displays, actions()}};
+
+    explicit RightClickReselectionFixture(ScreenshotActiveTool tool = ScreenshotActiveTool::Shape) {
+        displays.appendDisplay(display(QStringLiteral("right-click"), QStringLiteral("right-click"),
+                                       QRect(0, 0, 400, 300),
+                                       solidImage(QSize(400, 300), Qt::white)));
+        geometry.rebuild(displays);
+        selection.setSelectionRect(QRectF(40, 40, 120, 100));
+        intelligent.beginCaptureSession(snow_shot::SmartSelectionMode::WindowSubElement);
+        interaction.setCanvasTool(tool);
+        capture.sessionState = ScreenshotSessionState::Editing;
+    }
+
+    ScreenshotOverlayInputActions actions() {
+        ScreenshotOverlayInputActions result;
+        result.activateTool = [this](ScreenshotActiveTool tool,
+                                     ScreenshotToolActivationReason reason) {
+            require(reason == ScreenshotToolActivationReason::Reselection,
+                    "reselection must retire the previous tool's input surface");
+            activatedTools.append(tool);
+            if (tool == ScreenshotActiveTool::Move)
+                interaction.setMoveTool(selection.hasPixelSelection(), smart);
+            else
+                interaction.setCanvasTool(tool);
+            return true;
+        };
+        result.returnToIntelligentSelection = [this](const QPoint&) {
+            ++reselections;
+            selection.clearSelection();
+            intelligent.clearTransientState();
+            interaction.returnToSelectionMode(smart);
+            capture.sessionState = ScreenshotSessionState::OverlayVisible;
+            return true;
+        };
+        result.returnToCurrentScreenshot = [this] {
+            ++historyChecks;
+            if (!returningFromHistory)
+                return false;
+            selection.clearSelection();
+            if (historyHasSelection)
+                selection.setSelectionRect(QRectF(60, 50, 100, 80));
+            interaction.returnToSelectionMode(false);
+            if (historyConfirmed)
+                interaction.confirmSelection();
+            return true;
+        };
+        result.selectionConfirmed = [this] { ++confirmations; };
+        result.currentLogicalCursorPosition = [] { return QPoint(200, 150); };
+        result.cancelCapture = [this] {
+            ++cancellations;
+            input.endCaptureSession();
+            interaction.reset();
+            selection.reset();
+        };
+        return result;
+    }
+
+    void beginReselection() {
+        require(input.handleRightClick(nullptr, QPointF(250, 220)) ==
+                        ScreenshotOverlayRightClickResult::Handled &&
+                    interaction.moveToolActive(),
+                "outside right click must temporarily activate Edit selection");
+    }
+
+    void requireRestored(ScreenshotActiveTool tool) const {
+        require(interaction.activeTool() == tool && interaction.editing() &&
+                    activatedTools ==
+                        QVector<ScreenshotActiveTool>{ScreenshotActiveTool::Move, tool},
+                "confirmed reselection must restore the exact previous tool once");
+    }
+};
+
+void nonMoveToolsReselectOnlyOutsideCaptureBounds() {
+    const ScreenshotActiveTool tools[] = {
+        ScreenshotActiveTool::Select,
+        ScreenshotActiveTool::Shape,
+        ScreenshotActiveTool::Arrow,
+        ScreenshotActiveTool::Line,
+        ScreenshotActiveTool::Brush,
+        ScreenshotActiveTool::RectangleHighlight,
+        ScreenshotActiveTool::BrushHighlight,
+        ScreenshotActiveTool::Eraser,
+        ScreenshotActiveTool::RectangleFilter,
+        ScreenshotActiveTool::Watermark,
+        ScreenshotActiveTool::Text,
+        ScreenshotActiveTool::SequenceNumber,
+        ScreenshotActiveTool::Ocr,
+        ScreenshotActiveTool::Table,
+        ScreenshotActiveTool::Qr,
+        ScreenshotActiveTool::BrushFilter,
+        ScreenshotActiveTool::Spotlight,
+        ScreenshotActiveTool::Markdown,
+        ScreenshotActiveTool::Html,
+        ScreenshotActiveTool::AutoFilter,
+        ScreenshotActiveTool::Latex,
+        ScreenshotActiveTool::RectangleEraser,
+        ScreenshotActiveTool::BrushEraser,
+        ScreenshotActiveTool::TextTranslation,
+        ScreenshotActiveTool::Distance,
+        ScreenshotActiveTool::Angle,
+        ScreenshotActiveTool::Magnifier,
+        ScreenshotActiveTool::SpeechBubble,
+        ScreenshotActiveTool::Bracket,
+    };
+    for (const auto tool : tools) {
+        for (const auto point : {QPointF(80, 80), QPointF(40, 90), QPointF(160, 90),
+                                 QPointF(100, 40), QPointF(100, 140), QPointF(160, 140)}) {
+            RightClickReselectionFixture fixture(tool);
+            const auto original = fixture.selection.selectionRegion();
+            require(fixture.input.handleRightClick(nullptr, point) !=
+                            ScreenshotOverlayRightClickResult::CancelCapture &&
+                        fixture.interaction.activeTool() == tool &&
+                        fixture.selection.selectionRegion() == original &&
+                        fixture.activatedTools.isEmpty() && fixture.reselections == 0 &&
+                        fixture.historyChecks == 0,
+                    "inside and boundary right clicks must retain every non-Move tool");
+        }
+        for (const auto point :
+             {QPointF(39.99, 90), QPointF(160.01, 90), QPointF(100, 39.99), QPointF(100, 140.01)}) {
+            RightClickReselectionFixture fixture(tool);
+            require(fixture.input.handleRightClick(nullptr, point) ==
+                            ScreenshotOverlayRightClickResult::Handled &&
+                        fixture.interaction.manualSelecting() &&
+                        fixture.interaction.moveToolActive() &&
+                        !fixture.selection.hasPixelSelection() && fixture.reselections == 1 &&
+                        fixture.activatedTools ==
+                            QVector<ScreenshotActiveTool>{ScreenshotActiveTool::Move},
+                    "outside right click must enter reselection for every non-Move tool");
+            fixture.selection.setSelectionRect(QRectF(70, 60, 160, 140));
+            fixture.input.confirmSelection();
+            fixture.requireRestored(tool);
+        }
+    }
+    for (const bool withHole : {false, true}) {
+        RightClickReselectionFixture fixture;
+        const QRegion region =
+            withHole ? QRegion(QRect(40, 40, 120, 100)).subtracted(QRect(70, 60, 40, 40))
+                     : QRegion(QRect(40, 40, 30, 100)).united(QRect(130, 40, 30, 100));
+        fixture.selection.setSelectionRegion(region);
+        require(!fixture.selection.selectionRegion().contains(QPointF(90, 80)),
+                "compound fixture must place the pointer in a hole or gap");
+        require(fixture.input.handleRightClick(nullptr, QPointF(90, 80)) !=
+                        ScreenshotOverlayRightClickResult::CancelCapture &&
+                    fixture.interaction.activeTool() == ScreenshotActiveTool::Shape &&
+                    fixture.reselections == 0 && fixture.activatedTools.isEmpty(),
+                "holes and gaps inside capture bounds must retain annotation interaction");
+    }
+}
+
+void rightClickReselectionRestoresAfterManualAndSmartConfirmation() {
+    for (const bool smart : {false, true}) {
+        RightClickReselectionFixture fixture(ScreenshotActiveTool::Brush);
+        fixture.smart = smart;
+        fixture.beginReselection();
+        fixture.input.confirmSelection();
+        fixture.input.resetTransientShortcuts();
+        require(fixture.interaction.moveToolActive() && fixture.confirmations == 0 &&
+                    fixture.activatedTools.size() == 1,
+                "empty selection and transient shortcut reset must retain pending restoration");
+        if (smart) {
+            fixture.selection.setSelectionRect(QRectF(70, 60, 160, 140));
+            require(fixture.intelligent.applyCanvasHitPath({QRectF(70, 60, 160, 140)},
+                                                           fixture.geometry.canvasBounds(), 1.0),
+                    "smart reselection fixture must accept a candidate");
+            fixture.input.handleMousePress(nullptr, QPointF(100, 100));
+            fixture.input.handleMouseRelease(nullptr, QPointF(100, 100));
+        } else {
+            fixture.input.handleMousePress(nullptr, QPointF(70, 60));
+            // Manual marquees include both pointer cells, unlike a smart candidate's extent.
+            fixture.input.handleMouseMove(nullptr, QPointF(229, 199));
+            fixture.input.handleMouseRelease(nullptr, QPointF(229, 199));
+        }
+        fixture.requireRestored(ScreenshotActiveTool::Brush);
+        require(fixture.confirmations == 1 &&
+                    fixture.selection.pixelSelection() == QRect(70, 60, 160, 140),
+                "manual and smart reselection must confirm the replacement exactly once");
+        fixture.input.resetTransientShortcuts();
+        require(fixture.activatedTools.size() == 2,
+                "later shortcut cleanup must not repeat tool restoration");
+    }
+}
+
+void rightClickReselectionWaitsForCustomRegionCompletion() {
+    for (const auto type : {ScreenshotRegionType::Polyline, ScreenshotRegionType::Curve,
+                            ScreenshotRegionType::Freehand}) {
+        RightClickReselectionFixture fixture(ScreenshotActiveTool::Text);
+        fixture.selection.setRegionType(type);
+        fixture.beginReselection();
+        fixture.input.handleMousePress(nullptr, QPointF(30, 30));
+        if (type == ScreenshotRegionType::Freehand) {
+            fixture.input.handleMouseMove(nullptr, QPointF(180, 30));
+            fixture.input.handleMouseMove(nullptr, QPointF(180, 180));
+            fixture.input.handleMouseMove(nullptr, QPointF(30, 180));
+            fixture.input.confirmSelection();
+            require(fixture.selection.constructionActive() && fixture.confirmations == 0 &&
+                        fixture.activatedTools.size() == 1,
+                    "unfinished freehand selection must retain pending tool restoration");
+            fixture.input.handleMouseRelease(nullptr, QPointF(30, 30));
+        } else {
+            fixture.input.handleMouseRelease(nullptr, QPointF(30, 30));
+            fixture.input.handleMousePress(nullptr, QPointF(180, 30));
+            fixture.input.handleMouseRelease(nullptr, QPointF(180, 30));
+            fixture.input.confirmSelection();
+            require(fixture.input.handleRegionDoubleClick(nullptr, QPointF(180, 30)) &&
+                        fixture.selection.constructionActive() && fixture.confirmations == 0 &&
+                        fixture.activatedTools.size() == 1,
+                    "degenerate custom selection must retain pending tool restoration");
+            fixture.input.handleMouseRelease(nullptr, QPointF(180, 30));
+            fixture.input.handleMousePress(nullptr, QPointF(100, 180));
+            fixture.input.handleMouseRelease(nullptr, QPointF(100, 180));
+            require(fixture.input.handleRegionDoubleClick(nullptr, QPointF(100, 180)),
+                    "custom reselection must consume its closing double click");
+            fixture.input.handleMouseRelease(nullptr, QPointF(100, 180));
+        }
+        fixture.requireRestored(ScreenshotActiveTool::Text);
+        require(fixture.confirmations == 1 && !fixture.selection.constructionActive(),
+                "custom reselection must confirm and restore once after its outline closes");
+    }
+}
+
+void selectionShortcutsRestorePendingReselectionTool() {
+    for (const bool previousSelection : {false, true}) {
+        RightClickReselectionFixture fixture(ScreenshotActiveTool::BrushHighlight);
+        fixture.beginReselection();
+        const QRect expected = previousSelection ? QRect(70, 60, 160, 140) : QRect(0, 0, 400, 300);
+        if (previousSelection) {
+            ScreenshotSelectionParams params;
+            params.selection = expected;
+            require(fixture.input.restorePreviousSelection(params),
+                    "previous-selection shortcut must confirm a pending reselection");
+        } else {
+            require(fixture.input.selectCurrentScreen(),
+                    "select-screen shortcut must confirm a pending reselection");
+        }
+        fixture.requireRestored(ScreenshotActiveTool::BrushHighlight);
+        fixture.input.resetTransientShortcuts();
+        require(fixture.selection.pixelSelection() == expected && fixture.confirmations == 1 &&
+                    fixture.activatedTools.size() == 2,
+                "selection shortcuts must retain exact geometry and restore the prior tool once");
+    }
+}
+
+void rightClickReselectionCancellationAndSessionEndDiscardRestoration() {
+    for (const bool cancelViaRightClick : {false, true}) {
+        RightClickReselectionFixture fixture;
+        fixture.beginReselection();
+        if (cancelViaRightClick) {
+            require(fixture.input.handleRightClick(nullptr, QPointF(250, 220)) ==
+                            ScreenshotOverlayRightClickResult::CancelCapture &&
+                        fixture.cancellations == 0,
+                    "second preselection right press must defer screenshot cancellation");
+            fixture.input.completeRightClickCancellation();
+            require(fixture.cancellations == 1,
+                    "right button release must complete screenshot cancellation once");
+        } else {
+            fixture.input.endCaptureSession();
+            fixture.interaction.reset();
+            fixture.selection.reset();
+        }
+        ++fixture.capture.sessionId;
+        fixture.interaction.enterOverlayVisible(false);
+        fixture.selection.setSelectionRect(QRectF(70, 60, 160, 140));
+        fixture.input.confirmSelection();
+        require(fixture.interaction.moveToolActive() && fixture.activatedTools.size() == 1,
+                "a new capture must never restore a terminated capture's annotation tool");
+    }
+}
+
+void explicitReselectionShortcutSupersedesPreviousTool() {
+    RightClickReselectionFixture fixture;
+    fixture.beginReselection();
+    fixture.selection.setSelectionRect(QRectF(70, 60, 160, 140));
+    int commands = 0;
+    require(fixture.input.activateToolbarShortcutForSelection([&] {
+        ++commands;
+        fixture.interaction.setCanvasTool(ScreenshotActiveTool::Arrow);
+        return true;
+    }),
+            "a drawing shortcut must be able to confirm a pending reselection");
+    fixture.input.resetTransientShortcuts();
+    require(commands == 1 && fixture.interaction.activeTool() == ScreenshotActiveTool::Arrow &&
+                fixture.activatedTools.size() == 1,
+            "explicit drawing shortcut must supersede the previously active tool");
+    fixture.interaction.setMoveTool(true, false);
+    fixture.input.confirmSelection();
+    require(fixture.interaction.moveToolActive() && fixture.activatedTools.size() == 1,
+            "superseded tool restoration must not survive a later selection confirmation");
+
+    RightClickReselectionFixture explicitMove;
+    explicitMove.beginReselection();
+    explicitMove.input.discardReselectionTool();
+    explicitMove.interaction.setMoveTool(false, false);
+    explicitMove.selection.setSelectionRect(QRectF(70, 60, 160, 140));
+    explicitMove.input.confirmSelection();
+    require(explicitMove.interaction.moveToolActive() && explicitMove.confirmations == 1 &&
+                explicitMove.activatedTools ==
+                    QVector<ScreenshotActiveTool>{ScreenshotActiveTool::Move},
+            "an explicit Move command must discard pending restoration before confirmation");
+}
+
+void historyReturnRestoresToolOnlyForConfirmedSelection() {
+    for (const bool confirmed : {false, true}) {
+        for (const bool hasSelection : {false, true}) {
+            RightClickReselectionFixture fixture(ScreenshotActiveTool::Angle);
+            fixture.returningFromHistory = true;
+            fixture.historyConfirmed = confirmed;
+            fixture.historyHasSelection = hasSelection;
+            require(fixture.input.handleRightClick(nullptr, QPointF(250, 220)) ==
+                            ScreenshotOverlayRightClickResult::Handled &&
+                        fixture.historyChecks == 1 && fixture.reselections == 0,
+                    "outside right click must preserve the existing history return path");
+            if (confirmed && hasSelection) {
+                fixture.requireRestored(ScreenshotActiveTool::Angle);
+            } else {
+                require(fixture.interaction.moveToolActive() && fixture.activatedTools.size() == 1,
+                        "empty or unconfirmed history return must defer tool restoration");
+                fixture.interaction.returnToSelectionMode(false);
+                fixture.selection.setSelectionRect(QRectF(70, 60, 160, 140));
+                fixture.input.confirmSelection();
+                fixture.requireRestored(ScreenshotActiveTool::Angle);
+            }
+        }
+    }
+}
+
+void rightClickReselectionTests() {
+    nonMoveToolsReselectOnlyOutsideCaptureBounds();
+    rightClickReselectionRestoresAfterManualAndSmartConfirmation();
+    rightClickReselectionWaitsForCustomRegionCompletion();
+    selectionShortcutsRestorePendingReselectionTool();
+    rightClickReselectionCancellationAndSessionEndDiscardRestoration();
+    explicitReselectionShortcutSupersedesPreviousTool();
+    historyReturnRestoresToolOnlyForConfirmedSelection();
+}
+
 void scrollingCaptureRoutesEveryToolbarShortcut() {
     const storage::ScreenshotShortcutSettings settings;
     const auto original = settings.allShortcuts();
@@ -4692,6 +5245,7 @@ void scrollingCaptureRoutesEveryToolbarShortcut() {
         QStringLiteral("scrolling_screenshot"),
         QStringLiteral("save_as_file"),
         QStringLiteral("pin_to_screen"),
+        QStringLiteral("pin_window_to_screen"),
         QStringLiteral("cancel_screenshot"),
         QStringLiteral("copy_to_clipboard"),
         QStringLiteral("undo"),
@@ -4953,18 +5507,18 @@ void cursorMovementShortcutsAreIndependentOfActiveTool() {
         ScreenshotActiveTool::Shape,
         ScreenshotActiveTool::Arrow,
         ScreenshotActiveTool::Line,
-        ScreenshotActiveTool::FreeDraw,
+        ScreenshotActiveTool::Brush,
         ScreenshotActiveTool::RectangleHighlight,
-        ScreenshotActiveTool::PenHighlight,
+        ScreenshotActiveTool::BrushHighlight,
         ScreenshotActiveTool::Eraser,
         ScreenshotActiveTool::RectangleFilter,
         ScreenshotActiveTool::Watermark,
         ScreenshotActiveTool::Text,
-        ScreenshotActiveTool::SerialNumber,
+        ScreenshotActiveTool::SequenceNumber,
         ScreenshotActiveTool::Ocr,
         ScreenshotActiveTool::Table,
         ScreenshotActiveTool::Qr,
-        ScreenshotActiveTool::PenFilter,
+        ScreenshotActiveTool::BrushFilter,
         ScreenshotActiveTool::Spotlight,
         ScreenshotActiveTool::Markdown,
         ScreenshotActiveTool::Html,
@@ -5023,6 +5577,65 @@ void cursorMovementShortcutsAreIndependentOfActiveTool() {
     }
 }
 
+void pinWindowShortcutUsesConfiguredBindings() {
+    const storage::ScreenshotShortcutSettings settings;
+    const QString id = QStringLiteral("pin_window_to_screen");
+    const auto original = settings.shortcuts(id);
+    const auto restore = qScopeGuard(
+        [&] { require(settings.setShortcuts(id, original), "restore window pin shortcut"); });
+    require(original == snow_shot::shortcuts::ShortcutBindingList{QStringLiteral("Alt+W")},
+            "window pin must default to Alt+W");
+    ScreenshotCaptureState capture;
+    capture.sessionState = ScreenshotSessionState::Editing;
+    ScreenshotDisplaySession displays;
+    ScreenshotGeometryMapper geometry;
+    ScreenshotSelectionModel selection;
+    selection.setSelectionRect(QRectF(10, 20, 80, 60));
+    ScreenshotIntelligentSelectionModel intelligent;
+    ScreenshotInteractionState interaction;
+    interaction.enterOverlayVisible(false);
+    interaction.confirmSelection();
+    bool inputAllowed = true;
+    int activations = 0;
+    ScreenshotOverlayInputActions actions;
+    actions.mainToolbarVisible = [] { return true; };
+    actions.localShortcutInputAllowed = [&] { return inputAllowed; };
+    actions.activateScreenshotShortcut = [&](const QString& action) {
+        require(action == id, "window pin shortcut must dispatch the window pin action");
+        ++activations;
+        return true;
+    };
+    ScreenshotOverlayInputHandler handler(
+        {capture, interaction, selection, intelligent, geometry, displays, actions});
+    QWidget receiver;
+    snow_shot::presentation::WindowShortcutManager manager;
+    manager.addScopeWindow(&receiver);
+    ScreenshotOverlayShortcutController shortcuts(manager, handler, interaction, intelligent,
+                                                  actions);
+    const auto trigger = [&](Qt::Key key) {
+        const bool handled = dispatchShortcut(receiver, key, Qt::AltModifier);
+        static_cast<void>(dispatchShortcutRelease(receiver, key, Qt::AltModifier));
+        return handled;
+    };
+    require(trigger(Qt::Key_W) && activations == 1,
+            "Alt+W must activate window pin exactly once for a confirmed selection");
+    inputAllowed = false;
+    require(!trigger(Qt::Key_W) && activations == 1,
+            "text input must suppress the window pin shortcut");
+    inputAllowed = true;
+    const auto suspension = manager.suspendInput();
+    require(!trigger(Qt::Key_W) && activations == 1,
+            "modal input suspension must suppress the window pin shortcut");
+    manager.resumeInput(suspension);
+    require(settings.setShortcuts(id, {QStringLiteral("Alt+J"), QStringLiteral("Alt+K")}),
+            "configure two window pin shortcuts");
+    require(!trigger(Qt::Key_W) && trigger(Qt::Key_J) && trigger(Qt::Key_K) && activations == 3,
+            "rebinding must immediately replace Alt+W with both configured shortcuts");
+    require(settings.setShortcuts(id, {}) && !trigger(Qt::Key_W) && !trigger(Qt::Key_J) &&
+                !trigger(Qt::Key_K) && activations == 3,
+            "clearing window pin shortcuts must disable every configured binding");
+}
+
 void selectionStagesActivateEveryToolbarShortcut() {
     const storage::ScreenshotShortcutSettings screenshotSettings;
     const storage::DrawingShortcutSettings drawingSettings;
@@ -5046,6 +5659,7 @@ void selectionStagesActivateEveryToolbarShortcut() {
         QStringLiteral("quick_save"),
         QStringLiteral("save_as_file"),
         QStringLiteral("pin_to_screen"),
+        QStringLiteral("pin_window_to_screen"),
         QStringLiteral("copy_to_clipboard"),
         QStringLiteral("undo"),
         QStringLiteral("redo"),
@@ -5097,7 +5711,9 @@ void selectionStagesActivateEveryToolbarShortcut() {
                 actions.canActivateDrawingShortcut = [&](const QString& command) {
                     return drawing && command == id && available;
                 };
-                actions.prepareExplicitSelectionCommand = [&] {
+                actions.prepareSelection = [&](ScreenshotSelectionIntent intent) {
+                    require(intent == ScreenshotSelectionIntent::SupersedeWithCommand,
+                            "tool commands explicitly supersede the launch action");
                     ++preparations;
                     pendingQuickAction = false;
                     rememberedTool = false;
@@ -5148,6 +5764,12 @@ void selectionStagesActivateEveryToolbarShortcut() {
                             preparations == 0,
                         "text input must suppress selection-stage toolbar shortcuts");
                 inputAllowed = true;
+                if (drawing && id == snow_shot::shortcuts::kCycleAnnotationToolOptions) {
+                    require(!dispatchShortcut(receiver, Qt::Key_J, Qt::AltModifier) &&
+                                preparations == 0,
+                            "cycling options requires an active annotation tool");
+                    continue;
+                }
                 require(dispatchShortcut(receiver, Qt::Key_J, Qt::AltModifier) &&
                             activations == 1 && preparations == 1 && confirmations == 1 &&
                             automaticActions == 0 && !intelligent.pressActive(),
@@ -5173,12 +5795,14 @@ void selectionStagesActivateEveryToolbarShortcut() {
 
 using GlobalAction = snow_shot::presentation::GlobalShortcutAction;
 constexpr std::pair<GlobalAction, const char*> kGlobalScreenshotTools[] = {
-    {GlobalAction::ScreenshotFixed, "pin_to_screen"},
+    {GlobalAction::ScreenshotPinToScreen, "pin_to_screen"},
     {GlobalAction::ScreenshotOcr, "text_recognition"},
     {GlobalAction::ScreenshotTranslation, "text_translation"},
+    {GlobalAction::ScreenshotScrolling, "scrolling_screenshot"},
     {GlobalAction::ScreenshotCopy, "copy_to_clipboard"},
     {GlobalAction::ScreenshotSave, "save_as_file"},
     {GlobalAction::ScreenshotQuickSave, "quick_save"},
+    {GlobalAction::ScreenshotPinWindowToScreen, "pin_window_to_screen"},
     {GlobalAction::ScreenRecord, "video_recording"},
     {GlobalAction::ScreenRecordCopy, "video_recording"},
 };
@@ -5219,7 +5843,9 @@ void globalScreenshotShortcutsUseCurrentSelection() {
             actions.canActivateScreenshotShortcut = [&](const QString& id) {
                 return id == QLatin1String(localAction);
             };
-            actions.prepareExplicitSelectionCommand = [&] {
+            actions.prepareSelection = [&](ScreenshotSelectionIntent intent) {
+                require(intent == ScreenshotSelectionIntent::SupersedeWithCommand,
+                        "local commands explicitly supersede the launch action");
                 ++preparations;
                 pendingAction = false;
             };
@@ -5404,7 +6030,11 @@ void rejectedGlobalScreenshotShortcutsPreserveSession() {
                 interaction.setCanvasTool(ScreenshotActiveTool::Shape);
                 return true;
             };
-            actions.prepareExplicitSelectionCommand = [&] { ++mutations; };
+            actions.prepareSelection = [&](ScreenshotSelectionIntent intent) {
+                require(intent == ScreenshotSelectionIntent::SupersedeWithCommand,
+                        "drawing commands explicitly supersede the launch action");
+                ++mutations;
+            };
             actions.showToolbar = [&] { ++mutations; };
             actions.selectionConfirmed = [&] { ++mutations; };
             const auto region = selection.selectionRegion();
@@ -5494,7 +6124,7 @@ void unrelatedGlobalShortcutsLeaveScreenshotToolsUntouched() {
           GlobalAction::OpenScreenRecordingFolder, GlobalAction::OpenCaptureHistory,
           GlobalAction::OpenSettings, GlobalAction::PinClipboardContent,
           GlobalAction::TranslateSelectedText, GlobalAction::PinSelectedFiles,
-          GlobalAction::RestoreLastClosedWindows, GlobalAction::ToggleGlobalHotkeys,
+          GlobalAction::RestoreLastClosedWindows, GlobalAction::ToggleGlobalShortcuts,
           GlobalAction::ToggleDisableOnFocusedFullscreenWindow,
           GlobalAction::OpenPinToScreenManagement, GlobalAction::GlobalCanvas,
           GlobalAction::SwitchWindowGroup})
@@ -5506,7 +6136,7 @@ void unrelatedGlobalShortcutsLeaveScreenshotToolsUntouched() {
 }
 
 void globalCompletionShortcutsDoNotReopenCapture() {
-    for (const auto action : {GlobalAction::ScreenshotFixed, GlobalAction::ScreenshotCopy,
+    for (const auto action : {GlobalAction::ScreenshotPinToScreen, GlobalAction::ScreenshotCopy,
                               GlobalAction::ScreenshotQuickSave, GlobalAction::ScreenRecord,
                               GlobalAction::ScreenRecordCopy}) {
         ScreenshotCaptureState capture;
@@ -5552,7 +6182,11 @@ void toolbarSelectionPreparationRejectsIncompleteRegions() {
     interaction.enterOverlayVisible(true);
     int preparations = 0;
     ScreenshotOverlayInputActions actions;
-    actions.prepareExplicitSelectionCommand = [&] { ++preparations; };
+    actions.prepareSelection = [&](ScreenshotSelectionIntent intent) {
+        require(intent == ScreenshotSelectionIntent::SupersedeWithCommand,
+                "toolbar preparation explicitly supersedes the launch action");
+        ++preparations;
+    };
     ScreenshotOverlayInputHandler handler(
         {capture, interaction, selection, intelligent, geometry, displays, actions});
     const auto rejected = [&] {
@@ -5597,7 +6231,9 @@ void explicitToolbarCommandFinishesCanvasResize() {
     int confirmations = 0;
     int scrollingResumes = 0;
     ScreenshotOverlayInputActions actions;
-    actions.activateToolForSelectionResize = [&](ScreenshotActiveTool tool) {
+    actions.activateTool = [&](ScreenshotActiveTool tool, ScreenshotToolActivationReason reason) {
+        require(reason == ScreenshotToolActivationReason::SelectionResize,
+                "selection resize must retain its activation reason through shortcut cleanup");
         if (tool == ScreenshotActiveTool::Move)
             interaction.setMoveTool(true, false);
         else {
@@ -5676,6 +6312,83 @@ void selectionToolbarCommandsDoNotReopenRetiredCaptures() {
         }) && presentations == 0 &&
                     confirmations == 0,
                 "a completed command must not reopen or notify a retired or hidden capture");
+    }
+}
+
+void pendingSelectionCommandsDoNotPresentRetiredCaptures() {
+    enum class Confirmation { Direct, Drag, PreviousSelection, CurrentScreen, Silent };
+    for (const auto confirmation :
+         {Confirmation::Direct, Confirmation::Drag, Confirmation::PreviousSelection,
+          Confirmation::CurrentScreen, Confirmation::Silent}) {
+        for (int completion = 0; completion < 3; ++completion) {
+            ScreenshotCaptureState capture;
+            capture.sessionState = ScreenshotSessionState::OverlayVisible;
+            capture.presentationSuppressed = confirmation == Confirmation::Silent;
+            ScreenshotDisplaySession displays;
+            displays.appendDisplay(display(QStringLiteral("confirmation"),
+                                           QStringLiteral("confirmation"), QRect(0, 0, 400, 300),
+                                           solidImage(QSize(400, 300), Qt::white)));
+            ScreenshotGeometryMapper geometry;
+            geometry.rebuild(displays);
+            ScreenshotSelectionModel selection;
+            selection.setSelectionRect(QRectF(10, 20, 80, 60));
+            ScreenshotIntelligentSelectionModel intelligent;
+            ScreenshotInteractionState interaction;
+            interaction.enterOverlayVisible(false);
+            int commands = 0;
+            int presentations = 0;
+            ScreenshotOverlayInputActions actions;
+            actions.currentLogicalCursorPosition = [] { return QPoint(100, 100); };
+            actions.prepareSelection = [](ScreenshotSelectionIntent intent) {
+                require(intent == ScreenshotSelectionIntent::PreserveLaunchAction,
+                        "region confirmation must preserve the pending capture action");
+            };
+            actions.showToolbar = [&] { ++presentations; };
+            actions.showSelectionToolbar = [&] { ++presentations; };
+            actions.updateOverlayState = [&] { ++presentations; };
+            actions.updateColorPickerForOverlay = [&](auto*, const auto&) { ++presentations; };
+            actions.selectionConfirmed = [&] {
+                require(!interaction.selecting() && !interaction.dragging() &&
+                            capture.sessionState == ScreenshotSessionState::Editing &&
+                            selection.hasPixelSelection() && presentations == 0,
+                        "pending capture commands must receive committed geometry before UI");
+                ++commands;
+                if (completion == 0)
+                    interaction.reset();
+                else if (completion == 1)
+                    ++capture.sessionId;
+                else
+                    capture.presentationSuppressed = true;
+            };
+            ScreenshotOverlayInputHandler handler(
+                {capture, interaction, selection, intelligent, geometry, displays, actions});
+            if (confirmation == Confirmation::Drag) {
+                handler.handleMousePress(nullptr, QPointF(10, 20));
+                handler.handleMouseMove(nullptr, QPointF(90, 80));
+                presentations = 0;
+                handler.handleMouseRelease(nullptr, QPointF(90, 80));
+            } else if (confirmation == Confirmation::PreviousSelection) {
+                ScreenshotSelectionParams params;
+                params.selection = QRect(10, 20, 80, 60);
+                require(handler.restorePreviousSelection(params),
+                        "previous selection should confirm through the shared command path");
+            } else if (confirmation == Confirmation::CurrentScreen) {
+                QWidget receiver;
+                snow_shot::presentation::WindowShortcutManager manager;
+                manager.addScopeWindow(&receiver);
+                ScreenshotOverlayShortcutController shortcuts(manager, handler, interaction,
+                                                              intelligent, actions);
+                require(dispatchShortcut(receiver, Qt::Key_A, Qt::ControlModifier) &&
+                            selection.pixelSelection() == QRect(0, 0, 400, 300),
+                        "Ctrl+A must commit the full display before dispatching a pending action");
+                static_cast<void>(
+                    dispatchShortcutRelease(receiver, Qt::Key_A, Qt::ControlModifier));
+            } else {
+                handler.confirmSelection();
+            }
+            require(commands == 1 && presentations == 0,
+                    "retired, replaced, and silent captures must not show editing UI");
+        }
     }
 }
 
@@ -5794,7 +6507,7 @@ void rectangularRegionOperationsUseSmartSelection() {
     geometry.rebuild(displays);
     ScreenshotSelectionModel selection;
     ScreenshotIntelligentSelectionModel intelligent;
-    intelligent.beginCaptureSession(true);
+    intelligent.beginCaptureSession(snow_shot::SmartSelectionMode::WindowSubElement);
     ScreenshotInteractionState interaction;
     ScreenshotSelectorWorkflow workflow({capture,
                                          selector,
@@ -6766,7 +7479,7 @@ void rememberedRatioNormalizesSmartPicksBeforePresentation() {
                 "remembered ratio must arm before smart selection");
         selection.setSelectionRect(detected);
         ScreenshotIntelligentSelectionModel intelligent;
-        intelligent.beginCaptureSession(true);
+        intelligent.beginCaptureSession(snow_shot::SmartSelectionMode::WindowSubElement);
         require(intelligent.applyCanvasHitPath({detected}, canvas, 1.0),
                 "smart selection fixture must accept its detected frame");
         ScreenshotInteractionState interaction;
@@ -7136,7 +7849,9 @@ void configuredSnapArmsBeforeManualSelection() {
                 geometry.rebuild(displays);
                 ScreenshotSelectionModel selection;
                 ScreenshotIntelligentSelectionModel intelligent;
-                intelligent.beginCaptureSession(smartSelection);
+                intelligent.beginCaptureSession(
+                    smartSelection ? snow_shot::SmartSelectionMode::WindowSubElement
+                                   : snow_shot::SmartSelectionMode::Disabled);
                 const QRectF detected(50, 50, 320, 240);
                 if (smartSelection) {
                     selection.setSelectionRect(detected);
@@ -7655,6 +8370,11 @@ int main(int argc, char** argv) {
     };
     require(storage::ApplicationStorage::instance().initialize(storageOptions).success,
             "failed to initialize isolated shortcut settings");
+    if (QCoreApplication::arguments().contains(QStringLiteral("--right-click-reselection-only"))) {
+        rightClickReselectionTests();
+        storage::ApplicationStorage::instance().shutdown();
+        return 0;
+    }
     if (QCoreApplication::arguments().contains(
             QStringLiteral("--global-screenshot-shortcuts-only"))) {
         globalScreenshotShortcutsUseCurrentSelection();
@@ -7742,6 +8462,8 @@ int main(int argc, char** argv) {
     if (QCoreApplication::arguments().contains(QStringLiteral("--select-all-screens-only"))) {
         selectAllShortcutSelectsCurrentScreenThenDesktop();
         selectAllShortcutWithSingleScreen();
+        selectAllShortcutHandsConfirmedRegionToPendingRecording();
+        pendingSelectionCommandsDoNotPresentRetiredCaptures();
         storage::ApplicationStorage::instance().shutdown();
         return 0;
     }
@@ -7781,6 +8503,7 @@ int main(int argc, char** argv) {
     if (QCoreApplication::arguments().contains(QStringLiteral("--shortcut-input-only"))) {
         selectAllShortcutSelectsCurrentScreenThenDesktop();
         selectAllShortcutWithSingleScreen();
+        selectAllShortcutHandsConfirmedRegionToPendingRecording();
         previousSelectionShortcutUsesSharedConfirmation();
         selectionHistoryShortcutsKeepShiftContextAndConfiguration(
             QDir(temporary.path()).filePath(QStringLiteral("selection-history-shortcuts")));
@@ -7803,15 +8526,18 @@ int main(int argc, char** argv) {
         cursorMovementShortcutsAreIndependentOfActiveTool();
         screenshotTextEditingTakesPriorityOverCancelShortcut();
         configuredScreenshotShortcutsControlMoveAndCursorNavigation();
+        pinWindowShortcutUsesConfiguredBindings();
         selectionStagesActivateEveryToolbarShortcut();
         toolbarSelectionPreparationRejectsIncompleteRegions();
         explicitToolbarCommandFinishesCanvasResize();
         selectionToolbarCommandsDoNotReopenRetiredCaptures();
+        pendingSelectionCommandsDoNotPresentRetiredCaptures();
         storage::ApplicationStorage::instance().shutdown();
         return 0;
     }
     selectAllShortcutSelectsCurrentScreenThenDesktop();
     selectAllShortcutWithSingleScreen();
+    selectAllShortcutHandsConfirmedRegionToPendingRecording();
     previousSelectionShortcutUsesSharedConfirmation();
     selectionHistoryShortcutsKeepShiftContextAndConfiguration(
         QDir(temporary.path()).filePath(QStringLiteral("selection-history-shortcuts")));
@@ -7855,6 +8581,7 @@ int main(int argc, char** argv) {
     moveToolModificationLeavesConfirmedStageUntilRelease();
     nonMoveToolPermanentlySwitchesForSelectionResize();
     recognitionAndScrollingToolsResizeSelectionBorder();
+    rightClickReselectionTests();
     selectionResizeModeAdjustsGrabOffsetAtPress();
     eraserWheelUsesBrushCreationWidthOnly();
     smartSelectionWheelAccumulatesMovement();
@@ -7872,10 +8599,12 @@ int main(int argc, char** argv) {
     configuredScreenshotShortcutsControlMoveAndCursorNavigation();
     shortcutExitConfirmationGatesCancellation();
     scrollingCaptureRoutesEveryToolbarShortcut();
+    pinWindowShortcutUsesConfiguredBindings();
     selectionStagesActivateEveryToolbarShortcut();
     toolbarSelectionPreparationRejectsIncompleteRegions();
     explicitToolbarCommandFinishesCanvasResize();
     selectionToolbarCommandsDoNotReopenRetiredCaptures();
+    pendingSelectionCommandsDoNotPresentRetiredCaptures();
     canvasColorSamplingConsumesOneCanvasClick();
     storage::ApplicationStorage::instance().shutdown();
     return 0;

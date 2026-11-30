@@ -25,9 +25,9 @@ int main(int argc, char** argv) {
     QCoreApplication application(argc, argv);
     namespace storage = snow_shot::storage;
     require(snow_shot::app::edition::isMacOS14Personal, "requires the personal edition");
-    require(storage::ConfigurationSchema::defaultValue(QStringLiteral("system/auto_start_at_boot"))
-                .toBool(),
-            "maintained builds preserve the upstream launch-at-login default");
+    require(!storage::ConfigurationSchema::defaultValue(QStringLiteral("system/auto_start_at_boot"))
+                 .toBool(),
+            "fresh macOS settings preserve the upstream disabled login-item default");
     const auto disabled =
         storage::ConfigurationSchema::normalize(QStringLiteral("system/auto_start_at_boot"), false);
     require(disabled.valid && !disabled.value.toBool(), "users can disable launch at login");
@@ -79,11 +79,5 @@ int main(int argc, char** argv) {
     require(selection.effectiveDirectory == root &&
                 selection.mode == storage::StorageMode::ApplicationData,
             "startup resolves the removable personal data directory");
-    const auto login = snow_shot::platform::macos::nativeLoginItemOperations();
-    require(!login.initialized(), "new personal data has no login initialization marker");
-    require(login.markInitialized() && login.initialized(),
-            "login initialization marker round-trips without registering a login item");
-    require(QFileInfo::exists(QDir(root).filePath(QStringLiteral("macos-login-item.ini"))),
-            "login marker stays in removable personal data");
     std::puts("macOS 14 personal settings and storage tests passed");
 }

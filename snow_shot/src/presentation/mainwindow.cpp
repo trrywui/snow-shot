@@ -284,18 +284,24 @@ void MainWindow::buildUi() {
             &MainWindow::screenshotHistoryEditRequested);
     connect(m_contentCard, &ContentCardWidget::screenshotHistoryPinRequested, this,
             &MainWindow::screenshotHistoryPinRequested);
-    connect(m_contentCard, &ContentCardWidget::screenshotHistoryCollageRequested, this,
-            &MainWindow::screenshotHistoryCollageRequested);
+    connect(m_contentCard, &ContentCardWidget::screenshotHistoryStitchImagesRequested, this,
+            &MainWindow::screenshotHistoryStitchImagesRequested);
+    connect(m_contentCard, &ContentCardWidget::imageDragRequested, this,
+            &MainWindow::imageDragRequested);
     connect(m_contentCard, &ContentCardWidget::screenshotHistorySplitRequested, this,
             &MainWindow::screenshotHistorySplitRequested);
     connect(m_contentCard, &ContentCardWidget::screenshotHistoryImageEditingRequested, this,
             &MainWindow::screenshotHistoryImageEditingRequested);
-    connect(m_contentCard, &ContentCardWidget::pinnedWindowCollageRequested, this,
-            &MainWindow::pinnedWindowCollageRequested);
+    connect(m_contentCard, &ContentCardWidget::screenshotHistoryImageCompressionRequested, this,
+            &MainWindow::screenshotHistoryImageCompressionRequested);
+    connect(m_contentCard, &ContentCardWidget::pinnedWindowStitchImagesRequested, this,
+            &MainWindow::pinnedWindowStitchImagesRequested);
     connect(m_contentCard, &ContentCardWidget::pinnedWindowSplitRequested, this,
             &MainWindow::pinnedWindowSplitRequested);
     connect(m_contentCard, &ContentCardWidget::pinnedWindowImageEditingRequested, this,
             &MainWindow::pinnedWindowImageEditingRequested);
+    connect(m_contentCard, &ContentCardWidget::pinnedWindowImageCompressionRequested, this,
+            &MainWindow::pinnedWindowImageCompressionRequested);
     m_contentCard->setCurrentRoute(m_sidebar->currentRoute());
     m_contentHeader->setSections(m_contentCard->currentSections());
     m_contentHeader->setCurrentSection(m_contentCard->currentLocation().sectionId);
@@ -430,6 +436,12 @@ void MainWindow::showTranslation(const QString& text) {
     }
 }
 
+void MainWindow::openTranslationPage() {
+    if (m_contentCard != nullptr)
+        m_contentCard->setCurrentRoute(QStringLiteral("/tools/translation"));
+    showAndActivate();
+}
+
 void MainWindow::showScreenshotHistory() {
     showAndActivate();
     if (m_contentCard != nullptr) {
@@ -445,6 +457,7 @@ void MainWindow::showPinToScreenManagement() {
 }
 
 void MainWindow::showAndActivate() {
+    emit aboutToShowAndActivate();
     if (isMinimized()) {
         showNormal();
     } else {

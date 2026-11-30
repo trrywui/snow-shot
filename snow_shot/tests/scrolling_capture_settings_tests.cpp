@@ -1,3 +1,4 @@
+#include "imagesplit_smart_reference.h"
 #include "presentation/capture/screenshotscrollingpipeline.h"
 #include "snow_shot/platform/screenshotnative.h"
 #include "snow_shot/presentation/screenshotdisplaysession.h"
@@ -168,21 +169,10 @@ class ToolbarCommands final : public ScreenshotToolbarCommandSink,
         require(capture->restart(), "changed settings must restart the active scrolling session");
     }
     void setMoveTool() override {}
-    void setSelectTool() override {}
-    void setShapeTool() override {}
-    void setArrowTool() override {}
-    void setLineTool() override {}
-    void setFreeDrawTool() override {}
-    void setHighlightTool() override {}
-    void setPenHighlightTool() override {}
-    void setEraserTool() override {}
-    void setFilterTool() override {}
-    void setWatermarkTool() override {}
+    void setCanvasTool(SnowCanvasTool) override {}
     void setWatermarkConfigFromToolbar(const SnowCanvasWatermarkConfig&) override {}
     void previewWatermarkFromToolbar(const SnowCanvasWatermarkConfig&) override {}
     void setFilterStyleFromToolbar(const SnowCanvasFilterStyle&, quint32) override {}
-    void setTextTool() override {}
-    void setSerialNumberTool() override {}
     void setOcrTool() override {}
     void startScrollingScreenshot() override {}
     void pinSelectionToScreen() override {}
@@ -192,10 +182,10 @@ class ToolbarCommands final : public ScreenshotToolbarCommandSink,
     void setShapeStyleFromToolbar(const SnowCanvasShapeStyle&, quint32,
                                   SnowCanvasShapeKind) override {}
     void setTextStyleFromToolbar(const SnowCanvasTextStyle&, quint32) override {}
-    void setSerialNumberStyleFromToolbar(const SnowCanvasSerialNumberStyle&) override {}
-    void decrementSelectedSerialNumbers() override {}
-    void incrementSelectedSerialNumbers() override {}
-    void createTextForSelectedSerialNumber() override {}
+    void setSequenceNumberStyleFromToolbar(const SnowCanvasSerialNumberStyle&) override {}
+    void decrementSelectedSequenceNumbers() override {}
+    void incrementSelectedSequenceNumbers() override {}
+    void createTextForSelectedSequenceNumber() override {}
     void repositionToolbarForContentChange() override {}
     void hideColorPickersForScreenshotUi() override {}
     void toggleSelectionAspectRatioLockFromToolbar() override {}
@@ -313,7 +303,8 @@ void changedSettingsRecapture(ScreenshotScrollingRecognitionMode mode, bool auto
         QCoreApplication::processEvents();
         auto* modal = toolbar->palette()->findChild<AdModal*>(
             QStringLiteral("screenshotScrollingSettingsModal"));
-        require(modal && modal->isOpen(), "open scrolling capture settings");
+        require(modal && modal->isOpen() && modal->windowModality() == Qt::ApplicationModal,
+                "scrolling settings protect every display in the active capture");
         auto* editor = modal->contentWidget()->findChild<AdSwitch*>();
         require(editor != nullptr, "capture interface switch must exist");
         commands.settingsSurface = modal->contentWidget()->window();
@@ -437,6 +428,10 @@ void detachedScrollingResultLoadsIntoImageSplitter(ScreenshotScrollingRecognitio
     ImageSplitWindow splitWindow;
     bool delivered = false;
     const auto createdUtc = QDateTime::currentDateTimeUtc();
+    const auto initialDirection =
+        capture.recognitionMode() == ScreenshotScrollingRecognitionMode::Vertical
+            ? ImageSplitDirection::Horizontal
+            : ImageSplitDirection::Vertical;
     require(capture.requestTrimmedSnapshot([&](ScreenshotScrollingSnapshot result) {
         require(!capture.active() && !capture.state().value(QStringLiteral("auto_scroll")).toBool(),
                 "capture and auto-scroll must end before the result is imported");
@@ -445,7 +440,8 @@ void detachedScrollingResultLoadsIntoImageSplitter(ScreenshotScrollingRecognitio
                                    {},
                                    createdUtc,
                                    {},
-                                   expected.size()});
+                                   expected.size(),
+                                   initialDirection});
         delivered = true;
     }),
             "request the current scrolling image for splitting");
@@ -460,6 +456,17 @@ void detachedScrollingResultLoadsIntoImageSplitter(ScreenshotScrollingRecognitio
     require(splitWindow.modal()->isOpen() && splitWindow.lastError().isEmpty() &&
                 splitWindow.document()->image() == expected,
             "the splitting window must import the current stitched pixels and trim range");
+    ImageSplitSettings smartSettings;
+    smartSettings.direction =
+        horizontal ? ImageSplitDirection::Vertical : ImageSplitDirection::Horizontal;
+    const auto smartLayout = image_split_test::referenceSmart(expected, smartSettings);
+    require(splitWindow.document()->settings().direction == smartSettings.direction &&
+                splitWindow.document()->settings().type == ImageSplitType::Smart &&
+                splitWindow.document()->layout().verticalLines == smartLayout.verticalLines &&
+                splitWindow.document()->layout().horizontalLines == smartLayout.horizontalLines &&
+                splitWindow.document()->layout().outputCount() == 2 &&
+                !splitWindow.document()->canUndo(),
+            "scrolling results initialize perpendicular Smart guides without an undo entry");
     splitWindow.shutdown();
     until([] { return liveSources == 0 && excludedWindows.isEmpty(); },
           "image splitting must release capture sources and window exclusions");

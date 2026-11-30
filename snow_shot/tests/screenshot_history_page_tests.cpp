@@ -1,6 +1,6 @@
 #include "snow_shot/presentation/components/screenshothistorypagewidget.h"
 #include "snow_shot/presentation/components/historypagecommon.h"
-#include "snow_shot/presentation/components/thumbnailcache.h"
+#include "legacy_thumbnail_test_support.h"
 #include "snow_shot/presentation/components/pinnedwindowmanagementpagewidget.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/capturehistoryrepository.h"
@@ -10,6 +10,7 @@
 #include "snow_shot/presentation/screenshotclipboardcontent.h"
 #include "../src/presentation/pinned/screenshotclipboardplacementgeometry.h"
 #include <QClipboard>
+#include <QColorSpace>
 #include <QMimeData>
 #include "snowimageqtcodec.h"
 
@@ -25,6 +26,9 @@
 #include "widgets/message.h"
 #include "widgets/scroll_area.h"
 #include "history_sticky_selection_test_support.h"
+#include "history_viewport_test_support.h"
+#include "history_drag_test_support.h"
+#include "widgets/carousel.h"
 #include "snow_shot/storage/storageusagetracker.h"
 
 #include <QApplication>
@@ -37,13 +41,11 @@
 #include <QDir>
 #include <QFrame>
 #include <QImage>
-#include <QColorSpace>
 #include <QPainter>
 #include <QPointer>
 #include <QRegion>
 #include <QScopeGuard>
 #include <QStringList>
-#include <QCryptographicHash>
 #include <QUuid>
 #include <QLabel>
 #include <QLayout>
@@ -121,9 +123,10 @@ class MutableHistoryDataSource : public ScreenshotHistoryPageDataSource {
     }
 
     std::optional<storage::CaptureHistoryAssetSet>
-    displayAssets(const storage::CaptureHistoryRecord&) const override {
+    displayAssets(const storage::CaptureHistoryRecord& record) const override {
         ++displayAssetRequests;
-        return std::nullopt;
+        const auto found = assets.constFind(record.id);
+        return found != assets.cend() ? std::optional(*found) : std::nullopt;
     }
 
     void remove(const QString& id) override {
@@ -145,6 +148,7 @@ class MutableHistoryDataSource : public ScreenshotHistoryPageDataSource {
     }
     int readFailures = 0;
     mutable int displayAssetRequests = 0;
+    QHash<QString, storage::CaptureHistoryAssetSet> assets;
     QVector<QVector<QString>> removedBatches;
     bool acceptRemoval = true;
     bool requestClear() override {
@@ -174,6 +178,72 @@ QVector<storage::CaptureHistoryRecord> historyRecords(int count) {
         records.push_back(record);
     }
     return records;
+}
+
+void historyVirtualizesPage() {
+    MutableHistoryDataSource source;
+    source.setRecords(historyRecords(55));
+    storage::InterfaceSettings settings;
+    const int original = settings.screenshotHistoryPageSize();
+    const auto restore = qScopeGuard([&] { settings.setScreenshotHistoryPageSize(original); });
+    settings.setScreenshotHistoryPageSize(50);
+    ScreenshotHistoryPageWidget page(&source, nullptr);
+    page.setActive(true);
+    require(source.displayAssetRequests < 10,
+            "initial history construction resolves assets only for the viewport");
+    QSet<QString> expected;
+    for (int index = 0; index < 50; ++index)
+        expected.insert(QStringLiteral("record-%1").arg(index));
+    history_viewport_test::verifyPage(page, QStringLiteral("screenshotHistory"), expected, require);
+}
+
+void historySharesDeleteConfirmation() {
+    MutableHistoryDataSource source;
+    source.setRecords(historyRecords(55));
+    ScreenshotHistoryPageWidget page(&source, nullptr);
+    page.resize(980, 640);
+    page.show();
+    page.setActive(true);
+    history_sticky_test::settleLayout();
+    const auto confirmations = page.findChildren<adqt::widgets::AdPopconfirm*>(
+        QStringLiteral("screenshotHistoryEntryDeleteConfirm"));
+    require(confirmations.size() == 1, "history shares one entry confirmation across its cards");
+    auto* confirmation = confirmations.first();
+    const auto open = [&](int index) {
+        auto* row =
+            page.findChild<QWidget*>(QStringLiteral("screenshotHistoryEntry-record-%1").arg(index));
+        require(row, "confirmation fixture record is in the viewport");
+        auto* more =
+            row->findChild<adqt::widgets::AdButton*>(QStringLiteral("screenshotHistoryEntryMore"));
+        more->click();
+        flushEvents();
+        auto* menu = row->findChild<adqt::widgets::AdContextMenu*>();
+        require(menu, "record menu exposes deletion");
+        activateMenuAction(menu, menu->actions().last());
+        history_sticky_test::settleLayout();
+        require(confirmation->isVisible() && confirmation->sourceWidget() == more,
+                "shared confirmation is anchored to the requested record");
+    };
+    open(1);
+    confirmation->button(adqt::widgets::AdPopconfirm::StandardButton::Ok)->click();
+    history_sticky_test::settleLayout();
+    require(source.removedIds == QVector<QString>{QStringLiteral("record-1")},
+            "shared confirmation deletes exactly its current record");
+    open(0);
+    auto* scroll = page.findChild<adqt::widgets::AdScrollArea*>()->verticalScrollBar();
+    scroll->setValue(scroll->maximum());
+    history_sticky_test::settleLayout();
+    require(!confirmation->isVisible() && !confirmation->sourceWidget(),
+            "recycling a confirmation's anchor dismisses and detaches it");
+    QMetaObject::invokeMethod(confirmation, "accepted", Qt::DirectConnection);
+    require(source.removedIds.size() == 1,
+            "a retired confirmation cannot delete a recycled record");
+    scroll->setValue(0);
+    history_sticky_test::settleLayout();
+    open(1);
+    confirmation->button(adqt::widgets::AdPopconfirm::StandardButton::Cancel)->click();
+    QMetaObject::invokeMethod(confirmation, "accepted", Qt::DirectConnection);
+    require(source.removedIds.size() == 1, "rejecting shared deletion clears its pending record");
 }
 
 class SkinBackdrop final : public QWidget {
@@ -248,8 +318,12 @@ void entryDescriptionsUseSmallThemeText() {
                  {"screenshotHistorySourceBadge", "screenshotHistoryEntrySummary",
                   "screenshotHistoryEntryMetadata"}) {
                 const auto labels = page.findChildren<QLabel*>(QString::fromLatin1(name));
-                require(labels.size() == source.records().size(),
-                        "every screenshot entry exposes all three description labels");
+                require(!labels.isEmpty() &&
+                            labels.size() ==
+                                page.findChildren<adqt::widgets::AdCheckbox*>(
+                                        QStringLiteral("screenshotHistoryEntrySelection"))
+                                    .size(),
+                        "every materialized screenshot entry exposes all three description labels");
                 for (const auto* label : labels) {
                     require(label->font().pixelSize() == scheme.metricAlias.fontSizeSM &&
                                 label->font().weight() == QFont::Normal &&
@@ -376,6 +450,106 @@ class PreviewHistoryDataSource final : public MutableHistoryDataSource {
         });
     }
 };
+
+void cardsDragOnlyTheirFinalImage() {
+    using namespace history_drag_test;
+    QTemporaryDir directory;
+    MutableHistoryDataSource source;
+    auto records = historyRecords(3);
+    QImage finalImage(401, 213, QImage::Format_RGB32);
+    finalImage.setColorSpace(QColorSpace::SRgb);
+    finalImage.fill(Qt::red);
+    QImage display(500, 300, QImage::Format_RGB32);
+    display.fill(Qt::blue);
+    const auto finalPath = directory.filePath(QStringLiteral("final.png"));
+    const auto displayPath = directory.filePath(QStringLiteral("display.png"));
+    require(finalImage.save(finalPath) && display.save(displayPath), "save card drag fixtures");
+    for (int i = 0; i < records.size(); ++i) {
+        auto& record = records[i];
+        auto& assets = source.assets[record.id];
+        assets.recordId = record.id;
+        storage::CaptureHistoryDisplayRecord monitor;
+        monitor.stableId = QStringLiteral("monitor");
+        monitor.imageSize = display.size();
+        record.displays.push_back(monitor);
+        assets.displays.push_back(
+            {record.id, monitor.stableId, {}, display.size(), QUrl::fromLocalFile(displayPath)});
+        if (i != 1) {
+            record.result = storage::CaptureHistoryResultRecord{finalImage.size(), 100};
+            assets.result = storage::CaptureHistoryResultAsset{
+                record.id, finalImage.size(),
+                QUrl::fromLocalFile(i == 0 ? finalPath : directory.filePath("missing.png"))};
+        }
+    }
+    source.setRecords(records);
+    ScreenshotHistoryPageWidget page(&source, nullptr);
+    page.resize(1000, 900);
+    page.show();
+    page.setActive(true);
+    history_sticky_test::settleLayout();
+    const auto card = [&](int index) {
+        return page.findChild<QFrame*>(
+            QStringLiteral("screenshotHistoryEntry-record-%1").arg(index));
+    };
+    auto* row = card(0);
+    require(row && card(1) && card(2), "all drag fixture cards are materialized");
+    auto* checkbox = row->findChild<adqt::widgets::AdCheckbox*>();
+    auto* otherCheckbox = card(1)->findChild<adqt::widgets::AdCheckbox*>();
+    checkbox->click();
+    otherCheckbox->click();
+    int requests = 0;
+    QPointer<QObject> gesture;
+    QObject::connect(&page, &ScreenshotHistoryPageWidget::imageDragRequested, &page,
+                     [&](QObject* active, const QImage& image) {
+                         ++requests;
+                         gesture = active;
+                         require(image.convertToFormat(QImage::Format_RGB32) == finalImage,
+                                 "history drags the full final image of the pressed card");
+                     });
+    auto* carousel = row->findChild<adqt::widgets::AdCarousel*>();
+    carousel->setTransitionDuration(0);
+    auto* preview = row->findChildren<adqt::widgets::AdImage*>().front();
+    const QPoint center = preview->rect().center();
+    mouse(preview, QEvent::MouseButtonPress, center);
+    mouse(preview, QEvent::MouseMove, center - QPoint(90, 0));
+    mouse(preview, QEvent::MouseButtonRelease, center - QPoint(90, 0));
+    require(waitFor([&] { return carousel->currentIndex() == 1; }) && requests == 0,
+            "a horizontal swipe switches to the display slide");
+    auto* details = row->findChild<QLabel*>(QStringLiteral("screenshotHistoryEntrySummary"));
+    const QPoint origin = details->rect().center();
+    mouse(details, QEvent::MouseButtonPress, origin);
+    mouse(details, QEvent::MouseMove, origin + QPoint(QApplication::startDragDistance() - 1, 0));
+    mouse(details, QEvent::MouseButtonRelease, origin);
+    start(details, origin);
+    require(waitFor([&] { return requests == 1; }) && gesture && checkbox->isChecked() &&
+                otherCheckbox->isChecked(),
+            "dragging detail text preserves the checked records");
+    mouse(details, QEvent::MouseMove, origin + QPoint(60, 0));
+    mouse(details, QEvent::MouseButtonRelease, origin);
+    require(!gesture && requests == 1, "one press exports once and release retires the gesture");
+    checkbox->click();
+    start(row, QPoint(3, 3));
+    require(waitFor([&] { return requests == 2; }) && !checkbox->isChecked() &&
+                otherCheckbox->isChecked(),
+            "empty space on an unchecked card drags that card");
+    mouse(row, QEvent::MouseButtonRelease, QPoint(3, 3));
+
+    for (auto* control : {static_cast<QWidget*>(checkbox),
+                          static_cast<QWidget*>(row->findChild<adqt::widgets::AdButton*>())}) {
+        mouse(control, QEvent::MouseButtonPress, control->rect().center());
+        const auto outside = control->mapFromGlobal(row->mapToGlobal(QPoint(3, 3)));
+        mouse(control, QEvent::MouseMove, outside);
+        mouse(control, QEvent::MouseButtonRelease, outside);
+    }
+    start(card(1), QPoint(3, 3));
+    mouse(card(1), QEvent::MouseButtonRelease, QPoint(3, 3));
+    const int failures = source.readFailures;
+    start(card(2), QPoint(3, 3));
+    require(waitFor([&] { return source.readFailures > failures; }),
+            "unreadable final image reports a load failure");
+    mouse(card(2), QEvent::MouseButtonRelease, QPoint(3, 3));
+    require(requests == 2, "controls and display-only or unreadable records cannot export");
+}
 
 void continuousHistoryPreview() {
     QTemporaryDir directory;
@@ -554,7 +728,8 @@ void entriesUseBordersAndSupportCrossPageSelection() {
     flushEvents();
 
     auto checkboxes = entryCheckboxes(page);
-    require(checkboxes.size() == 10, "the first history page must expose ten title checkboxes");
+    require(!checkboxes.isEmpty() && checkboxes.size() < 10,
+            "the first history page creates title checkboxes only near the viewport");
     require(page.findChildren<QWidget*>(QStringLiteral("screenshotHistoryEntryDivider")).isEmpty(),
             "history entries must not retain divider widgets after restoring record borders");
     for (adqt::widgets::AdCheckbox* checkbox : checkboxes) {
@@ -593,14 +768,19 @@ void entriesUseBordersAndSupportCrossPageSelection() {
                 selectAll != nullptr && batchActions != nullptr && deselectAll != nullptr &&
                 pagination != nullptr && sourceFilter != nullptr && dateFilter != nullptr,
             "history selection controls must be discoverable");
-    require(!selectionBar->isVisible(), "selection bar must be hidden before selection");
-    require(!batchActions->isVisible(),
-            "Batch Actions must be hidden when no history entry is selected");
+    const auto selectionIsEmpty = [&] {
+        return selectionBar->isVisible() && summary->text() == QStringLiteral("Selected 0 items") &&
+               batchActions->isVisible() && !batchActions->isEnabled() &&
+               !deleteSelected->isEnabled() && !deselectAll->isEnabled();
+    };
+    require(selectionIsEmpty() && selectAll->isEnabled(),
+            "the inline selection bar starts with only Select all enabled");
     QWidget* firstEntry = checkboxes.first()->parentWidget()->parentWidget();
     require(verticalLayoutGap(page, filters, firstEntry) > 0,
             "history entries must retain a gap below the filters when selection is empty");
-    require(selectionActions->layout() != nullptr && selectionActions->layout()->spacing() == 0,
-            "selection actions must not add redundant spacing between link buttons");
+    require(!deleteSelected->contentPaddingEnabled() && !selectAll->contentPaddingEnabled() &&
+                !batchActions->contentPaddingEnabled() && !deselectAll->contentPaddingEnabled(),
+            "selection actions use text-sized links");
     require(selectionActions->layout()->indexOf(batchActions) + 1 ==
                 selectionActions->layout()->indexOf(selectAll),
             "Batch Actions must appear immediately to the left of Select all");
@@ -612,27 +792,30 @@ void entriesUseBordersAndSupportCrossPageSelection() {
             "selection actions must use link styling with a danger Delete action");
 
     adqt::widgets::AdCheckbox* firstCheckbox = checkboxes.first();
-    const int assetRequestsBeforeSelection = dataSource.displayAssetRequests;
     auto* scrollArea =
         page.findChild<adqt::widgets::AdScrollArea*>(QStringLiteral("screenshotHistoryScrollArea"));
     require(scrollArea != nullptr && scrollArea->verticalScrollBar()->maximum() > 0,
             "selection performance test requires a scrollable history page");
     scrollArea->verticalScrollBar()->setValue(
         std::min(100, scrollArea->verticalScrollBar()->maximum()));
+    flushEvents();
+    const int assetRequestsBeforeSelection = dataSource.displayAssetRequests;
     const int scrollPositionBeforeSelection = scrollArea->verticalScrollBar()->value();
     firstCheckbox->click();
     flushEvents();
     require(selectionBar->isVisible() && summary->text() == QStringLiteral("Selected 1 item"),
             "selecting one entry must show the singular selection summary");
-    require(batchActions->isVisible() && batchActions->text() == QStringLiteral("Batch Actions") &&
+    require(batchActions->isVisible() && batchActions->text() == QStringLiteral("Batch actions") &&
                 !batchActions->toolTip().isEmpty() && !batchActions->accessibleName().isEmpty(),
             "one selected screenshot exposes an accessible Batch Actions menu");
-    QVector<QVector<storage::CaptureHistoryRecord>> collageRequests;
-    QObject::connect(
-        &page, &ScreenshotHistoryPageWidget::collageRequested, &page,
-        [&collageRequests](const auto& selected) { collageRequests.append(selected); });
+    QVector<QVector<storage::CaptureHistoryRecord>> imageStitchingRequests;
+    QObject::connect(&page, &ScreenshotHistoryPageWidget::stitchImagesRequested, &page,
+                     [&imageStitchingRequests](const auto& selected) {
+                         imageStitchingRequests.append(selected);
+                     });
     triggerBatchStitch(batchActions);
-    require(collageRequests.size() == 1 && collageRequests.first() == QVector{records.first()},
+    require(imageStitchingRequests.size() == 1 &&
+                imageStitchingRequests.first() == QVector{records.first()},
             "Collage emits the selected complete history record");
     auto* countLabel = page.findChild<QLabel*>(QStringLiteral("screenshotHistoryCountLabel"));
     require(countLabel != nullptr &&
@@ -681,11 +864,11 @@ void entriesUseBordersAndSupportCrossPageSelection() {
             "cross-page selection count must include the newly selected entry");
     triggerBatchStitch(batchActions);
     triggerBatchStitch(batchActions);
-    require(collageRequests.size() == 3 && collageRequests.at(1).size() == 11 &&
-                collageRequests.at(2) == collageRequests.at(1),
+    require(imageStitchingRequests.size() == 3 && imageStitchingRequests.at(1).size() == 11 &&
+                imageStitchingRequests.at(2) == imageStitchingRequests.at(1),
             "each Stitch Image activation independently emits all selections across pages");
-    for (qsizetype index = 0; index < collageRequests.at(1).size(); ++index)
-        require(collageRequests.at(1).at(index) == records.at(index),
+    for (qsizetype index = 0; index < imageStitchingRequests.at(1).size(); ++index)
+        require(imageStitchingRequests.at(1).at(index) == records.at(index),
                 "collage inputs must preserve history list order and the complete record metadata");
     require(summary->text() == QStringLiteral("Selected 11 items") &&
                 checkboxes.first()->isChecked(),
@@ -705,22 +888,21 @@ void entriesUseBordersAndSupportCrossPageSelection() {
     deselectAll->click();
     flushEvents();
     checkboxes = entryCheckboxes(page);
-    require(!selectionBar->isVisible() &&
+    require(selectionIsEmpty() &&
                 std::none_of(checkboxes.cbegin(), checkboxes.cend(),
                              [](const auto* checkbox) { return checkbox->isChecked(); }),
             "Deselect all must clear the complete cross-page selection");
-    require(!batchActions->isVisible(), "clearing history selection hides Batch Actions");
 
     entryCheckboxes(page).first()->click();
     sourceFilter->setCurrentValues({QStringLiteral("clipboard")});
     flushEvents();
-    require(!selectionBar->isVisible(), "changing the source filter must clear selection");
+    require(selectionIsEmpty(), "changing the source filter must clear selection");
     sourceFilter->setCurrentValues({});
     flushEvents();
     entryCheckboxes(page).first()->click();
     dateFilter->setRange(QDate::currentDate(), QDate::currentDate());
     flushEvents();
-    require(!selectionBar->isVisible(), "changing the date filter must clear selection");
+    require(selectionIsEmpty(), "changing the date filter must clear selection");
 
     dateFilter->clear();
     flushEvents();
@@ -776,8 +958,7 @@ void entriesUseBordersAndSupportCrossPageSelection() {
         require(dataSource.removedBatches.first()[index] == records[index].id,
                 "bulk deletion IDs must follow deterministic repository order");
     }
-    require(!selectionBar->isVisible(),
-            "an accepted bulk deletion request must clear the selection bar");
+    require(selectionIsEmpty(), "an accepted bulk deletion request must clear selection");
 }
 
 void emptyStateRemainsVisibleAfterFilteringEmptyHistory() {
@@ -806,7 +987,7 @@ void emptyStateRemainsVisibleAfterFilteringEmptyHistory() {
         require(title->isVisible() && description->isVisible() && icon->isVisible(), message);
         require(title->text() == QStringLiteral("No screenshot history") &&
                     description->text() ==
-                        QStringLiteral("Copied and pinned screenshots will appear here"),
+                        QStringLiteral("Copied or pinned screenshots will appear here"),
                 "an empty repository must retain its unfiltered empty-state wording");
     };
     requireCompleteEmptyState(
@@ -880,11 +1061,13 @@ void pageTextAndEmptyStateMatchPinnedWindowManagement() {
                     historyIcon->pixmap().toImage() == pinnedIcon->pixmap().toImage(),
                 "the empty-state icon must use identical colors on both pages in each theme");
         for (QLabel* label : {historyCount, pinnedCount, historySelection, pinnedSelection}) {
-            require(
-                label->font().pixelSize() == scheme.metricAlias.fontSize &&
-                    label->font().weight() == QFont::Normal &&
-                    label->palette().color(QPalette::WindowText) == scheme.map.colorTextSecondary,
-                "both page subtitles and selection summaries must use the same theme text style");
+            require(label->font().pixelSize() == scheme.metricAlias.fontSize &&
+                        label->font().weight() == QFont::Normal,
+                    "both page subtitles and selection summaries use the body font");
+        }
+        for (QLabel* label : {historySelection, pinnedSelection}) {
+            require(label->palette().color(QPalette::WindowText) == scheme.map.colorTextTertiary,
+                    "both selection summaries use the alert text color");
         }
     }
 }
@@ -918,7 +1101,7 @@ void batchPinUsesEligibleSelectionAtActivation() {
                          }
                      });
     int stitched = 0;
-    QObject::connect(&page, &ScreenshotHistoryPageWidget::collageRequested, &page,
+    QObject::connect(&page, &ScreenshotHistoryPageWidget::stitchImagesRequested, &page,
                      [&](const auto&) { ++stitched; });
     QKeyEvent open(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
     QApplication::sendEvent(trigger, &open);
@@ -930,7 +1113,7 @@ void batchPinUsesEligibleSelectionAtActivation() {
             "keyboard opens Batch Actions without dispatching either action");
     auto* stitch = menu->actions()[0];
     auto* pin = menu->actions()[1];
-    require(stitch->text() == QStringLiteral("Stitch Image") &&
+    require(stitch->text() == QStringLiteral("Stitch images") &&
                 pin->text() == QStringLiteral("Pin to screen") && !stitch->icon().isNull() &&
                 !pin->icon().isNull() && !pin->isEnabled(),
             "batch menu has ordered themed actions and disables pin for unavailable records");
@@ -947,10 +1130,10 @@ void batchPinUsesEligibleSelectionAtActivation() {
         QEvent language(QEvent::LanguageChange);
         QApplication::sendEvent(&page, &language);
         require(trigger->text() ==
-                        translator.translate("ScreenshotHistoryPageWidget", "Batch Actions") &&
+                        translator.translate("ScreenshotHistoryPageWidget", "Batch actions") &&
                     trigger->accessibleName() == trigger->text() &&
                     stitch->text() ==
-                        translator.translate("ScreenshotHistoryPageWidget", "Stitch Image") &&
+                        translator.translate("ScreenshotHistoryPageWidget", "Stitch images") &&
                     pin->text() ==
                         translator.translate("ScreenshotHistoryPageWidget", "Pin to screen") &&
                     pin->toolTip() == pin->text(),
@@ -1047,11 +1230,12 @@ void pageSizesRememberedIndependently(const QString& storageDirectory) {
             require(historyPagination->pageSize() == sizes.first &&
                         pinnedPagination->pageSize() == sizes.second,
                     "refresh preserves both selected page sizes");
-            require(historyPage
-                            .findChildren<adqt::widgets::AdCheckbox*>(
-                                QStringLiteral("screenshotHistoryEntrySelection"))
-                            .size() == sizes.first,
-                    "history renders the selected number of entries");
+            require(
+                historyPage.findChildren<adqt::widgets::AdCheckbox*>(
+                               QStringLiteral("screenshotHistoryEntrySelection"))
+                            .size() < sizes.first &&
+                    historyPagination->visibleItemRange().last == sizes.first,
+                "history paginates all requested entries while materializing only the viewport");
         }
 
         storage::ApplicationStorage::instance().shutdown();
@@ -1192,7 +1376,7 @@ void entryStitchActionUsesOnlyItsRecord() {
 
     QVector<storage::CaptureHistoryRecord> requested;
     int requests = 0;
-    QObject::connect(&page, &ScreenshotHistoryPageWidget::collageRequested, &page,
+    QObject::connect(&page, &ScreenshotHistoryPageWidget::stitchImagesRequested, &page,
                      [&](const auto& selected) {
                          requested = selected;
                          ++requests;
@@ -1215,7 +1399,7 @@ void entryStitchActionUsesOnlyItsRecord() {
         QStringLiteral("screenshotHistoryEntryMoreMenu"));
     require(menu && menu->isPopupVisible(), "More opens the history stitching menu");
     auto* stitch = menu->findChild<QAction*>(QStringLiteral("screenshotHistoryEntryStitch"));
-    require(stitch && stitch->isEnabled() && stitch->text() == QStringLiteral("Stitch Image") &&
+    require(stitch && stitch->isEnabled() && stitch->text() == QStringLiteral("Stitch images") &&
                 !stitch->icon().isNull() && menu->actionGeometry(stitch).isValid(),
             "More exposes the labeled stitching action with its icon");
     activateMenuAction(menu, stitch);
@@ -1258,8 +1442,8 @@ void entryStitchActionUsesOnlyItsRecord() {
     QCoreApplication::installTranslator(&translator);
     QEvent language(QEvent::LanguageChange);
     QApplication::sendEvent(entry, &language);
-    const QString translated = translator.translate("HistoryEntryWidget", "Stitch Image");
-    require(!translated.isEmpty() && translated != QStringLiteral("Stitch Image") &&
+    const QString translated = translator.translate("HistoryEntryWidget", "Stitch images");
+    require(!translated.isEmpty() && translated != QStringLiteral("Stitch images") &&
                 stitch->text() == translated && stitch->toolTip() == translated,
             "language changes translate the stitching action in an open More menu");
     QCoreApplication::removeTranslator(&translator);
@@ -1300,7 +1484,7 @@ void entrySplitActionUsesOnlyItsRecord() {
     auto* split = menu->findChild<QAction*>(QStringLiteral("screenshotHistoryEntrySplit"));
     auto* stitch = menu->findChild<QAction*>(QStringLiteral("screenshotHistoryEntryStitch"));
     require(split && stitch && split->isEnabled() &&
-                split->text() == QStringLiteral("Image Splitting") && !split->icon().isNull() &&
+                split->text() == QStringLiteral("Image splitting") && !split->icon().isNull() &&
                 menu->actions().indexOf(split) == menu->actions().indexOf(stitch) + 1,
             "Image Splitting follows Stitch Image with a themed icon");
     class SplitTranslator final : public QTranslator {
@@ -1308,8 +1492,8 @@ void entrySplitActionUsesOnlyItsRecord() {
         QString translate(const char* context, const char* source, const char*,
                           int) const override {
             return QByteArray(context) == "ImageSplitWindow" &&
-                           QByteArray(source) == "Image Splitting"
-                       ? QStringLiteral("Translated Image Splitting")
+                           QByteArray(source) == "Image splitting"
+                       ? QStringLiteral("Translated Image splitting")
                        : QString();
         }
     } translator;
@@ -1318,7 +1502,7 @@ void entrySplitActionUsesOnlyItsRecord() {
         qScopeGuard([&] { QCoreApplication::removeTranslator(&translator); });
     QEvent language(QEvent::LanguageChange);
     QApplication::sendEvent(entry, &language);
-    require(split->text() == QStringLiteral("Translated Image Splitting") &&
+    require(split->text() == QStringLiteral("Translated Image splitting") &&
                 split->toolTip() == split->text(),
             "open history Image Splitting action uses the shared translation context");
     activateMenuAction(menu, split);
@@ -1345,11 +1529,21 @@ void entrySplitActionUsesOnlyItsRecord() {
 
 void moreMenuOffersPinStitchAndDelete() {
     MutableHistoryDataSource dataSource;
+    QTemporaryDir imageDirectory;
+    const QString imagePath = imageDirectory.filePath(QString::fromUtf8("result image 路径.png"));
+    QImage image(32, 18, QImage::Format_RGB32);
+    image.fill(Qt::green);
+    require(image.save(imagePath), "write the resulting history image path fixture");
     QVector<storage::CaptureHistoryRecord> records = historyRecords(2);
     storage::CaptureHistoryResultRecord result;
     result.imageSize = QSize(32, 18);
     result.encodedBytes = 256;
     records[0].result = result;
+    dataSource.assets.insert(records[0].id,
+                             {records[0].id,
+                              storage::CaptureHistoryResultAsset{records[0].id, image.size(),
+                                                                 QUrl::fromLocalFile(imagePath)},
+                              {}});
     dataSource.setRecords(records);
 
     ScreenshotHistoryPageWidget page(&dataSource, nullptr);
@@ -1371,10 +1565,10 @@ void moreMenuOffersPinStitchAndDelete() {
 
     auto* more = pinnableEntry->findChild<adqt::widgets::AdButton*>(
         QStringLiteral("screenshotHistoryEntryMore"));
-    auto* confirmation = pinnableEntry->findChild<adqt::widgets::AdPopconfirm*>(
+    auto* confirmation = page.findChild<adqt::widgets::AdPopconfirm*>(
         QStringLiteral("screenshotHistoryEntryDeleteConfirm"));
     require(more != nullptr && more->text() == QStringLiteral("More") && more->isVisible() &&
-                confirmation != nullptr && confirmation->sourceWidget() == more,
+                confirmation != nullptr && confirmation->sourceWidget() == nullptr,
             "each history entry must replace Delete with a More button");
     require(pinnableEntry->findChild<adqt::widgets::AdContextMenu*>(
                 QStringLiteral("screenshotHistoryEntryMoreMenu")) == nullptr,
@@ -1405,28 +1599,38 @@ void moreMenuOffersPinStitchAndDelete() {
     hover(more);
     flushEvents();
     QPointer<adqt::widgets::AdContextMenu> menu = visibleMenu(pinnableEntry);
-    require(menu != nullptr && menu->actions().size() == 6 && !menu->nativeMenuEnabled(),
+    require(menu != nullptr && menu->actions().size() == 8 && !menu->nativeMenuEnabled(),
             "hovering More must show the shared widget action menu");
     QAction* pin = menu->actions().at(0);
     QAction* stitch = menu->actions().at(1);
     QAction* split = menu->actions().at(2);
-    QAction* reveal = menu->actions().at(4);
-    QAction* remove = menu->actions().at(5);
+    QAction* copyImagePath = menu->actions().at(5);
+    QAction* reveal = menu->actions().at(6);
+    QAction* remove = menu->actions().at(7);
+    require(copyImagePath->objectName() == QStringLiteral("screenshotHistoryEntryCopyImagePath") &&
+                copyImagePath->text() == QStringLiteral("Copy image path") &&
+                copyImagePath->toolTip() == copyImagePath->text() && copyImagePath->isEnabled() &&
+                !copyImagePath->icon().isNull(),
+            "Copy image path sits immediately above the reveal action");
     auto* imageEditing =
         menu->findChild<QAction*>(QStringLiteral("screenshotHistoryEntryImageEditing"));
     require(imageEditing && menu->actions().at(3) == imageEditing && imageEditing->isEnabled() &&
-                imageEditing->text() == QStringLiteral("Image Editing") &&
+                imageEditing->text() == QStringLiteral("Image editing") &&
                 !imageEditing->icon().isNull(),
             "independent image editing follows Image Splitting in the record menu");
+    require(menu->actions().at(4)->objectName() ==
+                    QStringLiteral("screenshotHistoryEntryImageCompression") &&
+                menu->actions().at(4)->text() == QStringLiteral("Image compression"),
+            "Image compression immediately follows Image editing");
     require(reveal->objectName() == QStringLiteral("screenshotHistoryEntryReveal") &&
                 reveal->text() ==
                     snow_shot::presentation::components::history_page::revealActionText() &&
                 reveal->toolTip() == reveal->text() && reveal->isEnabled() &&
                 !reveal->icon().isNull(),
-            "the platform reveal action sits between image editing and Delete with its icon");
+            "the platform reveal action follows Copy image path and precedes Delete");
     require(pin->text() == QStringLiteral("Pin to screen") && pin->isEnabled() &&
-                stitch->text() == QStringLiteral("Stitch Image") && stitch->isEnabled() &&
-                split->text() == QStringLiteral("Image Splitting") && split->isEnabled() &&
+                stitch->text() == QStringLiteral("Stitch images") && stitch->isEnabled() &&
+                split->text() == QStringLiteral("Image splitting") && split->isEnabled() &&
                 remove->text() == QStringLiteral("Delete") && menu->actionDanger(remove) &&
                 menu->actionGeometry(pin).isValid(),
             "the More menu preserves its existing image actions and danger Delete");
@@ -1435,7 +1639,7 @@ void moreMenuOffersPinStitchAndDelete() {
     flushEvents();
     require(pin->text() == QStringLiteral("Pin to screen") &&
                 pin->toolTip() == QStringLiteral("Pin this screenshot to the screen") &&
-                stitch->text() == QStringLiteral("Stitch Image") &&
+                stitch->text() == QStringLiteral("Stitch images") &&
                 remove->text() == QStringLiteral("Delete"),
             "an open More menu must keep its own action labels when the language changes");
     activateMenuAction(menu, pin);
@@ -1444,9 +1648,13 @@ void moreMenuOffersPinStitchAndDelete() {
     require(pinnedId == QStringLiteral("record-0") && !menu,
             "Pin to screen must request that history entry and close the menu");
 
-    storage::CaptureHistoryRecord editorRecord;
+    QVector<storage::CaptureHistoryRecord> editingRequests;
+    QVector<storage::CaptureHistoryRecord> compressionRequests;
+    const QVector<storage::CaptureHistoryRecord> expectedRequests{records[0]};
     QObject::connect(&page, &ScreenshotHistoryPageWidget::imageEditingRequested, &page,
-                     [&](const auto& record) { editorRecord = record; });
+                     [&](const auto& record) { editingRequests.append(record); });
+    QObject::connect(&page, &ScreenshotHistoryPageWidget::imageCompressionRequested, &page,
+                     [&](const auto& record) { compressionRequests.append(record); });
     more->click();
     flushEvents();
     auto* editorMenu = visibleMenu(pinnableEntry);
@@ -1454,8 +1662,33 @@ void moreMenuOffersPinStitchAndDelete() {
     activateMenuAction(editorMenu, editorMenu->findChild<QAction*>(
                                        QStringLiteral("screenshotHistoryEntryImageEditing")));
     flushEvents();
-    require(editorRecord == records[0] && dataSource.removedIds.isEmpty(),
-            "Image Editing dispatches the source record without altering history");
+    require(editingRequests == expectedRequests && compressionRequests.isEmpty() &&
+                dataSource.removedIds.isEmpty(),
+            "Image editing dispatches only one editing request for the source record");
+
+    more->click();
+    flushEvents();
+    auto* compressionMenu = visibleMenu(pinnableEntry);
+    require(compressionMenu, "reopen More for compression");
+    activateMenuAction(compressionMenu, compressionMenu->findChild<QAction*>(QStringLiteral(
+                                            "screenshotHistoryEntryImageCompression")));
+    flushEvents();
+    require(compressionRequests == expectedRequests && editingRequests == expectedRequests &&
+                dataSource.removedIds.isEmpty(),
+            "Image compression dispatches only one compression request for the source record");
+
+    more->click();
+    flushEvents();
+    menu = visibleMenu(pinnableEntry);
+    require(menu, "reopen More for Copy image path");
+    activateMenuAction(menu, menu->actions().at(5));
+    flushEvents();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    require(!menu && QApplication::clipboard()->text() == QDir::toNativeSeparators(imagePath) &&
+                !QApplication::clipboard()->mimeData()->hasUrls() &&
+                !QApplication::clipboard()->mimeData()->hasImage() &&
+                dataSource.revealedIds.isEmpty() && dataSource.removedIds.isEmpty(),
+            "Copy image path copies the full native path as plain text and retires the menu");
 
     auto* plainMore = plainEntry->findChild<adqt::widgets::AdButton*>(
         QStringLiteral("screenshotHistoryEntryMore"));
@@ -1467,9 +1700,11 @@ void moreMenuOffersPinStitchAndDelete() {
                 plainMenu->actions().at(0)->toolTip() ==
                     QStringLiteral("This screenshot cannot be pinned"),
             "Pin to screen must stay unavailable when the history entry has no image");
-    require(plainMenu->actions().at(4)->isEnabled(),
+    require(!plainMenu->actions().at(5)->isEnabled(),
+            "a missing result keeps Copy image path visible and disabled");
+    require(plainMenu->actions().at(6)->isEnabled(),
             "resultless history still supports revealing its stored source or directory");
-    activateMenuAction(plainMenu, plainMenu->actions().at(4));
+    activateMenuAction(plainMenu, plainMenu->actions().at(6));
     flushEvents();
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     require(dataSource.revealedIds == QStringList{QStringLiteral("record-1")},
@@ -1488,14 +1723,18 @@ void moreMenuOffersPinStitchAndDelete() {
         QCoreApplication::installTranslator(&translator);
         QApplication::sendEvent(pinnableEntry, &languageChange);
         const QString label = snow_shot::presentation::components::history_page::revealActionText();
-        require(menu && menu->actions().at(4)->text() == label &&
-                    menu->actions().at(4)->toolTip() == label &&
+        const QString copyLabel = translator.translate("HistoryFileLocation", "Copy image path");
+        require(!copyLabel.isEmpty() && menu->actions().at(5)->text() == copyLabel &&
+                    menu->actions().at(5)->toolTip() == copyLabel,
+                "open history menus translate Copy image path and its tooltip");
+        require(menu && menu->actions().at(6)->text() == label &&
+                    menu->actions().at(6)->toolTip() == label &&
                     !translator.translate("HistoryFileLocation", "Open in Explorer").isEmpty() &&
                     !translator.translate("HistoryFileLocation", "Reveal in Finder").isEmpty(),
                 "open history menus translate their reveal label and tooltip");
         QCoreApplication::removeTranslator(&translator);
     }
-    activateMenuAction(menu, menu->actions().at(4));
+    activateMenuAction(menu, menu->actions().at(6));
     flushEvents();
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     require(!menu && selected->isChecked() &&
@@ -1509,12 +1748,30 @@ void moreMenuOffersPinStitchAndDelete() {
     QObject::connect(
         messages, &adqt::widgets::AdMessage::messageOpened, &page,
         [&](adqt::widgets::AdMessageHandle* handle) { failureMessage = handle->content(); });
+    for (const QString& unavailablePath :
+         {imageDirectory.path(), imagePath + QStringLiteral(".missing")}) {
+        dataSource.assets[records[0].id].result->localFileUrl =
+            QUrl::fromLocalFile(unavailablePath);
+        more->click();
+        flushEvents();
+        menu = visibleMenu(pinnableEntry);
+        require(menu, "reopen Copy image path failure fixture menu");
+        activateMenuAction(menu, menu->actions().at(5));
+        flushEvents();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        require(!menu &&
+                    failureMessage == QStringLiteral("Unable to copy this entry's image path") &&
+                    QApplication::clipboard()->text() == QDir::toNativeSeparators(imagePath) &&
+                    dataSource.readFailures == 0 && selected->isChecked(),
+                "missing image files and directories preserve the clipboard and selection");
+        adqt::widgets::AdMessageService::destroyAll(&page);
+    }
     more->click();
     flushEvents();
     menu = visibleMenu(pinnableEntry);
     require(menu, "reopen reveal failure fixture menu");
     // Exercise keyboard dispatch as well as the successful mouse activations above.
-    menu->setActiveAction(menu->actions().at(4));
+    menu->setActiveAction(menu->actions().at(6));
     QKeyEvent revealKey(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
     QApplication::sendEvent(menu, &revealKey);
     flushEvents();
@@ -1523,7 +1780,7 @@ void moreMenuOffersPinStitchAndDelete() {
                 dataSource.records().size() == 2 && selected->isChecked(),
             "failed reveal preserves history and selection without invoking read-failure cleanup");
     require(dataSource.revealedIds.size() == 3 &&
-                failureMessage == QStringLiteral("Unable to open this entry's file location.") &&
+                failureMessage == QStringLiteral("Unable to open this entry's file location") &&
                 QApplication::activeModalWidget() == nullptr,
             "failed reveal displays a non-modal error");
     adqt::widgets::AdMessageService::destroyAll(&page);
@@ -1537,7 +1794,8 @@ void moreMenuOffersPinStitchAndDelete() {
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     adqt::widgets::AdButton* confirmDelete =
         confirmation->button(adqt::widgets::AdPopconfirm::StandardButton::Ok);
-    require(confirmation->isVisible() && confirmDelete != nullptr && !menu,
+    require(confirmation->isVisible() && confirmation->sourceWidget() == more &&
+                confirmDelete != nullptr && !menu,
             "Delete must close the action menu and ask for confirmation");
     confirmDelete->click();
     flushEvents();
@@ -1738,7 +1996,7 @@ std::optional<ScreenshotClipboardContentSnapshot> historyClipboardSnapshot() {
 
 void historyCopiesPreservePositionAndAppearance() {
     auto& repository = storage::ApplicationStorage::instance().captureHistory();
-    for (int mode : {0, 1, 2}) {
+    for (int mode : {0, 1, 2, 3}) {
         storage::CaptureHistoryDraft draft;
         draft.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
         draft.createdUtc = QDateTime::currentDateTimeUtc();
@@ -1764,6 +2022,11 @@ void historyCopiesPreservePositionAndAppearance() {
         const ScreenshotResultStyle style{12, 8, Qt::black};
         draft.resultImage =
             ScreenshotResultCompositor::compose(display.copy(draft.selection.rectangle), style);
+        if (mode == 3) {
+            draft.contentKind = storage::CaptureHistoryContentKind::ResultOnly;
+            draft.canvasHistory.clear();
+            draft.displays.clear();
+        }
         const auto published = repository.publish(draft).get();
         require(published.storage.success, "publish clipboard history fixture");
         const auto stored = repository.loadResultPng(published.record);
@@ -1828,81 +2091,49 @@ void historyCopiesPreservePositionAndAppearance() {
     }
 }
 
-void thumbnailsUseMediumCompression() {
-    QTemporaryDir temporary;
-    require(temporary.isValid(), "thumbnail compression fixture must be available");
-    QImage image(64, 48, QImage::Format_RGB32);
-    for (int y = 0; y < image.height(); ++y) {
-        for (int x = 0; x < image.width(); ++x)
-            image.setPixel(x, y, qRgb(x * 3, y * 5, (x + y) * 2));
-    }
-    const auto encoder = snow_shot::image_codec::encoderInfo(snow::image::Format::png);
-    require(encoder.has_value(), "PNG encoder must be available for thumbnail persistence");
-    const QByteArray expected =
-        snow_shot::image_codec::encodePng(image, encoder->compression_level.default_value);
-    require(!expected.isEmpty() && expected != snow_shot::image_codec::encodePng(image, 0),
-            "thumbnail fixture must distinguish medium compression from level zero");
-    const QString path = temporary.filePath(QStringLiteral("thumbnail.png"));
-    const QSize naturalSize(900, 700);
-    snow_shot::presentation::components::thumbnail_cache::persist(path, image, naturalSize);
-    QFile file(path);
-    require(file.open(QIODevice::ReadOnly) && file.readAll() == expected,
-            "persisted thumbnails must use medium PNG compression");
-    const auto cached = snow_shot::presentation::components::thumbnail_cache::load(path);
-    const QImage converted = cached.image.convertToFormat(QImage::Format_RGB32);
-    require(!converted.isNull() && converted.size() == image.size(),
-            "thumbnail compression must preserve image dimensions");
-    // Encoding explicitly declares sRGB even for an untagged input fixture.
-    // Compare pixels independently of QImage's color-metadata-sensitive equality.
-    for (int y = 0; y < image.height(); ++y) {
-        for (int x = 0; x < image.width(); ++x) {
-            require(converted.pixel(x, y) == image.pixel(x, y),
-                    "thumbnail compression must preserve every RGB pixel");
-        }
-    }
-    require(cached.naturalSize == naturalSize,
-            "thumbnail compression must preserve natural-size metadata");
-    require(cached.image.colorSpace() == QColorSpace(QColorSpace::SRgb),
-            "persisted thumbnails must retain their explicitly encoded sRGB color space");
+QString thumbnailCachePath(const storage::CaptureHistoryRecord& record, const QUrl& source,
+                           const adqt::widgets::AdImageLoadOptions& options) {
+    QString key = record.id + u'|' + QDir::fromNativeSeparators(source.toLocalFile());
+    key += QStringLiteral("|%1x%2|%3|%4")
+               .arg(options.targetPixelSize.width())
+               .arg(options.targetPixelSize.height())
+               .arg(static_cast<int>(options.aspectRatioMode))
+               .arg(options.allowUpscale ? 1 : 0);
+    return thumbnail_tests::legacyPath(key);
 }
 
-void imageFailuresRespectCacheFallbackAndCancellation() {
+void thumbnailsIgnoreDiskCacheAndRespectCancellation() {
     QTemporaryDir temporary;
     MutableHistoryDataSource dataSource;
     storage::CaptureHistoryRecord record;
     record.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    auto* loader = createScreenshotHistoryImageLoader(record, &dataSource, &dataSource);
     const QString source = temporary.filePath(QStringLiteral("display_0.png"));
     QImage image(100, 80, QImage::Format_RGB32);
     image.fill(Qt::green);
     require(image.save(source), "failed to write image fixture");
     adqt::widgets::AdImageLoadOptions options;
     options.targetPixelSize = QSize(26, 16);
-    auto* first = loader->load(QUrl::fromLocalFile(source), options, &dataSource);
-    waitUntil([&]() { return first->isFinished() && screenshotHistoryPendingJobCount() == 0; },
-              "thumbnail cache write did not finish");
-    require(first->isSuccessful() && dataSource.readFailures == 0, "valid thumbnail failed");
-    QString key = record.id + u'|' + QDir::fromNativeSeparators(source);
-    key += QStringLiteral("|%1x%2|%3|%4")
-               .arg(options.targetPixelSize.width())
-               .arg(options.targetPixelSize.height())
-               .arg(static_cast<int>(options.aspectRatioMode))
-               .arg(options.allowUpscale ? 1 : 0);
-    const QString cache =
-        QDir(storage::StorageUsageTracker::defaultThumbnailCacheDirectory())
-            .filePath(
-                QString::fromLatin1(
-                    QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Sha256).toHex()) +
-                QStringLiteral(".png"));
-    QFile file(cache);
-    require(file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write("broken") == 6,
-            "failed to corrupt thumbnail cache fixture");
-    file.close();
-    auto* retry = loader->load(QUrl::fromLocalFile(source), options, &dataSource);
-    waitUntil([&]() { return retry->isFinished() && screenshotHistoryPendingJobCount() == 0; },
-              "cache fallback did not finish");
-    require(retry->isSuccessful() && dataSource.readFailures == 0,
-            "cache failure invalidated history instead of loading the original");
+    const QString directory = storage::StorageUsageTracker::defaultThumbnailCacheDirectory();
+    const QString cache = thumbnailCachePath(record, QUrl::fromLocalFile(source), options);
+    require(QDir().mkpath(directory), "create legacy thumbnail fixture directory");
+    QImage stale(26, 16, QImage::Format_RGB32);
+    stale.fill(Qt::magenta);
+    require(stale.save(cache), "seed stale disk thumbnail");
+    const QStringList originalFiles = QDir(directory).entryList(QDir::Files);
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        QObject owner;
+        auto* loader = createScreenshotHistoryImageLoader(record, &dataSource, &owner);
+        auto* reply = loader->load(QUrl::fromLocalFile(source), options, &owner);
+        waitUntil([&] { return reply->isFinished(); }, "source thumbnail did not finish");
+        require(reply->isSuccessful() && reply->image().pixelColor(0, 0) == QColor(Qt::green) &&
+                    reply->naturalSize() == image.size() && reply->image().width() <= 26 &&
+                    reply->image().height() <= 16 && dataSource.readFailures == 0,
+                "fresh loaders ignore disk thumbnails and retain bounded size and natural size");
+        require(QDir(directory).entryList(QDir::Files) == originalFiles &&
+                    QImage(cache).pixelColor(0, 0) == QColor(Qt::magenta),
+                "thumbnail loads neither persist files nor overwrite legacy thumbnails");
+    }
+    auto* loader = createScreenshotHistoryImageLoader(record, &dataSource, &dataSource);
     auto* cancelled = loader->load(
         QUrl::fromLocalFile(temporary.filePath(QStringLiteral("cancelled.png"))), {}, &dataSource);
     cancelled->abort();
@@ -1913,80 +2144,49 @@ void imageFailuresRespectCacheFallbackAndCancellation() {
     waitUntil([&]() { return missing->isFinished(); }, "missing original read did not finish");
     require(!missing->isSuccessful() && dataSource.readFailures == 1,
             "original read failure was not reported exactly once");
-    QFile::remove(cache);
-}
-
-QString thumbnailCachePath(const storage::CaptureHistoryRecord& record, const QUrl& source,
-                           const adqt::widgets::AdImageLoadOptions& options) {
-    QString key = record.id + u'|' + QDir::fromNativeSeparators(source.toLocalFile());
-    key += QStringLiteral("|%1x%2|%3|%4")
-               .arg(options.targetPixelSize.width())
-               .arg(options.targetPixelSize.height())
-               .arg(static_cast<int>(options.aspectRatioMode))
-               .arg(options.allowUpscale ? 1 : 0);
-    return QDir(storage::StorageUsageTracker::defaultThumbnailCacheDirectory())
-        .filePath(QString::fromLatin1(
-                      QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Sha256).toHex()) +
-                  QStringLiteral(".png"));
+    require(QFile::remove(cache) && QDir().rmdir(directory), "remove legacy fixture");
+    {
+        ScreenshotHistoryPageWidget page(&dataSource, nullptr);
+        page.setActive(true);
+        page.refresh();
+        auto* fresh = loader->load(QUrl::fromLocalFile(source), options, &dataSource);
+        waitUntil([&] { return fresh->isFinished(); }, "uncached thumbnail did not finish");
+        require(fresh->isSuccessful() && !QDir(directory).exists(),
+                "page refresh and thumbnail loads must not create a disk cache");
+    }
 }
 
 // Must run last: shutdownScreenshotHistoryTasks() parks the process-wide
 // history executor for the remainder of the test binary.
 void shutdownDrainsBacklogThenRejectsNewWork() {
-    QTemporaryDir temporary;
-    storage::CaptureHistoryRecord record;
-    record.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    MutableHistoryDataSource dataSource;
-    auto* loader = createScreenshotHistoryImageLoader(record, &dataSource, &dataSource);
-    adqt::widgets::AdImageLoadOptions options;
-    options.targetPixelSize = QSize(260, 156);
-
-    constexpr int kBacklogSources = 12;
-    QVector<adqt::widgets::AdImageReply*> replies;
-    for (int index = 0; index < kBacklogSources; ++index) {
-        const QString source = temporary.filePath(QStringLiteral("drain_%1.png").arg(index));
-        QImage image(512, 512, QImage::Format_ARGB32_Premultiplied);
-        image.fill(Qt::green);
-        require(image.save(source), "failed to write drain fixture");
-        replies.push_back(loader->load(QUrl::fromLocalFile(source), options, &dataSource));
-    }
-    waitUntil(
-        [&]() {
-            for (adqt::widgets::AdImageReply* reply : replies) {
-                if (!reply->isFinished()) {
-                    return false;
-                }
-            }
-            return true;
-        },
-        "drain fixture loads must finish");
-
+    ScreenshotHistoryPageWidget page;
+    auto* source = page.findChild<ScreenshotHistoryPageDataSource*>();
+    require(source != nullptr, "production history page owns its asynchronous data source");
+    int completed = 0;
+    QObject::connect(
+        source, &ScreenshotHistoryPageDataSource::displayAssetsReady, &page,
+        [&](quint64, const QVector<ScreenshotHistoryAssetResolution>&) { ++completed; });
+    constexpr int kRequests = 32;
+    const auto records = historyRecords(100);
+    for (int index = 0; index < kRequests; ++index)
+        source->requestDisplayAssets(records, static_cast<quint64>(index));
     shutdownScreenshotHistoryTasks();
     require(screenshotHistoryPendingJobCount() == 0,
-            "shutdown must return only after queued and active history jobs finish");
-    for (int index = 0; index < kBacklogSources; ++index) {
-        const QString source = temporary.filePath(QStringLiteral("drain_%1.png").arg(index));
-        require(QFile::exists(thumbnailCachePath(record, QUrl::fromLocalFile(source), options)),
-                "shutdown must drain queued thumbnail persistence jobs, not drop them");
-    }
-
-    const QString rejectedSource = temporary.filePath(QStringLiteral("rejected.png"));
-    QImage image(512, 512, QImage::Format_ARGB32_Premultiplied);
-    image.fill(Qt::blue);
-    require(image.save(rejectedSource), "failed to write rejection fixture");
-    auto* rejected = loader->load(QUrl::fromLocalFile(rejectedSource), options, &dataSource);
-    waitUntil([&]() { return rejected->isFinished(); }, "post-shutdown load must still finish");
+            "shutdown must drain queued and active asset reads");
     flushEvents();
-    require(screenshotHistoryPendingJobCount() == 0,
-            "submissions after shutdown must be rejected instead of queued");
-    require(
-        !QFile::exists(thumbnailCachePath(record, QUrl::fromLocalFile(rejectedSource), options)),
-        "rejected submissions must not execute after shutdown");
+    require(completed == kRequests, "all accepted asset reads complete before storage teardown");
+    source->requestDisplayAssets(records, kRequests);
+    flushEvents();
+    require(screenshotHistoryPendingJobCount() == 0 && completed == kRequests,
+            "asset reads submitted after shutdown must be rejected");
 }
+
 } // namespace
 
 int main(int argc, char** argv) {
     QApplication application(argc, argv);
+    thumbnail_tests::CacheEnvironment cacheEnvironment;
+    require(cacheEnvironment.isValid(), "history tests require isolated thumbnail caches");
     recordFiltersPreserveLocalDateBoundaries();
     QTranslator englishTranslator;
     require(englishTranslator.load(QStringLiteral(":/i18n/snow_shot_en_US.qm")),
@@ -1998,8 +2198,20 @@ int main(int argc, char** argv) {
                 .initialize({temporary.path(), temporary.path(), 8000})
                 .success,
             "isolated application storage must initialize");
+    if (application.arguments().contains(QStringLiteral("--confirmation-only"))) {
+        historySharesDeleteConfirmation();
+        storage::ApplicationStorage::instance().shutdown();
+        QCoreApplication::removeTranslator(&englishTranslator);
+        return 0;
+    }
     if (application.arguments().contains(QStringLiteral("--sticky-only"))) {
         selectionPanelSticksWhileScrolling();
+        storage::ApplicationStorage::instance().shutdown();
+        QCoreApplication::removeTranslator(&englishTranslator);
+        return 0;
+    }
+    historyVirtualizesPage();
+    if (application.arguments().contains(QStringLiteral("--viewport-only"))) {
         storage::ApplicationStorage::instance().shutdown();
         QCoreApplication::removeTranslator(&englishTranslator);
         return 0;
@@ -2032,6 +2244,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (application.arguments().contains(QStringLiteral("--context-menu-only"))) {
+        historySharesDeleteConfirmation();
         historyHoverMovementDoesNotRequireSelectionOrEnter();
         moreButtonClicksDoNotRequestDeletion();
         moreMenuOffersPinStitchAndDelete();
@@ -2045,6 +2258,7 @@ int main(int argc, char** argv) {
     historyRowsRespectSkinMask();
     selectionPanelSticksWhileScrolling();
     continuousHistoryPreview();
+    cardsDragOnlyTheirFinalImage();
     emptyStateRemainsVisibleAfterFilteringEmptyHistory();
     pageTextAndEmptyStateMatchPinnedWindowManagement();
     entryLayoutsMatchAcrossManagementPages();
@@ -2054,15 +2268,17 @@ int main(int argc, char** argv) {
         QCoreApplication::removeTranslator(&englishTranslator);
         return 0;
     }
+    historySharesDeleteConfirmation();
     historyHoverMovementDoesNotRequireSelectionOrEnter();
     moreButtonClicksDoNotRequestDeletion();
     moreMenuOffersPinStitchAndDelete();
     moreMenuRetirementKeepsIdleHistoryUsable();
     entriesUseBordersAndSupportCrossPageSelection();
     historyCopiesPreservePositionAndAppearance();
-    thumbnailsUseMediumCompression();
-    imageFailuresRespectCacheFallbackAndCancellation();
+    thumbnailsIgnoreDiskCacheAndRespectCancellation();
     shutdownDrainsBacklogThenRejectsNewWork();
+    require(!QDir(cacheEnvironment.directory()).exists(),
+            "history page loads, refreshes, and recreation must not create disk thumbnails");
     storage::ApplicationStorage::instance().shutdown();
     QCoreApplication::removeTranslator(&englishTranslator);
     return 0;

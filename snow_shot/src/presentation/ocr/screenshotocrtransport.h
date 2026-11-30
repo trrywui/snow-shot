@@ -59,7 +59,7 @@ class ScreenshotOcrTransport final : public QObject {
         std::function<void(QByteArray)> output;
         std::function<void(QByteArray)> errorOutput;
         std::function<void(int, QProcess::ExitStatus)> finished;
-        std::function<void(QString)> failed;
+        std::function<void(QString, QString)> failed;
     };
 
     ScreenshotOcrTransport(QObject* receiver, Callbacks callbacks)
@@ -83,7 +83,7 @@ class ScreenshotOcrTransport final : public QObject {
         releaseBuffer();
     }
 
-    void start(const ScreenshotOcrResolvedAssets& assets, const QProcessEnvironment& environment) {
+    void start(const ScreenshotOcrResolvedAssets& assets, QProcessEnvironment environment) {
         m_process = std::make_unique<QProcess>();
         connect(m_process.get(), &QProcess::started, this, [this]() {
             post(m_callbacks.started, m_process->processId());
@@ -96,7 +96,8 @@ class ScreenshotOcrTransport final : public QObject {
         connect(m_process.get(), &QProcess::errorOccurred, this,
                 [this](QProcess::ProcessError error) {
                     if (error == QProcess::FailedToStart)
-                        post(m_callbacks.failed, QStringLiteral("start_failed"));
+                        post(m_callbacks.failed, QStringLiteral("start_failed"),
+                             m_process->errorString());
                 });
         connect(m_process.get(), qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
                 [this](int code, QProcess::ExitStatus status) {
@@ -105,13 +106,20 @@ class ScreenshotOcrTransport final : public QObject {
                     post(m_callbacks.finished, code, status);
                 });
         m_process->setWorkingDirectory(assets.runtimeDirectory);
+#ifdef Q_OS_MACOS
+        // libmalloc reads this setting before main(). Scope it to the OCR child so a
+        // resident worker returns freed large inference buffers after releasing its session.
+        const auto largeCache = QStringLiteral("MallocLargeCache");
+        if (!environment.contains(largeCache))
+            environment.insert(largeCache, QStringLiteral("0"));
+#endif
         m_process->setProcessEnvironment(environment);
         m_process->start(assets.processPath);
     }
 
     void allocateBuffer(qsizetype bytes, quint64 generation) {
         if (!m_buffer.allocate(bytes, generation)) {
-            post(m_callbacks.failed, QStringLiteral("shared_memory"));
+            post(m_callbacks.failed, QStringLiteral("shared_memory"), QString{});
             return;
         }
         QByteArray payload;
@@ -130,7 +138,7 @@ class ScreenshotOcrTransport final : public QObject {
         uchar* header = m_buffer.data();
         if (!transport_detail::copyImageToTransferSlot(image, header, m_buffer.capacity(),
                                                        sequence)) {
-            post(m_callbacks.failed, QStringLiteral("image_transfer"));
+            post(m_callbacks.failed, QStringLiteral("image_transfer"), QString{});
             return;
         }
         const quint32 stride = static_cast<quint32>(image.width()) * 4;

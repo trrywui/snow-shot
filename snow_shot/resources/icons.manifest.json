@@ -159,6 +159,14 @@
     },
     {
       "variant": "outlined",
+      "symbol": "ApplyCrop",
+      "name": "apply-crop",
+      "source": "../src/presentation/components/icons/resources/apply-crop.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
       "symbol": "ArrowRatio",
       "name": "arrow-ratio",
       "source": "../src/presentation/components/icons/resources/arrow-ratio.svg",
@@ -455,6 +463,14 @@
     },
     {
       "variant": "outlined",
+      "symbol": "BracketAnnotation",
+      "name": "bracket-annotation",
+      "source": "../src/presentation/components/icons/resources/bracket-annotation.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
       "symbol": "BrushPressureSensitive",
       "name": "brush-pressure-sensitive",
       "source": "../src/presentation/components/icons/resources/brush-pressure-sensitive.svg",
@@ -471,9 +487,25 @@
     },
     {
       "variant": "outlined",
+      "symbol": "CancelCrop",
+      "name": "cancel-crop",
+      "source": "../src/presentation/components/icons/resources/cancel-crop.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
       "symbol": "ColorPicker",
       "name": "color-picker",
       "source": "../src/presentation/components/icons/resources/color-picker.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "CreditsCoin",
+      "name": "credits-coin",
+      "source": "../src/presentation/components/icons/resources/credits-coin.svg",
       "colorModel": "monochrome",
       "fit": "contain"
     },
@@ -535,6 +567,22 @@
     },
     {
       "variant": "outlined",
+      "symbol": "DistanceUnitFt",
+      "name": "distance-unit-ft",
+      "source": "../src/presentation/components/icons/resources/distance-unit-ft.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "DistanceUnitIn",
+      "name": "distance-unit-in",
+      "source": "../src/presentation/components/icons/resources/distance-unit-in.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
       "symbol": "DistanceUnitKm",
       "name": "distance-unit-km",
       "source": "../src/presentation/components/icons/resources/distance-unit-km.svg",
@@ -559,9 +607,25 @@
     },
     {
       "variant": "outlined",
+      "symbol": "DistanceUnitPt",
+      "name": "distance-unit-pt",
+      "source": "../src/presentation/components/icons/resources/distance-unit-pt.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
       "symbol": "DistanceUnitPx",
       "name": "distance-unit-px",
       "source": "../src/presentation/components/icons/resources/distance-unit-px.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "DistanceUnitUm",
+      "name": "distance-unit-um",
+      "source": "../src/presentation/components/icons/resources/distance-unit-um.svg",
       "colorModel": "monochrome",
       "fit": "contain"
     },
@@ -586,6 +650,14 @@
       "symbol": "DistributeVertical",
       "name": "distribute-vertical",
       "source": "../src/presentation/components/icons/resources/distribute-vertical.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "DocumentRecognition",
+      "name": "document-recognition",
+      "source": "../src/presentation/components/icons/resources/document-recognition.svg",
       "colorModel": "monochrome",
       "fit": "contain"
     },
@@ -650,6 +722,14 @@
       "symbol": "FillSolid",
       "name": "fill-solid",
       "source": "../src/presentation/components/icons/resources/fill-solid.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "FitToWindow",
+      "name": "fit-to-window",
+      "source": "../src/presentation/components/icons/resources/fit-to-window.svg",
       "colorModel": "monochrome",
       "fit": "contain"
     },
@@ -722,6 +802,14 @@
       "symbol": "Html",
       "name": "html",
       "source": "../src/presentation/components/icons/resources/html.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "ImageCompression",
+      "name": "image-compression",
+      "source": "../src/presentation/components/icons/resources/image-compression.svg",
       "colorModel": "monochrome",
       "fit": "contain"
     },
@@ -903,6 +991,14 @@
     },
     {
       "variant": "outlined",
+      "symbol": "OpenDocumentFile",
+      "name": "open-document-file",
+      "source": "../src/presentation/components/icons/resources/open-document-file.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
       "symbol": "OpenSpreadsheetFile",
       "name": "open-spreadsheet-file",
       "source": "../src/presentation/components/icons/resources/open-spreadsheet-file.svg",
@@ -938,6 +1034,14 @@
       "symbol": "PinToScreenManagement",
       "name": "pin-to-screen-management",
       "source": "../src/presentation/components/icons/resources/pin-to-screen-management.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "PinWindowToScreen",
+      "name": "pin-window-to-screen",
+      "source": "../src/presentation/components/icons/resources/pin-window-to-screen.svg",
       "colorModel": "monochrome",
       "fit": "contain"
     },
@@ -1010,6 +1114,14 @@
       "symbol": "RecordingFolder",
       "name": "recording-folder",
       "source": "../src/presentation/components/icons/resources/recording-folder.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "RecordingFollowMouse",
+      "name": "recording-follow-mouse",
+      "source": "../src/presentation/components/icons/resources/recording-follow-mouse.svg",
       "colorModel": "monochrome",
       "fit": "contain"
     },
@@ -1119,6 +1231,14 @@
     },
     {
       "variant": "outlined",
+      "symbol": "ReplaceImage",
+      "name": "replace-image",
+      "source": "../src/presentation/components/icons/resources/replace-image.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
       "symbol": "Restart",
       "name": "restart",
       "source": "../src/presentation/components/icons/resources/restart.svg",
@@ -1130,6 +1250,14 @@
       "symbol": "RevealInFolder",
       "name": "reveal-in-folder",
       "source": "../src/presentation/components/icons/resources/reveal-in-folder.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "ReverseOrder",
+      "name": "reverse-order",
+      "source": "../src/presentation/components/icons/resources/reverse-order.svg",
       "colorModel": "monochrome",
       "fit": "contain"
     },
@@ -1439,6 +1567,14 @@
     },
     {
       "variant": "outlined",
+      "symbol": "TextType",
+      "name": "text-type",
+      "source": "../src/presentation/components/icons/resources/text-type.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
       "symbol": "ToolArrow",
       "name": "tool-arrow",
       "source": "../src/presentation/components/icons/resources/tool-arrow.svg",
@@ -1551,6 +1687,14 @@
     },
     {
       "variant": "outlined",
+      "symbol": "ToolStrikethrough",
+      "name": "tool-strikethrough",
+      "source": "../src/presentation/components/icons/resources/tool-strikethrough.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
       "symbol": "ToolText",
       "name": "tool-text",
       "source": "../src/presentation/components/icons/resources/tool-text.svg",
@@ -1559,9 +1703,33 @@
     },
     {
       "variant": "outlined",
+      "symbol": "ToolUnderline",
+      "name": "tool-underline",
+      "source": "../src/presentation/components/icons/resources/tool-underline.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
       "symbol": "ToolWatermark",
       "name": "tool-watermark",
       "source": "../src/presentation/components/icons/resources/tool-watermark.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "ToolWavyUnderline",
+      "name": "tool-wavy-underline",
+      "source": "../src/presentation/components/icons/resources/tool-wavy-underline.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "TransparentLayer",
+      "name": "transparent-layer",
+      "source": "../src/presentation/components/icons/resources/transparent-layer.svg",
       "colorModel": "monochrome",
       "fit": "contain"
     },
@@ -1578,6 +1746,14 @@
       "symbol": "WatermarkGap",
       "name": "watermark-gap",
       "source": "../src/presentation/components/icons/resources/watermark-gap.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "WheelMenu",
+      "name": "wheel-menu",
+      "source": "../src/presentation/components/icons/resources/wheel-menu.svg",
       "colorModel": "monochrome",
       "fit": "contain"
     },
@@ -1603,6 +1779,38 @@
       "name": "window-group-switch",
       "source": "../src/presentation/components/icons/resources/window-group-switch.svg",
       "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "outlined",
+      "symbol": "WindowUnderCursorAlwaysOnTop",
+      "name": "window-under-cursor-always-on-top",
+      "source": "../src/presentation/components/icons/resources/window-under-cursor-always-on-top.svg",
+      "colorModel": "monochrome",
+      "fit": "contain"
+    },
+    {
+      "variant": "twotone",
+      "symbol": "LiveWindowClosed",
+      "name": "live-window-closed",
+      "source": "../src/presentation/components/icons/resources/live-window-closed.svg",
+      "colorModel": "twoTone",
+      "fit": "contain"
+    },
+    {
+      "variant": "twotone",
+      "symbol": "LiveWindowMinimized",
+      "name": "live-window-minimized",
+      "source": "../src/presentation/components/icons/resources/live-window-minimized.svg",
+      "colorModel": "twoTone",
+      "fit": "contain"
+    },
+    {
+      "variant": "twotone",
+      "symbol": "LiveWindowUnavailable",
+      "name": "live-window-unavailable",
+      "source": "../src/presentation/components/icons/resources/live-window-unavailable.svg",
+      "colorModel": "twoTone",
       "fit": "contain"
     },
     {

@@ -1,3 +1,4 @@
+#include "snow_shot/presentation/screenshotcapturecommands.h"
 #include "snow_shot/presentation/screenshotcapturestate.h"
 #include "snow_shot/presentation/screenshotdisplaysession.h"
 #include "snow_shot/presentation/screenshotgeometry.h"
@@ -66,7 +67,19 @@ void nonDrawingToolsDisableCanvasInteraction() {
     require(canvasToolChanges == 0,
             "activating Move must not replace the retained canvas drawing tool");
 
-    workflow.setShapeTool();
+    for (const auto& command : snow_shot::presentation::screenshotCaptureCommands) {
+        require(snow_shot::presentation::captureCommandForAction(command.execute) == &command,
+                "each toolbar action identifies one capture command");
+        if (!command.shortcut.isEmpty())
+            require(snow_shot::presentation::captureCommandForShortcut(
+                        command.shortcut.toString()) == &command,
+                    "each persisted capture shortcut identifies one command");
+        if (command.pending != ScreenshotController::CaptureAction::None)
+            require(snow_shot::presentation::captureCommandForPendingAction(command.pending) ==
+                        &command,
+                    "each pending selection action resolves to its capture command");
+    }
+    workflow.setCanvasTool(SnowCanvasTool::Shape);
     require(canvasInteractionEnabled && interactionChanges == 2,
             "activating a drawing tool must re-enable canvas interaction");
     require(selectedCanvasTool == SnowCanvasTool::Shape && canvasToolChanges == 1,
@@ -75,18 +88,22 @@ void nonDrawingToolsDisableCanvasInteraction() {
     workflow.setMoveTool();
     require(!canvasInteractionEnabled && interactionChanges == 3,
             "returning to Move must disable canvas interaction again");
-    workflow.setAngleTool();
+    workflow.setCanvasTool(SnowCanvasTool::Angle);
     require(canvasInteractionEnabled && interactionChanges == 4 && canvasToolChanges == 2 &&
                 selectedCanvasTool == SnowCanvasTool::Angle &&
                 interaction.activeTool() == ScreenshotActiveTool::Angle,
             "activating Angle forwards its drawing tool and re-enables canvas interaction");
-    workflow.setSpeechBubbleTool();
+    workflow.setCanvasTool(SnowCanvasTool::SpeechBubble);
     require(canvasInteractionEnabled && canvasToolChanges == 3 &&
                 selectedCanvasTool == SnowCanvasTool::SpeechBubble &&
                 interaction.activeTool() == ScreenshotActiveTool::SpeechBubble,
             "activating Speech Bubble forwards its drawing tool and editing state");
+    workflow.setCanvasTool(SnowCanvasTool::Bracket);
+    require(canvasInteractionEnabled && selectedCanvasTool == SnowCanvasTool::Bracket &&
+                interaction.activeTool() == ScreenshotActiveTool::Bracket,
+            "activating Bracket forwards the tool through the shared canvas workflow");
 }
-void serialNumberStylePatchesPreservePropertyMask() {
+void sequenceNumberStylePatchesPreservePropertyMask() {
     ScreenshotCaptureState captureState;
     ScreenshotDisplaySession displaySession;
     ScreenshotGeometryMapper geometry;
@@ -97,8 +114,8 @@ void serialNumberStylePatchesPreservePropertyMask() {
     std::optional<quint32> receivedProperties;
     SnowCanvasSerialNumberStyle receivedStyle;
     int calls = 0;
-    actions.setSerialNumberStyle = [&](const SnowCanvasSerialNumberStyle& style,
-                                       std::optional<quint32> properties) {
+    actions.setSequenceNumberStyle = [&](const SnowCanvasSerialNumberStyle& style,
+                                         std::optional<quint32> properties) {
         receivedStyle = style;
         receivedProperties = properties;
         ++calls;
@@ -111,14 +128,14 @@ void serialNumberStylePatchesPreservePropertyMask() {
     style.opacity = 0.5;
     const quint32 properties =
         SnowCanvasSerialNumberStyleMixedNumber | SnowCanvasSerialNumberStyleMixedOpacity;
-    workflow.setSerialNumberStyleFromToolbar(style, properties);
+    workflow.setSequenceNumberStyleFromToolbar(style, properties);
     require(calls == 1 && receivedProperties == properties && receivedStyle.number == 42 &&
                 receivedStyle.opacity == 0.5,
             "serial-number patches must forward exactly the requested values and property mask");
-    workflow.setSerialNumberStyleFromToolbar(style, 0);
+    workflow.setSequenceNumberStyleFromToolbar(style, 0);
     require(calls == 2 && receivedProperties.has_value() && *receivedProperties == 0,
             "an empty explicit patch must not become an unmasked style update");
-    workflow.setSerialNumberStyleFromToolbar(style);
+    workflow.setSequenceNumberStyleFromToolbar(style);
     require(calls == 3 && !receivedProperties.has_value(),
             "legacy serial-number updates must retain their unmasked semantics");
 }
@@ -126,6 +143,6 @@ void serialNumberStylePatchesPreservePropertyMask() {
 
 int main() {
     nonDrawingToolsDisableCanvasInteraction();
-    serialNumberStylePatchesPreservePropertyMask();
+    sequenceNumberStylePatchesPreservePropertyMask();
     return 0;
 }

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "snow_shot/presentation/screenshotclipboardcontent.h"
+#include "snow_shot/presentation/screenshotpinnedrenderpreparation.h"
 
 namespace snow_shot::presentation {
 
@@ -9,6 +10,7 @@ struct ImageImportSource final {
     QImage image;
     QString originalFileName;
     QDateTime createdUtc;
+    QString error;
 };
 
 // Worker-side source restoration only. Each editor retains its own admission policy, native pixel
@@ -19,11 +21,11 @@ readImageImportFile(const QString& path,
                     ScreenshotClipboardContentReader::CancellationCheck cancelled,
                     ScreenshotClipboardContentReader::AllocationCheck allocate);
 
-[[nodiscard]] ImageImportSource
-readImageImportPinnedRecord(const QString& recordId,
-                            ScreenshotClipboardContentReader::CancellationCheck cancelled,
-                            ScreenshotClipboardContentReader::AllocationCheck allocate,
-                            std::optional<PinnedColorSwatchStyle> swatchStyle = {});
+[[nodiscard]] ImageImportSource readImageImportPinnedRecord(
+    const QString& recordId, ScreenshotClipboardContentReader::CancellationCheck cancelled,
+    ScreenshotClipboardContentReader::AllocationCheck allocate,
+    const ScreenshotPinnedRenderPreparation& preparation,
+    ScreenshotPinnedRenderMode mode = ScreenshotPinnedRenderMode::WindowAppearance);
 
 [[nodiscard]] QImage
 readImageImportClipboard(ScreenshotClipboardContentSnapshot snapshot,

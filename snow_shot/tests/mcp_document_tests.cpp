@@ -1,5 +1,6 @@
 #include "snow_shot/app/mcp/mcpdocumentservice.h"
 #include "image_orientation_fixture.h"
+#include "legacy_thumbnail_test_support.h"
 #include "snow_shot/app/mcp/mcpjobregistry.h"
 #include "snow_shot/app/mcp/mcpapplicationservice.h"
 #include "snow_shot/presentation/settings/settingsruntimesession.h"
@@ -47,6 +48,7 @@
 
 using namespace snow_shot::app::mcp;
 void runMcpApplicationTests();
+void runMcpLoginItemImportTests();
 void runMcpApplicationReplayTests();
 void runMcpTranslationTests();
 namespace {
@@ -2054,6 +2056,8 @@ void documentWorkflows() {
             return;
         }
         McpDocumentService::Source source;
+        source.presentInImageEditing =
+            request.params.value(QStringLiteral("source")).toString() == u"history";
         source.image = image;
         source.originalContent.text = QStringLiteral("Original text");
         source.originalContent.html = QStringLiteral("<b>Original text</b>");
@@ -2076,6 +2080,18 @@ void documentWorkflows() {
         return true;
     };
     ports.present = [&](McpDocumentService::Source source, auto completion) {
+        if (source.presentInImageEditing) {
+            SnowCanvasRuntime restored;
+            require(source.images.size() == 1 && source.images.front().image == image &&
+                        source.canvasBounds == image.rect() &&
+                        restored.restoreDocumentSession(source.documentSession) &&
+                        restored.hasDocumentContent(),
+                    "flat presentation keeps the base image and the background document's editable "
+                    "annotations");
+            ++presentations;
+            completion(true);
+            return true;
+        }
         require(!source.images.isEmpty() && !source.documentSession.isEmpty() &&
                     !source.documentHistory.isEmpty() && source.selection.has_value(),
                 "handoff carries editable private snapshot and history");
@@ -2204,6 +2220,12 @@ void documentWorkflows() {
             "visible snapshot ownership transfers explicitly");
     require(call(QStringLiteral("document_pin")).ok && pins == 1,
             "pin hands off a full editable document with user ownership");
+    require(call(QStringLiteral("document_recapture"),
+                 {{QStringLiteral("source"), QStringLiteral("history")},
+                  {QStringLiteral("source_id"), QStringLiteral("flat")}})
+                    .ok &&
+                call(QStringLiteral("document_present")).ok && presentations == 2,
+            "a results-only background document hands edits to Image editing");
     const auto filter = [&] {
         return call(QStringLiteral("document_auto_filter"),
                     {{QStringLiteral("categories"), QJsonArray{QStringLiteral("text")}}});
@@ -3087,7 +3109,7 @@ void documents(const QString& directory) {
     for (const auto& format :
          {QStringLiteral("png"), QStringLiteral("jpeg"), QStringLiteral("webp"),
           QStringLiteral("jxl"), QStringLiteral("avif"), QStringLiteral("bmp"),
-          QStringLiteral("pdf")}) {
+          QStringLiteral("tiff"), QStringLiteral("pdf")}) {
         const auto path = QDir(directory).filePath(QStringLiteral("all-formats.") + format);
         const auto exported =
             call(QStringLiteral("snow_shot_document_save"),
@@ -3154,6 +3176,10 @@ void documents(const QString& directory) {
                         "AVIF signature");
             else if (format == QStringLiteral("bmp"))
                 require(bytes.startsWith("BM"), "BMP signature");
+            else if (format == QStringLiteral("tiff"))
+                require(bytes.startsWith(QByteArray::fromHex("49492a00")) ||
+                            bytes.startsWith(QByteArray::fromHex("4d4d002a")),
+                        "TIFF signature");
         }
     }
     for (const auto& page : {QStringLiteral("image_size"), QStringLiteral("a4_portrait")}) {
@@ -3310,6 +3336,8 @@ void documents(const QString& directory) {
 } // namespace
 int main(int argc, char** argv) {
     QApplication application(argc, argv);
+    thumbnail_tests::CacheEnvironment cacheEnvironment;
+    require(cacheEnvironment.isValid(), "MCP tests require isolated thumbnail caches");
     QTemporaryDir temporary;
     require(temporary.isValid(), "isolated document test directory");
     const QString executable = QDir(temporary.path()).filePath(QStringLiteral("bin"));
@@ -3319,6 +3347,11 @@ int main(int argc, char** argv) {
                 .success,
             "isolated application storage");
     const qsizetype serveIndex = application.arguments().indexOf(QStringLiteral("--serve"));
+    if (application.arguments().contains(QStringLiteral("--save-formats-only"))) {
+        documents(temporary.path());
+        snow_shot::storage::ApplicationStorage::instance().shutdown();
+        return 0;
+    }
     if (application.arguments().contains(QStringLiteral("--selection-style-only"))) {
         documentSelectionStylesPreserveCanvasUnits();
         snow_shot::storage::ApplicationStorage::instance().shutdown();
@@ -3384,6 +3417,11 @@ int main(int argc, char** argv) {
     }
     if (application.arguments().contains(QStringLiteral("--translation-only"))) {
         runMcpTranslationTests();
+        snow_shot::storage::ApplicationStorage::instance().shutdown();
+        return 0;
+    }
+    if (application.arguments().contains(QStringLiteral("--login-item-import-only"))) {
+        runMcpLoginItemImportTests();
         snow_shot::storage::ApplicationStorage::instance().shutdown();
         return 0;
     }

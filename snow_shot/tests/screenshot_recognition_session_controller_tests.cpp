@@ -1,3 +1,7 @@
+#include "recognition_attachment_test_access.h"
+#include "physical_key_test_support.h"
+#include "translation_test_support.h"
+#include "snow_shot/presentation/screenshottableeditor.h"
 #include "snow_shot/presentation/screenshotocrpresentation.h"
 #include "snow_shot/presentation/screenshotocrtexttransform.h"
 #include "snow_shot/presentation/screenshotrecognitionwindow.h"
@@ -8,6 +12,7 @@
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/configurationstore.h"
 #include "snow_shot/storage/settingsadapters.h"
+#include "snow_shot/translation/translationlanguages.h"
 
 #include "widgets/modal.h"
 #include "widgets/popover.h"
@@ -26,6 +31,7 @@
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <QImage>
+#include <QItemSelectionModel>
 #include <QRectF>
 #include <QString>
 #include <QStringList>
@@ -34,10 +40,14 @@
 #include <QDir>
 #include <QScreen>
 #include <QScopeGuard>
+#include <QElapsedTimer>
 
 #include <iostream>
+#include <array>
+#include <algorithm>
 #include <memory>
 #include <utility>
+#include <thread>
 
 void runOriginalImageTranslationTests();
 void runImageConversionTests();
@@ -66,6 +76,312 @@ void processFor(int durationMs) {
     QEventLoop loop;
     QTimer::singleShot(durationMs, &loop, &QEventLoop::quit);
     loop.exec();
+}
+
+void sharedContentAttachmentLifecycle() {
+    using Session = ScreenshotRecognitionSessionController;
+    using Mode = Session::Mode;
+    const snow_shot::storage::ScreenshotTranslationSettings settings;
+    const bool imageMode = settings.originalImageTranslationEnabled();
+    const auto restoreMode = qScopeGuard(
+        [&] { static_cast<void>(settings.setOriginalImageTranslationEnabled(imageMode)); });
+    require(settings.setOriginalImageTranslationEnabled(false), "select editable translation");
+    auto window =
+        std::make_unique<ScreenshotRecognitionWindow>(ScreenshotRecognitionWindowActions{});
+    int acquisitions = 0;
+    int uiUpdates = 0;
+    ScreenshotRecognitionSessionActions actions;
+    actions.ensureContent = [&] {
+        ++acquisitions;
+        return window.get();
+    };
+    actions.setBusyState = [&](bool, bool, bool) { ++uiUpdates; };
+    auto first = std::make_unique<Session>(nullptr, nullptr, nullptr, actions);
+    Session second(nullptr, nullptr, nullptr, actions);
+    const auto seed = [](Session& session, const QString& key, const QString& text) {
+        QImage image(80, 60, QImage::Format_ARGB32);
+        image.fill(Qt::white);
+        session.setTarget({key, image, QRectF(0, 0, 80, 60)});
+        auto presentation = std::make_shared<ScreenshotOcrPresentation>();
+        presentation->selection = QRect(0, 0, 80, 60);
+        ScreenshotOcrLine line;
+        line.text = text;
+        line.quad = {QPointF(0, 0), QPointF(70, 0), QPointF(70, 20), QPointF(0, 20)};
+        presentation->lines.append(line);
+        presentation->prepareForRendering();
+        ScreenshotRecognitionResults result;
+        result.key = key;
+        result.text = ScreenshotOcrRecognitionResult{presentation};
+        result.translatedText = presentation;
+        session.setIndependentEditing(true);
+        session.seedRecognitionResults(std::move(result));
+    };
+    seed(*first, QStringLiteral("attachment-A"), QStringLiteral("First translation"));
+    seed(second, QStringLiteral("attachment-B"), QStringLiteral("Second translation"));
+    first->activate(Mode::Text);
+    first->beginTextTranslation();
+    require(first->ownsContentAttachment(), "first activation owns the shared view");
+    first->deactivate();
+    second.activate(Mode::Text);
+    second.beginTextTranslation();
+    require(second.ownsContentAttachment() && !first->ownsContentAttachment(),
+            "activation transfers shared view ownership");
+    const int beforeInactive = uiUpdates;
+    first->handleTableCommandState({});
+    first->cancelWorkflow();
+    first->deactivate();
+    require(second.ownsContentAttachment() && uiUpdates == beforeInactive,
+            "inactive cleanup cannot reset the incoming view or palette");
+    second.deactivate();
+    first->activate(Mode::Text);
+    first->beginTextTranslation();
+    require(first->ownsContentAttachment() && acquisitions == 2,
+            "cached controller activation rebinds without reacquiring the widget");
+    const bool previousCopy = settings.copyTranslationResultsAsImage();
+    const auto restore = qScopeGuard(
+        [&] { static_cast<void>(settings.setCopyTranslationResultsAsImage(previousCopy)); });
+    require(settings.setCopyTranslationResultsAsImage(false),
+            "select text copy in attachment test");
+    require(window->copyVisibleContentToClipboard() &&
+                QApplication::clipboard()->text() == QStringLiteral("First translation"),
+            "rebound direct Copy uses the restored controller");
+    for (int i = 0; i < 3; ++i) {
+        first->activate(Mode::Text);
+        first->beginTextTranslation();
+        require(first->ownsContentAttachment() &&
+                    ScreenshotRecognitionWindowTestAccess::recognitionRetryReceivers(*window) == 1,
+                "repeated activation retains one attachment and one retry connection");
+    }
+    {
+        adqt::widgets::AdContextMenu previousActivationMenu(window.get());
+        ScreenshotRecognitionWindowTestAccess::populateTextMenu(*window, previousActivationMenu);
+        auto* previousMenuCopy = previousActivationMenu.findChild<QAction*>(
+            QStringLiteral("screenshotRecognitionCopyAction"));
+        require(previousMenuCopy && previousMenuCopy->isEnabled(),
+                "context Copy captures the current controller activation");
+        first->activate(Mode::Text);
+        first->beginTextTranslation();
+        QApplication::clipboard()->setText(QStringLiteral("same-controller sentinel"));
+        previousMenuCopy->trigger();
+        require(
+            QApplication::clipboard()->text() == QStringLiteral("same-controller sentinel"),
+            "same-controller reactivation retires context commands from the preceding activation");
+    }
+    {
+        adqt::widgets::AdContextMenu retiredMenu(window.get());
+        ScreenshotRecognitionWindowTestAccess::populateTextMenu(*window, retiredMenu);
+        auto* retiredCopy =
+            retiredMenu.findChild<QAction*>(QStringLiteral("screenshotRecognitionCopyAction"));
+        require(retiredCopy && retiredCopy->isEnabled(), "actual context Copy action is available");
+        second.activate(Mode::Text);
+        second.beginTextTranslation();
+        QApplication::clipboard()->setText(QStringLiteral("sentinel"));
+        retiredCopy->trigger();
+        require(QApplication::clipboard()->text() == QStringLiteral("sentinel"),
+                "an open menu cannot execute after its attachment is replaced");
+    }
+    first.reset();
+    require(second.ownsContentAttachment() && window->copyVisibleContentToClipboard() &&
+                QApplication::clipboard()->text() == QStringLiteral("Second translation"),
+            "destruction of the previous controller cannot clear the new attachment");
+    window.reset();
+    window = std::make_unique<ScreenshotRecognitionWindow>(ScreenshotRecognitionWindowActions{});
+    second.activate(Mode::Text);
+    second.beginTextTranslation();
+    require(second.ownsContentAttachment() && acquisitions == 3 &&
+                window->copyVisibleContentToClipboard(),
+            "view recreation acquires and binds a fresh attachment");
+
+    {
+        Session incoming(nullptr, nullptr, nullptr, actions);
+        seed(incoming, QStringLiteral("reentrant-transfer"),
+             QStringLiteral("Incoming translation"));
+        bool transferOnClear = true;
+        const auto transferConnection = QObject::connect(
+            window.get(), &ScreenshotRecognitionWindow::textSelectionChanged, &incoming, [&] {
+                if (!transferOnClear)
+                    return;
+                transferOnClear = false;
+                incoming.activate(Mode::Text);
+                incoming.beginTextTranslation();
+            });
+        second.deactivate();
+        QObject::disconnect(transferConnection);
+        require(!transferOnClear && incoming.ownsContentAttachment() &&
+                    !second.ownsContentAttachment() && window->copyVisibleContentToClipboard() &&
+                    QApplication::clipboard()->text() == QStringLiteral("Incoming translation"),
+                "reentrant owner transfer during outgoing view cleanup preserves incoming content");
+        incoming.deactivate();
+    }
+
+    {
+        Session localSession(nullptr, nullptr, nullptr, actions);
+        seed(localSession, QStringLiteral("local-selection"), QStringLiteral("Detached OCR"));
+        localSession.activate(Mode::Text);
+        require(localSession.ownsContentAttachment(), "local selection fixture first attaches");
+        localSession.deactivate();
+        auto selected = std::make_shared<ScreenshotOcrPresentation>();
+        selected->selection = QRect(0, 0, 80, 60);
+        ScreenshotOcrLine line;
+        line.text = QStringLiteral("Detached OCR");
+        line.quad = {QPointF(0, 0), QPointF(70, 0), QPointF(70, 20), QPointF(0, 20)};
+        selected->lines.append(line);
+        selected->prepareForRendering();
+        window->setOcrPresentation(selected);
+        selected->selectAll();
+        window->updateOcrSelection();
+        require(!localSession.active() && !localSession.ownsContentAttachment() &&
+                    window->copyVisibleContentToClipboard() &&
+                    QApplication::clipboard()->text() == QStringLiteral("Detached OCR"),
+                "detached recognition views preserve local OCR selection copying");
+        adqt::widgets::AdContextMenu localMenu(window.get());
+        ScreenshotRecognitionWindowTestAccess::populateOcrMenu(*window, localMenu);
+        auto* localCopy = localMenu.findChild<QAction*>(QStringLiteral("screenshotOcrCopyAction"));
+        require(localCopy && localCopy->isEnabled(), "detached OCR context Copy remains enabled");
+        QApplication::clipboard()->setText(QStringLiteral("local context sentinel"));
+        localCopy->trigger();
+        require(QApplication::clipboard()->text() == QStringLiteral("Detached OCR"),
+                "detached OCR context Copy uses the local view selection");
+
+        auto expiredOwner = std::make_unique<QObject>();
+        static_cast<void>(window->attachSession(expiredOwner.get(), {}));
+        expiredOwner.reset();
+        QApplication::clipboard()->setText(QStringLiteral("expired owner sentinel"));
+        require(!window->copyVisibleContentToClipboard() &&
+                    QApplication::clipboard()->text() == QStringLiteral("expired owner sentinel"),
+                "an expired bound owner cannot use detached local Copy fallback");
+        localCopy->trigger();
+        require(QApplication::clipboard()->text() == QStringLiteral("expired owner sentinel"),
+                "reattachment retires context commands from the detached local view");
+        adqt::widgets::AdContextMenu expiredMenu(window.get());
+        ScreenshotRecognitionWindowTestAccess::populateOcrMenu(*window, expiredMenu);
+        auto* expiredCopy =
+            expiredMenu.findChild<QAction*>(QStringLiteral("screenshotOcrCopyAction"));
+        require(expiredCopy && !expiredCopy->isEnabled(),
+                "an expired bound owner disables local context Copy");
+    }
+
+    QObject ownerA;
+    QObject ownerB;
+    bool transfer = false;
+    const auto tokenA = window->attachSession(
+        &ownerA, {[] { return true; },
+                  [&]() -> std::unique_ptr<QMimeData> {
+                      if (transfer)
+                          static_cast<void>(window->attachSession(&ownerB, {}));
+                      auto mime = std::make_unique<QMimeData>();
+                      mime->setText(QStringLiteral("retired result"));
+                      return mime;
+                  }});
+    transfer = true;
+    QApplication::clipboard()->setText(QStringLiteral("keep clipboard"));
+    require(!window->copyVisibleContentToClipboard() &&
+                QApplication::clipboard()->text() == QStringLiteral("keep clipboard"),
+            "ownership transfer during MIME generation aborts clipboard publication");
+    window->detachSession(&ownerA, tokenA);
+    require(!second.ownsContentAttachment(), "stale controller no longer owns the view");
+    second.retireContentAttachment();
+    const auto tokenB = window->attachSession(&ownerB, {});
+    window->detachSession(&ownerA, tokenA);
+    require(window->ownsAttachment(&ownerB, tokenB), "stale detach preserves replacement binding");
+
+#if SNOW_SHOT_ENABLE_LATEX_RECOGNITION
+    {
+        const snow_shot::storage::ScreenshotRecognitionModelSettings preferences;
+        const auto previousModel = preferences.latexModel();
+        const auto restoreModel =
+            qScopeGuard([&] { static_cast<void>(preferences.setLatexModel(previousModel)); });
+        require(preferences.setLatexModel(screenshotDedicatedRecognitionModelId()),
+                "select cached dedicated formula model for queued retry test");
+        ScreenshotRecognitionWindow queuedView({});
+        int publications = 0;
+        ScreenshotRecognitionSessionActions queuedActions;
+        queuedActions.ensureContent = [&] { return &queuedView; };
+        queuedActions.setRecognitionModelState = [&](int, const auto&) { ++publications; };
+        Session queuedSession(nullptr, nullptr, nullptr, queuedActions);
+        QImage image(80, 60, QImage::Format_ARGB32);
+        image.fill(Qt::white);
+        queuedSession.setTarget({QStringLiteral("queued-retry"), image, QRectF(0, 0, 80, 60)});
+        ScreenshotRecognitionResults result;
+        result.key = QStringLiteral("queued-retry");
+        result.latex = SnowShotLatexResult{QStringLiteral("x+y"), {}, {}, 200};
+        queuedSession.seedRecognitionResults(std::move(result));
+        queuedSession.activate(Mode::Latex);
+        require(!queuedSession.busy() && queuedSession.latexDraft() == QStringLiteral("x+y"),
+                "queued retry fixture restores a completed cached formula");
+        // Emit on a worker so AutoConnection queues the existing attachment lambda.
+        std::thread worker([&] { queuedView.recognitionRetryRequested(); });
+        worker.join();
+        queuedSession.deactivate();
+        queuedSession.activate(Mode::Latex);
+        const int beforeDelivery = publications;
+        QApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+        require(publications == beforeDelivery && queuedSession.ownsContentAttachment(),
+                "queued retry from an old activation is rejected after reconnecting");
+        // A current retry really does publish model state, proving the assertion above
+        // observes useful work rather than relying on the inactive-workflow guard.
+        queuedView.recognitionRetryRequested();
+        require(publications > beforeDelivery, "the current attachment's retry remains connected");
+        queuedSession.deactivate();
+        require(ScreenshotRecognitionWindowTestAccess::recognitionRetryReceivers(queuedView) == 0,
+                "deactivation disconnects attachment-specific retry handlers");
+    }
+#endif
+
+#if SNOW_SHOT_ENABLE_LATEX_RECOGNITION
+    {
+        const snow_shot::storage::ScreenshotRecognitionModelSettings models;
+        const QString previousModel = models.latexModel();
+        const auto restoreModel = qScopeGuard([&] { models.setLatexModel(previousModel); });
+        require(models.setLatexModel(QStringLiteral("vision")),
+                "select a streaming model for busy view recreation");
+        translation_tests::Server server;
+        SnowShotApiClient api(server.url());
+        auto busyView =
+            std::make_unique<ScreenshotRecognitionWindow>(ScreenshotRecognitionWindowActions{});
+        int busyAcquisitions = 0;
+        ScreenshotRecognitionSessionActions busyActions;
+        busyActions.ensureContent = [&] {
+            ++busyAcquisitions;
+            return busyView.get();
+        };
+        Session busySession(nullptr, nullptr, &api, busyActions);
+        QImage image(80, 60, QImage::Format_ARGB32);
+        image.fill(Qt::white);
+        busySession.setTarget({QStringLiteral("busy-view"), image, QRectF(0, 0, 80, 60)});
+        busySession.activate(Mode::Latex);
+        translation_tests::waitUntil([&] { return server.streams.size() == 1; },
+                                     "busy attachment starts one streaming formula request");
+        server.delta(0, QStringLiteral("x+"));
+        const auto editor = [&] {
+            return busyView->findChild<QTextEdit*>(QStringLiteral("screenshotOcrEditor"));
+        };
+        translation_tests::waitUntil(
+            [&] { return editor() && editor()->toPlainText() == QStringLiteral("x+"); },
+            "streaming formula creates its provisional editor");
+        const QPointer<QTextDocument> draft = editor()->document();
+        busyView.reset();
+        busyView =
+            std::make_unique<ScreenshotRecognitionWindow>(ScreenshotRecognitionWindowActions{});
+        busySession.activate(Mode::Latex);
+        require(
+            busySession.ownsContentAttachment() && busySession.busy(Mode::Latex) &&
+                busyAcquisitions == 2 && server.streams.size() == 1 && editor() && draft &&
+                editor()->document() == draft && editor()->toPlainText() == QStringLiteral("x+"),
+            "busy reactivation restores the provisional document without restarting recognition");
+        server.delta(0, QStringLiteral("y"));
+        translation_tests::waitUntil(
+            [&] { return editor() && editor()->toPlainText() == QStringLiteral("x+y"); },
+            "recreated busy view continues receiving the existing stream");
+        server.finish(0);
+        translation_tests::waitUntil(
+            [&] { return !busySession.busy(Mode::Latex); },
+            "recreated busy view completes the original recognition request");
+        require(server.streams.size() == 1 && busySession.latexDraft() == QStringLiteral("x+y"),
+                "busy view recreation preserves the final result and request identity");
+        busySession.deactivate();
+    }
+#endif
 }
 
 void headlessWorkflowResultsAndEdits() {
@@ -137,8 +453,98 @@ void headlessWorkflowResultsAndEdits() {
                 QJsonArray{QStringLiteral("payload")},
             "headless QR result");
 }
+
+void cachedTextResultAccess(bool benchmark = false) {
+    QEventLoop tableReady;
+    ScreenshotRecognitionSessionActions actions;
+    actions.ensureContent = []() -> ScreenshotRecognitionWindow* { return nullptr; };
+    actions.setBusyState = [&](bool, bool tableBusy, bool) {
+        if (!tableBusy)
+            tableReady.quit();
+    };
+    ScreenshotRecognitionSessionController session(nullptr, nullptr, nullptr, actions);
+    require(!session.cachedTextRecognitionResult(), "no cached OCR without a current target");
+    QImage image(80, 60, QImage::Format_ARGB32);
+    image.fill(Qt::white);
+    const ScreenshotRecognitionTarget target{QStringLiteral("cached-text"), image,
+                                             QRectF(0, 0, 80, 60)};
+    session.setTarget(target);
+    require(!session.cachedTextRecognitionResult(), "a new target has no OCR result");
+    ScreenshotRecognitionResults results;
+    results.key = target.key;
+    auto source = std::make_shared<ScreenshotOcrPresentation>();
+    source->selection = QRect(0, 0, 80, 60);
+    source->lines.append(
+        {QStringLiteral("Original text"), .95,
+         QPolygonF{QPointF(0, 0), QPointF(70, 0), QPointF(70, 20), QPointF(0, 20)}});
+    source->prepareForRendering();
+    results.text = ScreenshotOcrRecognitionResult{source};
+    results.text->filteredImage = image;
+    SnowShotTableResult table;
+    table.html = QStringLiteral("<table>") +
+                 QStringLiteral("<tr><td>One</td><td>Two</td><td>Three</td><td>Four</td></tr>")
+                     .repeated(benchmark ? 1000 : 3) +
+                 QStringLiteral("</table>");
+    results.table = table;
+    session.seedRecognitionResults(results);
+    const auto cached = session.cachedTextRecognitionResult();
+    require(cached && cached->presentation == source && cached->filteredImage.isNull() &&
+                session.cachedRecognitionResults().text->presentation == cached->presentation,
+            "the text-only accessor shares the original OCR and excludes filtered pixels");
+    session.activate(ScreenshotRecognitionSessionController::Mode::Table);
+    if (session.busy(ScreenshotRecognitionSessionController::Mode::Table)) {
+        QTimer::singleShot(5000, &tableReady, &QEventLoop::quit);
+        tableReady.exec();
+    }
+    require(!session.busy(ScreenshotRecognitionSessionController::Mode::Table),
+            "cached table parsing completes before editing or measuring cache reads");
+    require(session.editWorkflow({{QStringLiteral("action"), QStringLiteral("select_cells")},
+                                  {QStringLiteral("range"), QJsonArray{0, 0, 0, 1}}}) &&
+                session.editWorkflow({{QStringLiteral("action"), QStringLiteral("merge_cells")}}),
+            "prepare an unrelated table draft alongside cached OCR");
+    require(session.cachedTextRecognitionResult()->presentation == source,
+            "table editing does not change the cached OCR source");
+    if (benchmark) {
+        const auto median = [](auto work) {
+            std::array<double, 9> samples{};
+            for (auto& sample : samples) {
+                QElapsedTimer timer;
+                timer.start();
+                for (int i = 0; i < 10; ++i)
+                    work();
+                sample = static_cast<double>(timer.nsecsElapsed()) / 10000.0;
+            }
+            std::sort(samples.begin(), samples.end());
+            return samples[samples.size() / 2];
+        };
+        std::optional<ScreenshotOcrRecognitionResult> read;
+        const double full = median([&] { read = session.cachedRecognitionResults().text; });
+        const double text = median([&] { read = session.cachedTextRecognitionResult(); });
+        require(read && read->presentation == source, "benchmark reads the same cached OCR");
+        std::cout << "recognition_cache table_cells=4000 full_snapshot_us=" << full
+                  << " text_only_us=" << text << '\n';
+    }
+    session.deactivate();
+    session.setTarget({QStringLiteral("other-target"), image, QRectF(0, 0, 80, 60)});
+    require(!session.cachedTextRecognitionResult(), "OCR lookup follows the current target");
+    session.setTarget(target);
+    require(session.cachedTextRecognitionResult()->presentation == source,
+            "returning to a cached target restores its original OCR identity");
+    session.invalidate();
+    require(!session.cachedTextRecognitionResult(), "invalidation releases the narrow cache view");
+    session.setTarget(target);
+    results.text->error = QStringLiteral("test recognition failure");
+    session.seedRecognitionResults(results);
+    require(!session.cachedTextRecognitionResult(), "failed OCR is never returned as cached text");
+}
 void tablePreparationPreservesSessionAndSiblingPopovers() {
     using Mode = ScreenshotRecognitionSessionController::Mode;
+    const snow_shot::storage::ScreenshotRecognitionModelSettings preferences;
+    const auto previousModel = preferences.tableModel();
+    const auto restoreModel =
+        qScopeGuard([&] { static_cast<void>(preferences.setTableModel(previousModel)); });
+    require(preferences.setTableModel(screenshotDedicatedRecognitionModelId()),
+            "select the dedicated model used by the table preparation fixture");
     for (int scenario = 0; scenario < 5; ++scenario) {
         QTcpServer server;
         require(server.listen(QHostAddress::LocalHost), "session HTTP server listens");
@@ -251,10 +657,78 @@ void tablePreparationPreservesSessionAndSiblingPopovers() {
     }
 }
 
+void tableSelectionCopyPreservesMergedCells() {
+    using Session = ScreenshotRecognitionSessionController;
+    ScreenshotRecognitionWindow window({});
+    const QRect windowRect(20, 20, 360, 240);
+    require(window.present(
+                {QGuiApplication::primaryScreen(), nullptr, windowRect, QRectF(0, 0, 360, 240)}),
+            "present the cached table copy fixture");
+    ScreenshotRecognitionSessionActions actions;
+    actions.ensureContent = [&] { return &window; };
+    Session session(nullptr, nullptr, nullptr, std::move(actions));
+    QImage image(windowRect.size(), QImage::Format_ARGB32);
+    image.fill(Qt::white);
+    ScreenshotRecognitionResults cached;
+    cached.key = QStringLiteral("table-selection-copy");
+    const QString html =
+        QStringLiteral("<table><tr><th>Outside</th><th colspan=\"2\">Merged</th></tr>"
+                       "<tr><td>Left</td><td>Final</td><td></td></tr>"
+                       "<tr><td>Margin</td><td>Bottom</td><td>Edge</td></tr></table>");
+    cached.table = SnowShotTableResult{html, {}, {}, 0};
+    session.setTarget({cached.key, image, QRectF(0, 0, 360, 240)});
+    session.seedRecognitionResults(std::move(cached));
+    session.activate(Session::Mode::Table);
+    auto* table = window.findChild<ScreenshotTableEditor*>();
+    require(table && session.ownsContentAttachment(), "cached result attaches a table editor");
+    table->selectionModel()->select(
+        QItemSelection(table->model()->index(0, 1), table->model()->index(1, 2)),
+        QItemSelectionModel::ClearAndSelect);
+
+    require(session.copyToClipboard(ScreenshotRecognitionCopy::TableSelection),
+            "selected table cells can be copied through the attached session");
+    const auto* mime = QApplication::clipboard()->mimeData();
+    require(mime && mime->text() == QStringLiteral("Merged\t\nFinal\t") && mime->hasHtml(),
+            "the selected clipboard text includes the merged and empty cell positions");
+    const auto selected = ScreenshotTableDocument::fromClipboardMimeData(*mime);
+    const auto* merged = selected.anchorCellAt(0, 0);
+    require(selected.rowCount() == 2 && selected.columnCount() == 2 && merged &&
+                merged->columnSpan == 2 && merged->header && selected.cellText(1, 1).isEmpty() &&
+                ScreenshotTableDocument::fromHtml(mime->html(), true) == selected,
+            "selected table clipboard formats preserve merged headers and empty cells");
+    require(window.isVisible() && session.tableModeActive() &&
+                table->selectedRange() == ScreenshotTableRange{0, 1, 1, 2},
+            "copying the table selection keeps the recognition session active");
+
+    const auto fullTable = ScreenshotTableDocument::fromHtml(html, true);
+    for (auto intent : {ScreenshotRecognitionCopy::Result, ScreenshotRecognitionCopy::Preview}) {
+        require(session.copyToClipboard(intent), "existing table copy command is accepted");
+        const auto* fullMime = QApplication::clipboard()->mimeData();
+        require(fullMime && ScreenshotTableDocument::fromClipboardMimeData(*fullMime) == fullTable,
+                "existing preview and result copy commands still export the full table");
+    }
+}
+
 // Recognition port stand-in whose asset readiness and download phase are
 // steered by the test, mirroring ScreenshotOcrAssets status reporting.
 class ControllableOcrRecognition final : public ScreenshotOcrRecognitionPort {
   public:
+    RequestToken paragraphRequests = 0;
+    ParagraphCompletion pendingParagraph;
+    ScreenshotOcrParagraphResult paragraphResult{{{2}, {1, 0}}, {}};
+    bool holdParagraphs = false;
+    RequestToken groupParagraphs(ScreenshotOcrParagraphRequest, QObject* receiver,
+                                 ParagraphCompletion completion) override {
+        ++paragraphRequests;
+        if (holdParagraphs)
+            pendingParagraph = std::move(completion);
+        else
+            QTimer::singleShot(0, receiver, [this, completion = std::move(completion)] {
+                completion(paragraphResult);
+            });
+        return 100 + paragraphRequests;
+    }
+
     RequestToken recognize(ScreenshotOcrRequest, QObject*, Completion completion) override {
         ++requests;
         m_completion = std::move(completion);
@@ -275,13 +749,24 @@ class ControllableOcrRecognition final : public ScreenshotOcrRecognitionPort {
         return m_status;
     }
 
-    void completeWithEmptyPresentation() {
+    void completeWithText(QString text = {}) {
         ScreenshotOcrRecognitionResult result;
         result.presentation = std::make_shared<ScreenshotOcrPresentation>();
+        if (!text.isEmpty()) {
+            result.presentation->lines.append(
+                {std::move(text), 1.0, QPolygonF(QRectF(0, 0, 50, 20))});
+        }
         result.presentation->prepareForRendering();
         if (m_completion) {
             m_completion(std::move(result));
         }
+    }
+
+    void completeWithError(const QString& message) {
+        ScreenshotOcrRecognitionResult result;
+        result.error = message;
+        if (m_completion)
+            m_completion(std::move(result));
     }
 
     int requests = 0;
@@ -293,6 +778,7 @@ class ControllableOcrRecognition final : public ScreenshotOcrRecognitionPort {
 };
 
 struct PromptRecorder {
+    QStringList statuses;
     int modelDownloadShows = 0;
     int modelDownloadHides = 0;
     int recognitionShows = 0;
@@ -300,6 +786,7 @@ struct PromptRecorder {
 
     ScreenshotRecognitionSessionActions actions() {
         ScreenshotRecognitionSessionActions result;
+        result.showStatus = [this](const QString& text, bool) { statuses.push_back(text); };
         result.ensureContent = []() -> ScreenshotRecognitionWindow* { return nullptr; };
         result.showModelDownload = [this](const QString& message) {
             ++modelDownloadShows;
@@ -312,15 +799,93 @@ struct PromptRecorder {
 };
 
 std::unique_ptr<ScreenshotRecognitionSessionController>
-makeTextSession(ControllableOcrRecognition& recognition, PromptRecorder& recorder) {
+makeTextSession(ControllableOcrRecognition& recognition, PromptRecorder& recorder,
+                ScreenshotRecognitionWindow* window = nullptr) {
+    auto actions = recorder.actions();
+    if (window)
+        actions.ensureContent = [window] { return window; };
     auto controller = std::make_unique<ScreenshotRecognitionSessionController>(
-        &recognition, nullptr, nullptr, recorder.actions());
+        &recognition, nullptr, nullptr, std::move(actions));
     ScreenshotRecognitionTarget target;
     target.key = QStringLiteral("session");
     target.image = QImage(64, 64, QImage::Format_ARGB32_Premultiplied);
     target.canvasRect = QRectF(QPointF(), QSizeF(target.image.size()));
     controller->setTarget(target);
     return controller;
+}
+
+void copyingBeforeOcrCompletesPreservesWorkflowResult() {
+    ControllableOcrRecognition recognition;
+    recognition.m_ready = true;
+    PromptRecorder recorder;
+    auto session = makeTextSession(recognition, recorder);
+    session->activate(ScreenshotRecognitionSessionController::Mode::Text);
+    require(recognition.requests == 1 && session->workflowState().value(u"busy").toBool(),
+            "hold the OCR request open while attempting to copy");
+
+    const auto previousClipboard = QStringLiteral("Previous clipboard");
+    QApplication::clipboard()->setText(previousClipboard);
+    require(!session->copyToClipboard(ScreenshotRecognitionCopy::Result) &&
+                recorder.statuses.contains(session->clipboardUnavailableMessage()) &&
+                QApplication::clipboard()->text() == previousClipboard,
+            "an early Copy reports that no result is ready and preserves the clipboard");
+
+    const auto text = QStringLiteral("Recognized text");
+    recognition.completeWithText(text);
+    const auto status = session->workflowState();
+    require(!status.value(u"busy").toBool() && status.value(u"error").toString().isEmpty() &&
+                session->workflowResult().value(u"text").toString() == text,
+            "an early Copy does not turn the completed OCR workflow into a failure");
+}
+
+void sourceCopyRespectsRecognitionAvailability() {
+    ControllableOcrRecognition recognition;
+    PromptRecorder recorder;
+    auto session = makeTextSession(recognition, recorder);
+    const auto key = QStringLiteral("oversized");
+    const QImage image(3840, 2161, QImage::Format_Grayscale8);
+    session->setTarget({key, image, QRectF(QPointF{}, image.size())});
+    QApplication::clipboard()->setText(QStringLiteral("Previous clipboard"));
+    const auto activateCopy = [&] {
+        session->activate(
+            ScreenshotRecognitionSessionController::Mode::Text,
+            ScreenshotClipboardService::reservePublication(QApplication::clipboard()));
+    };
+    activateCopy();
+    require(!session->active() && recognition.requests == 0 &&
+                QApplication::clipboard()->text() == QStringLiteral("Previous clipboard"),
+            "an oversized uncached target cannot start OCR or copy");
+    ScreenshotRecognitionResults cached;
+    cached.key = key;
+    auto source = std::make_shared<ScreenshotOcrPresentation>();
+    source->lines.append({QStringLiteral("Cached text"), 1.0, QPolygonF(QRectF(0, 0, 50, 20))});
+    cached.text = ScreenshotOcrRecognitionResult{source};
+    session->seedRecognitionResults(std::move(cached));
+    activateCopy();
+    require(session->active() && recognition.requests == 0,
+            "an oversized cached target requires no new OCR request");
+    translation_tests::waitUntil(
+        [] { return QApplication::clipboard()->text() == QStringLiteral("Cached text"); },
+        "a cached source remains available even when the image exceeds the OCR limit");
+
+    const snow_shot::storage::TextRecognitionSettings settings;
+    const auto previousFormatting = settings.defaultFormatting();
+    const auto previousPunctuation = settings.defaultPunctuation();
+    const auto restore = qScopeGuard([&] {
+        settings.setDefaultFormatting(previousFormatting);
+        settings.setDefaultPunctuation(previousPunctuation);
+    });
+    require(settings.setDefaultFormatting(QStringLiteral("remove")) &&
+                settings.setDefaultPunctuation(QStringLiteral("full")),
+            "enable OCR transformations that would change imported text");
+    auto document = std::make_shared<QTextDocument>();
+    const auto original = QStringLiteral("First line!\nSecond line?");
+    document->setHtml(QStringLiteral("<p><b>First line!</b></p><p>Second line?</p>"));
+    session->setTarget(
+        {QStringLiteral("formatted"), image, QRectF(QPointF{}, image.size()), document, original});
+    activateCopy();
+    require(QApplication::clipboard()->text() == original && recognition.requests == 0,
+            "explicit copy preserves imported line breaks and punctuation");
 }
 
 void smartTypesettingUsesRecognizedLayout() {
@@ -342,6 +907,7 @@ void smartTypesettingUsesRecognizedLayout() {
     controller->activate(ScreenshotRecognitionSessionController::Mode::Text);
     const QString original = controller->originalText();
     controller->applyTextFormatting(QStringLiteral("smart"));
+    QCoreApplication::processEvents();
     const QString expected = QStringLiteral("This is translation continued!\nSeparate paragraph.");
     require(controller->editing() && controller->textDraft() == expected,
             "Smart Typesetting enters editing and uses OCR geometry to merge paragraphs");
@@ -366,25 +932,58 @@ void smartTypesettingUsesRecognizedLayout() {
     require(settings.setDefaultFormatting(QStringLiteral("smart")) &&
                 settings.setDefaultPunctuation(QStringLiteral("full")),
             "Smart Typesetting is a supported OCR default");
-    auto defaultController = makeTextSession(recognition, recorder);
+    ScreenshotRecognitionWindow window({});
+    auto defaultController = makeTextSession(recognition, recorder, &window);
     defaultController->seedRecognitionResults(cached);
     defaultController->activate(ScreenshotRecognitionSessionController::Mode::Text);
+    require(recognition.paragraphRequests == 1, "recognition activation never groups paragraphs");
+    QString copied;
+    require(defaultController->prepareSmartClipboard(nullptr, true,
+                                                     [&](auto mime) { copied = mime->text(); }),
+            "smart copy is explicitly prepared");
+    require(copied.isEmpty(), "smart copy waits for grouping");
+    std::optional<bool> published;
+    require(defaultController->copySourceTextToClipboard(
+                0, [&](bool success) { published = success; }) &&
+                !published.has_value(),
+            "explicit smart copy waits for the same pending grouping");
+    QApplication::clipboard()->setText(QStringLiteral("Newer clipboard"));
+    QCoreApplication::processEvents();
+    require(published == false &&
+                QApplication::clipboard()->text() == QStringLiteral("Newer clipboard"),
+            "supersession during grouping completes the copy without replacing newer text");
     const QString expectedDefault = snow_shot::presentation::convertOcrPunctuation(expected, true);
     require(defaultController->recognitionClipboardMimeData()->text() == expectedDefault,
             "default Smart Typesetting copy uses the same paragraphs as the toolbar");
-    ScreenshotRecognitionWindow window({});
+    require(copied == expectedDefault && recognition.paragraphRequests == 2,
+            "one on-demand request per source");
     window.setOcrPresentation(presentation);
-    require(window.copyVisibleContentToClipboard() &&
-                QApplication::clipboard()->text() == expectedDefault,
-            "recognition window copy applies default Smart Typesetting and punctuation");
+    require(window.copyVisibleContentToClipboard(), "recognition window accepts smart copy");
+    translation_tests::waitUntil(
+        [&] { return QApplication::clipboard()->text() == expectedDefault; },
+        "recognition window copy applies default Smart Typesetting and punctuation");
     presentation->beginTextSelection(ScreenshotOcrTextPosition{0, 8});
     presentation->updateTextSelection(ScreenshotOcrTextPosition{1, 6});
     presentation->finishTextSelection();
+    const QString selection = QStringLiteral("trans-\nlation");
     require(window.copyVisibleContentToClipboard() &&
-                QApplication::clipboard()->text() == QStringLiteral("translation") &&
+                QApplication::clipboard()->text() == selection &&
                 defaultController->recognitionClipboardMimeData(presentation.get())->text() ==
-                    QStringLiteral("translation"),
-            "default Smart Typesetting copies only selected characters across OCR lines");
+                    selection &&
+                defaultController->recognitionClipboardMimeData()->text() == selection,
+            "copying an OCR selection keeps its line breaks and hyphen with Smart Typesetting set");
+    require(defaultController->copySourceTextToClipboard() &&
+                QApplication::clipboard()->text() == expectedDefault &&
+                presentation->selectedText() == selection && recognition.paragraphRequests == 2,
+            "explicit source copy reuses smart grouping and preserves the visible selection");
+    const auto automaticCopy = defaultController->recognitionClipboardMimeData(
+        presentation.get(), /*copyFullTextResult=*/true);
+    require(automaticCopy && automaticCopy->text() == expectedDefault &&
+                presentation->selectedText() == selection,
+            "automatic copy uses both defaults on the complete result with a selection present");
+    presentation->selectAll();
+    require(window.copyVisibleContentToClipboard() && QApplication::clipboard()->text() == original,
+            "selecting all and copying keeps the original OCR text");
     presentation->clearTextSelection();
     defaultController->beginTextEditing();
     require(defaultController->textDraft() == expectedDefault,
@@ -400,12 +999,139 @@ void smartTypesettingUsesRecognizedLayout() {
             "restore OCR defaults after Smart Typesetting coverage");
 }
 
+void smartTypesettingShortcutWaitsForClipboard() {
+    const snow_shot::storage::TextRecognitionSettings settings;
+    const auto previousFormatting = settings.defaultFormatting();
+    const auto previousPunctuation = settings.defaultPunctuation();
+    const auto restore = qScopeGuard([&] {
+        settings.setDefaultFormatting(previousFormatting);
+        settings.setDefaultPunctuation(previousPunctuation);
+    });
+    require(settings.setDefaultFormatting(QStringLiteral("smart")) &&
+                settings.setDefaultPunctuation(QStringLiteral("none")),
+            "configure smart formatting for Ctrl+C");
+
+    ControllableOcrRecognition recognition;
+    recognition.holdParagraphs = true;
+    PromptRecorder recorder;
+    std::unique_ptr<ScreenshotRecognitionSessionController> session;
+    auto* clipboard = QApplication::clipboard();
+    int finishes = 0;
+    QString copiedAtFinish;
+    ScreenshotRecognitionWindowActions actions;
+    actions.resultCopied = [&] {
+        ++finishes;
+        copiedAtFinish = clipboard->text();
+        session->invalidate();
+    };
+    ScreenshotRecognitionWindow window(std::move(actions));
+    session = makeTextSession(recognition, recorder, &window);
+
+    const QRect bounds(0, 0, 64, 64);
+    auto presentation = std::make_shared<ScreenshotOcrPresentation>();
+    presentation->selection = bounds;
+    presentation->lines = {
+        {QStringLiteral("Text recog-"), 1, {{0, 0}, {60, 0}, {60, 10}, {0, 10}}},
+        {QStringLiteral("nition"), 1, {{0, 15}, {40, 15}, {40, 25}, {0, 25}}},
+    };
+    presentation->prepareForRendering();
+    ScreenshotRecognitionResults cached;
+    cached.key = QStringLiteral("session");
+    cached.text = ScreenshotOcrRecognitionResult{presentation};
+    session->seedRecognitionResults(cached);
+    require(window.present({QGuiApplication::primaryScreen(), nullptr, bounds, QRectF(bounds)}),
+            "present a top-level OCR window that receives Ctrl+C");
+    session->activate(ScreenshotRecognitionSessionController::Mode::Text);
+    window.activateWindow();
+    window.setFocus();
+    QCoreApplication::processEvents();
+    const auto pressCopy = [&] {
+        for (auto type : {QEvent::KeyPress, QEvent::KeyRelease}) {
+            PhysicalKeyEvent event(type, Qt::Key_C, Qt::ControlModifier);
+            QApplication::sendEvent(&window, &event);
+        }
+    };
+
+    const auto previous = QStringLiteral("Previous clipboard");
+    clipboard->setText(previous);
+    pressCopy();
+    require(recognition.paragraphRequests == 1 && session->active() && finishes == 0 &&
+                clipboard->text() == previous,
+            "Ctrl+C keeps the screenshot open while Smart Typesetting is pending");
+    const auto newer = QStringLiteral("Newer clipboard");
+    clipboard->setText(newer);
+    std::exchange(recognition.pendingParagraph, {})({{{0, 1}}, {}});
+    QCoreApplication::processEvents();
+    require(session->active() && finishes == 0 && clipboard->text() == newer,
+            "a superseded Ctrl+C preserves the clipboard and leaves the screenshot open");
+
+    pressCopy();
+    QObject replacement;
+    const auto replacementToken = window.attachSession(&replacement, {});
+    QCoreApplication::processEvents();
+    require(window.ownsAttachment(&replacement, replacementToken) && finishes == 0 &&
+                clipboard->text() == newer,
+            "a prepared copy cannot write or finish after another owner takes the same window");
+    session->activate(ScreenshotRecognitionSessionController::Mode::Text);
+    pressCopy();
+    translation_tests::waitUntil([&] { return finishes != 0; },
+                                 "successful Ctrl+C ends the screenshot");
+    require(finishes == 1 && !session->active() && recognition.paragraphRequests == 1 &&
+                copiedAtFinish == QStringLiteral("Text recognition"),
+            "Ctrl+C writes the smart-formatted text before ending the screenshot");
+}
+
+void paragraphFailuresAndStaleEdits() {
+    ControllableOcrRecognition recognition;
+    recognition.holdParagraphs = true;
+    PromptRecorder recorder;
+    auto controller = makeTextSession(recognition, recorder);
+    auto presentation = std::make_shared<ScreenshotOcrPresentation>();
+    presentation->selection = QRect(0, 0, 64, 64);
+    presentation->lines = {{QStringLiteral("first"), 1, {{0, 0}, {40, 0}, {40, 10}, {0, 10}}},
+                           {QStringLiteral("second"), 1, {{0, 15}, {40, 15}, {40, 25}, {0, 25}}}};
+    presentation->prepareForRendering();
+    ScreenshotRecognitionResults cached;
+    cached.key = QStringLiteral("session");
+    cached.text = ScreenshotOcrRecognitionResult{presentation};
+    controller->seedRecognitionResults(cached);
+    controller->activate(ScreenshotRecognitionSessionController::Mode::Text);
+    require(recognition.paragraphRequests == 0, "ordinary recognition has no grouping side effect");
+    controller->applyTextFormatting(QStringLiteral("smart"));
+    controller->applyTextFormatting(QStringLiteral("smart"));
+    require(recognition.paragraphRequests == 1, "pending grouping is shared");
+    controller->setTextDraft(QStringLiteral("new edit"));
+    recognition.pendingParagraph({{{1, 0}}, {}});
+    require(controller->textDraft() == QStringLiteral("new edit"),
+            "late grouping cannot overwrite edits");
+    controller->invalidate();
+    controller = makeTextSession(recognition, recorder);
+    controller->seedRecognitionResults(cached);
+    controller->activate(ScreenshotRecognitionSessionController::Mode::Text);
+    controller->applyTextFormatting(QStringLiteral("smart"));
+    recognition.pendingParagraph({{}, QStringLiteral("download failed")});
+    require(recorder.statuses.size() == 1 &&
+                recorder.statuses.front().contains(QStringLiteral("original OCR lines")),
+            "failed paragraph request reports one actionless status Message");
+    require(controller->textDraft() == QStringLiteral("first\nsecond"),
+            "failed grouping preserves every unmerged source line");
+    controller->applyTextFormatting(QStringLiteral("smart"));
+    recognition.pendingParagraph({{{0, 0}}, {}});
+    require(controller->textDraft() == QStringLiteral("first\nsecond"),
+            "invalid grouping never invokes heuristic merging");
+}
+
 void recognizedTextDefaultsApplyOnFirstEditAndOriginalCopy() {
     const snow_shot::storage::TextRecognitionSettings settings;
+    const snow_shot::storage::ScreenshotTranslationSettings translationSettings;
+    const bool priorCopyAsImage = translationSettings.copyTranslationResultsAsImage();
+    const auto restoreTranslationCopy = qScopeGuard(
+        [&] { translationSettings.setCopyTranslationResultsAsImage(priorCopyAsImage); });
     const QString priorFormatting = settings.defaultFormatting();
     const QString priorPunctuation = settings.defaultPunctuation();
     require(settings.setDefaultFormatting(QStringLiteral("remove")) &&
-                settings.setDefaultPunctuation(QStringLiteral("full")),
+                settings.setDefaultPunctuation(QStringLiteral("full")) &&
+                translationSettings.setCopyTranslationResultsAsImage(false),
             "set OCR defaults for the recognition session");
 
     QString selectedFormatting;
@@ -449,11 +1175,11 @@ void recognizedTextDefaultsApplyOnFirstEditAndOriginalCopy() {
     presentation->updateTextSelection(ScreenshotOcrTextPosition{1, 1});
     presentation->finishTextSelection();
     require(window.copyVisibleContentToClipboard() &&
-                QApplication::clipboard()->text() == QString(QChar(0xFF0C)) + QStringLiteral("B"),
-            "original-image window selection copy applies defaults");
+                QApplication::clipboard()->text() == QStringLiteral(",\nB"),
+            "original-image window selection copy preserves punctuation and line breaks");
     require(session.recognitionClipboardMimeData(presentation.get())->text() ==
-                QString(QChar(0xFF0C)) + QStringLiteral("B"),
-            "selected original-image copy uses the same defaults");
+                QStringLiteral(",\nB"),
+            "session selection copy preserves punctuation and line breaks");
     presentation->clearTextSelection();
     session.beginTextEditing();
     require(session.textDraft() ==
@@ -471,13 +1197,15 @@ void recognizedTextDefaultsApplyOnFirstEditAndOriginalCopy() {
     require(session.textDraft() == QStringLiteral("User\n?"),
             "re-entering edit mode preserves the manually changed draft");
     session.endTextEditing();
-    require(session.activateCachedTextTranslation() && session.originalImageTranslationActive() &&
-                session.recognitionClipboardMimeData()->text() ==
-                    QStringLiteral("Translated,\noverlay!"),
+    require(session.activateCachedTextTranslation() && session.originalImageTranslationActive(),
+            "activate the cached translated overlay");
+    const auto translatedCopy = session.recognitionClipboardMimeData();
+    require(translatedCopy && translatedCopy->text() == QStringLiteral("Translated,\noverlay!"),
             "translated overlay copy bypasses OCR defaults");
-    require(window.copyVisibleContentToClipboard() &&
-                QApplication::clipboard()->text() == QStringLiteral("Translated,\noverlay!"),
-            "translated overlay window copy bypasses OCR defaults");
+    require(window.copyVisibleContentToClipboard(), "the translated overlay accepts Copy");
+    translation_tests::waitUntil(
+        [] { return QApplication::clipboard()->text() == QStringLiteral("Translated,\noverlay!"); },
+        "translated overlay window copy bypasses OCR defaults");
     session.setTarget({QStringLiteral("other"), image, QRectF(0, 0, 80, 60)});
     session.setTarget({QStringLiteral("defaults"), image, QRectF(0, 0, 80, 60)});
     session.activate(ScreenshotRecognitionSessionController::Mode::Text);
@@ -592,6 +1320,17 @@ void originalImagePreviewFollowsTextSessionLifecycle() {
     requirePreviewDestroyed("hiding the recognition host destroys its preview");
     window->show();
     requirePreviewVisible("showing an active recognition host restores its preview");
+#if SNOW_SHOT_ENABLE_TABLE_RECOGNITION
+    session.activate(Mode::Table);
+    requirePreviewVisible("table activation displays its source before a result is available");
+    require(preview()->geometry().right() < window->geometry().left(),
+            "table activation places the source on the left when space allows");
+    require(settings.setShowOriginalImagePreview(false),
+            "disable the shared table preview setting");
+    requirePreviewDestroyed("table preview follows the shared setting when disabled");
+    require(settings.setShowOriginalImagePreview(true), "enable the shared table preview setting");
+    requirePreviewVisible("table preview follows the shared setting when enabled");
+#endif
     session.activate(Mode::Qr);
     require(!window->originalImagePreviewEnabled(), "nontext recognition disables the preview");
     requirePreviewDestroyed("nontext recognition cannot retain a text preview");
@@ -614,6 +1353,19 @@ void originalImagePreviewFollowsTextSessionLifecycle() {
     requirePreviewVisible("recreated recognition content restores active preview state");
     session.invalidate();
     requirePreviewDestroyed("invalidation tears down the active preview");
+#if SNOW_SHOT_ENABLE_TABLE_RECOGNITION
+    installTarget(QStringLiteral("preview-table-first"), Qt::blue);
+    session.activate(Mode::Table);
+    requirePreviewVisible("the first table target displays its source");
+    installTarget(QStringLiteral("preview-table-second"), Qt::green);
+    requirePreviewDestroyed("replacing the table target releases the old preview");
+    session.activate(Mode::Table);
+    requirePreviewVisible("the replacement table target displays its source");
+    const QImage tableSource = preview()->grab().toImage();
+    require(tableSource.pixelColor(tableSource.width() / 2, tableSource.height() / 2) ==
+                QColor(Qt::green),
+            "the table preview shows pixels from the replacement target");
+#endif
     delete window.data();
     ScreenshotRecognitionSessionActions headlessActions;
     headlessActions.ensureContent = []() -> ScreenshotRecognitionWindow* { return nullptr; };
@@ -641,7 +1393,7 @@ void originalImageOverridePreservesSessionState() {
     session.setTarget({QStringLiteral("original-toggle"), image, QRectF(0, 0, 64, 64)});
     session.activate(Mode::Text);
     session.setShowOriginalImage(true);
-    recognition.completeWithEmptyPresentation();
+    recognition.completeWithText();
     auto* content = window.findChild<QWidget*>(QStringLiteral("screenshotRecognitionContent"));
     require(session.showOriginalImage() && original && content->isHidden(),
             "asynchronous recognition completion cannot reveal hidden content");
@@ -751,11 +1503,146 @@ void cachedVerificationStaysSilent() {
 
     recognition.m_ready = true;
     recognition.m_status = {ScreenshotOcrAssetPhase::ReadyCached, QStringLiteral("assets")};
-    recognition.completeWithEmptyPresentation();
+    recognition.completeWithText();
     processFor(250);
     require(recorder.modelDownloadShows == 0 && recorder.modelDownloadHides == 0,
             "a cached launch must never touch the download prompt");
     require(recognition.requests == 1, "a cached launch must not requeue recognition");
+}
+
+class BackgroundOcrRecognition final : public ScreenshotOcrRecognitionPort {
+  public:
+    RequestToken recognize(ScreenshotOcrRequest request, QObject*, Completion completion) override {
+        requests.push_back(std::move(request));
+        completions.push_back(std::move(completion));
+        return static_cast<RequestToken>(requests.size());
+    }
+    RequestToken render(ScreenshotOcrRequest request, QObject*, Completion completion) override {
+        renders.push_back(std::move(request));
+        renderCompletions.push_back(std::move(completion));
+        return static_cast<RequestToken>(100 + renders.size());
+    }
+    bool setRenderFilteredImage(RequestToken token, bool enabled, const QColor&,
+                                bool backgroundFill) override {
+        auto& request = requests[static_cast<qsizetype>(token - 1)];
+        request.renderFilteredImage = enabled;
+        request.backgroundFill = enabled && backgroundFill;
+        return true;
+    }
+    void cancel(RequestToken token) override {
+        cancelled.push_back(token);
+    }
+    bool reprioritize(RequestToken, ScreenshotOcrRequestPriority) override {
+        return true;
+    }
+    QVector<ScreenshotOcrRequest> requests;
+    QVector<Completion> completions;
+    QVector<ScreenshotOcrRequest> renders;
+    QVector<Completion> renderCompletions;
+    QVector<RequestToken> cancelled;
+};
+
+void textBackgroundPolicyControlsRendering() {
+    using Mode = ScreenshotRecognitionSessionController::Mode;
+    enum class Scenario { Fresh, Cached, InFlight, Prefetch };
+    auto& configuration = snow_shot::storage::ApplicationStorage::instance().configuration();
+    const auto previousFill = configuration.value(QStringLiteral("text_recognition/fill_style"));
+    const auto restore = qScopeGuard([&] {
+        static_cast<void>(
+            configuration.setValue(QStringLiteral("text_recognition/fill_style"), previousFill));
+    });
+    for (const auto& fill : {QStringLiteral("blur"), QStringLiteral("background_fill")}) {
+        require(configuration.setValue(QStringLiteral("text_recognition/fill_style"), fill),
+                "select the background policy fixture fill style");
+        for (const auto scenario :
+             {Scenario::Fresh, Scenario::Cached, Scenario::InFlight, Scenario::Prefetch}) {
+            BackgroundOcrRecognition recognition;
+            bool renderBackground = scenario == Scenario::InFlight;
+            int backgrounds = 0;
+            int backgroundImages = 0;
+            int backgroundColors = 0;
+            int renderPreparations = 0;
+            int ready = 0;
+            std::shared_ptr<ScreenshotOcrPresentation> displayed;
+            ScreenshotRecognitionSessionActions actions;
+            actions.shouldRenderTextBackground = [&] { return renderBackground; };
+            actions.applyOcrPresentation = [&](auto presentation) {
+                displayed = std::move(presentation);
+            };
+            actions.applyOcrBackground = [&](auto) { ++backgrounds; };
+            actions.applyOcrBackgroundImage = [&](auto, QImage, QRectF) { ++backgroundImages; };
+            actions.ocrBackgroundColor = [&] {
+                ++backgroundColors;
+                return QColor(Qt::white);
+            };
+            actions.prepareOcrRenderRequest = [&](auto&) { ++renderPreparations; };
+            ScreenshotRecognitionSessionController session(&recognition, nullptr, nullptr, actions);
+            QObject::connect(&session, &ScreenshotRecognitionSessionController::textResultChanged,
+                             &session, [&](bool available) { ready += available; });
+            QImage image(64, 64, QImage::Format_RGB32);
+            image.fill(QColor(30, 40, 50));
+            session.setTarget({QStringLiteral("background-policy"), image, QRectF(0, 0, 64, 64)});
+            auto presentation = std::make_shared<ScreenshotOcrPresentation>();
+            presentation->selection = QRect(0, 0, 64, 64);
+            presentation->lines.push_back(
+                {QStringLiteral("Recognized text"), 1.0,
+                 QPolygonF{QPointF(10, 10), QPointF(50, 10), QPointF(50, 30), QPointF(10, 30)}});
+            presentation->prepareForRendering();
+            if (scenario == Scenario::Cached || scenario == Scenario::Prefetch) {
+                session.prefetchText();
+                if (scenario == Scenario::Cached)
+                    recognition.completions[0]({presentation});
+            } else if (scenario == Scenario::InFlight) {
+                session.activate(Mode::Text);
+                require(recognition.requests[0].renderFilteredImage &&
+                            recognition.requests[0].backgroundFill ==
+                                (fill == QStringLiteral("background_fill")),
+                        "interactive recognition initially requests the selected worker effect");
+                renderBackground = false;
+            }
+            backgroundColors = 0;
+            session.activate(Mode::Text);
+            require(recognition.requests.size() == 1 &&
+                        !recognition.requests[0].renderFilteredImage,
+                    "copy-only activation reuses recognition and disables its worker effect");
+            if (scenario != Scenario::Cached) {
+                // An effect completed before suppression may still arrive with recognition.
+                recognition.completions[0]({presentation, {}, image, QRectF(0, 0, 64, 64)});
+            }
+            const auto clipboard = session.recognitionClipboardMimeData(displayed.get());
+            require(ready == 1 && displayed == presentation && clipboard &&
+                        clipboard->text() == QStringLiteral("Recognized text"),
+                    "suppressing backgrounds preserves text publication and clipboard content");
+            session.renderTextBackground();
+            require(
+                backgrounds == 0 && backgroundImages == 0 && backgroundColors == 0 &&
+                    renderPreparations == 0 && recognition.renders.isEmpty() &&
+                    !presentation->lines[0].backgroundFillColor.isValid(),
+                "suppressed recognition must skip every background preparation and publication");
+
+            renderBackground = true;
+            session.activate(Mode::Text);
+            require(recognition.requests.size() == 1 && backgrounds == 1 &&
+                        recognition.renders.size() == 1 && renderPreparations == 1 &&
+                        recognition.renders[0].backgroundFill ==
+                            (fill == QStringLiteral("background_fill")) &&
+                        !presentation->lines[0].backgroundFillColor.isValid(),
+                    "ordinary cached activation restores backgrounds without repeating OCR");
+            renderBackground = false;
+            session.activate(Mode::Text);
+            require(recognition.cancelled.contains(101) && recognition.renders.size() == 1,
+                    "suppression cancels an outstanding render without starting a replacement");
+            renderBackground = true;
+            recognition.renderCompletions[0]({presentation, {}, image, QRectF(0, 0, 64, 64)});
+            require(backgroundImages == 0,
+                    "a cancelled render cannot publish after backgrounds are enabled again");
+            session.renderTextBackground();
+            renderBackground = false;
+            recognition.renderCompletions[1]({presentation, {}, image, QRectF(0, 0, 64, 64)});
+            require(backgroundImages == 0 && !session.busy(),
+                    "render completion rechecks a changed policy and clears its busy state");
+        }
+    }
 }
 
 void cachedRecognitionUsesTheSelectedFillStyle() {
@@ -763,7 +1650,7 @@ void cachedRecognitionUsesTheSelectedFillStyle() {
     require(configuration.setValue(QStringLiteral("text_recognition/fill_style"),
                                    QStringLiteral("background_fill")),
             "select background fill");
-    ControllableOcrRecognition recognition;
+    BackgroundOcrRecognition recognition;
     std::shared_ptr<ScreenshotOcrPresentation> displayed;
     ScreenshotRecognitionSessionActions actions;
     actions.applyOcrPresentation = [&](const auto& presentation) { displayed = presentation; };
@@ -785,13 +1672,23 @@ void cachedRecognitionUsesTheSelectedFillStyle() {
     cached.text->presentation->prepareForRendering();
     controller.seedRecognitionResults(cached);
     controller.activate(ScreenshotRecognitionSessionController::Mode::Text);
-    require(displayed != nullptr && displayed->lines[0].backgroundFillColor == QColor(30, 40, 50),
-            "cached OCR must receive fill colors from the source image before display");
+    require(displayed && !displayed->lines[0].backgroundFillColor.isValid() &&
+                recognition.renders.size() == 1 && recognition.renders[0].prepareVisualColors &&
+                !recognition.renders[0].renderFilteredImage,
+            "cached OCR requests worker colors independently of a filtered image");
+    const auto prepared = recognition.renders[0].presentation;
+    prepared->lines[0].backgroundFillColor = QColor(30, 40, 50);
+    prepared->solidBackgroundFill = true;
+    displayed->selectAll();
+    recognition.renderCompletions[0]({prepared});
+    require(displayed->lines[0].backgroundFillColor == QColor(30, 40, 50) &&
+                displayed->selectedText() == QStringLiteral("Text"),
+            "worker colors update the live presentation and preserve selection");
     require(configuration.setValue(QStringLiteral("text_recognition/fill_style"),
                                    QStringLiteral("blur")),
             "restore Blur");
     require(displayed != nullptr && !displayed->lines[0].backgroundFillColor.isValid() &&
-                recognition.requests == 0,
+                recognition.requests.isEmpty(),
             "switching visible OCR back to Blur clears solid colors without recognizing again");
     controller.deactivate();
 }
@@ -941,7 +1838,7 @@ void liveDownloadsStillSurfaceThePrompt() {
             "the plain recognition message should return once the download finishes");
 
     const int showsAfterDownload = recorder.modelDownloadShows;
-    recognition.completeWithEmptyPresentation();
+    recognition.completeWithText();
     processFor(250);
     require(recorder.modelDownloadShows == showsAfterDownload && recorder.modelDownloadHides >= 1,
             "recognition completion must not leave the download prompt behind");
@@ -974,7 +1871,89 @@ void prefetchVerificationStaysSilentWhileDownloadsSurface() {
             "a completed background download should hide the download prompt");
     require(recorder.recognitionShows == 0,
             "an inactive prefetch must not show the recognition message");
-    recognition.completeWithEmptyPresentation();
+    recognition.completeWithText();
+}
+
+void prefetchDownloadPromptsFollowCurrentHost() {
+    for (const bool fallback : {false, true}) {
+        for (const bool currentHost : {false, true}) {
+            ControllableOcrRecognition recognition;
+            PromptRecorder recorder;
+            auto actions = recorder.actions();
+            actions.isCurrentSession = [currentHost] { return currentHost; };
+            if (fallback) {
+                actions.showModelDownload = {};
+                actions.hideModelDownload = {};
+                actions.showStatus = [&](const QString& message, bool error) {
+                    require(!error, "asset download fallback remains an informational prompt");
+                    ++recorder.modelDownloadShows;
+                    recorder.modelDownloadMessages.append(message);
+                };
+                actions.hideLoading = [&] { ++recorder.modelDownloadHides; };
+            }
+            ScreenshotRecognitionSessionController controller(&recognition, nullptr, nullptr,
+                                                              std::move(actions));
+            QImage image(64, 64, QImage::Format_ARGB32_Premultiplied);
+            image.fill(Qt::white);
+            controller.setTarget({QStringLiteral("prefetch-host"), image, QRectF(0, 0, 64, 64)});
+            const int initialDownloadHides = recorder.modelDownloadHides;
+            controller.prefetchText();
+            require(!controller.active() && !controller.ownsContentAttachment() &&
+                        recorder.modelDownloadShows == 0,
+                    "prefetch asset verification does not require or acquire a view");
+            recognition.m_status = {ScreenshotOcrAssetPhase::Downloading, QStringLiteral("models"),
+                                    qint64(25), qint64(100)};
+            processFor(250);
+            require(currentHost ? recorder.modelDownloadShows > 0
+                                : recorder.modelDownloadShows == 0,
+                    "background asset prompts publish only for the host's current controller");
+            recognition.m_ready = true;
+            recognition.m_status = {ScreenshotOcrAssetPhase::ReadyCached, QStringLiteral("assets")};
+            processFor(250);
+            require(recorder.modelDownloadHides == initialDownloadHides + (currentHost ? 1 : 0) &&
+                        recorder.recognitionShows == 0,
+                    "asset prompt cleanup preserves inactive non-current host UI");
+            recognition.completeWithText();
+        }
+    }
+}
+
+void prefetchDownloadFailuresFollowCurrentHost() {
+    for (const bool transferHost : {false, true}) {
+        ControllableOcrRecognition recognition;
+        PromptRecorder recorder;
+        bool currentHost = true;
+        int errors = 0;
+        QString lastError;
+        auto actions = recorder.actions();
+        actions.isCurrentSession = [&] { return currentHost; };
+        actions.showStatus = [&](const QString& message, bool error) {
+            if (error) {
+                ++errors;
+                lastError = message;
+            }
+        };
+        ScreenshotRecognitionSessionController controller(&recognition, nullptr, nullptr,
+                                                          std::move(actions));
+        QImage image(64, 64, QImage::Format_ARGB32_Premultiplied);
+        image.fill(Qt::white);
+        controller.setTarget({QStringLiteral("prefetch-failure"), image, QRectF(0, 0, 64, 64)});
+        controller.prefetchText();
+        recognition.m_status = {ScreenshotOcrAssetPhase::Downloading, QStringLiteral("models"),
+                                qint64(25), qint64(100)};
+        processFor(250);
+        require(recorder.modelDownloadShows > 0 && !controller.active() &&
+                    !controller.ownsContentAttachment(),
+                "failed-prefetch fixture visibly downloads before acquiring a view");
+        currentHost = !transferHost;
+        recognition.completeWithError(QStringLiteral("Test OCR asset download failed"));
+        processFor(150);
+        require(errors == (transferHost ? 0 : 1) &&
+                    (transferHost || lastError == QStringLiteral("Test OCR asset download failed")),
+                "visible background download failures notify only the controller's current host");
+        require(recorder.modelDownloadHides == (transferHost ? 0 : 1),
+                "retired background download cleanup cannot hide the incoming host's prompt");
+    }
 }
 
 void translationLanguageSelectsUseCodePrefixGroups() {
@@ -1003,7 +1982,8 @@ void translationLanguageSelectsUseCodePrefixGroups() {
     controller->openTranslationSettings();
     auto* modal = controller->findChild<adqt::widgets::AdModal*>(
         QStringLiteral("screenshotTranslationSettingsModal"));
-    require(modal != nullptr, "translation settings should create its modal");
+    require(modal && modal->ownerWindow() == &owner && modal->windowModality() == Qt::WindowModal,
+            "translation settings are modal to their source window");
     QWidget* content = modal->contentWidget();
     auto* source = content == nullptr ? nullptr
                                       : content->findChild<adqt::widgets::AdSelect*>(
@@ -1036,18 +2016,26 @@ void translationLanguageSelectsUseCodePrefixGroups() {
 
     const auto sourceOptions = source->options();
     const auto targetOptions = target->options();
-    require(sourceOptions.size() == 14 && targetOptions.size() == 13,
-            "language selects should contain the expected source and target options");
+    const auto& languages = snow_shot::translation::translationLanguages();
+    require(sourceOptions.size() == languages.size() + 1 &&
+                targetOptions.size() == languages.size(),
+            "language selects should contain the canonical catalog plus source auto-detection");
     require(sourceOptions.constFirst().value == QStringLiteral("auto") &&
                 sourceOptions.constFirst().group.isEmpty(),
             "auto-detect should remain outside language groups");
-    require(sourceOptions.at(1).group == QStringLiteral("A") &&
-                sourceOptions.at(2).group == QStringLiteral("D") &&
-                sourceOptions.at(3).group == QStringLiteral("E") &&
-                sourceOptions.at(12).group == QStringLiteral("Z"),
+    const auto groupFor = [](const auto& options, const QString& code) {
+        const auto option = std::find_if(options.cbegin(), options.cend(),
+                                         [&](const auto& item) { return item.value == code; });
+        return option == options.cend() ? QString{} : option->group;
+    };
+    require(groupFor(sourceOptions, QStringLiteral("ar")) == QStringLiteral("A") &&
+                groupFor(sourceOptions, QStringLiteral("de")) == QStringLiteral("D") &&
+                groupFor(sourceOptions, QStringLiteral("en")) == QStringLiteral("E") &&
+                groupFor(sourceOptions, QStringLiteral("zh-Hans")) == QStringLiteral("Z"),
             "source language options should group by the first character of their code");
     require(targetOptions.constFirst().group == QStringLiteral("A") &&
-                targetOptions.constLast().group == QStringLiteral("Z"),
+                targetOptions.constLast().group == QStringLiteral("Z") &&
+                groupFor(targetOptions, QStringLiteral("zh-Hans")) == QStringLiteral("Z"),
             "target language options should group by the first character of their code");
 
     adqt::widgets::AdSelect* service = nullptr;
@@ -1060,13 +2048,39 @@ void translationLanguageSelectsUseCodePrefixGroups() {
     service->setCurrentValue(model.selectionId());
     source->setCurrentValue(QStringLiteral("en"));
     target->setCurrentValue(QStringLiteral("zh-Hans"));
+
+    QWidget otherOwner;
+    otherOwner.show();
+    ScreenshotRecognitionSessionActions otherActions;
+    otherActions.translationSettingsOwner = [&otherOwner] { return &otherOwner; };
+    ScreenshotRecognitionSessionController otherController(nullptr, nullptr, &apiClient,
+                                                           std::move(otherActions));
+    otherController.openTranslationSettings();
+    auto* otherModal = otherController.findChild<adqt::widgets::AdModal*>(
+        QStringLiteral("screenshotTranslationSettingsModal"));
+    require(otherModal && otherModal->isOpen() && otherModal->ownerWindow() == &otherOwner,
+            "another owner can open its own translation settings");
+    auto* otherContents = otherModal->contentWidget();
+    auto* otherImage = otherContents->findChild<adqt::widgets::AdSwitch*>(
+        QStringLiteral("screenshotTranslationOriginalImage"));
+    auto* otherTarget = otherContents->findChild<adqt::widgets::AdSelect*>(
+        QStringLiteral("screenshotTranslationTargetLanguage"));
+    require(otherImage && otherImage->isChecked() == previousOriginalImage && otherTarget,
+            "the second dialog loads the persisted setting while the first has a draft");
+
     modal->closeRequested(adqt::widgets::AdModal::CloseReason::OkAction);
     require(settings.layoutProcessing() == QStringLiteral("original") &&
                 settings.configuration().modelId == model.selectionId(),
             "accepting translation languages preserves the separate layout processing choice");
-    require(settings.setConfiguration(previousConfiguration), "restore translation configuration");
     require(settings.originalImageTranslationEnabled() == !previousOriginalImage,
             "OK should persist the original image translation toggle");
+    otherTarget->setCurrentValue(QStringLiteral("de"));
+    otherModal->closeRequested(adqt::widgets::AdModal::CloseReason::OkAction);
+    require(!otherModal->isOpen() &&
+                settings.configuration().targetLanguage == QStringLiteral("de") &&
+                settings.originalImageTranslationEnabled() == !previousOriginalImage,
+            "saving a language from the second window preserves the saved original image setting");
+    require(settings.setConfiguration(previousConfiguration), "restore translation configuration");
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     controller->openTranslationSettings();
     modal = controller->findChild<adqt::widgets::AdModal*>(
@@ -1091,6 +2105,198 @@ void translationLanguageSelectsUseCodePrefixGroups() {
 
 void runLatexRecognitionTests();
 
+void documentSessionCancelsPendingRequestOnAccountChange() {
+    using Mode = ScreenshotRecognitionSessionController::Mode;
+    QTcpServer server;
+    require(server.listen(QHostAddress::LocalHost), "document test server listens");
+    auto client = std::make_unique<SnowShotApiClient>(
+        QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort()));
+    ScreenshotRecognitionSessionController session(nullptr, nullptr, client.get(), {});
+    QImage original(64, 48, QImage::Format_ARGB32);
+    original.fill(Qt::white);
+    session.setTarget({QStringLiteral("document-account"), original, QRectF(0, 0, 64, 48)});
+
+    session.activate(Mode::Document);
+    require(session.busy(Mode::Document), "document request is still preparing");
+    client->setAccountAccessToken(QByteArrayLiteral("new-account"));
+    require(!session.busy(Mode::Document) &&
+                !session.workflowState().value(QStringLiteral("error")).toString().isEmpty(),
+            "account change settles the cancelled request");
+    require(QThreadPool::globalInstance()->waitForDone(5000), "document encoding settles");
+    QCoreApplication::sendPostedEvents(client.get(), QEvent::MetaCall);
+    QCoreApplication::processEvents();
+    require(!server.hasPendingConnections(), "cancelled encoding cannot upload");
+
+    session.retryRecognition();
+    require(session.busy(Mode::Document), "retry starts under the current account");
+    client.reset();
+    require(!session.busy(Mode::Document), "provider destruction clears the document busy state");
+}
+
+void documentSessionUsesImmutableCacheAndPreservesSelection() {
+    using Mode = ScreenshotRecognitionSessionController::Mode;
+    QPointer<ScreenshotRecognitionWindow> window;
+    ScreenshotRecognitionSessionActions actions;
+    actions.ensureContent = [&]() -> ScreenshotRecognitionWindow* {
+        if (!window) {
+            window = new ScreenshotRecognitionWindow({});
+            require(window->present({QGuiApplication::primaryScreen(), nullptr,
+                                     QRect(300, 180, 300, 220), QRectF(0, 0, 300, 220)}),
+                    "document fixture presented");
+        }
+        return window;
+    };
+    ScreenshotRecognitionSessionController session(nullptr, nullptr, nullptr, actions);
+    QImage original(300, 220, QImage::Format_ARGB32);
+    original.fill(Qt::white);
+    session.setTarget({QStringLiteral("document-target"), original, QRectF(0, 0, 300, 220)});
+    auto document = std::make_shared<ScreenshotRecognizedDocument>();
+    document->html = QStringLiteral("<h1>Title</h1><p>Editable export, read-only preview.</p>");
+    ScreenshotRecognitionResults cached;
+    cached.key = QStringLiteral("document-target");
+    cached.document = document;
+    session.seedRecognitionResults(cached);
+    session.activate(Mode::Document);
+    require(window && !session.busy() && session.fileExportSnapshot()->document == document,
+            "cache reused without a provider or recognition charge");
+    auto* editor = window->findChild<QTextEdit*>();
+    require(editor && editor->isReadOnly(), "document preview read-only");
+    auto cursor = editor->textCursor();
+    cursor.setPosition(0);
+    cursor.setPosition(5, QTextCursor::KeepAnchor);
+    editor->setTextCursor(cursor);
+    session.setShowOriginalImage(true);
+    session.setShowOriginalImage(false);
+    require(editor->textCursor().selectedText() == QStringLiteral("Title"),
+            "image toggle preserves document selection");
+    auto mime = session.recognitionClipboardMimeData();
+    require(mime && mime->hasHtml() && mime->text() == QStringLiteral("Title"),
+            "selected rich copy");
+    QApplication::clipboard()->setText(QStringLiteral("previous contents"));
+    require(window->copyVisibleContentToClipboard(), "document selection schedules copy");
+    require(QApplication::clipboard()->text() == QStringLiteral("previous contents"),
+            "document copy does not publish synchronously");
+    translation_tests::waitUntil(
+        [&] { return QApplication::clipboard()->text() == QStringLiteral("Title"); },
+        "asynchronous document copy preserves selected text");
+    require(QApplication::clipboard()->mimeData()->hasHtml(), "document copy preserves rich text");
+
+    editor->setTextCursor(cursor);
+    require(window->copyVisibleContentToClipboard(), "document selection schedules another copy");
+    static_cast<void>(ScreenshotClipboardService::reservePublication());
+    QApplication::clipboard()->setText(QStringLiteral("newer copy"));
+    session.deactivate();
+    session.activate(Mode::Document);
+    translation_tests::flushEvents();
+    require(QApplication::clipboard()->text() == QStringLiteral("newer copy"),
+            "superseded document copy does not overwrite the clipboard");
+    require(session.fileExportSnapshot()->document == document,
+            "session reentry reuses immutable result");
+    session.setTarget({QStringLiteral("different-target"), original, QRectF(0, 0, 300, 220)});
+    require(!session.cachedRecognitionResults().document,
+            "different selection cannot reuse stale document");
+    session.deactivate();
+    delete window.data();
+}
+
+void documentCacheEvictsLeastRecentlyUsedResults() {
+    ScreenshotRecognitionSessionController session(nullptr, nullptr, nullptr, {});
+    QImage original(20, 20, QImage::Format_RGB32);
+    original.fill(Qt::white);
+    const auto setTarget = [&](const QString& key) {
+        session.setTarget({key, original, QRectF(0, 0, 20, 20)});
+    };
+    auto document = std::make_shared<ScreenshotRecognizedDocument>();
+    document->html = QStringLiteral("<p>Document cache</p>");
+    // Qt shares the image allocation. Count each distinct key against cache admission.
+    const QImage image(4096, 4096, QImage::Format_RGB32);
+    document->images.insert(QStringLiteral("image"), image);
+    for (int i = 0; i < 3; ++i) {
+        const auto key = QString::number(i);
+        setTarget(key);
+        ScreenshotRecognitionResults cached;
+        cached.key = key;
+        cached.document = document;
+        session.seedRecognitionResults(std::move(cached));
+    }
+    setTarget(QStringLiteral("0"));
+    require(session.cachedRecognitionResults().document == document, "touch the oldest entry");
+    setTarget(QStringLiteral("3"));
+    ScreenshotRecognitionResults cached;
+    cached.key = QStringLiteral("3");
+    cached.document = document;
+    session.seedRecognitionResults(std::move(cached));
+    setTarget(QStringLiteral("1"));
+    require(!session.cachedRecognitionResults().document, "evict the least recently used entry");
+    setTarget(QStringLiteral("0"));
+    require(session.cachedRecognitionResults().document == document,
+            "keep the recently used entry");
+}
+
+void documentPreviewDisplaysBeforeFormulaAssetsAreReady() {
+    using Mode = ScreenshotRecognitionSessionController::Mode;
+    QTcpServer server;
+    require(server.listen(QHostAddress::LocalHost), "document preview fixture listens");
+    SnowShotApiClient client(QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort()));
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        auto* socket = server.nextPendingConnection();
+        const auto respond = [socket, request = QByteArray{}]() mutable {
+            request += socket->readAll();
+            const auto end = request.indexOf("\r\n\r\n");
+            if (end < 0)
+                return;
+            for (const auto& line : request.left(end).split('\n')) {
+                if (line.toLower().startsWith("content-length:") &&
+                    request.size() - end - 4 < line.mid(15).trimmed().toLongLong())
+                    return;
+            }
+            const QByteArray body =
+                R"({"code":0,"data":{"md_results":"# Preview\n\n$x^2$ and $x^2$"}})";
+            socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                          QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+            socket->disconnectFromHost();
+        };
+        QObject::connect(socket, &QTcpSocket::readyRead, socket, respond);
+    });
+    ScreenshotRecognitionWindow window({});
+    require(window.present({QGuiApplication::primaryScreen(), nullptr, QRect(300, 180, 300, 220),
+                            QRectF(0, 0, 300, 220)}),
+            "present document preview");
+    ScreenshotRecognitionSessionActions actions;
+    actions.ensureContent = [&] { return &window; };
+    ScreenshotRecognitionSessionController session(nullptr, nullptr, &client, actions);
+    QImage image(64, 48, QImage::Format_RGB32);
+    image.fill(Qt::white);
+    session.setTarget({QStringLiteral("formula-preview"), image, QRectF(0, 0, 64, 48)});
+    bool previewWhileBusy = false;
+    QPointer<QTextDocument> preview;
+    QObject::connect(&window, &ScreenshotRecognitionWindow::resultPageChanged, &window, [&] {
+        auto* editor = window.findChild<QTextEdit*>();
+        if (editor && editor->toPlainText().contains(QStringLiteral("Preview")) &&
+            session.busy(Mode::Document)) {
+            previewWhileBusy = true;
+            preview = editor->document();
+        }
+    });
+    session.activate(Mode::Document);
+    translation_tests::waitUntil([&] { return !session.busy(Mode::Document); },
+                                 "document formulas finish");
+    const auto snapshot = session.fileExportSnapshot();
+    require(previewWhileBusy && preview && snapshot && snapshot->document->images.size() == 2,
+            "publish a first frame before rendering both formula occurrences");
+    require(window.findChild<QTextEdit*>()->document() == preview,
+            "the final assets update the existing preview");
+    const auto& images = snapshot->document->images;
+    require(images.value(QStringLiteral("snow-document-formula-0")).cacheKey() ==
+                images.value(QStringLiteral("snow-document-formula-1")).cacheKey(),
+            "identical formulas share a raster");
+    require(session.workflowResult()
+                .value(QStringLiteral("html"))
+                .toString()
+                .contains(QStringLiteral("data:image/png;base64,")),
+            "the completed workflow exposes embedded images");
+}
+
 int main(int argc, char** argv) {
     QApplication application(argc, argv);
     QTemporaryDir temporary;
@@ -1101,8 +2307,29 @@ int main(int argc, char** argv) {
                 .initialize({executable, temporary.path(), 60000})
                 .success,
             "initialize recognition test storage");
+    if (application.arguments().contains(QStringLiteral("--content-attachment-only"))) {
+        sharedContentAttachmentLifecycle();
+        snow_shot::storage::ApplicationStorage::instance().shutdown();
+        return 0;
+    }
+    if (application.arguments().contains(QStringLiteral("--asset-prompts-only"))) {
+        cachedVerificationStaysSilent();
+        liveDownloadsStillSurfaceThePrompt();
+        prefetchVerificationStaysSilentWhileDownloadsSurface();
+        prefetchDownloadPromptsFollowCurrentHost();
+        prefetchDownloadFailuresFollowCurrentHost();
+        snow_shot::storage::ApplicationStorage::instance().shutdown();
+        return 0;
+    }
     if (application.arguments().contains(QStringLiteral("--latex-only"))) {
         runLatexRecognitionTests();
+        snow_shot::storage::ApplicationStorage::instance().shutdown();
+        return 0;
+    }
+    if (application.arguments().contains(QStringLiteral("--cached-text-only")) ||
+        application.arguments().contains(QStringLiteral("--cached-text-benchmark"))) {
+        cachedTextResultAccess(
+            application.arguments().contains(QStringLiteral("--cached-text-benchmark")));
         snow_shot::storage::ApplicationStorage::instance().shutdown();
         return 0;
     }
@@ -1113,6 +2340,14 @@ int main(int argc, char** argv) {
     }
     if (application.arguments().contains(QStringLiteral("--recognition-model-only"))) {
         runRecognitionModelTests();
+        snow_shot::storage::ApplicationStorage::instance().shutdown();
+        return 0;
+    }
+    if (application.arguments().contains(QStringLiteral("--document-only"))) {
+        documentSessionCancelsPendingRequestOnAccountChange();
+        documentSessionUsesImmutableCacheAndPreservesSelection();
+        documentCacheEvictsLeastRecentlyUsedResults();
+        documentPreviewDisplaysBeforeFormulaAssetsAreReady();
         snow_shot::storage::ApplicationStorage::instance().shutdown();
         return 0;
     }
@@ -1127,12 +2362,24 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (application.arguments().contains(QStringLiteral("--ocr-defaults-only"))) {
+        copyingBeforeOcrCompletesPreservesWorkflowResult();
+        sourceCopyRespectsRecognitionAvailability();
         smartTypesettingUsesRecognizedLayout();
+        // The competing write needs the offscreen clipboard to avoid native clipboard locks.
+        smartTypesettingShortcutWaitsForClipboard();
+        paragraphFailuresAndStaleEdits();
         recognizedTextDefaultsApplyOnFirstEditAndOriginalCopy();
         snow_shot::storage::ApplicationStorage::instance().shutdown();
         return 0;
     }
+    if (application.arguments().contains(QStringLiteral("--ocr-background-only"))) {
+        textBackgroundPolicyControlsRendering();
+        cachedRecognitionUsesTheSelectedFillStyle();
+        snow_shot::storage::ApplicationStorage::instance().shutdown();
+        return 0;
+    }
     if (application.arguments().contains(QStringLiteral("--table-only"))) {
+        tableSelectionCopyPreservesMergedCells();
         tablePreparationPreservesSessionAndSiblingPopovers();
         snow_shot::storage::ApplicationStorage::instance().shutdown();
         return 0;
@@ -1157,17 +2404,24 @@ int main(int argc, char** argv) {
         snow_shot::storage::ApplicationStorage::instance().shutdown();
         return 0;
     }
+    copyingBeforeOcrCompletesPreservesWorkflowResult();
+    sourceCopyRespectsRecognitionAvailability();
     smartTypesettingUsesRecognizedLayout();
     headlessWorkflowResultsAndEdits();
+    cachedTextResultAccess();
     originalImagePreviewFollowsTextSessionLifecycle();
     deactivationNotifiesOnlyOnStateTransition();
+    tableSelectionCopyPreservesMergedCells();
     tablePreparationPreservesSessionAndSiblingPopovers();
+    textBackgroundPolicyControlsRendering();
     cachedRecognitionUsesTheSelectedFillStyle();
     translationLanguageSelectsUseCodePrefixGroups();
     displayedRecognitionSnapshotPreservesCachedResults();
     cachedVerificationStaysSilent();
     liveDownloadsStillSurfaceThePrompt();
     prefetchVerificationStaysSilentWhileDownloadsSurface();
+    prefetchDownloadPromptsFollowCurrentHost();
+    prefetchDownloadFailuresFollowCurrentHost();
     snow_shot::storage::ApplicationStorage::instance().shutdown();
     return 0;
 }

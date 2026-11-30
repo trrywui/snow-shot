@@ -1,4 +1,14 @@
 use super::*;
+use snow_draw_engine_document::{CanvasFilterType, filter_rect_proxy};
+
+const RECTANGLE_FILTER_OUTLINE_WIDTH_PX: f64 = 1.0;
+// Ant Design neutral gray (#8c8c8c).
+const RECTANGLE_FILTER_OUTLINE_COLOR: ColorRgba8 = ColorRgba8 {
+    r: 0x8c,
+    g: 0x8c,
+    b: 0x8c,
+    a: 0xff,
+};
 
 pub(crate) fn compose_overlay_items(
     snap_config: SnapConfig,
@@ -7,6 +17,34 @@ pub(crate) fn compose_overlay_items(
 ) -> Vec<OverlayDisplayItem> {
     let mut items = Vec::new();
     let zoom = frame_view.camera.zoom;
+
+    let draft_filter = match &presentation.creation_preview {
+        Some(ElementCreationPreview::Filter(filter))
+            if filter.filter_type != CanvasFilterType::RestoreBackground =>
+        {
+            Some(filter_rect_proxy(filter))
+        }
+        _ => None,
+    };
+    for rect in presentation
+        .selected_filter_rects
+        .iter()
+        .copied()
+        .chain(draft_filter)
+        .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
+    {
+        items.push(OverlayDisplayItem::Rectangle(ui_rect_item(
+            UiShapeKind::RectangleFilterOutline,
+            RectangleData {
+                fill: TRANSPARENT,
+                fill_style: FillStyle::Solid,
+                stroke: RECTANGLE_FILTER_OUTLINE_COLOR,
+                stroke_width: RECTANGLE_FILTER_OUTLINE_WIDTH_PX / zoom.max(0.0001),
+                corner_radii: CornerRadii::default(),
+                ..rect
+            },
+        )));
+    }
 
     for element in &presentation.marquee_candidate_elements {
         items.push(OverlayDisplayItem::Rectangle(ui_rect_item(
@@ -142,6 +180,33 @@ pub(crate) fn compose_overlay_items(
         }));
     }
 
+    if presentation.selection_arrows.len() == 1 && presentation.selection_elements.is_empty() {
+        let arrow = &presentation.selection_arrows[0].arrow;
+        if arrow.is_bracket() && arrow.points.len() == 3 {
+            let points = arrow.global_points();
+            items.push(OverlayDisplayItem::FocusConnection(focus_connection_item(
+                points[0], points[2], zoom,
+            )));
+        }
+    }
+    for handle in presentation
+        .arrow_handles
+        .iter()
+        .filter(|handle| handle.hovered)
+    {
+        let mut highlight = arrow_handle_item(*handle, zoom);
+        let size = arrow_point_handle_size(zoom) * 2.0;
+        highlight.width = size;
+        highlight.height = size;
+        highlight.corner_radii = CornerRadii::splat(size / 2.0);
+        highlight.fill = ColorRgba8 {
+            a: 0x66,
+            ..SELECTION_COLOR
+        };
+        highlight.stroke = TRANSPARENT;
+        highlight.stroke_width = 0.0;
+        items.push(OverlayDisplayItem::Rectangle(highlight));
+    }
     for handle in &presentation.arrow_handles {
         if handle.kind == ArrowHandleKind::FocusPoint
             && let Some(anchor) = handle.anchor
@@ -179,7 +244,7 @@ pub(crate) fn compose_overlay_items(
         }
     }
 
-    if let Some(point) = presentation.free_draw_endpoint {
+    if let Some(point) = presentation.endpoint_snap_marker {
         items.push(OverlayDisplayItem::Rectangle(
             binding_snapped_midpoint_dot_item(point, zoom),
         ));
@@ -614,6 +679,56 @@ mod tests {
     }
 
     #[test]
+    fn rectangle_filter_outline_tracks_rotated_bounds_at_each_zoom() {
+        use snow_draw_engine_document::FilterData;
+
+        let filter = FilterData {
+            center: Point::new(60.0, 40.0),
+            width: 80.0,
+            height: 30.0,
+            rotation: 0.4,
+            opacity: 0.0,
+            ..FilterData::default()
+        };
+        let mut presentation = EditorPresentationState {
+            creation_preview: Some(ElementCreationPreview::Filter(filter)),
+            ..EditorPresentationState::default()
+        };
+        for zoom in [0.5, 2.0] {
+            let mut view = frame_view();
+            view.camera.zoom = zoom;
+            let draft = compose_overlay_items(SnapConfig::default(), &presentation, view);
+            assert_eq!(draft.len(), 1);
+            let outline = overlay_rect(&draft, 0);
+            assert_eq!(outline.kind, UiShapeKind::RectangleFilterOutline);
+            assert_eq!((outline.center_x, outline.center_y), (60.0, 40.0));
+            assert_eq!(
+                (outline.width, outline.height, outline.rotation),
+                (80.0, 30.0, 0.4)
+            );
+            assert_eq!(outline.stroke_width * zoom, 1.0);
+            assert_eq!(outline.fill, TRANSPARENT);
+
+            let selected = EditorPresentationState {
+                selected_filter_rects: vec![filter_rect_proxy(&filter)],
+                ..EditorPresentationState::default()
+            };
+            assert_eq!(
+                compose_overlay_items(SnapConfig::default(), &selected, view),
+                draft
+            );
+        }
+
+        presentation.creation_preview = Some(ElementCreationPreview::Filter(FilterData {
+            filter_type: CanvasFilterType::RestoreBackground,
+            ..filter
+        }));
+        assert!(
+            compose_overlay_items(SnapConfig::default(), &presentation, frame_view()).is_empty()
+        );
+    }
+
+    #[test]
     fn magnifier_creation_hover_and_selection_share_the_source_contour() {
         use snow_draw_engine_document::{HighlightShape, MagnifierData};
         use snow_draw_engine_editor::SelectionMagnifierState;
@@ -1002,6 +1117,59 @@ mod tests {
     }
 
     #[test]
+    fn arrow_control_hover_keeps_all_handles_above_a_constant_size_halo() {
+        for kind in [
+            ArrowHandleKind::Endpoint,
+            ArrowHandleKind::Segment,
+            ArrowHandleKind::FocusPoint,
+            ArrowHandleKind::AngleArc,
+        ] {
+            for zoom in [0.25, 1.0, 2.0, 4.0] {
+                let mut view = frame_view();
+                view.camera.zoom = zoom;
+                let handle = ArrowHandleState {
+                    kind,
+                    center: Point::new(25.0, 40.0),
+                    anchor: None,
+                    fixed_segment: false,
+                    hovered: false,
+                };
+                let mut presentation = EditorPresentationState {
+                    arrow_handles: vec![
+                        handle,
+                        ArrowHandleState {
+                            center: Point::new(handle.center.x + 7.0 / zoom, handle.center.y),
+                            ..handle
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let normal = compose_overlay_items(SnapConfig::default(), &presentation, view);
+                presentation.arrow_handles[0].hovered = true;
+                let hovered = compose_overlay_items(SnapConfig::default(), &presentation, view);
+                assert_eq!(hovered.len(), normal.len() + 1);
+                assert_eq!(&hovered[1..], normal.as_slice());
+                let Some(OverlayDisplayItem::Rectangle(highlight)) = hovered.first() else {
+                    panic!("hover circle is missing")
+                };
+                assert_eq!(highlight.center_x, handle.center.x);
+                assert_eq!(highlight.center_y, handle.center.y);
+                assert_eq!(highlight.width * zoom, 20.0);
+                assert_eq!(highlight.height, highlight.width);
+                assert_eq!(
+                    highlight.fill,
+                    ColorRgba8 {
+                        a: 0x66,
+                        ..SELECTION_COLOR
+                    }
+                );
+                assert_eq!(highlight.stroke.a, 0);
+                assert_eq!(highlight.stroke_width, 0.0);
+            }
+        }
+    }
+
+    #[test]
     fn two_point_selected_arrow_hides_selection_box_and_keeps_endpoint_handles() {
         let arrow = ArrowData::from_global_points(
             &[Point::new(-40.0, -20.0), Point::new(40.0, 20.0)],
@@ -1030,12 +1198,14 @@ mod tests {
                     center: Point::new(-40.0, -20.0),
                     anchor: None,
                     fixed_segment: false,
+                    hovered: false,
                 },
                 ArrowHandleState {
                     kind: ArrowHandleKind::Endpoint,
                     center: Point::new(40.0, 20.0),
                     anchor: None,
                     fixed_segment: false,
+                    hovered: false,
                 },
             ],
             ..EditorPresentationState::default()

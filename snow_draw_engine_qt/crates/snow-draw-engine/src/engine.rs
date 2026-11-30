@@ -9,7 +9,7 @@ use snow_draw_engine_document::{ElementId, SpotlightConfig, WatermarkConfig};
 use snow_draw_engine_editor::{
     ActiveTool, ApplyTransactionCommand, DocumentSyncSnapshot, EditorCommand, EditorSession,
     EditorSessionSnapshot, EditorStyleDefaults, EditorViewportState, FilterStyle, HistoryState,
-    RectangleShapeStyle, SerialNumberToolbarState, ShapeStylePatch, StyleToolbarState,
+    RectangleShapeStyle, SerialNumberToolbarState, ShapeStylePatch, StyleToolbarState, TextStyle,
 };
 use snow_draw_engine_interaction::{InputEvent, InteractionOutput};
 use snow_draw_engine_model::DocumentModel;
@@ -22,6 +22,10 @@ mod annotations;
 mod auto_filter_tests;
 #[cfg(test)]
 mod automatic_selection_tests;
+#[cfg(test)]
+mod bracket_tests;
+#[cfg(test)]
+mod creation_color_tests;
 #[cfg(test)]
 mod distance_tests;
 mod document_commands;
@@ -51,6 +55,8 @@ mod pen_highlight_angle_tests;
 mod retained_tests;
 #[cfg(test)]
 mod rounded_diamond_tests;
+#[cfg(test)]
+mod serial_number_arrow_tests;
 #[cfg(test)]
 mod shape_text_tests;
 #[cfg(test)]
@@ -114,6 +120,7 @@ pub struct Engine {
     pub(crate) model: DocumentModel,
     pub(crate) history: HistoryStore,
     pub(crate) editor: EditorSession,
+    shared_creation_color: Option<snow_draw_engine_core::ColorRgba8>,
     pub(crate) session_config_seeded: bool,
     pub(crate) scene_cache: DocumentSceneCache,
     viewports: HashMap<ViewportId, ViewportSlot>,
@@ -127,6 +134,13 @@ impl Default for Engine {
     fn default() -> Self {
         Self::new(EngineConfig::default())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreationStyleQuery {
+    TextSelection,
+    TextDraft,
+    Arrow,
 }
 
 impl Engine {
@@ -162,6 +176,7 @@ impl Engine {
             config,
             model,
             history: HistoryStore::default(),
+            shared_creation_color: None,
             session_config_seeded: false,
             scene_cache: DocumentSceneCache::default(),
             viewports: HashMap::new(),
@@ -218,6 +233,7 @@ impl Engine {
             model: self.model.clone(),
             history: self.history.clone(),
             editor: self.editor.clone(),
+            shared_creation_color: self.shared_creation_color,
             session_config_seeded: self.session_config_seeded,
             scene_cache: DocumentSceneCache::default(),
             viewports: self
@@ -361,7 +377,9 @@ impl Engine {
             distance_style: self.editor.distance_style(&self.model),
             distance_style_mixed: self.editor.distance_style_mixed(&self.model),
             angle_style: self.editor.angle_style(&self.model),
+            bracket_style: self.editor.bracket_style(&self.model),
             angle_style_mixed: self.editor.angle_style_mixed(&self.model),
+            bracket_style_mixed: self.editor.bracket_style_mixed(&self.model),
             magnifier_style: self.editor.magnifier_style(&self.model),
             magnifier_style_mixed: self.editor.magnifier_style_mixed(&self.model),
             distance_measured_length: self.editor.distance_measured_length(&self.model),
@@ -376,6 +394,22 @@ impl Engine {
         Ok(self
             .editor
             .serial_number_toolbar_state(&self.model, &slot.view))
+    }
+
+    pub fn viewport_serial_number_cursor_preview(
+        &self,
+        id: ViewportId,
+        position: Point<f64>,
+        modifiers: snow_draw_engine_interaction::Modifiers,
+    ) -> Result<snow_draw_engine_display::SceneDisplayItem, ErrorCode> {
+        let slot = self.viewport_slot(id)?;
+        let serial = self.editor.serial_number_cursor_preview(
+            &self.model,
+            &slot.view,
+            position,
+            modifiers,
+        )?;
+        Ok(snow_draw_engine_scene::serial_number_preview_item(serial))
     }
 
     pub fn viewport_rectangle_shape_style(
@@ -418,6 +452,24 @@ impl Engine {
         if let Some(command) = self
             .editor
             .set_angle_style_patch(&self.model, style, properties)?
+        {
+            self.apply_editor_command(id, command)
+        } else {
+            self.refresh_after_session_mutation(before)
+        }
+    }
+
+    pub fn set_viewport_bracket_style_patch(
+        &mut self,
+        id: ViewportId,
+        style: snow_draw_engine_editor::BracketStyle,
+        properties: u32,
+    ) -> Result<MutationResult, ErrorCode> {
+        self.ensure_viewport(id)?;
+        let before = self.editor.snapshot();
+        if let Some(command) =
+            self.editor
+                .set_bracket_style_patch(&self.model, style, properties)?
         {
             self.apply_editor_command(id, command)
         } else {
@@ -538,6 +590,61 @@ impl Engine {
         self.model.watermark_config()
     }
 
+    pub fn text_creation_style(&self, scenario: crate::TextCreationScenario) -> TextStyle {
+        self.editor.text_creation_style(scenario)
+    }
+
+    pub fn creation_style_targets(
+        &self,
+        viewport: ViewportId,
+        query: CreationStyleQuery,
+    ) -> Result<u32, ErrorCode> {
+        self.ensure_viewport(viewport)?;
+        Ok(match query {
+            CreationStyleQuery::Arrow => self.editor.arrow_style_targets(&self.model),
+            CreationStyleQuery::TextSelection => self.editor.text_style_targets(&self.model, false),
+            CreationStyleQuery::TextDraft => self.editor.text_style_targets(&self.model, true),
+        })
+    }
+
+    pub fn set_text_and_arrow_creation_styles(
+        &mut self,
+        text: TextStyle,
+        arrow: crate::ArrowStyle,
+        bound: crate::BoundCreationStyles,
+    ) -> Result<MutationResult, ErrorCode> {
+        let before = self.editor.snapshot();
+        self.editor
+            .set_text_and_arrow_creation_styles(text, arrow, bound)?;
+        self.refresh_after_session_mutation(before)
+    }
+
+    pub fn remember_draft_text_style(
+        &mut self,
+        viewport: ViewportId,
+        style: &TextStyle,
+        properties: u32,
+    ) -> Result<MutationResult, ErrorCode> {
+        self.ensure_viewport(viewport)?;
+        let before = self.editor.snapshot();
+        self.editor
+            .remember_draft_text_style(&self.model, style, properties)?;
+        self.refresh_after_session_mutation(before)
+    }
+
+    /// Applies a shared creation color without creating a document command or history entry.
+    pub fn set_creation_color(
+        &mut self,
+        color: Option<snow_draw_engine_core::ColorRgba8>,
+    ) -> Result<MutationResult, ErrorCode> {
+        let before = self.editor.snapshot();
+        self.shared_creation_color = color;
+        if let Some(color) = color {
+            self.editor.set_creation_color(color);
+        }
+        self.refresh_after_session_mutation(before)
+    }
+
     pub fn set_viewport_watermark_config(
         &mut self,
         id: ViewportId,
@@ -607,6 +714,100 @@ mod tests {
     use snow_draw_engine_core::{ColorRgba8, CornerRadii};
     use snow_draw_engine_document::{CanvasFilterType, FillStyle};
     use snow_draw_engine_editor::FILTER_STYLE_PROPERTY_ALL;
+
+    #[test]
+    fn shared_creation_color_reaches_views_without_document_or_history_changes() {
+        let mut engine = Engine::new(EngineConfig::default());
+        let first = engine.create_viewport(ViewportConfig::default()).unwrap();
+        let second = engine.create_viewport(ViewportConfig::default()).unwrap();
+        let history = engine.serialize_document_history().unwrap();
+        for alpha in [0, 117, 255] {
+            let color = ColorRgba8 {
+                r: 19,
+                g: 77,
+                b: 143,
+                a: alpha,
+            };
+            engine.set_creation_color(Some(color)).unwrap();
+            for tool in [
+                ActiveTool::Shape,
+                ActiveTool::SpeechBubble,
+                ActiveTool::Arrow,
+                ActiveTool::Line,
+                ActiveTool::FreeDraw,
+                ActiveTool::RectangleHighlight,
+                ActiveTool::PenHighlight,
+            ] {
+                engine.set_viewport_active_tool(first, tool).unwrap();
+                for viewport in [first, second] {
+                    assert_eq!(
+                        engine
+                            .viewport_style_toolbar_state(viewport)
+                            .unwrap()
+                            .shape_style
+                            .stroke,
+                        color
+                    );
+                }
+            }
+            engine
+                .set_viewport_active_tool(first, ActiveTool::Text)
+                .unwrap();
+            let text = engine
+                .viewport_style_toolbar_state(second)
+                .unwrap()
+                .text_style;
+            assert_eq!((text.color, text.stroke, text.fill), (color, color, color));
+            let mut stale = text;
+            stale.color = ColorRgba8::default();
+            stale.font_size = 41.0;
+            engine
+                .set_viewport_text_creation_style(
+                    first,
+                    stale,
+                    snow_draw_engine_editor::TEXT_STYLE_ALL_PROPERTIES,
+                )
+                .unwrap();
+            let current = engine
+                .viewport_style_toolbar_state(second)
+                .unwrap()
+                .text_style;
+            assert_eq!(
+                current.color, color,
+                "older draft styles cannot override the shared color"
+            );
+            assert_eq!(current.font_size, 41.0);
+            assert_eq!(engine.serialize_document_history().unwrap(), history);
+            assert!(
+                engine
+                    .set_creation_color(Some(color))
+                    .unwrap()
+                    .changed_viewports
+                    .is_empty()
+            );
+        }
+        engine.set_creation_color(None).unwrap();
+        let mut independent = engine
+            .viewport_style_toolbar_state(first)
+            .unwrap()
+            .text_style;
+        independent.color = ColorRgba8::default();
+        engine
+            .set_viewport_text_creation_style(
+                first,
+                independent,
+                snow_draw_engine_editor::TEXT_STYLE_MIXED_COLOR,
+            )
+            .unwrap();
+        assert_eq!(
+            engine
+                .viewport_style_toolbar_state(second)
+                .unwrap()
+                .text_style
+                .color,
+            ColorRgba8::default()
+        );
+    }
 
     #[test]
     fn filter_creation_style_synchronizes_views_without_tool_or_history_changes() {

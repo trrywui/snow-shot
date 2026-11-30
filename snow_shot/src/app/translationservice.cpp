@@ -1,4 +1,6 @@
 #include "snow_shot/translation/translationservice.h"
+#include "snow_shot/translation/fasttranslation.h"
+#include "snow_shot/translation/freetranslation.h"
 
 #include "snow_shot/translation/translationlanguages.h"
 #include "snow_shot/storage/configurationstore.h"
@@ -19,7 +21,42 @@ const QString modelKey = QStringLiteral("screenshot_translation/model");
 const QString customKey = QStringLiteral("api_configuration/custom_models");
 const QString textKey = QStringLiteral("api_configuration/text_translation");
 const QString proxyKey = QStringLiteral("network/proxy");
+const QString httpProxyKey = QStringLiteral("network/http_proxy");
 const QString serverKey = QStringLiteral("api_configuration/server_url");
+
+qsizetype fastTranslationCut(const QString& text, qsizetype start) {
+    auto end = std::min(text.size(), start + fastTranslationMaximumLength);
+    if (end == text.size())
+        return end;
+
+    // Prefer nearby breaks while keeping most of the request available for translation context.
+    const auto minimum = start + fastTranslationMaximumLength / 2;
+    qsizetype paragraph = 0;
+    qsizetype sentence = 0;
+    qsizetype space = 0;
+    for (auto index = end; index > minimum; --index) {
+        const auto previous = text.at(index - 1);
+        if (previous == u'\n') {
+            paragraph = index;
+            break;
+        }
+        if (sentence == 0 &&
+            (previous == u'\u3002' || previous == u'\uff01' || previous == u'\uff1f' ||
+             ((previous == u'.' || previous == u'!' || previous == u'?') &&
+              text.at(index).isSpace())))
+            sentence = index;
+        if (space == 0 && text.at(index).isSpace())
+            space = index;
+    }
+    if (paragraph || sentence || space) {
+        end = paragraph ? paragraph : sentence ? sentence : space;
+        while (end > minimum && text.at(end - 1).isSpace())
+            --end;
+    }
+    if (text.at(end - 1).isHighSurrogate() && text.at(end).isLowSurrogate())
+        --end;
+    return end;
+}
 } // namespace
 
 TranslationService& TranslationService::forClient(SnowShotApiClient& client,
@@ -46,7 +83,8 @@ TranslationService::TranslationService(SnowShotApiClient& client,
     client.setCustomModels(customAiModelsFromJson(settings.value(customKey)));
     client.setTextTranslationConfigurations(
         textTranslationConfigurationsFromJson(settings.value(textKey)));
-    client.setUseSystemProxy(settings.value(proxyKey).toString() == QStringLiteral("system"));
+    client.setProxyConfiguration(settings.value(proxyKey).toString(),
+                                 settings.value(httpProxyKey).toString());
     connect(&settings, &QObject::destroyed, this, [this] { delete this; });
     connect(&settings, &storage::ConfigurationStore::valueChanged, this,
             [this](const QString& key, const QJsonValue&) {
@@ -60,14 +98,24 @@ TranslationService::TranslationService(SnowShotApiClient& client,
                 } else if (key == textKey) {
                     m_client->setTextTranslationConfigurations(
                         textTranslationConfigurationsFromJson(m_settings->value(textKey)));
-                } else if (key == proxyKey) {
-                    m_client->setUseSystemProxy(m_settings->value(proxyKey).toString() ==
-                                                QStringLiteral("system"));
-                } else if (!m_saving &&
-                           (key == sourceKey || key == targetKey || key == secondaryTargetKey ||
-                            key == confidenceThresholdKey || key == modelKey)) {
-                    syncPreferences(ChangeReason::UserPreferences);
+                } else if (key == proxyKey || key == httpProxyKey) {
+                    m_client->setProxyConfiguration(m_settings->value(proxyKey).toString(),
+                                                    m_settings->value(httpProxyKey).toString());
                 }
+            });
+    connect(&settings, &storage::ConfigurationStore::valuesCommitted, this,
+            [this](storage::ConfigurationWriteOrigin origin, const auto&, const auto& values) {
+                if (m_saving ||
+                    (!values.contains(sourceKey) && !values.contains(targetKey) &&
+                     !values.contains(secondaryTargetKey) &&
+                     !values.contains(confidenceThresholdKey) && !values.contains(modelKey)))
+                    return;
+                auto reason = ChangeReason::UserPreferences;
+                if (origin == storage::ConfigurationWriteOrigin::Remote)
+                    reason = ChangeReason::RemotePreferences;
+                else if (origin == storage::ConfigurationWriteOrigin::Internal)
+                    reason = ChangeReason::Catalog;
+                syncPreferences(reason);
             });
     connect(&client, &SnowShotApiClient::customModelInvalidated, this,
             [this](const QString& id, bool translation, bool) {
@@ -78,12 +126,22 @@ TranslationService::TranslationService(SnowShotApiClient& client,
             });
     connect(&client, &SnowShotApiClient::baseUrlChanged, this, [this] {
         m_client->cancel(std::exchange(m_modelsToken, 0));
-        refreshModels(true);
+        m_client->cancel(std::exchange(m_fastCatalogToken, 0));
+        m_fastAvailable = false;
+        m_fastCatalogAttempted = false;
+        m_fastCatalogConfirmed = false;
+        const QPointer<TranslationService> guard(this);
+        emit modelInvalidated(fastTranslationId);
+        if (guard)
+            refreshModels(true);
     });
+    connect(&client, &SnowShotApiClient::accountIdentityChanged, this,
+            [this] { emit modelInvalidated(fastTranslationId); });
     connect(&client, &SnowShotApiClient::chatModelsChanged, this,
-            [this] { publishModels(!loadingModels()); });
+            [this] { publishModels(m_modelsToken == 0); });
     connect(&client, &QObject::destroyed, this, [this] {
         m_modelsToken = 0;
+        m_fastCatalogToken = 0;
         emit unavailable();
     });
     syncPreferences(ChangeReason::Catalog);
@@ -91,8 +149,10 @@ TranslationService::TranslationService(SnowShotApiClient& client,
 }
 
 TranslationService::~TranslationService() {
-    if (m_client != nullptr)
+    if (m_client != nullptr) {
         m_client->cancel(m_modelsToken);
+        m_client->cancel(m_fastCatalogToken);
+    }
 }
 
 void TranslationService::syncPreferences(ChangeReason reason) {
@@ -121,7 +181,10 @@ std::optional<bool> TranslationService::writePreferences(const QMap<QString, QJs
     const QPointer<TranslationService> lifetime(this);
     const quint64 generation = ++m_preferencesGeneration;
     const bool previousSaving = std::exchange(m_saving, true);
-    const bool saved = m_settings->setValues(values);
+    const bool saved =
+        m_settings->setValues(values, reason == ChangeReason::UserPreferences
+                                          ? storage::ConfigurationWriteOrigin::Explicit
+                                          : storage::ConfigurationWriteOrigin::Internal);
     if (!lifetime)
         return std::nullopt;
     m_saving = previousSaving;
@@ -135,13 +198,27 @@ std::optional<bool> TranslationService::writePreferences(const QMap<QString, QJs
 }
 
 bool TranslationService::savePreferences(const TranslationPreferences& preferences) {
-    const auto saved = writePreferences(
-        {{sourceKey, preferences.sourceLanguage},
-         {targetKey, preferences.targetLanguage},
-         {secondaryTargetKey, preferences.secondaryTargetLanguage},
-         {confidenceThresholdKey, preferences.languageDetectionConfidenceThreshold},
-         {modelKey, preferences.modelId}},
-        ChangeReason::UserPreferences);
+    return savePreferenceChanges(
+        {.sourceLanguage = preferences.sourceLanguage,
+         .targetLanguage = preferences.targetLanguage,
+         .modelId = preferences.modelId,
+         .secondaryTargetLanguage = preferences.secondaryTargetLanguage,
+         .languageDetectionConfidenceThreshold = preferences.languageDetectionConfidenceThreshold});
+}
+
+bool TranslationService::savePreferenceChanges(const TranslationPreferenceChanges& changes) {
+    QMap<QString, QJsonValue> values;
+    if (changes.sourceLanguage)
+        values.insert(sourceKey, *changes.sourceLanguage);
+    if (changes.targetLanguage)
+        values.insert(targetKey, *changes.targetLanguage);
+    if (changes.secondaryTargetLanguage)
+        values.insert(secondaryTargetKey, *changes.secondaryTargetLanguage);
+    if (changes.modelId)
+        values.insert(modelKey, *changes.modelId);
+    if (changes.languageDetectionConfidenceThreshold)
+        values.insert(confidenceThresholdKey, *changes.languageDetectionConfidenceThreshold);
+    const auto saved = writePreferences(values, ChangeReason::UserPreferences);
     if (!saved.has_value())
         return false;
     const QPointer<TranslationService> lifetime(this);
@@ -154,6 +231,13 @@ void TranslationService::publishModels(bool resolveSelection) {
     if (m_client == nullptr)
         return;
     m_models = m_client->cachedChatModels();
+    m_models.removeIf([](const auto& model) {
+        return model.id == freeTranslationId || model.id == fastTranslationId;
+    });
+    m_models.prepend({freeTranslationId, tr("Free translation"), false, freeTranslationId, false});
+    if (m_fastAvailable)
+        m_models.insert(
+            1, {fastTranslationId, tr("Fast Translation"), false, fastTranslationId, false});
     // Select renders a header for each contiguous group. Keep custom and server general
     // models together while preserving their order within each translation category.
     std::stable_partition(m_models.begin(), m_models.end(), [](const auto& model) {
@@ -175,7 +259,8 @@ void TranslationService::publishModels(bool resolveSelection) {
                                (selectedModel.startsWith(QStringLiteral("translation:")) &&
                                 !m_client->isTextTranslation(selectedModel));
     const bool localDefault = selectedModel.isEmpty() && index >= 0 &&
-                              (m_client->isCustomModel(m_models.at(index).id) ||
+                              (m_models.at(index).id == freeTranslationId ||
+                               m_client->isCustomModel(m_models.at(index).id) ||
                                m_client->isTextTranslation(m_models.at(index).id));
     if (!unresolvedLegacy && (resolveSelection || missingCustom || localDefault) &&
         (index >= 0 || missingCustom)) {
@@ -190,28 +275,55 @@ void TranslationService::publishModels(bool resolveSelection) {
 }
 
 void TranslationService::refreshModels(bool force) {
-    if (m_client == nullptr || loadingModels())
+    if (m_client == nullptr)
         return;
-    m_catalogAttempted = true;
-    m_catalogError.clear();
-    m_modelsToken = m_client->ensureChatModels(
-        m_locale.name(), this,
-        [this](SnowShotChatModelsResult result) {
-            m_modelsToken = 0;
-            m_catalogError = result.error;
-            publishModels(result.succeeded());
-        },
-        force ? SnowShotApiClient::ChatModelsCachePolicy::Refresh
-              : SnowShotApiClient::ChatModelsCachePolicy::UseCached);
-    if (m_modelsToken == 0)
-        m_catalogError = tr("No translation services are available.");
-    emit catalogChanged();
+    const bool refreshChat = m_modelsToken == 0;
+    if (refreshChat) {
+        m_catalogAttempted = true;
+        m_catalogError.clear();
+        m_modelsToken = m_client->ensureChatModels(
+            m_locale.name(), this,
+            [this](SnowShotChatModelsResult result) {
+                m_modelsToken = 0;
+                m_catalogError = result.error;
+                publishModels(result.succeeded());
+            },
+            force ? SnowShotApiClient::ChatModelsCachePolicy::Refresh
+                  : SnowShotApiClient::ChatModelsCachePolicy::UseCached);
+        if (m_modelsToken == 0)
+            m_catalogError = tr("No translation services are available");
+    }
+    const bool refreshFast = refreshFastCatalog(force);
+    if (refreshChat || refreshFast)
+        publishModels(false);
+}
+
+bool TranslationService::refreshFastCatalog(bool force) {
+    if (!m_client || m_fastCatalogToken != 0 || (m_fastCatalogConfirmed && !force))
+        return false;
+    m_fastCatalogAttempted = true;
+    m_fastCatalogToken =
+        m_client->fetchFastTranslationAvailability(this, [this](std::optional<bool> available) {
+            m_fastCatalogToken = 0;
+            m_fastCatalogConfirmed = available.has_value();
+            if (available.has_value())
+                m_fastAvailable = *available;
+            publishModels(false);
+        });
+    return m_fastCatalogToken != 0;
 }
 
 void TranslationService::setLocale(const QLocale& locale) {
-    if (locale == m_locale)
+    if (locale == m_locale) {
+        // LanguageChange can arrive before the language manager publishes its new locale.
+        publishModels(false);
         return;
+    }
     m_locale = locale;
+    const QPointer<TranslationService> guard(this);
+    publishModels(false);
+    if (!guard)
+        return;
     if (m_client != nullptr)
         m_client->cancel(std::exchange(m_modelsToken, 0));
     // The effective target belongs to the translation, not to the language of its UI.
@@ -220,17 +332,19 @@ void TranslationService::setLocale(const QLocale& locale) {
 
 QString TranslationService::errorText() const {
     if (m_storageError)
-        return tr(
-            "Unable to save translation preferences. Your previous selections were restored.");
+        return tr("Unable to save translation preferences. Your previous selections were restored");
+    if (m_preferences.modelId == fastTranslationId && m_fastCatalogAttempted &&
+        m_fastCatalogToken == 0 && !m_fastAvailable)
+        return tr("Translation service is unavailable");
     if (!m_models.isEmpty() || loadingModels() || !m_catalogAttempted)
         return {};
     return m_catalogError.isEmpty()
-               ? tr("No translation services are available.")
+               ? tr("No translation services are available")
                : tr("Unable to load translation services: %1").arg(m_catalogError);
 }
 
 QString TranslationService::modelConfigurationChangedText() {
-    return tr("Model configuration changed. Retry to use the updated settings.");
+    return tr("Model configuration changed. Retry to use the updated settings");
 }
 
 TranslationJob* TranslationService::createJob(const QStringList& texts, QObject* owner) {
@@ -304,7 +418,7 @@ void TranslationJob::start() {
 void TranslationJob::retry() {
     cancel();
     m_result = {};
-    m_rateLimited = false;
+    m_dispatchBlocked = false;
     if (m_service == nullptr || m_client == nullptr) {
         fail(tr("Translation service is unavailable"));
         return;
@@ -313,6 +427,11 @@ void TranslationJob::retry() {
                          m_state == State::Invalidated;
     if (!m_fixedPreferences)
         m_preferences = m_service->preferences();
+    if (changed) {
+        m_fastChunks.clear();
+        m_fastGroupOffsets.clear();
+        m_fastNextChunk = 0;
+    }
     bool hasPendingUnits = false;
     for (auto& unit : m_units) {
         if (changed) {
@@ -341,6 +460,12 @@ void TranslationJob::retry() {
     m_state = State::WaitingForModels;
     const auto generation = m_generation;
     const QPointer<TranslationJob> guard(this);
+    if (hasPendingUnits && m_preferences.modelId == fastTranslationId &&
+        m_service->refreshFastCatalog(false)) {
+        emit m_service->catalogChanged();
+        if (!guard || generation != m_generation || m_state != State::WaitingForModels)
+            return;
+    }
     emit stateChanged();
     if (!guard || generation != m_generation || m_state != State::WaitingForModels)
         return;
@@ -356,23 +481,40 @@ void TranslationJob::prepare() {
         publishState();
         return;
     }
+    if (m_preferences.modelId == fastTranslationId) {
+        if (m_service->m_fastCatalogToken != 0)
+            return;
+        if (!m_service->m_fastAvailable) {
+            fail(tr("Translation service is unavailable"));
+            return;
+        }
+        m_state = State::Streaming;
+        if (m_fastGroupOffsets.isEmpty())
+            prepareFastChunks();
+        pumpFast();
+        return;
+    }
     const auto& models = m_service->models();
     m_preferences.modelId = snowShotResolvedBuiltInModelId(models, m_preferences.modelId);
     const auto it = std::find_if(models.cbegin(), models.cend(), [this](const auto& model) {
         return model.id == m_preferences.modelId;
     });
     if (it == models.cend()) {
-        if (m_service->loadingModels())
+        if (m_service->m_modelsToken != 0)
             return;
         if (!m_service->m_catalogAttempted) {
             m_service->refreshModels();
+            return;
+        }
+        if (!m_service->m_catalogError.isEmpty() && !m_preferences.modelId.isEmpty()) {
+            fail(m_service->m_catalogError);
             return;
         }
         if (m_fixedPreferences && !m_preferences.modelId.isEmpty()) {
             fail(m_service->errorText());
             return;
         }
-        const int index = translationModelIndex(models, m_service->preferences().modelId);
+        const int index = translationModelIndex(models, m_preferences.modelId);
         if (index < 0) {
             fail(m_service->errorText());
             return;
@@ -390,10 +532,13 @@ void TranslationJob::pump() {
     if (m_state != State::Streaming || m_client == nullptr)
         return;
     const auto generation = m_generation;
+    const bool builtIn = m_preferences.modelId != freeTranslationId &&
+                         !m_client->isCustomModel(m_preferences.modelId) &&
+                         !m_client->isTextTranslation(m_preferences.modelId);
     for (int group = 0;
          group < m_unitGroups.size() &&
          m_requests.size() < (m_client->isTextTranslation(m_preferences.modelId) ? 16 : 8) &&
-         !m_rateLimited;
+         !m_dispatchBlocked;
          ++group) {
         const auto indices = m_unitGroups[group];
         const auto& unit = m_units[indices.first()];
@@ -423,18 +568,24 @@ void TranslationJob::pump() {
                         return;
                 }
             },
-            [this, generation, group, indices](SnowShotTranslationResult result) {
+            [this, generation, group, indices, builtIn](SnowShotTranslationResult result) {
                 if (generation != m_generation || !m_requests.remove(group))
                     return;
                 if (result.succeeded() && m_units[indices.first()].text.trimmed().isEmpty())
                     result.error = tr("The model returned no content");
                 for (const int index : indices)
                     m_units[index].state = result.succeeded() ? State::Completed : State::Failed;
-                if (!result.succeeded())
+                const bool accountFailure =
+                    builtIn &&
+                    (result.httpStatus == 401 || result.httpStatus == 402 ||
+                     result.code == u"account_required" || result.code == u"invalid_session" ||
+                     result.code == u"insufficient_credits" ||
+                     result.code == u"outstanding_balance");
+                if (!result.succeeded() && !m_dispatchBlocked)
                     m_result = result;
-                if (result.httpStatus == 429) {
-                    m_rateLimited = true;
-                    // A terminal limit must also retire requests in the shared built-in
+                if (!m_dispatchBlocked && (result.httpStatus == 429 || accountFailure)) {
+                    m_dispatchBlocked = true;
+                    // A terminal rejection also retires requests in the shared built-in
                     // queue. Already dispatched chat streams can finish without losing
                     // their partial output or incurring a duplicate provider call.
                     const auto requests = m_requests;
@@ -471,6 +622,102 @@ void TranslationJob::pump() {
         publishState();
 }
 
+void TranslationJob::prepareFastChunks() {
+    m_fastGroupOffsets.reserve(m_unitGroups.size() + 1);
+    for (qsizetype group = 0; group < m_unitGroups.size(); ++group) {
+        m_fastGroupOffsets.append(m_fastChunks.size());
+        const auto& unit = m_units.at(m_unitGroups.at(group).first());
+        if (unit.state == State::Completed)
+            continue;
+        const auto& text = unit.sourceText;
+        for (qsizetype start = 0; start < text.size();) {
+            const auto end = fastTranslationCut(text, start);
+            auto next = end;
+            while (next < text.size() && text.at(next).isSpace())
+                ++next;
+            m_fastChunks.append(
+                {text.mid(start, end - start), text.mid(end, next - end), {}, group});
+            start = next;
+        }
+    }
+    m_fastGroupOffsets.append(m_fastChunks.size());
+}
+
+void TranslationJob::pumpFast() {
+    if (!m_requests.isEmpty())
+        return;
+    if (m_fastNextChunk == m_fastChunks.size()) {
+        m_state = State::Completed;
+        publishState();
+        return;
+    }
+
+    const auto start = m_fastNextChunk;
+    QStringList texts;
+    qsizetype length = 0;
+    for (auto index = start;
+         index < m_fastChunks.size() && texts.size() < fastTranslationMaximumItems; ++index) {
+        const auto& chunk = m_fastChunks.at(index);
+        length += chunk.source.size();
+        if (length > fastTranslationMaximumLength)
+            break;
+        texts.append(chunk.source);
+        for (const int unit : m_unitGroups.at(chunk.group))
+            m_units[unit].state = State::Streaming;
+    }
+
+    const auto generation = m_generation;
+    const auto token = m_client->translateFastBatch(
+        texts, m_preferences.sourceLanguage, m_effectiveTargetLanguage, this,
+        [this, generation, start](SnowShotTranslationResult result,
+                                  const QStringList& translations) {
+            if (generation != m_generation || !m_requests.remove(0))
+                return;
+            if (!result.succeeded()) {
+                m_result = std::move(result);
+                fail(m_result.error);
+                return;
+            }
+
+            for (qsizetype index = 0; index < translations.size(); ++index)
+                m_fastChunks[start + index].translated = translations.at(index);
+            m_fastNextChunk += translations.size();
+            const auto firstGroup = m_fastChunks.at(start).group;
+            const auto lastGroup = m_fastChunks.at(m_fastNextChunk - 1).group;
+            QList<int> completed;
+            for (auto group = firstGroup; group <= lastGroup; ++group) {
+                const auto first = m_fastGroupOffsets.at(group);
+                const auto end = m_fastGroupOffsets.at(group + 1);
+                if (first == end || end > m_fastNextChunk)
+                    continue;
+                QString text;
+                for (auto index = first; index < end; ++index) {
+                    const auto& chunk = m_fastChunks.at(index);
+                    text += chunk.translated + chunk.separator;
+                }
+                for (const int unit : m_unitGroups.at(group)) {
+                    m_units[unit].text = text;
+                    m_units[unit].state = State::Completed;
+                    completed.append(unit);
+                }
+            }
+
+            const QPointer<TranslationJob> guard(this);
+            for (const int unit : completed) {
+                emit unitChanged(unit);
+                if (!guard || generation != m_generation || m_state != State::Streaming)
+                    return;
+            }
+            pumpFast();
+        });
+    if (token == 0) {
+        fail(tr("Translation request could not be prepared"));
+        return;
+    }
+    m_requests.insert(0, token);
+    publishState();
+}
+
 void TranslationJob::publishState() {
     const auto generation = m_generation;
     const auto state = m_state;
@@ -503,6 +750,9 @@ void TranslationJob::invalidateModel(const QString& id) {
         unit.text.clear();
         unit.state = State::Idle;
     }
+    m_fastChunks.clear();
+    m_fastGroupOffsets.clear();
+    m_fastNextChunk = 0;
     m_state = State::Invalidated;
     m_result.error = TranslationService::modelConfigurationChangedText();
     publishState();
@@ -512,6 +762,8 @@ QString TranslationJob::errorText() const {
     if (m_state == State::Invalidated) {
         return TranslationService::modelConfigurationChangedText();
     }
+    if (m_preferences.modelId == freeTranslationId && !m_result.error.isEmpty())
+        return freeTranslationErrorText();
     return m_result.error;
 }
 } // namespace snow_shot::translation

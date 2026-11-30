@@ -149,6 +149,7 @@ pub(crate) struct CaptureSessionConfig {
     pub(crate) mode: CaptureMode,
     /// Packed output layout requested by the caller.
     pub(crate) output_pixel_format: CapturePixelFormat,
+    pub(crate) live_window_fps: Option<u32>,
     /// Record per-stage capture timings onto frame metadata.
     #[cfg(feature = "stage-timing")]
     pub(crate) record_stage_timings: bool,
@@ -164,6 +165,7 @@ impl Default for CaptureSessionConfig {
             capture_retry_count: 1,
             mode: CaptureMode::Snapshot,
             output_pixel_format: CapturePixelFormat::Rgba8,
+            live_window_fps: None,
             #[cfg(feature = "stage-timing")]
             record_stage_timings: false,
         }
@@ -180,6 +182,7 @@ impl From<CaptureOptions> for CaptureSessionConfig {
             capture_retry_count: value.capture_retry_count,
             mode: value.workload,
             output_pixel_format: value.output_pixel_format,
+            live_window_fps: value.live_window_fps,
             #[cfg(feature = "stage-timing")]
             record_stage_timings: value.record_stage_timings,
         }
@@ -245,17 +248,21 @@ impl CaptureSessionBuilder {
         })?;
         let backend = match backend_override {
             Some(b) => b,
-            None => crate::platform::build_backend_for_mode(
-                backend::CaptureBackendKind::Auto,
-                backend::AutoBackendPolicy::default(),
-                false,
-                config.mode,
-            )?,
+            None => crate::platform::build_backend(backend::CaptureBackendKind::Auto, None)?,
         };
         Ok((target, backend, config))
     }
 
     fn build_uncached(self) -> CaptureResult<CaptureSession> {
+        if let Some(fps) = self.config.live_window_fps
+            && (!matches!(self.target, Some(CaptureTarget::Window(_)))
+                || self.config.mode != CaptureMode::Continuous
+                || !(1..=30).contains(&fps))
+        {
+            return Err(CaptureError::InvalidConfig(
+                "live window capture requires a continuous window session at 1..=30 fps".into(),
+            ));
+        }
         if self.excluded_windows.len() > crate::exclusions::MAX_EXCLUSIONS
             || self.excluded_processes.len() > crate::exclusions::MAX_EXCLUSIONS
         {
@@ -280,6 +287,7 @@ impl CaptureSessionBuilder {
                 capture_retry_count: config.capture_retry_count,
                 workload: config.mode,
                 output_pixel_format: config.output_pixel_format,
+                live_window_fps: config.live_window_fps,
                 excluded_windows,
                 excluded_processes,
                 #[cfg(feature = "stage-timing")]
@@ -287,7 +295,12 @@ impl CaptureSessionBuilder {
             },
         )?;
         let runtime = CaptureSessionRuntime::for_target(&target);
-        let mut session = CaptureSession {
+        let conversion_pool = if native.is_none() && config.mode == CaptureMode::Continuous {
+            Some(crate::convert::acquire_capture_pool())
+        } else {
+            None
+        };
+        Ok(CaptureSession {
             target,
             backend,
             config,
@@ -297,11 +310,8 @@ impl CaptureSessionBuilder {
             cursor_projector: CursorProjector::new(),
             latest_cursor_shape: None,
             native,
-        };
-        if session.config.mode == CaptureMode::Continuous {
-            session.warmup_runtime();
-        }
-        Ok(session)
+            _conversion_pool: conversion_pool,
+        })
     }
 
     pub(crate) fn build(self) -> CaptureResult<CaptureSession> {
@@ -437,6 +447,9 @@ pub struct CaptureSession {
     cursor_fallback_sampler: Option<CursorSampler>,
     cursor_projector: CursorProjector,
     latest_cursor_shape: Option<snow_cursor::CursorShape>,
+    // Drop the lease after the capture resources. Rayon shuts down idle workers
+    // after the last lease without waiting on this thread.
+    _conversion_pool: Option<crate::convert::ConversionPool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -500,12 +513,14 @@ impl HistoryReuseSelection {
 
 struct CapturerStore<K> {
     capturers: FxHashMap<K, Box<dyn MonitorCapturer>>,
+    selections: FxHashMap<K, backend::CaptureBackendSelection>,
 }
 
 impl<K> Default for CapturerStore<K> {
     fn default() -> Self {
         Self {
             capturers: FxHashMap::default(),
+            selections: FxHashMap::default(),
         }
     }
 }
@@ -533,6 +548,9 @@ where
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let mut capturer = create_capturer()?;
+                if let Some(selection) = self.selections.get(&key) {
+                    capturer.restore_backend_selection(*selection);
+                }
                 capturer.set_wgc_update_mode(config.windows.wgc_update_mode)?;
                 capturer.set_gpu_hdr_conversion(config.windows.gpu_hdr_conversion)?;
                 capturer.set_hdr_tonemap_lut(config.windows.hdr_tonemap_lut)?;
@@ -550,10 +568,17 @@ where
 
     fn remove(&mut self, key: K) {
         self.capturers.remove(&key);
+        self.selections.remove(&key);
     }
 
-    fn clear(&mut self) {
-        self.capturers.clear();
+    fn release_idle_resources(&mut self) {
+        for (key, capturer) in self.capturers.drain() {
+            if let Some(selection) = capturer.backend_selection() {
+                self.selections.insert(key, selection);
+            } else {
+                self.selections.remove(&key);
+            }
+        }
     }
 
     fn release_capture_access(&mut self) {
@@ -630,8 +655,9 @@ impl MonitorCaptureRuntime {
         config: CaptureSessionConfig,
         monitor: &MonitorId,
     ) -> CaptureResult<&mut Box<dyn MonitorCapturer>> {
+        let mode = config.mode;
         self.capturers.get_or_create(monitor.key(), config, || {
-            backend.create_monitor_capturer(monitor)
+            backend.create_monitor_capturer_for_mode(monitor, mode)
         })
     }
 
@@ -641,7 +667,7 @@ impl MonitorCaptureRuntime {
     }
 
     fn release_idle_resources(&mut self) {
-        self.capturers.clear();
+        self.capturers.release_idle_resources();
         self.output.clear();
     }
 }
@@ -670,7 +696,7 @@ impl WindowCaptureRuntime {
     }
 
     fn release_idle_resources(&mut self) {
-        self.capturers.clear();
+        self.capturers.release_idle_resources();
         self.output.clear();
     }
 }
@@ -699,8 +725,9 @@ impl RegionCaptureRuntime {
         config: CaptureSessionConfig,
         monitor: &MonitorId,
     ) -> CaptureResult<&mut Box<dyn MonitorCapturer>> {
+        let mode = config.mode;
         self.capturers.get_or_create(monitor.key(), config, || {
-            backend.create_monitor_capturer(monitor)
+            backend.create_monitor_capturer_for_mode(monitor, mode)
         })
     }
 
@@ -709,7 +736,7 @@ impl RegionCaptureRuntime {
         backend: &Arc<dyn CaptureBackend>,
         region: &CaptureRegion,
     ) -> CaptureResult<(&PreparedRegionPlan, bool)> {
-        let current_generation = backend.display_generation();
+        let current_generation = backend.checked_display_generation()?;
         if self.layout.generation != current_generation {
             self.layout.layout = None;
             self.layout.generation = current_generation;
@@ -770,7 +797,7 @@ impl RegionCaptureRuntime {
     }
 
     fn release_idle_resources(&mut self) {
-        self.capturers.clear();
+        self.capturers.release_idle_resources();
         self.layout = RegionLayoutRuntime::default();
         self.desktop_direct_support.clear();
         self.fallback_frames.clear();
@@ -842,18 +869,25 @@ impl CaptureSession {
         &self.target
     }
 
-    /// Warm conversion dispatch without allocating workers for one-shot captures.
+    #[cfg(windows)]
+    pub(crate) fn set_follow_region(&mut self, region: CaptureRegion) {
+        self.target = CaptureTarget::Region(region);
+    }
+
+    /// Warm conversion dispatch for one-shot captures. Continuous captures
+    /// acquire their worker pool before publishing the session.
     pub fn warmup_runtime(&mut self) {
-        // Native target capturers own their pixel processing. Snapshot backends
-        // may copy pixels or convert serially, so their parallel conversion paths
-        // initialize the shared pool only when they actually need it. Continuous
-        // capture still warms the pool ahead of the first frame.
-        if self.native.is_none() {
-            match self.config.mode {
-                CaptureMode::Snapshot => crate::convert::warmup_dispatch(),
-                CaptureMode::Continuous => crate::convert::warmup(),
-            }
+        // Native targets own their conversion. Snapshot backends initialize
+        // the parallel pool only if they need it for an actual capture.
+        if self.native.is_none() && self.config.mode == CaptureMode::Snapshot {
+            crate::convert::warmup_dispatch();
         }
+    }
+
+    /// Refresh the system's display cache before preparing a retained snapshot target.
+    pub fn recover_environment(&mut self) -> CaptureResult<CaptureTargetInfo> {
+        self.backend.refresh_display_configuration()?;
+        self.prewarm_environment()
     }
 
     /// Prepare resources that are safe to retain between one-shot captures.
@@ -891,7 +925,7 @@ impl CaptureSession {
     }
 
     /// Drop heavyweight capture resources and frame-history caches while
-    /// keeping the session reusable for a later capture.
+    /// keeping only successful automatic backend selections for a later capture.
     pub fn release_idle_resources(&mut self) {
         if self.config.mode != CaptureMode::Snapshot {
             return;
@@ -1178,6 +1212,16 @@ impl CaptureSession {
         &self,
         target: &CaptureTarget,
     ) -> CaptureResult<CaptureTargetInfo> {
+        if self.config.live_window_fps.is_some()
+            && matches!((target, &self.target),
+                (CaptureTarget::Window(requested), CaptureTarget::Window(current)) if requested == current)
+            && let Some(info) = self
+                .native
+                .as_ref()
+                .and_then(|native| native.retained_target_info())
+        {
+            return Ok(info);
+        }
         inspect_target_from_backend(&self.backend, target)
     }
 
@@ -1561,7 +1605,7 @@ impl CaptureSession {
             self.window_runtime_mut().output.select_reuse(key, reuse);
 
         let cache_output_frame = history_reuse.should_cache_output();
-        let (frame, seq) = self.capture_with_retry(
+        let (mut frame, seq) = self.capture_with_retry(
             history_reuse.frame,
             last_history_seq,
             move |s| {
@@ -1574,6 +1618,30 @@ impl CaptureSession {
                 s.window_runtime_mut().clear_target(key);
             },
         )?;
+        if self.config.live_window_fps.is_some()
+            && let Ok(info) = self
+                .backend
+                .inspect_window_for_backend(&window, frame.metadata.backend_kind)
+        {
+            // Freeze native physical geometry with the observation, before
+            // delivery can be delayed by a consumer or the source can move.
+            frame.metadata.capture_transform = Some(
+                snow_media::geometry::DesktopTransform::new(
+                    snow_media::geometry::DesktopRect {
+                        space: snow_media::geometry::DesktopSpace::PhysicalPixels,
+                        x: f64::from(info.origin_x),
+                        y: f64::from(info.origin_y),
+                        width: f64::from(frame.width()),
+                        height: f64::from(frame.height()),
+                    },
+                    snow_media::geometry::PixelSize {
+                        width: frame.width(),
+                        height: frame.height(),
+                    },
+                )
+                .map_err(|_| CaptureError::BufferOverflow)?,
+            );
+        }
         self.window_runtime_mut()
             .output
             .store_output(key, seq, &frame, cache_output_frame);
@@ -1856,6 +1924,100 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn live_window_profile_is_validated_before_native_backend_creation() {
+        for (target, workload, fps) in [
+            (CaptureTarget::PrimaryMonitor, CaptureMode::Continuous, 30),
+            (
+                CaptureTarget::Window(WindowId::from_windows_handle(1)),
+                CaptureMode::Snapshot,
+                30,
+            ),
+            (
+                CaptureTarget::Window(WindowId::from_windows_handle(1)),
+                CaptureMode::Continuous,
+                0,
+            ),
+            (
+                CaptureTarget::Window(WindowId::from_windows_handle(1)),
+                CaptureMode::Continuous,
+                31,
+            ),
+        ] {
+            let result = CaptureSessionBuilder::new()
+                .target(target)
+                .with_options(CaptureOptions {
+                    workload,
+                    live_window_fps: Some(fps),
+                    ..Default::default()
+                })
+                .build();
+            assert!(matches!(result, Err(CaptureError::InvalidConfig(_))));
+        }
+    }
+
+    #[test]
+    fn live_window_profile_reaches_the_continuous_native_session() {
+        let state = Arc::new(Mutex::new(LifecycleState::default()));
+        let backend = Arc::new(LifecycleBackend {
+            monitor: MonitorId::from_parts(1, 2, 0, "live-window-fixture", true),
+            state: state.clone(),
+            native: true,
+        });
+        let mut session = CaptureSessionBuilder::new()
+            .target(CaptureTarget::Window(WindowId::from_windows_handle(42)))
+            .with_backend(backend)
+            .with_options(CaptureOptions {
+                workload: CaptureMode::Continuous,
+                live_window_fps: Some(30),
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        assert_eq!(state.lock().unwrap().live_profiles, [Some(30)]);
+        assert_eq!(session.prepare_target().unwrap().width, 4);
+        assert_eq!(session.capture().unwrap().dimensions(), (4, 4));
+        session.release_capture_access();
+        assert!(!state.lock().unwrap().active);
+    }
+
+    #[test]
+    fn live_window_physical_geometry_is_frozen_before_stream_delivery() {
+        for live_window_fps in [None, Some(30)] {
+            let backend = Arc::new(MockBackend::new(Arc::new(Mutex::new(Vec::new()))));
+            let mut session = CaptureSessionBuilder::new()
+                .target(CaptureTarget::Window(WindowId::from_windows_handle(42)))
+                .with_backend(backend)
+                .with_options(CaptureOptions {
+                    workload: CaptureMode::Continuous,
+                    live_window_fps,
+                    ..Default::default()
+                })
+                .build()
+                .unwrap();
+            let frame = session.capture_frame(None).unwrap();
+            let geometry = frame.metadata().capture_transform();
+            if live_window_fps.is_some() {
+                let geometry = geometry.unwrap();
+                assert_eq!(
+                    geometry.source.space,
+                    snow_media::geometry::DesktopSpace::PhysicalPixels
+                );
+                assert_eq!((geometry.source.x, geometry.source.y), (0.0, 0.0));
+                assert_eq!((geometry.source.width, geometry.source.height), (4.0, 4.0));
+                assert_eq!(
+                    geometry.output,
+                    snow_media::geometry::PixelSize {
+                        width: 4,
+                        height: 4
+                    }
+                );
+            } else {
+                assert!(geometry.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn invalid_exclusions_fail_before_backend_creation() {
         for options in [
             CaptureOptions {
@@ -1954,11 +2116,13 @@ mod tests {
     #[derive(Default)]
     struct LifecycleState {
         active: bool,
+        display_refreshes: usize,
         prewarm_calls: usize,
         capture_calls: usize,
         release_calls: usize,
         fail_capture: bool,
         cursor_visibility: Vec<bool>,
+        live_profiles: Vec<Option<u32>>,
     }
 
     struct LifecycleBackend {
@@ -1992,6 +2156,21 @@ mod tests {
     }
 
     impl MonitorCapturer for LifecycleCapturer {
+        fn retained_target_info(&self) -> Option<CaptureTargetInfo> {
+            self.state
+                .lock()
+                .unwrap()
+                .live_profiles
+                .last()
+                .copied()
+                .flatten()
+                .map(|_| CaptureTargetInfo {
+                    origin_x: 0,
+                    origin_y: 0,
+                    width: 4,
+                    height: 4,
+                })
+        }
         fn set_cursor_visible(&mut self, visible: bool) -> CaptureResult<()> {
             self.state.lock().unwrap().cursor_visibility.push(visible);
             Ok(())
@@ -2036,11 +2215,21 @@ mod tests {
     }
 
     impl CaptureBackend for LifecycleBackend {
+        fn refresh_display_configuration(&self) -> CaptureResult<()> {
+            self.state.lock().unwrap().display_refreshes += 1;
+            Ok(())
+        }
+
         fn create_target_capturer(
             &self,
             _target: &CaptureTarget,
-            _options: CaptureOptions,
+            options: CaptureOptions,
         ) -> CaptureResult<Option<Box<dyn MonitorCapturer>>> {
+            self.state
+                .lock()
+                .unwrap()
+                .live_profiles
+                .push(options.live_window_fps);
             Ok(self.native.then(|| {
                 Box::new(LifecycleCapturer {
                     state: Arc::clone(&self.state),
@@ -2661,6 +2850,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn region_plan_validates_display_freshness_before_reusing_cached_layout() -> CaptureResult<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DisplayRefreshBackend {
+            base: MockBackend,
+            generation: Mutex<CaptureResult<u64>>,
+            layout_reads: AtomicUsize,
+        }
+        impl CaptureBackend for DisplayRefreshBackend {
+            fn enumerate_monitors(&self) -> CaptureResult<Vec<MonitorId>> {
+                self.base.enumerate_monitors()
+            }
+            fn primary_monitor(&self) -> CaptureResult<MonitorId> {
+                self.base.primary_monitor()
+            }
+            fn create_monitor_capturer(
+                &self,
+                monitor: &MonitorId,
+            ) -> CaptureResult<Box<dyn MonitorCapturer>> {
+                self.base.create_monitor_capturer(monitor)
+            }
+            fn checked_display_generation(&self) -> CaptureResult<Option<u64>> {
+                self.generation.lock().unwrap().clone().map(Some)
+            }
+            fn monitor_layout(&self) -> CaptureResult<MonitorLayout> {
+                self.layout_reads.fetch_add(1, Ordering::SeqCst);
+                let generation = self.generation.lock().unwrap().clone()?;
+                Ok(mock_layout(
+                    &self.base.monitor,
+                    if generation == 1 { 0 } else { 1 },
+                    0,
+                    4,
+                    4,
+                ))
+            }
+        }
+        let backend = Arc::new(DisplayRefreshBackend {
+            base: MockBackend::new(Arc::new(Mutex::new(Vec::new()))),
+            generation: Mutex::new(Ok(1)),
+            layout_reads: AtomicUsize::new(0),
+        });
+        let input: Arc<dyn CaptureBackend> = backend.clone();
+        let region = CaptureRegion {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        };
+        let mut runtime = RegionCaptureRuntime::default();
+        runtime.prepare_plan(&input, &region)?;
+        assert_eq!(runtime.layout.layout.as_ref().unwrap().virtual_left, 0);
+
+        *backend.generation.lock().unwrap() = Err(CaptureError::AccessLost);
+        assert!(matches!(
+            runtime.prepare_plan(&input, &region),
+            Err(CaptureError::AccessLost)
+        ));
+        assert_eq!(backend.layout_reads.load(Ordering::SeqCst), 1);
+
+        *backend.generation.lock().unwrap() = Ok(2);
+        runtime.prepare_plan(&input, &region)?;
+        assert_eq!(runtime.layout.layout.as_ref().unwrap().virtual_left, 1);
+        runtime.prepare_plan(&input, &region)?;
+        assert_eq!(backend.layout_reads.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
     fn mock_layout(monitor: &MonitorId, x: i32, y: i32, width: u32, height: u32) -> MonitorLayout {
         MonitorLayout {
             monitors: vec![crate::region::MonitorGeometry {
@@ -2787,9 +3044,9 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_parallel_conversion_initializes_shared_pool_when_needed() {
+    fn snapshot_conversion_releases_workers_before_recording() {
         in_fresh_test_process(
-            "snapshot_parallel_conversion_initializes_shared_pool_when_needed",
+            "snapshot_conversion_releases_workers_before_recording",
             || {
                 let mut session =
                     lifecycle_session(Arc::new(Mutex::new(LifecycleState::default()))).unwrap();
@@ -2797,7 +3054,7 @@ mod tests {
                 session.capture_snapshot(false, Default::default()).unwrap();
                 assert!(!crate::convert::pool_initialized());
                 let workers = crate::convert::conversion_workers(usize::MAX);
-                let pixel_count = workers * 524_288;
+                let pixel_count = (workers * 131_072).max(524_288);
                 let source = [17, 29, 41, 53].repeat(pixel_count);
                 let mut destination = vec![0; source.len()];
                 crate::convert::convert_bgra_to_rgba(&source, &mut destination, pixel_count);
@@ -2806,29 +3063,88 @@ mod tests {
                         .chunks_exact(4)
                         .all(|pixel| pixel == [41, 29, 17, 53])
                 );
-                // A single-core process correctly keeps this conversion serial.
-                assert_eq!(crate::convert::pool_initialized(), workers > 1);
+                assert!(!crate::convert::pool_initialized());
+                let expected_exits = if workers > 1 { workers } else { 0 };
+                wait_for_conversion_workers_to_exit(expected_exits);
                 session.reset_to_prepared().unwrap();
+
+                let recording = continuous_pool_test_session();
                 assert_eq!(crate::convert::pool_initialized(), workers > 1);
+                drop(recording);
+                assert!(!crate::convert::pool_initialized());
+                wait_for_conversion_workers_to_exit(expected_exits * 2);
+            },
+        );
+    }
+
+    fn wait_for_conversion_workers_to_exit(expected: usize) {
+        use std::time::Duration;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::convert::pool_worker_exits() < expected && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(crate::convert::pool_worker_exits(), expected);
+    }
+
+    fn continuous_pool_test_session() -> CaptureSession {
+        let backend: Arc<dyn CaptureBackend> = Arc::new(LifecycleBackend {
+            monitor: MonitorId::from_parts(41, 43, 0, "lifecycle-monitor", true),
+            state: Arc::new(Mutex::new(LifecycleState::default())),
+            native: false,
+        });
+        CaptureSession::builder()
+            .target(CaptureTarget::PrimaryMonitor)
+            .with_backend(backend)
+            .capture_mode(CaptureMode::Continuous)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn continuous_capture_pool_lasts_until_the_last_session_closes() {
+        in_fresh_test_process(
+            "continuous_capture_pool_lasts_until_the_last_session_closes",
+            || {
+                assert!(!crate::convert::pool_initialized());
+                let workers = crate::convert::conversion_workers(usize::MAX);
+                let first = continuous_pool_test_session();
+                assert_eq!(crate::convert::pool_initialized(), workers > 1);
+                let second = continuous_pool_test_session();
+                if let (Some(first_pool), Some(second_pool)) =
+                    (&first._conversion_pool, &second._conversion_pool)
+                {
+                    assert!(Arc::ptr_eq(first_pool, second_pool));
+                }
+                drop(first);
+                assert_eq!(crate::convert::pool_initialized(), workers > 1);
+                let pixel_count = (workers * 131_072).max(524_288);
+                let source = [17, 29, 41, 53].repeat(pixel_count);
+                let mut destination = vec![0; source.len()];
+                crate::convert::convert_bgra_to_rgba(&source, &mut destination, pixel_count);
+                assert_eq!(&destination[..4], &[41, 29, 17, 53]);
+                drop(second);
+                assert!(!crate::convert::pool_initialized());
+
+                let reopened = continuous_pool_test_session();
+                assert_eq!(crate::convert::pool_initialized(), workers > 1);
+                drop(reopened);
+                assert!(!crate::convert::pool_initialized());
             },
         );
     }
 
     #[test]
-    fn continuous_conversion_pool_is_warmed_on_build() {
-        in_fresh_test_process("continuous_conversion_pool_is_warmed_on_build", || {
-            let backend: Arc<dyn CaptureBackend> = Arc::new(LifecycleBackend {
-                monitor: MonitorId::from_parts(41, 43, 0, "lifecycle-monitor", true),
-                state: Arc::new(Mutex::new(LifecycleState::default())),
-                native: false,
-            });
-            let _session = CaptureSession::builder()
-                .target(CaptureTarget::PrimaryMonitor)
-                .with_backend(backend)
-                .capture_mode(CaptureMode::Continuous)
-                .build()
-                .unwrap();
-            assert!(crate::convert::pool_initialized());
+    fn explicit_pool_warmup_outlives_the_capture_session() {
+        in_fresh_test_process("explicit_pool_warmup_outlives_the_capture_session", || {
+            assert!(!crate::convert::pool_initialized());
+            let session = continuous_pool_test_session();
+            crate::convert::warmup();
+            drop(session);
+            assert_eq!(
+                crate::convert::pool_initialized(),
+                crate::convert::conversion_workers(usize::MAX) > 1
+            );
         });
     }
 
@@ -2855,6 +3171,21 @@ mod tests {
         assert_eq!(session.active_capture_access_count(), 0);
         state.lock().unwrap().fail_capture = false;
         assert!(session.capture_snapshot(false, Default::default()).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_refreshes_the_session_backend_without_acquiring_a_frame() -> CaptureResult<()> {
+        let state = Arc::new(Mutex::new(LifecycleState::default()));
+        let mut session = lifecycle_session(Arc::clone(&state))?;
+        session.prewarm_environment()?;
+        assert_eq!(state.lock().unwrap().display_refreshes, 0);
+        session.recover_environment()?;
+        assert_eq!(session.active_capture_access_count(), 0);
+        let state = state.lock().unwrap();
+        assert_eq!(state.display_refreshes, 1);
+        assert_eq!(state.prewarm_calls, 2);
+        assert_eq!(state.capture_calls, 0);
         Ok(())
     }
 

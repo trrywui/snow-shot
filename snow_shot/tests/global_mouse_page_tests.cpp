@@ -1,3 +1,4 @@
+#include "snow_shot/presentation/components/mouseoperationrow.h"
 #include "snow_shot/presentation/globalmousetypes.h"
 #include "snow_shot/presentation/components/globalmouserow.h"
 #include "snow_shot/presentation/components/formfields.h"
@@ -26,6 +27,7 @@
 #include <QEvent>
 #include <QEnterEvent>
 #include <QHash>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLayout>
 #include <QListView>
@@ -104,6 +106,19 @@ void flushEvents() {
 
 class FakeSettingsBackend final : public settings::SettingsBackend {
   public:
+    snow_shot::mouse::Values bindings;
+    snow_shot::mouse::Bindings mouseBindings() const override {
+        return snow_shot::mouse::Bindings(bindings);
+    }
+    bool applyMouseOperation(snow_shot::mouse::Action action,
+                             snow_shot::mouse::Binding binding) override {
+        using namespace snow_shot::mouse;
+        const Values update{{definition(action).key(), encode(binding)}};
+        if (!changesValid(bindings, update))
+            return false;
+        bindings.insert(update);
+        return true;
+    }
     QVariant selectValue(settings::SettingsSelectBinding) const override {
         return {};
     }
@@ -249,7 +264,8 @@ class FakeSettingsBackend final : public settings::SettingsBackend {
         status.writeAvailable = true;
         return status;
     }
-    bool resetSection(settings::SettingsSectionReset reset) override {
+    settings::SettingsResetResult
+    resetSectionWithResults(settings::SettingsSectionReset reset) override {
         if (reset == settings::SettingsSectionReset::GlobalMouse) {
             m_combinations.clear();
             return true;
@@ -271,10 +287,14 @@ class GlobalMouseTranslator final : public QTranslator {
                       int) const override {
         if (QString::fromLatin1(context) ==
                 QStringLiteral("snow_shot::presentation::GlobalMouseManager") &&
-            QString::fromUtf8(sourceText) == QStringLiteral("Global mouse gestures are ready.")) {
+            QString::fromUtf8(sourceText) == QStringLiteral("Global mouse gestures are ready")) {
             return QStringLiteral("Globale Mausgesten sind bereit.");
         }
-        if (QString::fromLatin1(context) != QStringLiteral("GlobalMouseRow")) {
+        if (qstrcmp(context, "QObject") == 0 && qstrcmp(sourceText, "Unregister") == 0) {
+            return QStringLiteral("Zuordnung aufheben");
+        }
+        if (QString::fromLatin1(context) != QStringLiteral("GlobalMouseRow") &&
+            QString::fromLatin1(context) != QStringLiteral("MouseOperations")) {
             return {};
         }
         const QHash<QString, QString> translations{
@@ -285,6 +305,8 @@ class GlobalMouseTranslator final : public QTranslator {
             {QStringLiteral("Ctrl"), QStringLiteral("Strg")},
             {QStringLiteral("Control"), QStringLiteral("Strg")},
             {QStringLiteral("None"), QStringLiteral("Keine")},
+            {QStringLiteral("This mouse combination is assigned to %1"),
+             QStringLiteral("Diese Mauskombination ist %1 zugeordnet")},
             {QStringLiteral("Right-button drag"), QStringLiteral("Rechts ziehen")},
         };
         return translations.value(QString::fromUtf8(sourceText));
@@ -338,6 +360,145 @@ int selectCount(const QWidget& parent) {
     return count;
 }
 
+void mouseOperationsUseApplicationShortcutStyle() {
+    const auto& registry = settings::builtInSettingsRegistry();
+    FakeSettingsBackend backend;
+    settings::SettingsRuntimeSession session(registry, backend);
+    SettingsPageWidget shortcuts(registry, QStringLiteral("shortcuts-mouse"), session);
+    SettingsPageWidget operations(registry, QStringLiteral("mouse-operations"), session);
+    auto* shortcut = shortcuts.findChild<ShortcutKeyRow*>();
+    auto* mouse = operations.findChild<MouseOperationRow*>(settings::generatedObjectName(
+        QStringLiteral("settings-item"), QStringLiteral("mouse.screenshot.copy")));
+    require(shortcut && mouse, "both settings pages expose a binding row");
+    auto* shortcutLabel = shortcut->findChild<QLabel*>(QStringLiteral("shortcutTitleLabel"));
+    auto* mouseLabel = mouse->layout()->itemAt(0)->widget()->findChild<QLabel*>();
+    auto* shortcutButton = shortcut->findChild<ShortcutConfigurationButton*>();
+    auto* mouseButton = mouse->findChild<ShortcutConfigurationButton*>();
+    require(
+        mouseLabel && shortcutLabel && mouseButton && shortcutButton &&
+            mouseLabel->text() == mouse->accessibleName() + u':' &&
+            mouseLabel->font() == shortcutLabel->font() && mouse->height() == shortcut->height() &&
+            mouse->layout()->contentsMargins() == shortcut->layout()->contentsMargins() &&
+            mouse->layout()->spacing() == shortcut->layout()->spacing() &&
+            mouse->buttonStyle() == shortcut->buttonStyle() &&
+            mouseButton->buttonStyle() == shortcutButton->buttonStyle() &&
+            mouseButton->accentRole() == shortcutButton->accentRole() &&
+            mouseButton->height() == shortcutButton->height(),
+        "mouse operations use the compact application shortcut label, spacing, and button style");
+}
+
+void mouseOperationsPreventConflicts() {
+    namespace mouse = snow_shot::mouse;
+    const auto& registry = settings::builtInSettingsRegistry();
+    FakeSettingsBackend backend;
+    settings::SettingsRuntimeSession session(registry, backend);
+    SettingsPageWidget page(registry, QStringLiteral("mouse-operations"), session);
+    page.resize(900, 720);
+    page.show();
+    flushEvents();
+    require(!page.findChild<MouseOperationRow*>(settings::generatedObjectName(
+                QStringLiteral("settings-item"), QStringLiteral("mouse.screenshot.back"))),
+            "the mouse page omits the fixed Back action");
+    require(session.mouseBindings().match(mouse::Category::Screenshot,
+                                          {mouse::Kind::Click, Qt::RightButton}) ==
+                mouse::Action::Back,
+            "an unmodified screenshot right-click still matches Back");
+    auto* row = page.findChild<MouseOperationRow*>(settings::generatedObjectName(
+        QStringLiteral("settings-item"), QStringLiteral("mouse.pinned.close")));
+    require(row, "mouse close row exists");
+    auto* button = row->findChild<ShortcutConfigurationButton*>();
+    require(button, "mouse close row exposes the configuration button");
+    adqt::widgets::AdModal* modal = nullptr;
+    adqt::widgets::AdSelect* choice = nullptr;
+    adqt::widgets::AdSelect* mods = nullptr;
+    const auto openEditor = [&](bool keyboard = false) {
+        if (keyboard) {
+            require(row->focusPolicy() & Qt::TabFocus, "mouse rows participate in Tab navigation");
+            row->setFocus(Qt::TabFocusReason);
+            require(row->hasFocus(), "the mouse operation row accepts keyboard focus");
+            QKeyEvent press(QEvent::KeyPress, Qt::Key_Space, Qt::NoModifier);
+            QKeyEvent release(QEvent::KeyRelease, Qt::Key_Space, Qt::NoModifier);
+            QApplication::sendEvent(QApplication::focusWidget(), &press);
+            QApplication::sendEvent(QApplication::focusWidget(), &release);
+        } else {
+            button->click();
+        }
+        flushEvents();
+        modal = namedObject<adqt::widgets::AdModal>(*row, QStringLiteral("mouseOperationDialog"));
+        require(modal, "activating the mouse operation opens its configuration dialog");
+        choice = modal->contentWidget()->findChild<adqt::widgets::AdSelect*>(
+            QStringLiteral("mouseOperationChoice"));
+        mods = modal->contentWidget()->findChild<adqt::widgets::AdSelect*>(
+            QStringLiteral("mouseOperationModifiers"));
+        require(choice && mods, "mouse operation configuration has both fields");
+    };
+    openEditor(true);
+    require(mods->accessibleName() == QStringLiteral("Keyboard modifiers") &&
+                choice->accessibleName() == QStringLiteral("Mouse operation"),
+            "mouse operation selectors describe the modifiers and operation");
+    const auto choices = mouse::choices(mouse::Kind::Click);
+    choice->setCurrentValue(int(choices.indexOf({mouse::Kind::DoubleClick, Qt::RightButton})));
+    QLabel* conflictMessage = nullptr;
+    for (auto* label : modal->contentWidget()->findChildren<QLabel*>()) {
+        if (label->text().contains(QStringLiteral("This gesture is assigned to Menu "))) {
+            conflictMessage = label;
+            break;
+        }
+    }
+    require(!modal->acceptButton()->isEnabled() && conflictMessage &&
+                conflictMessage->text().endsWith(QStringLiteral("Unregister</a>")),
+            "the mouse conflict must name Menu and end with the action link without a period");
+    choice->setCurrentValue(int(choices.indexOf({mouse::Kind::Click, Qt::LeftButton})));
+    require(!modal->acceptButton()->isEnabled(), "unmodified left single-click is reserved");
+    choice->setCurrentValue(int(choices.indexOf({mouse::Kind::DoubleClick, Qt::RightButton})));
+    QKeyEvent unregister(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+    QApplication::sendEvent(conflictMessage, &unregister);
+    require(session.mouseBindings().get(mouse::Action::Menu) == mouse::Binding{} &&
+                modal->acceptButton()->isEnabled(),
+            "unregistering the Menu action clears its binding and revalidates the current gesture");
+    mods->setCurrentValues({int(Qt::ControlModifier)});
+    require(modal->acceptButton()->isEnabled(), "exact modified gesture is available");
+    modal->acceptButton()->click();
+    flushEvents();
+    require(backend.mouseBindings().get(mouse::Action::Close) ==
+                mouse::Binding{mouse::Kind::DoubleClick, Qt::RightButton, Qt::ControlModifier},
+            "confirm writes only the chosen action");
+    openEditor();
+    const int none = int(choices.indexOf(mouse::Binding{}));
+    choice->setCurrentValue(none);
+    require(mods->isEnabled() && mods->currentValues() == QVariantList{int(Qt::ControlModifier)},
+            "choosing None keeps the existing modifiers editable");
+    const QVariantList modifiers{int(Qt::ControlModifier), int(Qt::AltModifier)};
+    mods->setCurrentValues(modifiers);
+    require(modal->acceptButton()->isEnabled(), "modifiers can be saved with None");
+    modal->acceptButton()->click();
+    flushEvents();
+    require(backend.mouseBindings().get(mouse::Action::Close) ==
+                    mouse::Binding{mouse::Kind::None, Qt::NoButton,
+                                   Qt::ControlModifier | Qt::AltModifier} &&
+                button->text() == QStringLiteral("Unset") && button->toolTip() == button->text(),
+            "None preserves modifiers and the row shows that the action is unbound");
+    openEditor();
+    require(choice->currentValue() == none && mods->isEnabled() &&
+                mods->currentValues() == modifiers,
+            "reopening an unbound action restores the saved modifiers");
+    choice->setCurrentValue(int(choices.indexOf({mouse::Kind::Click, Qt::LeftButton})));
+    require(modal->acceptButton()->isEnabled(), "selecting a gesture uses the saved modifiers");
+    modal->acceptButton()->click();
+    flushEvents();
+    require(backend.mouseBindings().get(mouse::Action::Close) ==
+                mouse::Binding{mouse::Kind::Click, Qt::LeftButton,
+                               Qt::ControlModifier | Qt::AltModifier},
+            "the newly selected gesture is bound with both saved modifiers");
+#ifdef Q_OS_MACOS
+    const QString expected = QStringLiteral("Command+Option+Left-button single-click");
+#else
+    const QString expected = QStringLiteral("Ctrl+Alt+Left-button single-click");
+#endif
+    require(button->text() == expected,
+            "mouse operations show modifiers in their platform order with compact separators");
+}
+
 void globalMousePageRendersActionButtons() {
     const settings::SettingsRegistry& registry = settings::builtInSettingsRegistry();
     FakeSettingsBackend backend;
@@ -349,14 +510,19 @@ void globalMousePageRendersActionButtons() {
 
     const auto rows = page.findChildren<GlobalMouseRow*>();
     const auto dividers = page.findChildren<adqt::widgets::AdDivider*>();
-    require(rows.size() == 8, "Global mouse must render eight action rows");
+    require(rows.size() == 10, "Global mouse must render ten action rows");
     require(dividers.isEmpty(), "Global mouse action buttons must use the quick-action layout");
 
-    QStringList remainingTitles{
-        QStringLiteral("Copy to clipboard"), QStringLiteral("Pin to screen"),
-        QStringLiteral("Text recognition"),  QStringLiteral("Copy after text recognition"),
-        QStringLiteral("Text translation"),  QStringLiteral("Save as file"),
-        QStringLiteral("Quick save"),        QStringLiteral("Screen recording")};
+    QStringList remainingTitles{QStringLiteral("Screenshot"),
+                                QStringLiteral("Copy to clipboard"),
+                                QStringLiteral("Pin to screen"),
+                                QStringLiteral("Text recognition"),
+                                QStringLiteral("Copy after text recognition"),
+                                QStringLiteral("Text translation"),
+                                QStringLiteral("Save as file"),
+                                QStringLiteral("Quick save"),
+                                QStringLiteral("Screen recording"),
+                                QStringLiteral("Wheel menu")};
     for (GlobalMouseRow* row : rows) {
         auto* label = row->findChild<QLabel*>(QStringLiteral("globalMouseActionLabel"));
         auto* icon = row->findChild<QLabel*>(QStringLiteral("globalMouseActionIcon"));
@@ -384,6 +550,13 @@ void globalMousePageRendersActionButtons() {
                 row->devicePixelRatioF(), label->palette().color(QPalette::WindowText));
             require(icon->pixmap().toImage() == expected.toImage(),
                     "Quick save must display the supplied quick-save icon");
+        }
+        if (label->text() == QStringLiteral("Wheel menu")) {
+            const QPixmap expected = presentation::icons::renderTintedIconPixmap(
+                presentation::icons::custom::outlined::WheelMenu(), icon->size(),
+                row->devicePixelRatioF(), label->palette().color(QPalette::WindowText));
+            require(icon->pixmap().toImage() == expected.toImage(),
+                    "Wheel menu must display its dedicated icon");
         }
         require(remainingTitles.removeOne(label->text()),
                 "Global mouse rows must expose each declared action label exactly once");
@@ -460,13 +633,17 @@ void globalMouseModalEditsOnlyOnAcceptedUniquePairs() {
                 mouseButton->currentValues().isEmpty() && !modal->acceptButton()->isEnabled(),
             "an Unset mouse modal must default only Windows and require a mouse selection");
 
-#ifdef Q_OS_MACOS
     QStringList labels;
     for (const auto& item : activation->options())
         labels.push_back(item.label);
+#ifdef Q_OS_MACOS
     require(labels == QStringList{QStringLiteral("Command"), QStringLiteral("Control"),
                                   QStringLiteral("Option"), QStringLiteral("Shift")},
             "macOS must display physical native modifier names");
+#else
+    require(labels == QStringList{QStringLiteral("Windows"), QStringLiteral("Ctrl"),
+                                  QStringLiteral("Alt"), QStringLiteral("Shift")},
+            "Windows must display its native modifier names");
 #endif
     auto* form = modal->contentWidget()->findChild<adqt::widgets::AdForm*>(
         QStringLiteral("globalMouseConfigurationForm"));
@@ -570,8 +747,27 @@ void globalMouseModalEditsOnlyOnAcceptedUniquePairs() {
             "an empty activation-key selection must not be saved");
     require(modal->contentWidget()->height() == editorHeight,
             "changing validation messages must preserve the mouse editor height");
+    const QVariantList conflictKeys{QStringLiteral("shift"),
+                                    snow_shot::presentation::globalMouseActivationKeys().at(1)};
+    activation->setCurrentValues(conflictKeys);
+    mouseButton->setCurrentValue(saved.mouseButton);
+    const auto selectedConflictKeys = activation->currentValues();
+    require(validation->text().contains(QStringLiteral("assigned to Copy to clipboard")) &&
+                validation->text().endsWith(QStringLiteral("Unregister</a>")),
+            "global mouse feedback must name the owner and end with an Unregister link");
+    QKeyEvent unregister(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+    QApplication::sendEvent(validation, &unregister);
+    require(session.globalMouseCombination(Action::ScreenshotCopy).isUnset() &&
+                session.globalMouseCombination(Action::ScreenshotPinToScreen).isUnset() &&
+                modal->acceptButton()->isEnabled() && !validation->isVisible() &&
+                activation->currentValues() == selectedConflictKeys &&
+                mouseButton->currentValue() == saved.mouseButton,
+            "unregistering clears only the owner and keeps the combination awaiting confirmation");
     modal->rejectButton()->click();
     flushEvents();
+    require(session.globalMouseCombination(Action::ScreenshotCopy).isUnset() &&
+                session.globalMouseCombination(Action::ScreenshotPinToScreen).isUnset(),
+            "cancelling the editor keeps the old action cleared and discards the new combination");
 }
 
 void noneClearsAssignedMouseBinding() {
@@ -622,7 +818,7 @@ void noneClearsAssignedMouseBinding() {
             "clearing a binding must refresh its row");
 }
 
-void globalMouseAndGlobalHotkeyRowsSharePresentation() {
+void globalMouseAndGlobalShortcutRowsSharePresentation() {
     const auto& registry = settings::builtInSettingsRegistry();
     FakeSettingsBackend backend;
     settings::SettingsRuntimeSession session(registry, backend);
@@ -630,8 +826,8 @@ void globalMouseAndGlobalHotkeyRowsSharePresentation() {
     scheme.map.colorBgContainer = QColor(QStringLiteral("#e1eee5"));
     GlobalMouseRow mouse(QStringLiteral("Action"),
                          settings::SettingsGlobalMouseAction::ScreenshotCopy, session, scheme);
-    SettingsPageWidget globalHotkeysPage(registry, QStringLiteral("global-hotkeys"), session);
-    auto* quickRow = globalHotkeysPage.findChild<ShortcutKeyRow*>();
+    SettingsPageWidget globalShortcutsPage(registry, QStringLiteral("global-hotkeys"), session);
+    auto* quickRow = globalShortcutsPage.findChild<ShortcutKeyRow*>();
     require(quickRow != nullptr, "Quick Actions must provide an action row for comparison");
     // Isolate the real row from its page's layout and background during pixel comparison.
     quickRow->setParent(nullptr);
@@ -679,7 +875,7 @@ void globalMouseAndGlobalHotkeyRowsSharePresentation() {
     }
 }
 
-void globalMouseAndHotkeyTitlesRenderIdentically() {
+void globalMouseAndShortcutTitlesRenderIdentically() {
     const auto& registry = settings::builtInSettingsRegistry();
     FakeSettingsBackend backend;
     settings::SettingsRuntimeSession session(registry, backend);
@@ -770,6 +966,11 @@ void globalMouseLanguageAndThemeChangesRefreshOpenUi() {
             Action::ScreenshotCopy, {{snow_shot::presentation::globalMouseActivationKeys().at(1)},
                                      QStringLiteral("right_drag")}),
         "language test fixture must save a mouse combination");
+    require(session.applyGlobalMouseCombination(
+                Action::ScreenshotPinToScreen,
+                {{snow_shot::presentation::globalMouseActivationKeys().at(1)},
+                 QStringLiteral("left_drag")}),
+            "language test fixture must have a conflicting mouse combination");
     SettingsPageWidget page(registry, QStringLiteral("global-mouse"), session);
     page.resize(900, 720);
     page.show();
@@ -787,6 +988,10 @@ void globalMouseLanguageAndThemeChangesRefreshOpenUi() {
     auto* mouseButton =
         namedWidget<adqt::widgets::AdSelect>(QStringLiteral("globalMouseButtonSelect"));
 
+    mouseButton->setCurrentValue(QStringLiteral("left_drag"));
+    auto* feedback = namedWidget<QLabel>(QStringLiteral("globalMouseValidationMessage"));
+    require(feedback && feedback->text().endsWith(QStringLiteral("Unregister</a>")),
+            "the original conflict link is visible before switching language");
     GlobalMouseTranslator translator;
     require(QApplication::installTranslator(&translator), "Global mouse translator must install");
     flushEvents();
@@ -805,14 +1010,30 @@ void globalMouseLanguageAndThemeChangesRefreshOpenUi() {
                 mouseButton->options().at(1).label == QStringLiteral("Rechts ziehen") &&
                 mouseButton->options().last().label == QStringLiteral("Keine"),
             "language changes must refresh button and open-modal text without losing selection");
+    require(feedback->text().contains(QStringLiteral("Diese Mauskombination")) &&
+                feedback->text().endsWith(QStringLiteral("Zuordnung aufheben</a>")) &&
+                !modal->acceptButton()->isEnabled(),
+            "the open conflict and its link retranslate without losing the selected combination");
+
+    namespace mouse = snow_shot::mouse;
+    const Qt::MouseButton buttons[] = {Qt::LeftButton, Qt::RightButton, Qt::MiddleButton,
+                                       Qt::BackButton, Qt::ForwardButton};
+    for (size_t i = 0; i < std::size(buttons); ++i) {
+        const auto label = mouse::operationLabel({mouse::Kind::Drag, buttons[i]});
+        require(mouseButton->options().at(static_cast<qsizetype>(i)).label == label,
+                "both settings pages use the same localized drag labels for all five buttons");
+    }
 
     styles::ThemeColorScheme scheme = styles::ThemeManager::instance().themeColorScheme();
     scheme.map.colorText = QColor(QStringLiteral("#123456"));
+    scheme.map.colorLink = QColor(QStringLiteral("#214fa6"));
     page.applyTheme(scheme);
     auto* label = row->findChild<QLabel*>(QStringLiteral("globalMouseActionLabel"));
     require(label != nullptr &&
                 label->palette().color(QPalette::WindowText) == scheme.map.colorText,
             "theme changes must refresh Global mouse row presentation");
+    require(feedback->palette().color(QPalette::Link) == scheme.map.colorLink,
+            "theme changes recolor the open conflict link");
 
     QApplication::removeTranslator(&translator);
     flushEvents();
@@ -839,8 +1060,11 @@ void actionButtonPressDispatchesBeforeRelease() {
                          action = command.globalMouseAction;
                          ++requests;
                      });
-    auto* row = rowForTitle(page, QStringLiteral("Text recognition"));
-    require(row != nullptr, "OCR action button must exist");
+    auto* row = rowForTitle(page, QStringLiteral("Screenshot"));
+    auto* copyRow = rowForTitle(page, QStringLiteral("Copy to clipboard"));
+    require(row != nullptr && copyRow != nullptr &&
+                row->mapTo(&page, QPoint()).y() < copyRow->mapTo(&page, QPoint()).y(),
+            "Screenshot must appear above the other screenshot actions");
     const QPointF local(20, row->height() / 2);
     const auto sendMouse = [&](QWidget* target, QEvent::Type type, Qt::MouseButton button,
                                Qt::MouseButtons buttons) {
@@ -849,7 +1073,7 @@ void actionButtonPressDispatchesBeforeRelease() {
         QApplication::sendEvent(target, &event);
     };
     sendMouse(row, QEvent::MouseButtonPress, Qt::LeftButton, Qt::LeftButton);
-    require(requests == 1 && action == settings::SettingsGlobalMouseAction::ScreenshotOcr,
+    require(requests == 1 && action == settings::SettingsGlobalMouseAction::Screenshot,
             "left press must start the correct action before releasing, with no activation key");
     sendMouse(row, QEvent::MouseButtonRelease, Qt::LeftButton, Qt::NoButton);
     require(requests == 1, "releasing the action button must not dispatch another action");
@@ -939,6 +1163,9 @@ void builtInGlobalMouseResetRestoresDefaults() {
         const Combination custom{{snow_shot::presentation::globalMouseActivationKeys().at(2)},
                                  QStringLiteral("side_button_1_drag")};
         require(backend.applyGlobalMouseCombination(Action::ScreenshotCopy, {}) &&
+                    backend.globalMouseCombination(Action::Screenshot).isUnset() &&
+                    backend.applyGlobalMouseCombination(Action::Screenshot, custom) &&
+                    backend.globalMouseCombination(Action::Screenshot) == custom &&
                     backend.globalMouseCombination(Action::ScreenshotOcrCopy).isUnset() &&
                     backend.applyGlobalMouseCombination(Action::ScreenshotOcrCopy, custom) &&
                     backend.globalMouseCombination(Action::ScreenshotOcrCopy) == custom &&
@@ -947,24 +1174,31 @@ void builtInGlobalMouseResetRestoresDefaults() {
                     backend.globalMouseCombination(Action::ScreenRecording) == custom &&
                     backend.applyGlobalMouseCombination(Action::ScreenshotSave, custom) &&
                     backend.globalMouseCombination(Action::ScreenshotSave) == custom,
-                "Save as file must persist through the built-in backend");
+                "each custom combination must persist through the built-in backend");
         require(backend.resetSection(settings::SettingsSectionReset::GlobalMouse),
                 "built-in global mouse reset must succeed");
-        require(backend.globalMouseCombination(Action::ScreenshotCopy) ==
-                        Combination{{snow_shot::presentation::globalMouseActivationKeys().at(0)},
-                                    QStringLiteral("left_drag")} &&
-                    backend.globalMouseCombination(Action::ScreenshotFixed) ==
-                        Combination{{snow_shot::presentation::globalMouseActivationKeys().at(0)},
-                                    QStringLiteral("wheel_drag")} &&
-                    backend.globalMouseCombination(Action::ScreenshotOcr) ==
-                        Combination{{snow_shot::presentation::globalMouseActivationKeys().at(0)},
-                                    QStringLiteral("right_drag")} &&
+#ifdef Q_OS_MACOS
+        const Combination copyDefault;
+        const Combination fixedDefault;
+        const Combination ocrDefault;
+#else
+        const Combination copyDefault{{snow_shot::presentation::globalMouseActivationKeys().at(0)},
+                                      QStringLiteral("left_drag")};
+        const Combination fixedDefault{{snow_shot::presentation::globalMouseActivationKeys().at(0)},
+                                       QStringLiteral("wheel_drag")};
+        const Combination ocrDefault{{snow_shot::presentation::globalMouseActivationKeys().at(0)},
+                                     QStringLiteral("right_drag")};
+#endif
+        require(backend.globalMouseCombination(Action::Screenshot).isUnset() &&
+                    backend.globalMouseCombination(Action::ScreenshotCopy) == copyDefault &&
+                    backend.globalMouseCombination(Action::ScreenshotPinToScreen) == fixedDefault &&
+                    backend.globalMouseCombination(Action::ScreenshotOcr) == ocrDefault &&
                     backend.globalMouseCombination(Action::ScreenshotOcrCopy).isUnset() &&
                     backend.globalMouseCombination(Action::ScreenshotTranslation).isUnset() &&
                     backend.globalMouseCombination(Action::ScreenshotSave).isUnset() &&
                     backend.globalMouseCombination(Action::ScreenshotQuickSave).isUnset() &&
                     backend.globalMouseCombination(Action::ScreenRecording).isUnset(),
-                "reset must restore the three Windows bindings and clear the other actions");
+                "reset must restore platform mouse defaults and clear the other actions");
     }
     applicationStorage.shutdown();
 }
@@ -1004,10 +1238,12 @@ int main(int argc, char** argv) {
     QCoreApplication::setOrganizationName(QStringLiteral("SnowShotTests"));
     QCoreApplication::setApplicationName(QStringLiteral("global-mouse-page-tests"));
     globalMousePermissionGuidance();
+    mouseOperationsUseApplicationShortcutStyle();
+    mouseOperationsPreventConflicts();
     globalMousePageRendersActionButtons();
     noneClearsAssignedMouseBinding();
-    globalMouseAndGlobalHotkeyRowsSharePresentation();
-    globalMouseAndHotkeyTitlesRenderIdentically();
+    globalMouseAndGlobalShortcutRowsSharePresentation();
+    globalMouseAndShortcutTitlesRenderIdentically();
     globalMouseModalEditsOnlyOnAcceptedUniquePairs();
     globalMouseLanguageAndThemeChangesRefreshOpenUi();
     globalMousePopupStaysAboveModalDuringLayout();

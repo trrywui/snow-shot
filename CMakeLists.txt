@@ -37,7 +37,7 @@ snow_require_msvc_version()
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/SnowWindowsArchitecture.cmake")
 snow_configure_windows_architecture()
 
-set(SNOW_SHOT_VERSION "1.4.3")
+set(SNOW_SHOT_VERSION "1.6.9")
 set(SNOW_SHOT_UPSTREAM_VERSION "${SNOW_SHOT_VERSION}")
 set(SNOW_SHOT_MACOS_BUILD_VERSION "${SNOW_SHOT_VERSION}")
 if(SNOW_APPS_MACOS14_PERSONAL)
@@ -121,7 +121,6 @@ option(SNOW_APPS_BUILD_ANT_DESIGN_QT "Build the Ant Design Qt libraries." ON)
 option(SNOW_APPS_BUILD_SNOW_IMAGE "Build the Snow Image library." ON)
 option(SNOW_APPS_BUILD_DRAW_ENGINE "Build the Snow Draw Engine Qt library." ON)
 option(SNOW_APPS_BUILD_DRAW_ENGINE_DEMO "Build the Snow Draw Engine Qt demo." OFF)
-option(SNOW_APPS_BUILD_IMAGE_VIEWER "Build Snow Image Viewer." ON)
 option(SNOW_APPS_BUILD_SNOW_SHOT "Build Snow Shot." ON)
 set(_snow_mini_default ${SNOW_APPS_BUILD_SNOW_SHOT})
 if(APPLE AND NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
@@ -180,6 +179,8 @@ endif()
 
 set(SNOW_APPS_API_BASE_URL "" CACHE STRING
     "Default Snow Shot API base URL. Set explicitly for reproducible builds.")
+set(SNOW_APPS_FREE_TRANSLATION_API_BASE_URL "" CACHE STRING
+    "Free translation API base URL. Set explicitly by the build preset.")
 set(SNOW_RUST_CARGO_TARGET_DIR
     "${CMAKE_BINARY_DIR}/cargo"
     CACHE PATH
@@ -190,8 +191,7 @@ set(SNOW_RUST_RELEASE_PROFILE "release" CACHE STRING
 snow_workspace_configure_paths()
 # Resolve imported metadata before configuring codecs, CRT linkage, or creating
 # any workspace targets. Subprojects also use this contract when built alone.
-if(SNOW_APPS_BUILD_ANT_DESIGN_QT OR SNOW_APPS_BUILD_DRAW_ENGINE OR
-   SNOW_APPS_BUILD_IMAGE_VIEWER OR SNOW_APPS_BUILD_SNOW_SHOT)
+if(SNOW_APPS_BUILD_ANT_DESIGN_QT OR SNOW_APPS_BUILD_DRAW_ENGINE OR SNOW_APPS_BUILD_SNOW_SHOT)
     snow_find_qt(COMPONENTS Core Gui GLOBAL)
 endif()
 snow_workspace_configure_options()
@@ -218,7 +218,7 @@ if(NOT DEFINED SNOW_IMAGE_PROFILE OR SNOW_IMAGE_PROFILE STREQUAL "")
         "Snow Image codec profile used by the workspace." FORCE)
 endif()
 set(_snow_workspace_all_image_codecs
-    PNG JPEG GIF ICON XBITMAP SVG HEIF JXL EXR WEBP
+    PNG JPEG GIF ICON XBITMAP SVG HEIF JXL EXR WEBP TIFF
 )
 if(SNOW_IMAGE_PROFILE STREQUAL "full")
     set(_snow_workspace_image_codecs
@@ -227,7 +227,7 @@ if(SNOW_IMAGE_PROFILE STREQUAL "full")
 elseif(SNOW_APPS_BUILD_SNOW_SHOT)
     # Keep Snow Shot's raster export codecs and animated pin decoders in the
     # minimal workspace configuration as well as the full profile.
-    set(_snow_workspace_image_codecs PNG JPEG GIF HEIF JXL WEBP)
+    set(_snow_workspace_image_codecs PNG JPEG GIF HEIF JXL WEBP TIFF)
 else()
     set(_snow_workspace_image_codecs)
 endif()
@@ -281,9 +281,6 @@ if(SNOW_APPS_BUILD_SNOW_SHOT)
         "${CMAKE_CURRENT_SOURCE_DIR}/snow-crates/crates/snow-recording-effects-c/include")
 endif()
 
-if(SNOW_APPS_BUILD_IMAGE_VIEWER AND NOT SNOW_APPS_BUILD_SNOW_IMAGE)
-    message(FATAL_ERROR "SNOW_APPS_BUILD_IMAGE_VIEWER requires SNOW_APPS_BUILD_SNOW_IMAGE=ON")
-endif()
 if(SNOW_APPS_BUILD_ANT_DESIGN_QT AND NOT SNOW_APPS_BUILD_SNOW_IMAGE)
     message(FATAL_ERROR "SNOW_APPS_BUILD_ANT_DESIGN_QT requires SNOW_APPS_BUILD_SNOW_IMAGE=ON")
 endif()
@@ -319,8 +316,7 @@ if(SNOW_APPS_BUILD_ANT_DESIGN_QT)
     # Development, benchmarks and other apps keep the public library's full pack.
     if(SNOW_APPS_ENABLE_RELEASE_SIZE_OPTIMIZATION AND
        SNOW_APPS_BUILD_SNOW_SHOT AND SNOW_APPS_PACKAGE_SNOW_SHOT AND
-       NOT SNOW_APPS_BUILD_TESTS AND NOT SNOW_APPS_BUILD_BENCHMARKS AND
-       NOT SNOW_APPS_BUILD_IMAGE_VIEWER)
+       NOT SNOW_APPS_BUILD_TESTS AND NOT SNOW_APPS_BUILD_BENCHMARKS)
         set(ADQT_ICON_USAGE_ROOTS
             "${CMAKE_CURRENT_SOURCE_DIR}/snow_shot/src"
             "${CMAKE_CURRENT_SOURCE_DIR}/snow_shot/include"
@@ -344,16 +340,6 @@ if(SNOW_APPS_BUILD_DRAW_ENGINE)
     add_subdirectory(snow_draw_engine_qt "${CMAKE_BINARY_DIR}/snow_draw_engine_qt")
 endif()
 
-if(SNOW_APPS_BUILD_IMAGE_VIEWER)
-    set(SNOW_IMAGE_VIEWER_BUILD_TESTS ${SNOW_APPS_BUILD_TESTS} CACHE BOOL
-        "Build Snow Image Viewer tests." FORCE)
-    set(SNOW_IMAGE_VIEWER_STRICT_COMPILE ${SNOW_APPS_STRICT_COMPILE} CACHE BOOL
-        "Strict Snow Image Viewer compilation." FORCE)
-    set(SNOW_IMAGE_VIEWER_VCPKG_ROOT "${SNOW_VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}"
-        CACHE PATH "Root-managed vcpkg installation used for runtime staging." FORCE)
-    add_subdirectory(snow_image_viewer "${CMAKE_BINARY_DIR}/snow_image_viewer")
-endif()
-
 if(SNOW_APPS_BUILD_SNOW_SHOT)
     set(SNOW_SHOT_BUILD_TESTS ${SNOW_APPS_BUILD_TESTS} CACHE BOOL
         "Build Snow Shot tests." FORCE)
@@ -367,6 +353,8 @@ if(SNOW_APPS_BUILD_SNOW_SHOT)
         "Link Snow Shot against a static Qt build." FORCE)
     set(SNOW_SHOT_API_BASE_URL "${SNOW_APPS_API_BASE_URL}" CACHE STRING
         "Snow Shot API base URL." FORCE)
+    set(SNOW_SHOT_FREE_TRANSLATION_API_BASE_URL "${SNOW_APPS_FREE_TRANSLATION_API_BASE_URL}" CACHE STRING
+        "Free translation API base URL." FORCE)
     set(SNOW_SHOT_LIBCLANG_DIR "${SNOW_LIBCLANG_BIN_DIR}" CACHE PATH
         "Directory containing libclang.dll for Rust bindgen." FORCE)
     set(SNOW_SHOT_FFMPEG_BIN_DIR "${SNOW_FFMPEG_ROOT}/bin" CACHE PATH
@@ -475,6 +463,7 @@ if(NOT TARGET snow-benchmarks)
         snow-shot-scrolling-preview-benchmark
         snow-shot-scrolling-result-async-benchmark
         snow-shot-scrolling-image-performance-benchmark
+        snow-shot-scrolling-corpus-performance-benchmark
     )
         if(TARGET ${_snow_benchmark})
             add_dependencies(snow-benchmarks ${_snow_benchmark})
@@ -560,7 +549,18 @@ if(SNOW_APPS_PACKAGE_SNOW_SHOT AND NOT APPLE AND
     set(CPACK_NSIS_CONTACT "${SNOW_SHOT_SUPPORT_EMAIL}")
     set(CPACK_VERBATIM_VARIABLES ON)
     include(cmake/SnowShotPackageCompression.cmake)
-    snow_shot_apply_nsis_compression()
+    option(SNOW_SHOT_USE_7Z_PAYLOAD "Use executable-aware 7z installer payload compression." ON)
+    if(SNOW_SHOT_USE_7Z_PAYLOAD)
+        include(cmake/SnowShotInstallerPayload.cmake)
+        snow_shot_add_installer_payload()
+        add_dependencies(snow_shot snow-shot-payload-extractor)
+        if(TARGET snow_shot_mini)
+            add_dependencies(snow_shot_mini snow-shot-payload-extractor)
+        endif()
+        snow_shot_apply_nsis_compression(PAYLOAD)
+    else()
+        snow_shot_apply_nsis_compression()
+    endif()
     include(cmake/SnowShotInstaller.cmake)
     include(CPack)
 endif()

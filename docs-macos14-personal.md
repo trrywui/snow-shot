@@ -1,7 +1,7 @@
 # Snow Shot Intel macOS 维护分支
 
-正式名称为 **Snow Shot**，版本 **1.1.7+up.1.4.3**，Bundle ID 为 `io.github.trrywui.snowshot`。
-最低系统为 macOS 14.4，架构为 x86_64。由 trrywui 维护，源自 mg-chao/snow-apps 的 `17fad782a3f9`。
+正式名称为 **Snow Shot**，版本 **1.1.8+up.1.6.9**，Bundle ID 为 `io.github.trrywui.snowshot`。
+最低系统为 macOS 14.4，架构为 x86_64。由 trrywui 维护，源自 mg-chao/snow-shot 的 `16e874fd8a07`。
 
 ## 构建隔离
 
@@ -43,16 +43,16 @@ bash scripts/macos14-personal.sh package
 `macos14-personal-jpeg` feature 使 TurboJPEG 与静态 Qt 的 JPEG v8 ABI 一致，不应删除。
 
 ```text
-.tools/macos14-personal/artifacts/1.1.7+up.1.4.3/Snow Shot.app
-.tools/macos14-personal/artifacts/1.1.7+up.1.4.3/snow-shot-1.1.7+up.1.4.3-intel.dmg
-.tools/macos14-personal/artifacts/1.1.7+up.1.4.3/snow-shot-1.1.7+up.1.4.3-intel.dmg.sha256
+.tools/macos14-personal/artifacts/1.1.8+up.1.6.9/Snow Shot.app
+.tools/macos14-personal/artifacts/1.1.8+up.1.6.9/snow-shot-1.1.8+up.1.6.9-intel.dmg
+.tools/macos14-personal/artifacts/1.1.8+up.1.6.9/snow-shot-1.1.8+up.1.6.9-intel.dmg.sha256
 ```
 
 打包保留 OCR 模型、许可证和第三方声明，并验证签名、Mach-O 系统依赖及最低版本。
 不覆盖已有同版本产物；重打包前先移动对应版本目录保存回退材料。
 
 版本唯一配置为 `snow_shot/packaging/macos/maintained-release.json`。
-应用和 Git 标签使用完整 SemVer；macOS 数字版本为 `1.1.7`，内部构建号为 `9`。
+应用和 Git 标签使用完整 SemVer；macOS 数字版本为 `1.1.8`，内部构建号为 `10`。
 后续发布递增维护版本及构建号，上游版本需与根构建声明一致。
 
 ## 固定签名与覆盖升级权限
@@ -96,7 +96,7 @@ python3 scripts/macos14-signing.py verify --app '/path/to/Snow Shot.app'
 构建、清理和打包均不修改 `/Applications` 或已安装应用的数据和权限。
 维护者要求手动安装；助手不得为了发布验收替换本机应用。
 发行验证区分安装包签名连续性与实际权限继承，后者由维护者手动覆盖升级后验证。
-新配置恢复上游开机启动默认值，用户可自行关闭。
+新配置采用上游默认值：登录时启动关闭；现有登录项以系统状态为准。
 
 开发时可隔离运行：
 
@@ -127,7 +127,7 @@ bash scripts/macos14-personal.sh test availability::
 bash scripts/macos14-personal.sh test capabilities::
 ```
 
-翻译使用 `translations` 模式提取，再补齐全部英文、简体中文、繁体中文目录。
+翻译使用 `translations` 模式提取，再补齐全部英文、简体中文、繁体中文、俄文目录。
 `configure-tests` 只开启测试目标供 `build-target` 按名称构建，不运行全量测试。
 `probe` 只验证 Qt / AppKit 初始化，不能代替截图、贴图、快捷键和睡眠恢复等交互验收。
 基准测试只使用 `performance` 配置和相关目标。
@@ -177,6 +177,28 @@ bash scripts/macos14-personal.sh test capabilities::
 不自动重新启动整次截图。保留 Qt ID、后端 ID、变化计数及刷新耗时的临时诊断，
 不增加轮询、截图保活或 OCR 常驻。若 Qt 当前信息仍旧或系统通知没有被观察到，
 本次修复不保证恢复；需要真实睡眠场景记录继续验证。
+
+## 上游 1.6.9 集成（1.1.8）
+
+完整合并稳定标签 `v1.6.9_snow-shot`，保留上游历史。截图恢复统一使用上游的
+`ScreensDidWake` 通知、GUI / worker 布局版本和截图前按需刷新；移除 1.1.7 的
+Rust 外层布局代数、自建系统唤醒监听及对应诊断 FFI。原有后端内部拓扑检查、
+固定布局与帧一致性检查、Qt / 后端 ID 与几何匹配及过期请求过滤继续使用上游实现。
+不增加截图失败后自动重新启动整次截图的逻辑。
+
+临时追踪继续保留：快捷键和派发、截图入口、Qt / 后端屏幕 ID、匹配失败原因、
+布局版本、刷新耗时、后端错误及取消 / 呈现 / 过期结果。布局版本通过 `refresh_id`
+记录，不再记录已移除的外层 Rust 代数；后台刷新与截图按版本关联。仍需维护者
+明确要求后再集中删除临时追踪，保留应用原有错误日志和崩溃诊断。
+
+保持默认 30 Hz 呈现上限和放大镜装饰缓存。自动贴图 OCR、自动二维码识别、模型
+热启动默认关闭；OCR 常驻继续采用上游可配置默认值，用户已关闭的偏好须持久保留。
+官方 Sparkle 自动更新不编入维护版，不查询或安装官方包；维护版继续手动更新。
+上游新版登录项实现不在启动时自动注册，也不再读写旧初始化标记；现有系统注册
+仍由系统状态决定。原有独立 Bundle ID、数据目录、固定签名及 macOS 14.4 下限不变。
+
+自动化回归不模拟真实休眠，也不代替维护者覆盖安装、权限继承及长期闲置试用。
+实际验证结果见 `reports/upstream-1.6.9-20261130/README.md`。
 
 ## 内存和 CPU 采样
 

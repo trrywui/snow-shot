@@ -31,6 +31,7 @@ pub enum SnowActiveTool {
     Angle = 18,
     Magnifier = 19,
     SpeechBubble = 20,
+    Bracket = 21,
 }
 
 impl SnowActiveTool {
@@ -75,6 +76,8 @@ pub enum SnowStyleToolbarSource {
     SelectedMagnifier = 31,
     DefaultSpeechBubble = 32,
     SelectedSpeechBubble = 33,
+    DefaultBracket = 34,
+    SelectedBracket = 35,
 }
 
 impl SnowStyleToolbarSource {
@@ -159,6 +162,10 @@ snow_c_enum! {
         M = 2,
         Km = 3,
         Mm = 4,
+        Pt = 5,
+        In = 6,
+        Ft = 7,
+        Um = 8,
     }
 }
 
@@ -177,6 +184,12 @@ snow_c_enum! {
         Directed = 0,
         Interior = 1,
     }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SnowBracketStyle {
+    pub stroke: SnowColorRgba8,
+    pub stroke_width: f64,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -527,10 +540,24 @@ pub struct SnowStyleToolbarState {
     pub distance_style: SnowDistanceStyle,
     pub distance_style_mixed: u32,
     pub angle_style: SnowAngleStyle,
+    pub bracket_style: SnowBracketStyle,
     pub angle_style_mixed: u32,
+    pub bracket_style_mixed: u32,
     pub distance_measured_length: f64,
     pub magnifier_style: SnowMagnifierStyle,
     pub magnifier_style_mixed: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SnowTextAndArrowCreationStyles {
+    pub text: SnowTextStyle,
+    pub serial_number_text: SnowTextStyle,
+    pub speech_bubble_text: SnowTextStyle,
+    pub shape_text: SnowTextStyle,
+    pub arrow_text: SnowTextStyle,
+    pub arrow: SnowShapeStyle,
+    pub serial_number_arrow: SnowShapeStyle,
 }
 
 #[repr(C)]
@@ -552,6 +579,7 @@ pub struct SnowStyleDefaults {
     pub spotlight_shape: SnowRectangleShape,
     pub distance: SnowDistanceStyle,
     pub angle: SnowAngleStyle,
+    pub bracket: SnowBracketStyle,
     pub spotlight_corner_radii: SnowCornerRadii,
     pub magnifier: SnowMagnifierStyle,
     pub speech_bubble: SnowShapeStyle,

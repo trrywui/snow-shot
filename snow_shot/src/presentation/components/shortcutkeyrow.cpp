@@ -5,6 +5,7 @@
 
 #include "snow_shot/shortcuts/shortcutrecorder.h"
 #include "snow_shot/presentation/components/infotooltipicon.h"
+#include "snow_shot/presentation/components/icons/snowshoticons.h"
 #include "snow_shot/presentation/components/shortcutconfigurationbutton.h"
 #include "snow_shot/presentation/styles/mainwindowcomponenttoken.h"
 #include "snow_shot/presentation/styles/thememanager.h"
@@ -35,6 +36,7 @@
 #include <QPainter>
 #include <QPaintEvent>
 #include <QPainterPath>
+#include <QPalette>
 #include <QPen>
 #include <QPixmap>
 #include <QPointer>
@@ -51,6 +53,9 @@
 
 namespace {
 namespace outlined_icons = adqt::icons::antd::outlined;
+namespace fields = snow_shot::presentation::components::form_fields;
+using snow_shot::presentation::GlobalShortcutFailureReason;
+using snow_shot::presentation::ShortcutConflictOwner;
 
 QString cssColor(const QColor& color) {
     if (color.alpha() == 255) {
@@ -86,8 +91,14 @@ QColor registrationStatusColor(snow_shot::presentation::GlobalShortcutStatus sta
 }
 
 constexpr int SHORTCUT_CONFIG_MODAL_WIDTH = 520;
-constexpr int SHORTCUT_KEY_TEXT_MAX_WIDTH = 200;
-constexpr int COMPACT_SHORTCUT_KEY_TEXT_MAX_WIDTH = 100;
+
+#ifdef Q_OS_MACOS
+constexpr auto CONFLICT_FOCUS_KEY = Qt::Key_Meta;
+constexpr auto CONFLICT_FOCUS_MODIFIER = Qt::MetaModifier;
+#else
+constexpr auto CONFLICT_FOCUS_KEY = Qt::Key_Control;
+constexpr auto CONFLICT_FOCUS_MODIFIER = Qt::ControlModifier;
+#endif
 
 class ShortcutRegistrationSuspensionGuard final : public QObject {
   public:
@@ -414,11 +425,14 @@ class ShortcutKeyConfigContent final : public QWidget {
         std::function<snow_shot::presentation::GlobalShortcutValidationResult(
             const snow_shot::shortcuts::ShortcutBinding&)>
             shortcutValidator,
+        const std::function<QString(const ShortcutConflictOwner&)>& conflictTitle,
+        const ShortcutKeyRowConfig::ConflictClearer& clearConflict,
         ShortcutKeyRowConfig::ValidationScope validationScope, bool allowModifierOnlyAlt,
         QWidget* parent = nullptr)
         : QWidget(parent), m_colorScheme(colorScheme),
           m_maxShortcutCount(std::max(1, maxShortcutCount)),
-          m_shortcutValidator(std::move(shortcutValidator)), m_validationScope(validationScope),
+          m_shortcutValidator(std::move(shortcutValidator)), m_conflictTitle(conflictTitle),
+          m_clearConflict(clearConflict), m_validationScope(validationScope),
           m_allowModifierOnlyAlt(allowModifierOnlyAlt) {
         setObjectName(QStringLiteral("shortcutConfigContent"));
         setFocusPolicy(Qt::StrongFocus);
@@ -433,7 +447,7 @@ class ShortcutKeyConfigContent final : public QWidget {
         m_keyListLayout->setSpacing(metric.margin);
         rootLayout->addLayout(m_keyListLayout);
 
-        m_addButton = new adqt::widgets::AdButton(QObject::tr("Add key config"), this);
+        m_addButton = new adqt::widgets::AdButton(QObject::tr("Add key configuration"), this);
         m_addButton->setObjectName(QStringLiteral("shortcutConfigAddButton"));
         m_addButton->setButtonStyle(adqt::widgets::AdButton::ButtonStyle::Dashed);
         m_addButton->setAccentRole(adqt::widgets::AdButton::AccentRole::Primary);
@@ -520,17 +534,36 @@ class ShortcutKeyConfigContent final : public QWidget {
     }
 
     void retranslateUi() {
-        m_addButton->setText(QObject::tr("Add key config"));
+        m_addButton->setText(QObject::tr("Add key configuration"));
         if (!m_validationMessage.isEmpty()) {
-            m_validationMessage = shortcutValidationMessage(m_rejectedValidation,
-                                                            m_rejectedShortcut, m_validationScope);
+            updateValidationMessage();
         }
         rebuildKeyConfigRows();
     }
 
+    void unregisterConflict() {
+        if (!canUnregisterConflict() || !m_shortcutValidator) {
+            return;
+        }
+        const auto shortcut = m_rejectedShortcut;
+        const auto expectedOwner = m_rejectedValidation.conflictOwner;
+        const auto current = m_shortcutValidator(shortcut);
+        const bool failed = !current.supported && current.conflictOwner == expectedOwner &&
+                            !m_clearConflict(expectedOwner, current.binding);
+        validateRecordedShortcut(shortcut);
+        const bool hasConflict = canUnregisterConflict();
+        m_unregisterFailed = failed && hasConflict;
+        if (!hasConflict) {
+            setFocus(Qt::OtherFocusReason);
+        }
+        ensureKeyboardGrabbed();
+        rebuildKeyConfigRows();
+    }
+
     std::function<void(bool)> acceptanceAvailabilityChanged;
-    std::function<void(const QString&)> validationFeedbackChanged;
+    std::function<void(const QStringList&, bool)> validationFeedbackChanged;
     std::function<void()> draftValueChanged;
+    QPointer<QLabel> conflictFeedback;
 
   private:
     snow_shot::shortcuts::ShortcutBindingList collectShortcuts(bool includePending) const {
@@ -589,6 +622,18 @@ class ShortcutKeyConfigContent final : public QWidget {
             return;
         }
 
+        // Control on its own is unavailable as a binding in this recorder.
+        if (event->key() == CONFLICT_FOCUS_KEY && canUnregisterConflict()) {
+            m_altTapPending = false;
+            if (!event->isAutoRepeat()) {
+                m_conflictFocusPending = event->modifiers() == Qt::NoModifier ||
+                                         event->modifiers() == CONFLICT_FOCUS_MODIFIER;
+            }
+            event->accept();
+            return;
+        }
+        m_conflictFocusPending = false;
+
         if (m_allowModifierOnlyAlt && event->key() == Qt::Key_Alt && event->isAutoRepeat()) {
             event->accept();
             return;
@@ -609,6 +654,11 @@ class ShortcutKeyConfigContent final : public QWidget {
         if (m_recordingConfigIndex >= 0) {
             if (m_printScreenRecorder != nullptr) {
                 m_printScreenRecorder->handleKeyEvent(*event);
+            }
+            if (event->key() == CONFLICT_FOCUS_KEY && !event->isAutoRepeat() &&
+                std::exchange(m_conflictFocusPending, false) && canUnregisterConflict() &&
+                conflictFeedback) {
+                conflictFeedback->setFocus(Qt::ShortcutFocusReason);
             }
             if (m_allowModifierOnlyAlt && m_altTapPending && event->key() == Qt::Key_Alt &&
                 !event->isAutoRepeat()) {
@@ -730,6 +780,7 @@ class ShortcutKeyConfigContent final : public QWidget {
 
     void startRecording(int configIndex) {
         m_printScreenRecorder.reset();
+        m_unregisterFailed = false;
         for (KeyConfig& keyConfig : m_keyConfigs) {
             if (keyConfig.index == configIndex) {
                 keyConfig.binding = {};
@@ -765,6 +816,7 @@ class ShortcutKeyConfigContent final : public QWidget {
 
     void releaseInputCapture() {
         m_printScreenRecorder.reset();
+        m_conflictFocusPending = false;
         if (m_keyboardGrabbed) {
             releaseKeyboard();
             m_keyboardGrabbed = false;
@@ -773,6 +825,7 @@ class ShortcutKeyConfigContent final : public QWidget {
 
     void stopRecording() {
         releaseInputCapture();
+        m_unregisterFailed = false;
         m_recordingConfigIndex = -1;
         m_altTapPending = false;
         m_pendingShortcut = {};
@@ -794,6 +847,13 @@ class ShortcutKeyConfigContent final : public QWidget {
                     rebuildKeyConfigRows();
                 });
         }
+        if (canUnregisterConflict()) {
+            if (m_keyboardGrabbed) {
+                releaseKeyboard();
+                m_keyboardGrabbed = false;
+            }
+            return;
+        }
         if (!m_keyboardGrabbed) {
             grabKeyboard();
             m_keyboardGrabbed = true;
@@ -804,7 +864,13 @@ class ShortcutKeyConfigContent final : public QWidget {
         if (m_printScreenRecorder != nullptr) {
             m_printScreenRecorder->cancelPendingCapture();
         }
+        m_unregisterFailed = false;
+        m_conflictFocusPending = false;
         if (isModifierOnlyKey(event.key()) && !modifierOnlyAltRelease) {
+            if (canUnregisterConflict()) {
+                // Keep the current action reachable while starting a keyboard focus gesture.
+                return;
+            }
             m_pendingShortcut = {};
             m_rejectedShortcut = {};
             m_validationMessage.clear();
@@ -818,6 +884,11 @@ class ShortcutKeyConfigContent final : public QWidget {
             snow_shot::shortcuts::bindingFromKeyEvent(event, allowModifierOnlyShift,
                                                       m_allowModifierOnlyAlt,
                                                       shortcutPolicy(m_validationScope));
+        validateRecordedShortcut(shortcut);
+        ensureKeyboardGrabbed();
+    }
+
+    void validateRecordedShortcut(const snow_shot::shortcuts::ShortcutBinding& shortcut) {
         snow_shot::presentation::GlobalShortcutValidationResult validation{
             shortcut.portableText,
             !shortcut.portableText.isEmpty(),
@@ -852,7 +923,29 @@ class ShortcutKeyConfigContent final : public QWidget {
         m_pendingShortcut = {};
         m_rejectedShortcut = shortcut;
         m_rejectedValidation = validation;
-        m_validationMessage = shortcutValidationMessage(validation, shortcut, m_validationScope);
+        updateValidationMessage();
+    }
+
+    [[nodiscard]] QString conflictTitle() const {
+        return m_rejectedValidation.failureReason == GlobalShortcutFailureReason::AlreadyInUse &&
+                       m_conflictTitle
+                   ? m_conflictTitle(m_rejectedValidation.conflictOwner)
+                   : QString();
+    }
+
+    [[nodiscard]] bool canUnregisterConflict() const {
+        return !m_validationMessage.isEmpty() && m_clearConflict && !conflictTitle().isEmpty();
+    }
+
+    void updateValidationMessage() {
+        const QString title = conflictTitle();
+        m_validationMessage =
+            title.isEmpty() ? shortcutValidationMessage(m_rejectedValidation, m_rejectedShortcut,
+                                                        m_validationScope)
+                            : QObject::tr("%1 is assigned to %2")
+                                  .arg(snow_shot::shortcuts::formatShortcutDisplayText(
+                                           m_rejectedShortcut, shortcutPolicy(m_validationScope)),
+                                       title);
     }
 
     void deleteKeyConfig(int configIndex) {
@@ -897,7 +990,18 @@ class ShortcutKeyConfigContent final : public QWidget {
             }
         }
         if (validationFeedbackChanged) {
-            validationFeedbackChanged(m_validationMessage);
+            QStringList messages;
+            if (m_unregisterFailed) {
+                messages.push_back(fields::unregisterFailureText());
+            }
+            const bool canUnregister = canUnregisterConflict();
+            if (canUnregister) {
+                messages.push_back(QObject::tr("Tap Control to focus Unregister"));
+            }
+            if (!m_validationMessage.isEmpty()) {
+                messages.push_back(m_validationMessage);
+            }
+            validationFeedbackChanged(messages, canUnregister);
         }
         if (acceptanceAvailabilityChanged) {
             acceptanceAvailabilityChanged(canAcceptDialog());
@@ -950,10 +1054,14 @@ class ShortcutKeyConfigContent final : public QWidget {
     std::function<snow_shot::presentation::GlobalShortcutValidationResult(
         const snow_shot::shortcuts::ShortcutBinding&)>
         m_shortcutValidator;
+    std::function<QString(const ShortcutConflictOwner&)> m_conflictTitle;
+    ShortcutKeyRowConfig::ConflictClearer m_clearConflict;
+    bool m_unregisterFailed = false;
     ShortcutKeyRowConfig::ValidationScope m_validationScope =
         ShortcutKeyRowConfig::ValidationScope::GlobalShortcut;
     bool m_allowModifierOnlyAlt = false;
     bool m_altTapPending = false;
+    bool m_conflictFocusPending = false;
 };
 
 } // namespace
@@ -973,7 +1081,8 @@ ShortcutKeyRow::ShortcutKeyRow(
       m_maxShortcutCount(std::max(1, config.maxShortcutCount)),
       m_adjustableDelay(config.adjustableDelay),
       m_delaySeconds(std::clamp(config.delaySeconds, 1, 10)), m_delaySetter(config.delaySetter),
-      m_shortcutValidator(config.shortcutValidator),
+      m_shortcutValidator(config.shortcutValidator), m_conflictTitle(config.conflictTitle),
+      m_clearConflict(config.clearConflict),
       m_suspendGlobalShortcuts(config.suspendGlobalShortcuts),
       m_resumeGlobalShortcuts(config.resumeGlobalShortcuts) {
     m_showRegistrationStatus = config.showRegistrationStatus;
@@ -987,11 +1096,9 @@ ShortcutKeyRow::ShortcutKeyRow(
         setToolTip(tr("Delay: %1 seconds").arg(m_delaySeconds));
     }
 
-    const QString initialTitle = delayDisplayTitle();
-    m_titleLabel->setText(titleLabelText());
+    setRowTitle(delayDisplayTitle());
     m_titleLabel->setObjectName(m_adjustableDelay ? QStringLiteral("delayTitleLabel")
                                                   : QStringLiteral("shortcutTitleLabel"));
-    setAccessibleName(initialTitle);
     m_titleLabel->setAttribute(Qt::WA_TransparentForMouseEvents, !m_adjustableDelay);
     if (m_adjustableDelay) {
         m_titleLabel->setCursor(Qt::SplitVCursor);
@@ -1001,20 +1108,12 @@ ShortcutKeyRow::ShortcutKeyRow(
         m_delayUnderline->setAttribute(Qt::WA_TransparentForMouseEvents, true);
         m_delayUnderline->hide();
     }
-    auto* shortcutButton = new ShortcutConfigurationButton(
-        metric,
-        m_compactPresentation ? COMPACT_SHORTCUT_KEY_TEXT_MAX_WIDTH : SHORTCUT_KEY_TEXT_MAX_WIDTH,
-        this);
+    auto* shortcutButton = createConfigurationButton(
+        metric, snow_shot::presentation::icons::custom::outlined::Keyboard());
     shortcutButton->setObjectName(QStringLiteral("shortcutKeyButton"));
-    shortcutButton->setFixedHeight(metric.controlHeight);
-    if (m_compactPresentation) {
-        shortcutButton->setButtonStyle(adqt::widgets::AdButton::ButtonStyle::Outline);
-    }
-    shortcutButton->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
     connect(shortcutButton, &QAbstractButton::clicked, this,
             &ShortcutKeyRow::openShortcutConfigDialog);
     m_shortcutButton = shortcutButton;
-    setConfigurationButton(shortcutButton);
 
     connect(&snow_shot::shortcuts::ShortcutDisplayService::instance(),
             &snow_shot::shortcuts::ShortcutDisplayService::displayChanged, this,
@@ -1038,11 +1137,7 @@ void ShortcutKeyRow::applyTheme(const snow_shot::presentation::styles::ThemeColo
 
 void ShortcutKeyRow::setTitle(const QString& title) {
     m_baseTitle = title;
-    const QString displayTitle = delayDisplayTitle();
-    if (m_titleLabel != nullptr) {
-        m_titleLabel->setText(titleLabelText());
-    }
-    setAccessibleName(displayTitle);
+    setRowTitle(delayDisplayTitle());
     syncDelayUnderline();
 }
 
@@ -1119,11 +1214,6 @@ QString ShortcutKeyRow::delayDisplayTitle() const {
                : tr("%1 (%2 s)").arg(m_baseTitle).arg(m_delaySeconds);
 }
 
-QString ShortcutKeyRow::titleLabelText() const {
-    const QString title = delayDisplayTitle();
-    return m_compactPresentation ? title + QStringLiteral(":") : title;
-}
-
 bool ShortcutKeyRow::adjustDelayFromWheel(QEvent* event) {
     auto* wheel = static_cast<QWheelEvent*>(event);
     const int delta =
@@ -1172,9 +1262,9 @@ void ShortcutKeyRow::syncDelayUnderline() {
 void ShortcutKeyRow::openShortcutConfigDialog() {
     QWidget* const hostWindow = window();
     auto* modal = new adqt::widgets::AdModal(this);
-    auto* content = new ShortcutKeyConfigContent(m_registrationState.shortcuts, m_colorScheme,
-                                                 m_maxShortcutCount, m_shortcutValidator,
-                                                 m_validationScope, m_allowModifierOnlyAlt);
+    auto* content = new ShortcutKeyConfigContent(
+        m_registrationState.shortcuts, m_colorScheme, m_maxShortcutCount, m_shortcutValidator,
+        m_conflictTitle, m_clearConflict, m_validationScope, m_allowModifierOnlyAlt);
     const QPointer<ShortcutKeyConfigContent> contentGuard(content);
     const QPointer<ShortcutKeyRow> rowGuard(this);
     std::optional<quint64> suspension;
@@ -1207,7 +1297,6 @@ void ShortcutKeyRow::openShortcutConfigDialog() {
     modal->setRejectText(tr("Cancel"));
     modal->setStandardButtons(adqt::widgets::AdModal::StandardButton::Ok |
                               adqt::widgets::AdModal::StandardButton::Cancel);
-    namespace fields = snow_shot::presentation::components::form_fields;
     fields::Metadata metadata;
     metadata.id = QStringLiteral("shortcutConfiguration");
     auto* form = new adqt::widgets::AdForm;
@@ -1244,6 +1333,7 @@ void ShortcutKeyRow::openShortcutConfigDialog() {
     fieldOptions.commitPolicy = fields::CommitPolicy::Explicit;
     const auto shortcutField = fields::custom(metadata, std::move(binding), fieldOptions);
     content->setObjectName(QStringLiteral("shortcutConfigContent"));
+    content->conflictFeedback = shortcutField.field->feedbackLabel();
     const QPointer<fields::FormField> fieldGuard(shortcutField.field);
     form->setInitialValues(form->values());
     form->resetFields();
@@ -1252,11 +1342,15 @@ void ShortcutKeyRow::openShortcutConfigDialog() {
             fieldGuard->notifyEdited();
         }
     };
-    content->validationFeedbackChanged = [fieldGuard](const QString& message) {
+    content->validationFeedbackChanged = [fieldGuard](const QStringList& messages,
+                                                      bool canUnregister) {
         if (fieldGuard) {
-            fieldGuard->setFeedback(message.isEmpty() ? QStringList() : QStringList{message});
+            fieldGuard->setFeedback(messages, {}, false,
+                                    canUnregister ? fields::unregisterActionText() : QString());
         }
     };
+    connect(shortcutField.field, &fields::FormField::feedbackActionRequested, content,
+            [content] { content->unregisterConflict(); });
     modal->setContentWidget(form);
     content->acceptanceAvailabilityChanged = [modal](bool available) {
         if (modal->acceptButton() != nullptr) {
@@ -1359,15 +1453,68 @@ void ShortcutKeyRow::syncRegistrationStatus() {
             trigger->setProperty("statusColor", statusColor);
             trigger->setAccessibleName(tr("Global shortcut status: %1").arg(statusName));
             trigger->setTooltipText(showTooltip ? tooltipText : QString());
+            syncRegistrationConflictActions(*trigger);
         }
     }
 }
 
-QString ShortcutKeyRow::registrationTooltipText() const {
+void ShortcutKeyRow::syncRegistrationConflictActions(InfoTooltipIcon& trigger) {
+    const auto& bindings = m_registrationState.bindings;
+    if (!m_showRegistrationStatus || !m_conflictTitle || !m_clearConflict || !m_shortcutValidator ||
+        std::none_of(bindings.cbegin(), bindings.cend(), [this](const auto& binding) {
+            return binding.conflictingAction &&
+                   !m_conflictTitle(*binding.conflictingAction).isEmpty();
+        })) {
+        trigger.setInteractiveContent(nullptr);
+        return;
+    }
+
+    auto* content = new QWidget;
+    auto* layout = new QVBoxLayout(content);
+    layout->setContentsMargins(0, 0, 0, 0);
+    auto* message = new QLabel(registrationTooltipText(true), content);
+    message->setObjectName(QStringLiteral("shortcutRegistrationConflictMessage"));
+    message->setTextFormat(Qt::RichText);
+    message->setWordWrap(true);
+    message->setMaximumWidth(350);
+    message->setOpenExternalLinks(false);
+    message->setTextInteractionFlags(Qt::LinksAccessibleByMouse | Qt::LinksAccessibleByKeyboard);
+    message->setFocusPolicy(Qt::StrongFocus);
+    message->setAccessibleName(registrationTooltipText());
+    QPalette palette = message->palette();
+    palette.setColor(QPalette::Link, m_colorScheme.map.colorLink);
+    palette.setColor(QPalette::LinkVisited, m_colorScheme.map.colorLink);
+    message->setPalette(palette);
+    layout->addWidget(message);
+    content->setFocusProxy(message);
+
+    auto* error = new QLabel(fields::unregisterFailureText(), content);
+    error->setWordWrap(true);
+    error->hide();
+    layout->addWidget(error);
+    connect(message, &QLabel::linkActivated, this, [this, bindings, error](const QString& target) {
+        bool valid = false;
+        const int index = target.toInt(&valid);
+        if (!valid || index < 0 || index >= bindings.size()) {
+            return;
+        }
+        const auto& expected = bindings.at(index);
+        if (!expected.conflictingAction) {
+            return;
+        }
+        const auto latest = m_shortcutValidator(expected.binding);
+        const ShortcutConflictOwner owner = *expected.conflictingAction;
+        error->setVisible(!latest.supported && latest.conflictOwner == owner &&
+                          !m_clearConflict(owner, latest.binding));
+    });
+    trigger.setInteractiveContent(content);
+}
+
+QString ShortcutKeyRow::registrationTooltipText(bool withLinks) const {
     if (m_registrationState.status == snow_shot::presentation::GlobalShortcutStatus::Disabled) {
         return tr("This shortcut is temporarily disabled and released for use by other "
-                  "applications. It will be restored when global hotkeys are enabled and the "
-                  "focused window allows them.");
+                  "applications. It will be restored when global shortcuts are enabled and the "
+                  "focused window allows them");
     }
     if (m_registrationState.status == snow_shot::presentation::GlobalShortcutStatus::Registered ||
         m_registrationState.status == snow_shot::presentation::GlobalShortcutStatus::Unset) {
@@ -1376,49 +1523,70 @@ QString ShortcutKeyRow::registrationTooltipText() const {
 
     QStringList registeredShortcuts;
     QStringList failedShortcuts;
-    for (const snow_shot::presentation::GlobalShortcutBindingResult& binding :
-         m_registrationState.bindings) {
+    for (qsizetype index = 0; index < m_registrationState.bindings.size(); ++index) {
+        const auto& binding = m_registrationState.bindings.at(index);
         const QString displayShortcut = snow_shot::shortcuts::formatShortcutDisplayText(
             binding.binding.portableText.isEmpty()
                 ? snow_shot::shortcuts::bindingFromPortableText(binding.shortcut)
                 : binding.binding,
             shortcutPolicy(m_validationScope));
         if (binding.registered) {
-            registeredShortcuts.push_back(displayShortcut);
+            registeredShortcuts.push_back(withLinks ? displayShortcut.toHtmlEscaped()
+                                                    : displayShortcut);
             continue;
         }
 
         QString reason;
         switch (binding.failureReason) {
-        case snow_shot::presentation::GlobalShortcutFailureReason::AlreadyInUse:
-            reason = tr("already used by another application or action");
+        case snow_shot::presentation::GlobalShortcutFailureReason::AlreadyInUse: {
+            const QString title = binding.conflictingAction && m_conflictTitle
+                                      ? m_conflictTitle(*binding.conflictingAction)
+                                      : QString();
+            reason = title.isEmpty() ? tr("Already used by another application or action")
+                                     : tr("Assigned to %1").arg(title);
             break;
+        }
         case snow_shot::presentation::GlobalShortcutFailureReason::InvalidShortcut:
-            reason = tr("not supported as a global shortcut");
+            reason = tr("Not supported as a global shortcut");
             break;
         case snow_shot::presentation::GlobalShortcutFailureReason::UnsupportedPlatform:
-            reason = tr("global shortcuts are not supported on this platform");
+            reason = tr("Global shortcuts are not supported on this platform");
             break;
         case snow_shot::presentation::GlobalShortcutFailureReason::SystemError:
             reason = binding.nativeErrorCode == 0
-                         ? tr("the system rejected this shortcut")
-                         : tr("the system rejected this shortcut (error %1)")
+                         ? tr("The system rejected this shortcut")
+                         : tr("The system rejected this shortcut (error %1)")
                                .arg(binding.nativeErrorCode);
             break;
         case snow_shot::presentation::GlobalShortcutFailureReason::None:
-            reason = tr("registration did not complete");
+            reason = tr("Registration did not complete");
             break;
         }
-        failedShortcuts.push_back(tr("%1: %2").arg(displayShortcut, reason));
+        QString line = tr("%1: %2").arg(displayShortcut, reason);
+        if (withLinks) {
+            line = line.toHtmlEscaped();
+            if (binding.conflictingAction && m_conflictTitle &&
+                !m_conflictTitle(*binding.conflictingAction).isEmpty()) {
+                line += QStringLiteral(" <a href=\"%1\">%2</a>")
+                            .arg(index)
+                            .arg(fields::unregisterActionText().toHtmlEscaped());
+            }
+        }
+        failedShortcuts.push_back(line);
     }
 
+    const auto format = [withLinks](const QString& text) {
+        return withLinks ? text.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>"))
+                         : text;
+    };
+    const QString unavailable =
+        failedShortcuts.join(withLinks ? QStringLiteral("<br>") : QStringLiteral("\n"));
     if (m_registrationState.status ==
         snow_shot::presentation::GlobalShortcutStatus::PartiallyRegistered) {
-        return tr("Some shortcuts are unavailable\nAvailable: %1\nUnavailable: %2")
-            .arg(registeredShortcuts.join(QStringLiteral(", ")),
-                 failedShortcuts.join(QStringLiteral("\n")));
+        return format(tr("Some shortcuts are unavailable\nAvailable: %1\nUnavailable: %2"))
+            .arg(registeredShortcuts.join(QStringLiteral(", ")), unavailable);
     }
 
-    return tr("No configured shortcut is available\n%1\nChange the shortcut and try again")
-        .arg(failedShortcuts.join(QStringLiteral("\n")));
+    return format(tr("No configured shortcut is available\n%1\nChange the shortcut and try again"))
+        .arg(unavailable);
 }

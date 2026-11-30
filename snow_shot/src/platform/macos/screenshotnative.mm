@@ -15,6 +15,7 @@
 #import <objc/runtime.h>
 #include <algorithm>
 #include <QApplication>
+#include <QtGui/private/qguiapplication_p.h>
 #include <QAbstractEventDispatcher>
 #include <QSet>
 #include <QScopedValueRollback>
@@ -341,6 +342,8 @@ void synchronizeScreenshotLayers() {
     // Keep native descendants in the same capture family above its tools and Qt modals.
     // Leave AppKit classes intact; lifecycle notifications reapply the policy.
     for (NSWindow* window in NSApp.windows) {
+        if ([window conformsToProtocol:@protocol(SnowCaptureContentWindow)])
+            continue;
         auto* state = nativePolicyState(window);
         if (state && !state->nativePanel)
             continue;
@@ -349,18 +352,24 @@ void synchronizeScreenshotLayers() {
             continue;
         int sheetDepth = 1;
         CaptureLayer owner = nativePanelOwner(window, windows, sheetDepth);
-        // QFileDialog retains its Qt modal owner even when Cocoa supplies the
-        // actual panel. Keep that family's band when both captures are visible.
-        if (filePanel) {
-            const auto modalOwner = captureLayer(QGuiApplication::modalWindow());
+        // A sheet inherits its native owner's level. A detached file panel can
+        // still have a QFileDialog owner even if Qt omitted a Tool transient parent.
+        const bool detachedFilePanel = filePanel && !window.sheetParent && !window.parentWindow;
+        QWindow* qtModal = QGuiApplication::modalWindow();
+        if (detachedFilePanel) {
+            QWidget* modal = QApplication::activeModalWidget();
+            const auto modalOwner =
+                modal ? widgetCaptureLayer(modal, modalFloors) : captureLayer(qtModal, modalFloors);
             if (modalOwner.valid()) {
                 owner = modalOwner;
                 sheetDepth = 1;
             }
         }
         const auto panelRole = nativePanelLayer(owner, panelFloors, sheetDepth);
+        const bool globalPanel =
+            detachedFilePanel && (!qtModal || qtModal->modality() == Qt::ApplicationModal);
         const NSInteger panelLevel = panelRole.valid() ? captureWindowLevel(panelRole)
-                                     : filePanel
+                                     : globalPanel
                                          ? *std::max_element(panelLevels.begin(), panelLevels.end())
                                          : 0;
         if (panelLevel && window.visible)
@@ -384,7 +393,7 @@ class ScreenshotStackingPolicy final : public QObject {
                     m_focusOwner.clear();
                     if (!owner->isVisible() || !captureLayer(owner).valid())
                         return;
-                    if (QWindow* modal = QGuiApplication::modalWindow(); modal && modal != owner)
+                    if (QGuiApplicationPrivate::instance()->isWindowBlocked(owner))
                         return;
                     owner->requestActivate();
                 });
@@ -520,19 +529,17 @@ class ControlledWindowDragging final : public QObject {
     adqt::widgets::detail::WindowSurfaceObserver m_observer;
 };
 
-// Qt and AppKit must agree on input ownership. Qt can reapply native window
-// flags during tracking and presentation, including after native surface reuse.
+// Scrolling passes mouse input through while retaining keyboard shortcuts. Qt's
+// WindowTransparentForInput also disables Cocoa key delivery and first-responder
+// eligibility, so constrain only the native mouse setting. The shared policy
+// keeps it enforced when Qt reapplies window flags during tracking/presentation.
 class ScreenshotInputTransparency final : public QObject {
   public:
     explicit ScreenshotInputTransparency(QWidget* widget)
         : QObject(widget), m_widget(widget),
-          m_observer(widget, [this] { synchronize(); }, this, [this] { restore(); }) {
+          m_observer(widget, [this] { synchronize(); }, this, [this] { m_policy.reset(); }) {
         widget->installEventFilter(this);
     }
-    ~ScreenshotInputTransparency() override {
-        restore();
-    }
-
     void setTransparent(bool transparent) {
         m_transparent = transparent;
         synchronize();
@@ -542,7 +549,7 @@ class ScreenshotInputTransparency final : public QObject {
     bool eventFilter(QObject*, QEvent* event) override {
         switch (event->type()) {
         case QEvent::Hide:
-            restore();
+            m_policy.reset();
             break;
         default:
             break;
@@ -563,44 +570,18 @@ class ScreenshotInputTransparency final : public QObject {
             return;
         QScopedValueRollback synchronizing(m_synchronizing, true);
         if (!m_transparent || !m_widget->isVisible()) {
-            restore();
+            m_policy.reset();
             return;
         }
-        NSWindow* window = nativeWindow();
-        QWindow* qtWindow = m_widget->windowHandle();
-        if (m_native != window || m_qtWindow != qtWindow) {
-            restore();
-            // Restoring Qt ownership can update the replacement native surface.
-            // Sample its defaults only after that previous ownership is released.
-            m_native = nativeWindow();
-            m_qtWindow = m_widget->windowHandle();
-            m_originalIgnoresMouse = m_native.ignoresMouseEvents;
-            m_originalTransparentForInput =
-                m_qtWindow && m_qtWindow->flags().testFlag(Qt::WindowTransparentForInput);
-        }
-        if (m_qtWindow)
-            m_qtWindow->setFlag(Qt::WindowTransparentForInput, true);
-        if (m_native)
-            m_native.ignoresMouseEvents = YES;
-    }
-
-    void restore() {
-        QScopedValueRollback restoring(m_synchronizing, true);
-        if (m_qtWindow && m_widget && m_qtWindow == m_widget->windowHandle())
-            m_qtWindow->setFlag(Qt::WindowTransparentForInput, m_originalTransparentForInput);
-        if (m_native && m_native == nativeWindow())
-            m_native.ignoresMouseEvents = m_originalIgnoresMouse;
-        m_native = nil;
-        m_qtWindow = nullptr;
+        adqt::widgets::detail::NativeWindowConstraints constraints;
+        constraints.ignoresMouseEvents = true;
+        m_policy.apply(nativeWindow(), constraints);
     }
 
     QPointer<QWidget> m_widget;
     bool m_transparent = false;
     bool m_synchronizing = false;
-    NSWindow* m_native = nil;
-    QPointer<QWindow> m_qtWindow;
-    BOOL m_originalIgnoresMouse = NO;
-    bool m_originalTransparentForInput = false;
+    adqt::widgets::detail::MacNativeWindowPolicy m_policy;
     adqt::widgets::detail::WindowSurfaceObserver m_observer;
 };
 
@@ -684,6 +665,18 @@ void configureScreenshotOverlayWindow(QWidget* widget) {
     configureControlledWindowDragging(widget, true);
 }
 
+void flushScreenshotPresentationTransactions(const QWidget& widget) {
+    if (qApp == nullptr || QThread::currentThread() != qApp->thread() ||
+        QGuiApplication::platformName() != QStringLiteral("cocoa") || !widget.isWindow() ||
+        widget.internalWinId() == 0) {
+        return;
+    }
+
+    @autoreleasepool {
+        [CATransaction flush];
+    }
+}
+
 void retireScreenshotWindowPresentation(QWidget* widget) {
     if (widget == nullptr || qApp == nullptr || QThread::currentThread() != qApp->thread() ||
         QGuiApplication::platformName() != QStringLiteral("cocoa") || !widget->isWindow() ||
@@ -717,6 +710,12 @@ void retireScreenshotWindowPresentation(QWidget* widget) {
 }
 
 void configureScreenshotColorPickerWindow(QWidget* widget) {
+    registerScreenshotLayer(widget, kPopupLayer, CaptureFamily::Screenshot, true);
+}
+
+void configureRadialMenuWindow(QWidget* widget) {
+    macos::configureWindowCursorUpdates(widget);
+    configureControlledWindowDragging(widget, true);
     registerScreenshotLayer(widget, kPopupLayer, CaptureFamily::Screenshot, true);
 }
 
@@ -784,12 +783,14 @@ void configureFloatingToolbarWindow(QWidget* widget, bool captureActive) {
                                           : CaptureFamily::DesktopToolbar);
 }
 
-quint32 screenshotDisplayAtCursor() {
+quint32 screenshotDisplayAtCursor(QPointF* cursor) {
     CGEventRef event = CGEventCreate(nullptr);
     if (!event)
         return 0;
     const CGPoint point = CGEventGetLocation(event);
     CFRelease(event);
+    if (cursor)
+        *cursor = QPointF(point.x, point.y);
     CGDirectDisplayID display = 0;
     uint32_t count = 0;
     return CGGetDisplaysWithPoint(point, 1, &display, &count) == kCGErrorSuccess && count ? display

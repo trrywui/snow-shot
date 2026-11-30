@@ -1,5 +1,74 @@
 use super::*;
 use snow_draw_engine_core::arrow::{BindMode, EngineContext};
+use snow_draw_engine_document::{ElementData, bracket_snap_points};
+
+#[cfg(test)]
+#[path = "snapping/bracket_snap_tests.rs"]
+mod bracket_snap_tests;
+#[cfg(test)]
+#[path = "snapping/line_endpoint_tests.rs"]
+mod line_endpoint_tests;
+
+const ENDPOINT_SNAP_RADIUS_PX: u32 = 8;
+
+#[derive(Clone, Copy)]
+pub(crate) enum EndpointSnapKind {
+    Brush,
+    Line,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EndpointSnap {
+    pub(crate) id: ElementId,
+    pub(crate) point: Point<f64>,
+    pub(crate) at_start: bool,
+}
+
+impl EndpointSnap {
+    pub(crate) fn is_current_line_endpoint(&self, document: &DocumentModel) -> bool {
+        document
+            .element(self.id)
+            .is_ok_and(|element| element.meta.visible)
+            && document.arrow(self.id).is_ok_and(|line| {
+                line.is_line()
+                    && !snow_draw_engine_document::arrow_is_degenerate(line)
+                    && self.point
+                        == if self.at_start {
+                            line.start()
+                        } else {
+                            line.end()
+                        }
+            })
+    }
+}
+
+pub(crate) struct LineSnapRay {
+    origin: Point<f64>,
+    direction: Point<f64>,
+}
+
+impl LineSnapRay {
+    pub(crate) fn new(origin: Point<f64>, projected: Point<f64>) -> Self {
+        let length = point_distance(origin, projected);
+        let direction = if length > 0.0 {
+            Point::new(
+                (projected.x - origin.x) / length,
+                (projected.y - origin.y) / length,
+            )
+        } else {
+            Point::default()
+        };
+        Self { origin, direction }
+    }
+
+    pub(crate) fn contains(&self, point: Point<f64>) -> bool {
+        let dx = point.x - self.origin.x;
+        let dy = point.y - self.origin.y;
+        let along = dx * self.direction.x + dy * self.direction.y;
+        let across = dx * self.direction.y - dy * self.direction.x;
+        along > 0.0 && across.abs() <= 1e-6
+    }
+}
 
 /// Actual binding-target geometry, independent of compound selection/layout bounds.
 pub(crate) struct BindableElementOverride {
@@ -22,6 +91,13 @@ impl EditSelectionState {
 }
 
 impl Editor {
+    pub(crate) fn set_endpoint_snap_marker(&mut self, target: Option<EndpointSnap>) {
+        if self.state.ui.endpoint_snap_marker != target {
+            self.state.ui.endpoint_snap_marker = target;
+            self.bump_overlay_state_revision();
+        }
+    }
+
     pub(crate) fn snap_point_to_external_guides(
         &self,
         source: Point<f64>,
@@ -91,6 +167,83 @@ impl Editor {
         } else {
             point
         }
+    }
+
+    pub(crate) fn line_confirm_threshold(&self) -> f64 {
+        LINE_CONFIRM_THRESHOLD_PX / self.camera().zoom.max(0.0001)
+    }
+
+    pub(crate) fn nearby_endpoint(
+        &self,
+        document: &DocumentModel,
+        point: Point<f64>,
+        kind: EndpointSnapKind,
+        excluded: Option<ElementId>,
+        accepts: impl Fn(Point<f64>) -> bool,
+    ) -> Option<EndpointSnap> {
+        let diameter = 2 * ENDPOINT_SNAP_RADIUS_PX;
+        let zoom = self.camera().zoom.max(1e-6);
+        let candidates = document.visible_element_ids(snow_draw_engine_core::ViewportQuery {
+            camera: Camera {
+                center: point,
+                zoom,
+            },
+            surface: SurfaceSize {
+                width: diameter,
+                height: diameter,
+            },
+        });
+        let threshold = f64::from(ENDPOINT_SNAP_RADIUS_PX) / zoom;
+        let mut best = None;
+        let mut best_distance = f64::INFINITY;
+        for id in candidates
+            .into_iter()
+            .rev()
+            .filter(|id| Some(*id) != excluded)
+        {
+            let Ok(element) = document.element(id) else {
+                continue;
+            };
+            if !element.meta.visible {
+                continue;
+            }
+            let endpoints = match kind {
+                EndpointSnapKind::Brush if !element.meta.locked => {
+                    let Ok(stroke) = document.free_draw(id) else {
+                        continue;
+                    };
+                    if stroke.closed {
+                        continue;
+                    }
+                    let Some([start, end]) = stroke.global_endpoints() else {
+                        continue;
+                    };
+                    [(false, end), (true, start)]
+                }
+                EndpointSnapKind::Line => {
+                    let Ok(line) = document.arrow(id) else {
+                        continue;
+                    };
+                    if !line.is_line() || snow_draw_engine_document::arrow_is_degenerate(line) {
+                        continue;
+                    }
+                    [(true, line.start()), (false, line.end())]
+                }
+                EndpointSnapKind::Brush => continue,
+            };
+            for (at_start, endpoint) in endpoints {
+                let distance = point_distance(point, endpoint);
+                if distance <= threshold && distance < best_distance && accepts(endpoint) {
+                    best = Some(EndpointSnap {
+                        id,
+                        point: endpoint,
+                        at_start,
+                    });
+                    best_distance = distance;
+                }
+            }
+        }
+        best
     }
 
     pub(crate) fn arrow_engine_context(&self, modifiers: Modifiers) -> EngineContext {
@@ -273,7 +426,7 @@ impl Editor {
         };
         let highlight = self.state.active_tool == ActiveTool::RectangleHighlight;
         let spotlight = self.state.active_tool == ActiveTool::Spotlight;
-        let style = if self.state.active_tool == ActiveTool::SpeechBubble {
+        let mut style = if self.state.active_tool == ActiveTool::SpeechBubble {
             self.state.default_speech_bubble_style
         } else if highlight {
             self.state
@@ -282,6 +435,8 @@ impl Editor {
         } else {
             self.state.default_rectangle_shape_style
         };
+        style.stroke = self.creation_stroke(style.stroke);
+        style.fill = self.creation_fill(style.fill);
         let constrained_current = if modifiers.shift {
             square_constrained_rectangle_end(start, current)
         } else {
@@ -557,12 +712,14 @@ impl Editor {
         {
             return None;
         }
+        let (references, reference_points) = if element_snapping {
+            Self::visible_snap_references(document, excluded_ids)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         Some(ObjectSnapPlan {
-            references: if element_snapping {
-                Self::visible_reference_rects(document, excluded_ids)
-            } else {
-                Vec::new()
-            },
+            references,
+            reference_points,
             snap_distance: self.zoom_adjusted_snap_distance(),
             enable_point_snaps: element_snapping && self.config.snap.enable_point_snaps,
             enable_gap_snaps: element_snapping && self.config.snap.enable_gap_snaps,
@@ -571,11 +728,12 @@ impl Editor {
         })
     }
 
-    fn visible_reference_rects(
+    fn visible_snap_references(
         document: &DocumentModel,
         excluded_ids: &[ElementId],
-    ) -> Vec<DrawRect> {
-        let mut result = Vec::new();
+    ) -> (Vec<DrawRect>, Vec<Point<f64>>) {
+        let mut rectangles = Vec::new();
+        let mut points = Vec::new();
         for id in document.paint_order() {
             if excluded_ids.contains(id) {
                 continue;
@@ -589,11 +747,16 @@ impl Editor {
             if element.data.is_filter() {
                 continue;
             }
+            if let ElementData::Arrow(arrow) = &element.data
+                && let Some(targets) = bracket_snap_points(arrow)
+            {
+                points.extend(targets);
+            }
             if let Some(rect) = document.element_rect_proxy(*id) {
-                result.push(rotated_rectangle_aabb(&rect));
+                rectangles.push(rotated_rectangle_aabb(&rect));
             }
         }
-        result
+        (rectangles, points)
     }
 }
 
@@ -728,6 +891,7 @@ impl<'a> ObjectSnapActor<'a> {
 
 pub(crate) struct ObjectSnapPlan {
     pub(crate) references: Vec<DrawRect>,
+    reference_points: Vec<Point<f64>>,
     pub(crate) snap_distance: f64,
     pub(crate) enable_point_snaps: bool,
     enable_gap_snaps: bool,
@@ -737,7 +901,8 @@ pub(crate) struct ObjectSnapPlan {
 
 impl ObjectSnapPlan {
     pub(crate) fn snap_rect(&self, request: ObjectSnapRectRequest<'_>) -> ObjectSnapResult {
-        let mut result = OBJECT_SNAP_SERVICE.snap_rect(request);
+        let mut result =
+            OBJECT_SNAP_SERVICE.snap_rect_with_reference_points(request, &self.reference_points);
         for (axis, lines, anchors) in [
             (
                 SnapGuideAxis::Vertical,
@@ -1059,6 +1224,7 @@ mod external_guide_tests {
     fn plan(references: Vec<DrawRect>, element_snapping: bool) -> ObjectSnapPlan {
         ObjectSnapPlan {
             references,
+            reference_points: Vec::new(),
             snap_distance: 8.0,
             enable_point_snaps: element_snapping,
             enable_gap_snaps: false,

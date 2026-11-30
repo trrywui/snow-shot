@@ -4,6 +4,253 @@ use crate::abi::raw_enum::SnowRawEnum;
 use crate::abi::types::*;
 
 /// # Safety
+/// The runtime must be live and the output pointer must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_runtime_set_creation_color_ex(
+    runtime: SnowRuntime,
+    enabled: u8,
+    color: SnowColorRgba8,
+    out_changed_viewports: *mut SnowChangedViewportList,
+) -> SnowError {
+    ffi_error(|| {
+        if out_changed_viewports.is_null() || enabled > 1 {
+            return SnowError::InvalidArgument;
+        }
+        ffi_status(with_runtime_impl_mut(runtime, |state| {
+            let result = state
+                .runtime
+                .set_creation_color((enabled != 0).then(|| color.into()))
+                .map_err(SnowError::from)?;
+            write_changed_viewports(out_changed_viewports, result.changed_viewports);
+            Ok(())
+        }))
+    })
+}
+
+/// # Safety
+/// The runtime must be live, styles readable, and output writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_runtime_set_text_and_arrow_creation_styles_ex(
+    runtime: SnowRuntime,
+    styles: *const SnowTextAndArrowCreationStyles,
+    out_changed_viewports: *mut SnowChangedViewportList,
+) -> SnowError {
+    ffi_error(|| {
+        if styles.is_null() || out_changed_viewports.is_null() {
+            return SnowError::InvalidArgument;
+        }
+        let valid = unsafe {
+            [
+                std::ptr::addr_of!((*styles).text),
+                std::ptr::addr_of!((*styles).serial_number_text),
+                std::ptr::addr_of!((*styles).speech_bubble_text),
+                std::ptr::addr_of!((*styles).shape_text),
+                std::ptr::addr_of!((*styles).arrow_text),
+            ]
+            .into_iter()
+            .all(|s| text_style_enums_are_valid(s))
+                && shape_style_enums_are_valid(std::ptr::addr_of!((*styles).arrow))
+                && shape_style_enums_are_valid(std::ptr::addr_of!((*styles).serial_number_arrow))
+        };
+        if !valid {
+            return SnowError::InvalidArgument;
+        }
+        let styles = unsafe { &*styles };
+        ffi_status(with_runtime_impl_mut(runtime, |state| {
+            let arrow = |shape| snow_draw_engine::ShapeStyle::from(shape).arrow_style();
+            let result = state
+                .runtime
+                .set_text_and_arrow_creation_styles(
+                    styles.text.into(),
+                    arrow(styles.arrow),
+                    snow_draw_engine::BoundCreationStyles {
+                        serial_number_text: styles.serial_number_text.into(),
+                        speech_bubble_text: styles.speech_bubble_text.into(),
+                        shape_text: styles.shape_text.into(),
+                        arrow_text: styles.arrow_text.into(),
+                        serial_number_arrow: arrow(styles.serial_number_arrow),
+                    },
+                )
+                .map_err(SnowError::from)?;
+            write_changed_viewports(out_changed_viewports, result.changed_viewports);
+            Ok(())
+        }))
+    })
+}
+
+/// # Safety
+/// Runtime must be live and output writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_runtime_get_text_creation_style(
+    runtime: SnowRuntime,
+    scenario: u32,
+    out_style: *mut SnowTextStyle,
+) -> SnowError {
+    ffi_error(|| {
+        if out_style.is_null() {
+            return SnowError::InvalidArgument;
+        }
+        let Some(scenario) = snow_draw_engine::TextCreationScenario::ALL
+            .into_iter()
+            .find(|s| *s as u32 == scenario)
+        else {
+            return SnowError::InvalidArgument;
+        };
+        ffi_status(with_runtime_impl_mut(runtime, |state| {
+            unsafe {
+                *out_style = state.runtime.text_creation_style(scenario).into();
+            }
+            Ok(())
+        }))
+    })
+}
+
+/// # Safety
+/// Handles must be live and the output must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_viewport_get_creation_style_targets(
+    runtime: SnowRuntime,
+    viewport: SnowViewport,
+    query: i32,
+    out_targets: *mut u32,
+) -> SnowError {
+    ffi_error(|| {
+        if out_targets.is_null() {
+            return SnowError::InvalidArgument;
+        }
+        let query = match query {
+            0 => snow_draw_engine::CreationStyleQuery::TextSelection,
+            1 => snow_draw_engine::CreationStyleQuery::TextDraft,
+            2 => snow_draw_engine::CreationStyleQuery::Arrow,
+            _ => return SnowError::InvalidArgument,
+        };
+        ffi_status(with_runtime_impl_mut(runtime, |state| {
+            let targets = state
+                .runtime
+                .creation_style_targets(viewport_id(viewport)?, query)
+                .map_err(SnowError::from)?;
+            unsafe {
+                *out_targets = targets;
+            }
+            Ok(())
+        }))
+    })
+}
+
+/// # Safety
+/// Handles must be live, style readable, and output writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_viewport_remember_draft_text_style_ex(
+    runtime: SnowRuntime,
+    viewport: SnowViewport,
+    style: *const SnowTextStyle,
+    properties: u32,
+    out_changed_viewports: *mut SnowChangedViewportList,
+) -> SnowError {
+    ffi_error(|| {
+        if style.is_null()
+            || out_changed_viewports.is_null()
+            || !unsafe { text_style_enums_are_valid(style) }
+        {
+            return SnowError::InvalidArgument;
+        }
+        ffi_status(with_runtime_impl_mut(runtime, |state| {
+            let result = state
+                .runtime
+                .remember_draft_text_style(
+                    viewport_id(viewport)?,
+                    &unsafe { (*style).into() },
+                    properties,
+                )
+                .map_err(SnowError::from)?;
+            write_changed_viewports(out_changed_viewports, result.changed_viewports);
+            Ok(())
+        }))
+    })
+}
+
+#[cfg(test)]
+mod shared_creation_color_tests {
+    use super::*;
+
+    #[test]
+    fn bound_creation_styles_validate_all_profiles_before_applying_any() {
+        let mut state = SnowRuntimeImpl {
+            runtime: snow_draw_engine::Runtime::default(),
+        };
+        let defaults: SnowStyleDefaults = snow_draw_engine::StyleDefaults::default().into();
+        let mut styles = SnowTextAndArrowCreationStyles {
+            text: defaults.text,
+            serial_number_text: defaults.text,
+            speech_bubble_text: defaults.text,
+            shape_text: defaults.text,
+            arrow_text: defaults.text,
+            arrow: defaults.arrow,
+            serial_number_arrow: defaults.arrow,
+        };
+        styles.serial_number_text.font_size = 33.0;
+        styles.serial_number_arrow.stroke_width = f64::NAN;
+        let before = state.runtime.serialize_document_session().unwrap();
+        let mut changes = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                snow_runtime_set_text_and_arrow_creation_styles_ex(
+                    &mut state,
+                    &styles,
+                    &mut changes
+                ),
+                SnowError::InvalidArgument
+            );
+            assert!(changes.is_null());
+            assert_eq!(state.runtime.serialize_document_session().unwrap(), before);
+            styles.serial_number_arrow = defaults.arrow;
+            let mut raw = std::mem::MaybeUninit::new(styles);
+            std::ptr::addr_of_mut!((*raw.as_mut_ptr()).arrow_text.horizontal_align)
+                .cast::<i32>()
+                .write(-1);
+            assert_eq!(
+                snow_runtime_set_text_and_arrow_creation_styles_ex(
+                    &mut state,
+                    raw.as_ptr(),
+                    &mut changes
+                ),
+                SnowError::InvalidArgument
+            );
+            assert_eq!(state.runtime.serialize_document_session().unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn shared_creation_color_export_validates_output_before_mutation() {
+        let mut state = SnowRuntimeImpl {
+            runtime: snow_draw_engine::Runtime::new(snow_draw_engine::RuntimeConfig::default()),
+        };
+        let before = state.runtime.serialize_document_session().unwrap();
+        let color = SnowColorRgba8 {
+            r: 19,
+            g: 47,
+            b: 83,
+            a: 0,
+        };
+        unsafe {
+            assert_eq!(
+                snow_runtime_set_creation_color_ex(&mut state, 1, color, std::ptr::null_mut()),
+                SnowError::InvalidArgument
+            );
+            assert_eq!(state.runtime.serialize_document_session().unwrap(), before);
+            let mut changed = std::ptr::null_mut();
+            assert_eq!(
+                snow_runtime_set_creation_color_ex(&mut state, 1, color, &mut changed),
+                SnowError::Ok
+            );
+            assert!(!changed.is_null());
+            assert!(!state.runtime.history_state().can_undo);
+            crate::abi::exports::snow_changed_viewports_destroy(changed);
+        }
+    }
+}
+
+/// # Safety
 /// Handles must be live and pointers must be readable/writable as indicated.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn snow_viewport_set_distance_style_patch_ex(
@@ -94,6 +341,31 @@ pub unsafe extern "C" fn snow_viewport_set_angle_style_patch_ex(
             let result = state
                 .runtime
                 .set_viewport_angle_style_patch(id, unsafe { (*style).into() }, properties)
+                .map_err(SnowError::from)?;
+            write_changed_viewports(out_changed_viewports, result.changed_viewports);
+            Ok(())
+        }))
+    })
+}
+/// # Safety
+/// Handles must be live and pointers readable/writable as indicated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snow_viewport_set_bracket_style_patch_ex(
+    runtime: SnowRuntime,
+    viewport: SnowViewport,
+    style: *const SnowBracketStyle,
+    properties: u32,
+    out_changed_viewports: *mut SnowChangedViewportList,
+) -> SnowError {
+    ffi_error(|| {
+        if style.is_null() || out_changed_viewports.is_null() {
+            return SnowError::InvalidArgument;
+        }
+        ffi_status(with_runtime_impl_mut(runtime, |state| {
+            let id = viewport_id(viewport)?;
+            let result = state
+                .runtime
+                .set_viewport_bracket_style_patch(id, unsafe { (*style).into() }, properties)
                 .map_err(SnowError::from)?;
             write_changed_viewports(out_changed_viewports, result.changed_viewports);
             Ok(())
@@ -351,7 +623,9 @@ pub unsafe extern "C" fn snow_viewport_get_style_toolbar_state(
                         distance_style: state.distance_style.into(),
                         distance_style_mixed: state.distance_style_mixed,
                         angle_style: state.angle_style.into(),
+                        bracket_style: state.bracket_style.into(),
                         angle_style_mixed: state.angle_style_mixed,
+                        bracket_style_mixed: state.bracket_style_mixed,
                         distance_measured_length: state.distance_measured_length,
                         magnifier_style: state.magnifier_style.into(),
                         magnifier_style_mixed: state.magnifier_style_mixed,

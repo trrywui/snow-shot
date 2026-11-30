@@ -8,11 +8,14 @@
 #include <QStringList>
 #include <QVector>
 
+#include <optional>
+#include <variant>
+
 namespace snow_shot::presentation {
 enum class GlobalShortcutAction {
     Screenshot,
     ScreenshotDelay,
-    ScreenshotFixed,
+    ScreenshotPinToScreen,
     ScreenshotOcr,
     ScreenshotTranslation,
     ScreenshotCopy,
@@ -27,7 +30,7 @@ enum class GlobalShortcutAction {
     TranslateSelectedText,
     PinSelectedFiles,
     RestoreLastClosedWindows,
-    ToggleGlobalHotkeys,
+    ToggleGlobalShortcuts,
     ToggleDisableOnFocusedFullscreenWindow,
     OpenPinToScreenManagement,
     GlobalCanvas,
@@ -38,10 +41,17 @@ enum class GlobalShortcutAction {
     StitchSelectedImages,
     SplitSelectedImages,
     ScreenshotOcrCopy,
+    ToggleWindowUnderCursorAlwaysOnTop,
+    ScreenshotScrolling,
+    EditSelectedImages,
+    ToggleGlobalMouse,
+    CompressSelectedImages,
+    ScreenshotPinWindowToScreen,
+    RadialMenu,
 };
 
-[[nodiscard]] constexpr bool controlsGlobalHotkeyGates(GlobalShortcutAction action) {
-    return action == GlobalShortcutAction::ToggleGlobalHotkeys ||
+[[nodiscard]] constexpr bool controlsGlobalShortcutGates(GlobalShortcutAction action) {
+    return action == GlobalShortcutAction::ToggleGlobalShortcuts ||
            action == GlobalShortcutAction::ToggleDisableOnFocusedFullscreenWindow;
 }
 
@@ -67,6 +77,7 @@ struct GlobalShortcutBindingResult {
     GlobalShortcutFailureReason failureReason = GlobalShortcutFailureReason::None;
     qint64 nativeErrorCode = 0;
     snow_shot::shortcuts::ShortcutBinding binding;
+    std::optional<GlobalShortcutAction> conflictingAction = std::nullopt;
 };
 
 struct GlobalShortcutRegistrationState {
@@ -89,11 +100,14 @@ struct GlobalShortcutBackendResult {
     qint64 nativeErrorCode = 0;
 };
 
+using ShortcutConflictOwner = std::variant<std::monostate, GlobalShortcutAction, QString>;
+
 struct GlobalShortcutValidationResult {
     QString shortcut;
     bool supported = false;
     GlobalShortcutFailureReason failureReason = GlobalShortcutFailureReason::InvalidShortcut;
     snow_shot::shortcuts::ShortcutBinding binding;
+    ShortcutConflictOwner conflictOwner = {};
 };
 } // namespace snow_shot::presentation
 

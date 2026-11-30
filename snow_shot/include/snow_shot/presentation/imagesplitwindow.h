@@ -2,9 +2,12 @@
 #ifndef SNOW_SHOT_PRESENTATION_IMAGESPLITWINDOW_H
 #define SNOW_SHOT_PRESENTATION_IMAGESPLITWINDOW_H
 
+#include "snow_shot/presentation/screenshotexportcoordinator.h"
 #include "snow_shot/presentation/imagesplitdocument.h"
 #include "snow_shot/platform/selectedfiles.h"
+#include "snow_shot/presentation/screenshotclipboardcontent.h"
 #include "snow_shot/presentation/screenshotexportartifact.h"
+#include "snow_shot/presentation/screenshotpinnedimagesnapshot.h"
 #include "snow_shot/storage/capturehistorytypes.h"
 
 #include <QDateTime>
@@ -22,6 +25,7 @@ namespace snow_shot::presentation::components {
 class ImageSplitEditorWidget;
 }
 namespace snow_shot::presentation {
+class ImageStitchingImportReservation;
 
 struct ImageSplitSource final {
     ScreenshotExportSource source;
@@ -29,6 +33,8 @@ struct ImageSplitSource final {
     QDateTime createdUtc;
     QString error;
     QSize outputSize;
+    std::optional<ImageSplitDirection> initialDirection = std::nullopt;
+    qint64 renderingBytes = 0;
 };
 
 // UI choices are asynchronous; readers and the batch writer run on an export worker.
@@ -39,12 +45,17 @@ struct ImageSplitWindowServices final {
     std::function<void(QWidget*, Choice)> chooseDirectory;
     std::function<void(QWidget*, bool replacing, std::function<void(bool)>)> confirm;
     std::function<std::optional<QImage>(const storage::CaptureHistoryRecord&)> readHistory;
+    ScreenshotPinnedImageSnapshotRequest requestPinnedSnapshot;
     std::function<std::optional<QImage>(const QString&, Cancellation)> readFile;
     std::function<ImageSplitExportResult(const QImage&, const ImageSplitLayout&, const QString&,
                                          const QString&, Cancellation,
                                          std::function<void(qint64, qint64)>)>
         exportBatch;
     std::function<void(const QString&)> openDirectory;
+    std::function<bool(ImageSplitSnapshot)> stitchToPdf;
+    std::function<std::optional<ImageSplitPreparedLayout>(const QImage&, const ImageSplitSettings&,
+                                                          Cancellation)>
+        prepareSplit;
 };
 
 class ImageSplitWindow final : public QObject {
@@ -61,6 +72,7 @@ class ImageSplitWindow final : public QObject {
     void dropFiles(const QStringList& paths);
     void paste();
     void saveAll();
+    void stitchToPdf();
     void requestClose();
     void shutdown();
     [[nodiscard]] bool busy() const;
@@ -78,6 +90,10 @@ class ImageSplitWindow final : public QObject {
 
   private:
     friend class ImageSplitWindowCoordinator;
+    void loadPinnedRecord(const QString& recordId, quint64 token);
+    void loadSource(ImageSplitSource source, quint64 token);
+    void loadImageSnapshot(std::optional<ScreenshotClipboardContentSnapshot> snapshot,
+                           std::shared_ptr<ImageStitchingImportReservation> reservation);
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 };
@@ -91,6 +107,9 @@ class ImageSplitWindowCoordinator final : public QObject {
     void presentHistory(const storage::CaptureHistoryRecord& record);
     void presentPinnedRecord(const QString& recordId);
     void presentSource(ImageSplitSource source);
+    void presentFiles(const QStringList& paths, bool skipUnreadable = false);
+    void presentDroppedImage(ScreenshotClipboardContentSnapshot snapshot,
+                             std::shared_ptr<ImageStitchingImportReservation> reservation);
     void presentSelectedFiles(std::shared_ptr<platform::SelectedFileBackend> backend,
                               platform::SelectedFileTarget target);
     void shutdown();
@@ -99,6 +118,7 @@ class ImageSplitWindowCoordinator final : public QObject {
   private:
     ImageSplitWindow* createWindow();
     ImageSplitWindowServices m_services;
+    ScreenshotExportQueue m_fileImports{ScreenshotExportCoordinator::shared(), nullptr, 1};
     QVector<QPointer<ImageSplitWindow>> m_windows;
     bool m_shutdown = false;
 };

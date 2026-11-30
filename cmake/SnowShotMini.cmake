@@ -5,7 +5,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/SnowShotMiniBuildContract.cmake")
 add_library(snow_shot_edition_full INTERFACE)
 target_compile_definitions(snow_shot_edition_full INTERFACE SNOW_SHOT_EDITION_MINI=0)
 foreach(_feature IN ITEMS QR_RECOGNITION TABLE_RECOGNITION IMAGE_CONVERSION
-        LATEX_RECOGNITION TEXT_TRANSLATION API_CONFIGURATION EXTENDED_FEATURES)
+        LATEX_RECOGNITION DOCUMENT_RECOGNITION TEXT_TRANSLATION API_CONFIGURATION EXTENDED_FEATURES)
     target_compile_definitions(snow_shot_edition_full INTERFACE SNOW_SHOT_ENABLE_${_feature}=1)
 endforeach()
 
@@ -13,7 +13,7 @@ set(_snow_mini_libraries
     snow_shot_cloud_upload snow_shot_storage snow_shot_main_window_skin snow_shot_settings_catalog snow_shot_settings_search
     snow_shot_settings snow_shot_collage snow_shot_image_split snow_shot_global_mouse snow_shot_login_item
     snow_shot_administrator snow_shot_permissions snow_shot_updates
-    snow_shot_diagnostics snow_shot_crash_bridge snow_shot_print snow_shot_airdrop)
+    snow_shot_diagnostics snow_shot_crash_bridge snow_shot_print snow_shot_airdrop snow_shot_export_scheduling)
 
 if(NOT SNOW_APPS_BUILD_SNOW_SHOT_MINI)
     foreach(_original IN LISTS _snow_mini_libraries)
@@ -26,7 +26,7 @@ endif()
 add_library(snow_shot_edition_mini INTERFACE)
 target_compile_definitions(snow_shot_edition_mini INTERFACE SNOW_SHOT_EDITION_MINI=1)
 foreach(_feature IN ITEMS QR_RECOGNITION TABLE_RECOGNITION IMAGE_CONVERSION
-        LATEX_RECOGNITION TEXT_TRANSLATION API_CONFIGURATION EXTENDED_FEATURES)
+        LATEX_RECOGNITION DOCUMENT_RECOGNITION TEXT_TRANSLATION API_CONFIGURATION EXTENDED_FEATURES)
     target_compile_definitions(snow_shot_edition_mini INTERFACE SNOW_SHOT_ENABLE_${_feature}=0)
 endforeach()
 
@@ -130,6 +130,14 @@ if(MSVC AND SNOW_SHOT_RELEASE_STATIC AND NOT SNOW_SHOT_QT_STATIC)
     set_property(TARGET snow_shot_mini PROPERTY qt_no_entrypoint TRUE)
 endif()
 if(WIN32)
+    add_custom_target(snow_shot_mini_explorer_command
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:snow_shot_mini>"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:snow_shot_explorer_command>"
+            "$<TARGET_FILE_DIR:snow_shot_mini>"
+        DEPENDS snow_shot_explorer_command
+        VERBATIM)
+    add_dependencies(snow_shot_mini snow_shot_mini_explorer_command)
+    install(TARGETS snow_shot_explorer_command RUNTIME DESTINATION bin COMPONENT SnowShotMini)
     set(SNOW_SHOT_PRODUCT_NAME "Snow Shot Mini")
     set(SNOW_SHOT_EXECUTABLE_NAME snow_shot_mini)
     configure_file(resources/windows-app-resource.rc.in
@@ -300,6 +308,11 @@ target_link_libraries(snow_shot PRIVATE snow_shot_edition_full)
 target_sources(snow_shot PRIVATE include/snow_shot/app/edition.h)
 
 if(SNOW_SHOT_BUILD_TESTS)
+    add_test(NAME snow-shot-mini-ocr-proxy-startup-tests
+        COMMAND snow_shot_mini --ocr-proxy-startup-tests)
+    set_tests_properties(snow-shot-mini-ocr-proxy-startup-tests PROPERTIES
+        LABELS unit SNOW_TEST_CROSS_PLATFORM TRUE TIMEOUT 30
+        ENVIRONMENT "${_SNOW_SHOT_OFFSCREEN_QPA_ENVIRONMENT}")
     if(WIN32)
         find_program(_snow_launch_test_powershell NAMES pwsh powershell REQUIRED)
         add_test(NAME snow-shot-launcher-tests
@@ -378,7 +391,7 @@ if(SNOW_SHOT_BUILD_TESTS)
         snow_shot_set_source_dependency_edition(snow-shot-${_edition}-mcp-edition-tests ${_edition})
         target_include_directories(snow-shot-${_edition}-mcp-edition-tests PRIVATE include)
         target_link_libraries(snow-shot-${_edition}-mcp-edition-tests PRIVATE
-            snow_shot_edition_${_edition} Qt6::Core)
+            snow_shot_edition_${_edition} Qt6::Gui)
     endforeach()
     get_target_property(_branding_sources snow-shot-about-page-tests SOURCES)
     list(REMOVE_ITEM _branding_sources tests/about_page_tests.cpp)
@@ -392,7 +405,7 @@ if(SNOW_SHOT_BUILD_TESTS)
             set(_branding_translation_target snow_shot_mini_release_translations)
         endif()
         add_executable(snow-shot-${_edition}-branding-tests ${_branding_sources}
-            tests/mini_branding_tests.cpp src/app/updateconfirmationdialog.cpp)
+            tests/mini_branding_tests.cpp)
         snow_shot_set_source_dependency_edition(snow-shot-${_edition}-branding-tests ${_edition})
         target_include_directories(snow-shot-${_edition}-branding-tests PRIVATE include)
         target_compile_definitions(snow-shot-${_edition}-branding-tests PRIVATE

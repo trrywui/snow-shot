@@ -38,6 +38,8 @@ Write-Host "MSVC toolset: $($buildEnvironment.MsvcToolset)"
 Write-Host "PE dependency inspector: $script:DumpbinPath"
 . (Join-Path $PSScriptRoot 'snow-shot-ocr-release-runtime.ps1')
 . (Join-Path $PSScriptRoot 'snow-shot-ocr-native-validation.ps1')
+. (Join-Path $PSScriptRoot 'snow-shot-nsis-payload.ps1')
+. (Join-Path $PSScriptRoot 'snow-shot-codec-profile.ps1')
 $nativeTarget = $windowsTarget.HostArchitecture -ceq $Architecture
 $nativeProbesPassed = $false
 
@@ -297,7 +299,7 @@ function Get-SnowShotExpectedFfmpegComponents {
     $expectedFfmpegComponents = [ordered]@{
         BSF = @("AAC_ADTSTOASC", "H264_MP4TOANNEXB", "HEVC_MP4TOANNEXB", "VP9_SUPERFRAME")
         DECODER = @("AAC", "APNG", "GIF", "H264", "HEVC", "PCM_F32LE", "PCM_S16LE", "PNG", "VP8", "WEBP", "WEBP_ANIM")
-        ENCODER = @("AAC", "APNG", "GIF", "H264_MF", "H264_AMF", "H264_NVENC", "H264_QSV", "HEVC_MF", "HEVC_AMF", "HEVC_NVENC", "HEVC_QSV", "LIBWEBP_ANIM", "LIBX264", "LIBX265")
+        ENCODER = @("AAC", "APNG", "H264_MF", "H264_AMF", "H264_NVENC", "H264_QSV", "HEVC_MF", "HEVC_AMF", "HEVC_NVENC", "HEVC_QSV", "LIBWEBP_ANIM", "LIBX264", "LIBX265")
         HWACCEL = @("H264_D3D11VA", "H264_D3D11VA2", "H264_DXVA2", "HEVC_D3D11VA", "HEVC_D3D11VA2", "HEVC_DXVA2")
         PARSER = @("AAC", "AC3", "GIF", "H264", "HEVC")
         DEMUXER = @("APNG", "GIF", "MATROSKA", "MOV", "WEBP_ANIM")
@@ -347,17 +349,7 @@ function Assert-SnowShotStaticDependencies {
             -Expected $entry.Value -Actual $actual
     }
 
-    $main10CapabilityPath = Join-Path $Prefix "share\x265\snow-main10-capability.json"
-    if (-not (Test-Path -LiteralPath $main10CapabilityPath -PathType Leaf)) {
-        throw "The audited x265 Main10 capability metadata was not found: $main10CapabilityPath"
-    }
-    $main10Capability = Get-Content -LiteralPath $main10CapabilityPath -Raw | ConvertFrom-Json
-    if ($main10Capability.schemaVersion -ne 1 -or
-        $main10Capability.bitDepth8 -ne $true -or
-        $main10Capability.bitDepth10 -ne $true -or
-        $main10Capability.singlePublicApi -ne $true) {
-        throw "The Snow Shot x265 build must provide both 8-bit and Main10 encoding."
-    }
+    Assert-SnowShotX265Profile -Prefix $Prefix
 
     $libraryDirectory = Join-Path $Prefix "lib"
 
@@ -580,12 +572,12 @@ if (-not $store) {
 }
 
 $requiredStageFiles = @(
+    "bin\SnowShotExplorerCommand.dll",
     "bin\snow_shot.exe",
     "bin\crashpad_handler.exe",
     "bin\snow-ocr-process.exe",
     "share\snow-shot\licenses\LICENSES.txt"
 )
-if ($store) { $requiredStageFiles += 'bin\SnowShotExplorerCommand.dll' }
 $missingStageFiles = @($requiredStageFiles | Where-Object {
     -not (Test-Path -LiteralPath (Join-Path $installDirectory $_) -PathType Leaf)
 })
@@ -638,6 +630,7 @@ if ($debugArtifacts.Count -gt 0) {
 $stagedBinaries = @(Get-ChildItem -LiteralPath $installDirectory -Recurse -File |
     Where-Object { $_.Extension.ToLowerInvariant() -in @(".dll", ".exe") })
 $expectedBinaryPaths = @(
+    "bin\SnowShotExplorerCommand.dll",
     "bin\snow_shot.exe",
     "bin\snow-shot-updater.exe",
     "bin\snow-shot-mcp.exe",
@@ -646,7 +639,6 @@ $expectedBinaryPaths = @(
 )
 if ($store) {
     $expectedBinaryPaths = @($expectedBinaryPaths | Where-Object { $_ -ne 'bin\snow-shot-updater.exe' })
-    $expectedBinaryPaths += 'bin\SnowShotExplorerCommand.dll'
 }
 $unexpectedBinaries = @($stagedBinaries | Where-Object {
     $relativePath = [System.IO.Path]::GetRelativePath($installDirectory, $_.FullName)
@@ -1113,7 +1105,7 @@ if ($nativeTarget) {
     $ocrVersionOutput = & (Join-Path $runtimeWork $ocrRuntimeFileName) --version 2>$null
     $ocrWorkerArchitecture = if ($Architecture -eq 'arm64') { 'aarch64' } else { 'x86_64' }
     if ($LASTEXITCODE -ne 0 -or $ocrVersionOutput -cne
-        "snow-ocr-process $ocrRuntimeVersion windows-$ocrWorkerArchitecture protocol 7") {
+        "snow-ocr-process $ocrRuntimeVersion windows-$ocrWorkerArchitecture protocol 8") {
         throw "The staged OCR runtime reported an unexpected version: $ocrVersionOutput"
     }
     $ocrRuntimeNativeProbePassed = $true
@@ -1206,6 +1198,20 @@ foreach ($model in $ocrModels) {
     }
 }
 
+$paragraphModel = (Get-Content -LiteralPath $ocrAssetManifestPath -Raw | ConvertFrom-Json).paragraph_model
+if ($paragraphModel.id -cne 'line2para-1-2-956253e' -or $paragraphModel.files.Count -ne 1) {
+    throw 'The trusted paragraph model descriptor is missing or invalid.'
+}
+$paragraphModelCache = Join-Path $artifactRoot "ocr-models-$($paragraphModel.id)"
+New-Item -ItemType Directory -Path $paragraphModelCache -Force | Out-Null
+foreach ($file in $paragraphModel.files) {
+    $path = Join-Path $paragraphModelCache $file.name
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        Invoke-WebRequest -Uri $file.url -OutFile $path -Headers @{ Referer = 'https://www.modelscope.cn/' }
+    }
+    Assert-ReleaseFile -Path $path -Bytes $file.size -Sha256 $file.sha256
+}
+
 $assetManifest = [ordered]@{
     schema = 2
     default_model = $ocrDefaultModelType
@@ -1216,6 +1222,7 @@ $assetManifest = [ordered]@{
         files = $runtimeFiles
     }
     models = $modelDescriptors
+    paragraph_model = $paragraphModel
 }
 $assetManifestSource = Join-Path $artifactRoot "snow-shot-ocr-asset-manifest.json"
 $assetManifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $assetManifestSource -Encoding utf8
@@ -1328,6 +1335,14 @@ foreach ($variant in $variantStages.Keys) {
     Reset-ReleaseDirectory -Path $assetRoot
     Copy-Item -LiteralPath $assetManifestSource -Destination (Join-Path $assetRoot "asset-manifest.json")
     if ($variant -in @("offline", "portable")) {
+        $paragraphDestination = Join-Path $assetRoot "models\$($paragraphModel.id)"
+        New-Item -ItemType Directory -Path $paragraphDestination -Force | Out-Null
+        foreach ($file in $paragraphModel.files) {
+            Copy-Item -LiteralPath (Join-Path $paragraphModelCache $file.name) -Destination $paragraphDestination
+        }
+        [ordered]@{ schema = 1; component = $paragraphModel.id } |
+            ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $paragraphDestination '.complete.json') -Encoding utf8
+
         $runtimeDestination = Join-Path $assetRoot "runtimes\$ocrRuntimeVersion\$ocrPlatform"
         $modelDestination = Join-Path $assetRoot "models\$ocrDefaultModelId"
         New-Item -ItemType Directory -Path $runtimeDestination, $modelDestination -Force | Out-Null
@@ -1377,6 +1392,7 @@ $offlineAssetRoot = Join-Path $variantStages.offline "bin\assets\ocr"
 $expectedOfflineDirectories = @(
     "models",
     "models\$ocrDefaultModelId",
+    "models\$($paragraphModel.id)",
     "runtimes",
     "runtimes\$ocrRuntimeVersion",
     "runtimes\$ocrRuntimeVersion\$ocrPlatform"
@@ -1387,6 +1403,8 @@ $actualOfflineDirectories = @(Get-ChildItem -LiteralPath $offlineAssetRoot -Recu
 $expectedOfflineFiles = @(
     "asset-manifest.json",
     "models\$ocrDefaultModelId\.complete.json",
+    "models\$($paragraphModel.id)\.complete.json",
+    "models\$($paragraphModel.id)\line2para_1_2-epoch12-signed-1.625.onnx",
     "models\$ocrDefaultModelId\$($defaultOcrModel.Detector)",
     "models\$ocrDefaultModelId\$($defaultOcrModel.Recognizer)",
     "models\$ocrDefaultModelId\$($defaultOcrModel.Dictionary)",
@@ -1399,7 +1417,7 @@ $actualOfflineFiles = @(Get-ChildItem -LiteralPath $offlineAssetRoot -Recurse -F
     Sort-Object)
 if (@(Compare-Object $expectedOfflineDirectories $actualOfflineDirectories).Count -ne 0 -or
     @(Compare-Object $expectedOfflineFiles $actualOfflineFiles).Count -ne 0) {
-    throw "The offline installer must contain exactly runtime $ocrRuntimeVersion and the Small OCR model."
+    throw "The offline installer must contain exactly runtime $ocrRuntimeVersion and the Small OCR and paragraph models."
 }
 $portableProcess = Join-Path $variantStages.portable "bin\assets\ocr\runtimes\$ocrRuntimeVersion\$ocrPlatform\$ocrRuntimeFileName"
 if (-not (Test-Path -LiteralPath $portableProcess -PathType Leaf)) {
@@ -1446,6 +1464,9 @@ foreach ($variant in @("online", "offline")) {
     $baseConfigPath = $cpackConfig.Replace('\', '/')
     $stagePath = $variantStages[$variant].Replace('\', '/')
     $packageDirectory = $nsisWorkDirectory.Replace('\', '/')
+    $nsisPayload = New-SnowShotNsisPayload -BuildDirectory $buildDirectory `
+        -Stage $variantStages[$variant] -Archive (Join-Path $nsisWorkDirectory "$packageBaseName.7z") `
+        -Architecture $Architecture
     @"
 include("$baseConfigPath")
 set(CPACK_INSTALL_CMAKE_PROJECTS "")
@@ -1454,6 +1475,7 @@ set(CPACK_PACKAGE_DIRECTORY "$packageDirectory")
 set(CPACK_PACKAGE_FILE_NAME "$packageBaseName")
 string(REPLACE "snow-shot-$packageVersion-$ocrPlatform.exe" "$packageBaseName.exe" CPACK_NSIS_DEFINES "`${CPACK_NSIS_DEFINES}")
 "@ | Set-Content -LiteralPath $variantConfig -Encoding utf8
+    Add-Content -LiteralPath $variantConfig -Value $nsisPayload.CPackDefinitions -Encoding utf8
     $packagePath = Join-Path $buildDirectory "$packageBaseName.exe"
     if (Test-Path -LiteralPath $packagePath) { Remove-Item -LiteralPath $packagePath -Force }
     if (Test-Path -LiteralPath "$packagePath.sha256") { Remove-Item -LiteralPath "$packagePath.sha256" -Force }
@@ -1511,6 +1533,7 @@ string(REPLACE "snow-shot-$packageVersion-$ocrPlatform.exe" "$packageBaseName.ex
         Qt = $qtStamp
         InstallTreeBytes = [long](($stageFileManifest | Measure-Object -Property Bytes -Sum).Sum)
         InstallFiles = $stageFileManifest
+        InstallerPayload = $nsisPayload.Report
         Installer = [ordered]@{
             Path = (Split-Path -Leaf $packagePath)
             Bytes = (Get-Item -LiteralPath $packagePath).Length

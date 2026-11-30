@@ -49,6 +49,7 @@ use super::d3d11;
 use super::gpu_tonemap::{GpuF16Converter, GpuTonemapper};
 use super::monitor::{HdrMonitorMetadata, MonitorResolver, hdr_to_sdr_params};
 
+pub(super) mod interop;
 mod readback;
 mod transport;
 mod update;
@@ -134,18 +135,21 @@ fn create_monitor_capture_item(monitor: HMONITOR) -> CaptureResult<GraphicsCaptu
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
         .context("failed to get IGraphicsCaptureItemInterop factory")
         .map_err(CaptureError::platform)?;
-    unsafe { interop.CreateForMonitor(monitor) }
-        .context("IGraphicsCaptureItemInterop::CreateForMonitor failed")
-        .map_err(CaptureError::platform)
+    interop::create_for_monitor(&interop, monitor).map_err(|error| {
+        map_platform_error(
+            error,
+            "IGraphicsCaptureItemInterop::CreateForMonitor failed",
+        )
+    })
 }
 
 fn create_window_capture_item(window: HWND) -> CaptureResult<GraphicsCaptureItem> {
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
         .context("failed to get IGraphicsCaptureItemInterop factory")
         .map_err(CaptureError::platform)?;
-    unsafe { interop.CreateForWindow(window) }
-        .context("IGraphicsCaptureItemInterop::CreateForWindow failed")
-        .map_err(CaptureError::platform)
+    interop::create_for_window(&interop, window).map_err(|error| {
+        map_platform_error(error, "IGraphicsCaptureItemInterop::CreateForWindow failed")
+    })
 }
 
 pub(crate) fn validate_support() -> CaptureResult<()> {
@@ -1138,6 +1142,21 @@ impl WgcWorker {
             .cloned()
             .ok_or(CaptureError::Timeout)?;
         let source_desc = self.canonical.desc().ok_or(CaptureError::Timeout)?;
+        self.effective_source_into(source, source_desc, output)
+    }
+
+    /// Convert either the canonical display or an owned recording crop using
+    /// the same HDR policy and cached shaders.
+    fn effective_source_into(
+        &mut self,
+        source: ID3D11Texture2D,
+        source_desc: D3D11_TEXTURE2D_DESC,
+        output: Option<&snow_d3d11::Texture>,
+    ) -> CaptureResult<(
+        ID3D11Texture2D,
+        D3D11_TEXTURE2D_DESC,
+        Option<HdrFrameContext>,
+    )> {
         if source_desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT {
             return Ok((source, source_desc, self.hdr_to_sdr));
         }
@@ -1775,8 +1794,7 @@ mod tests {
         let params = WorkerTarget::Window {
             hwnd: 1,
             hdr_metadata: HdrMonitorMetadata {
-                advanced_color_enabled: true,
-                hdr_enabled: true,
+                hdr_enabled: crate::platform::windows::display_color::HdrStatus::Known(true),
                 sdr_white_nits: Some(160.0),
                 hdr_peak_nits: Some(1200.0),
                 ..HdrMonitorMetadata::default()

@@ -81,6 +81,10 @@ static_assert(!HasAutomaticQrRecognition<storage::ScreenshotSettings>);
 static_assert(!HasTableQrEntry<storage::ScreenshotToolbarSettings>);
 
 void unsupportedSettingsRemainInert(settings::BuiltInSettingsBackend& backend) {
+    require(!settings::builtInSettingsRegistry().catalog().item(
+                {QStringLiteral("files-history"), QStringLiteral("storage-status"),
+                 QStringLiteral("storage.cloud-settings-sync")}),
+            "Mini omits the cloud settings sync entry");
     const auto before = storage::ApplicationStorage::instance().configuration().snapshot();
     for (const auto binding : {settings::SettingsSwitchBinding::TranslationPageEnabled,
                                settings::SettingsSwitchBinding::JumpToTranslationPage,
@@ -131,9 +135,12 @@ void unsupportedSettingsRemainInert(settings::BuiltInSettingsBackend& backend) {
 void requireDefault(const QString& key) {
     const auto expected = storage::ConfigurationSchema::normalize(
         key, storage::ConfigurationSchema::defaultValue(key));
-    require(expected.valid && storage::ApplicationStorage::instance().configuration().value(key) ==
-                                  expected.value,
-            "Mini section reset must restore every retained setting default");
+    const bool restored =
+        expected.valid &&
+        storage::ApplicationStorage::instance().configuration().value(key) == expected.value;
+    if (!restored)
+        std::cerr << "Mini reset key: " << key.toStdString() << '\n';
+    require(restored, "Mini section reset must restore every retained setting default");
 }
 
 void shortcutAndMouseResets(settings::BuiltInSettingsBackend& backend) {
@@ -150,20 +157,37 @@ void shortcutAndMouseResets(settings::BuiltInSettingsBackend& backend) {
     requireDefault(QStringLiteral("global_shortcuts/screenshot_ocr"));
     requireDefault(QStringLiteral("screenshot/delay_seconds"));
 
-    require(configuration.setValue(QStringLiteral("global_shortcuts/global_canvas"),
-                                   QJsonArray{QStringLiteral("Ctrl+Alt+F10")}),
+    require(configuration.setValue(QStringLiteral("global_shortcuts/radial_menu"),
+                                   QJsonArray{QStringLiteral("Shift+F8")}) &&
+                configuration.setValue(QStringLiteral("global_shortcuts/global_canvas"),
+                                       QJsonArray{QStringLiteral("Ctrl+Alt+F10")}),
             "customize retained other shortcut before resetting");
+#ifdef Q_OS_WIN
+    const QString topmostKey =
+        QStringLiteral("global_shortcuts/toggle_window_under_cursor_always_on_top");
+    require(configuration.setValue(topmostKey, QJsonArray{QStringLiteral("Ctrl+Alt+F11")}),
+            "customize Mini window-under-cursor topmost before resetting");
+#endif
     require(backend.resetSection(settings::SettingsSectionReset::OtherShortcuts),
             "Mini other shortcut reset must skip unavailable selected-text translation");
     requireDefault(QStringLiteral("global_shortcuts/global_canvas"));
+    requireDefault(QStringLiteral("global_shortcuts/radial_menu"));
+#ifdef Q_OS_WIN
+    requireDefault(topmostKey);
+#endif
 
     require(backend.applyGlobalMouseCombination(
                 settings::SettingsGlobalMouseAction::ScreenshotCopy,
                 {{QStringLiteral("shift")}, QStringLiteral("left_drag")}),
             "customize retained global mouse action before resetting");
+    require(backend.applyGlobalMouseCombination(
+                settings::SettingsGlobalMouseAction::RadialMenu,
+                {{QStringLiteral("shift")}, QStringLiteral("right_drag")}),
+            "customize radial gesture");
     require(backend.resetSection(settings::SettingsSectionReset::GlobalMouse),
             "Mini global mouse reset must omit unavailable translation atomically");
     requireDefault(QStringLiteral("global_mouse/screenshot_copy"));
+    requireDefault(QStringLiteral("global_mouse/radial_menu"));
     requireDefault(QStringLiteral("global_mouse/screenshot_ocr"));
 
     require(backend.applyLocalShortcuts(settings::SettingsLocalShortcutScope::Screenshot,
@@ -214,49 +238,47 @@ void annotationResetRejectsHistoryCollisions(settings::BuiltInSettingsBackend& b
 
 void screenshotSoundPersistsAndResets(settings::BuiltInSettingsBackend& backend,
                                       const QString& configurationPath) {
-    constexpr auto binding = settings::SettingsSwitchBinding::ScreenshotSoundNotification;
-    constexpr auto shutterBinding =
-        settings::SettingsSwitchBinding::ScreenshotShutterSoundNotification;
-    require(backend.switchEnabled(binding) && !backend.switchValue(binding),
-            "Mini screenshot sound must be available and default to disabled");
-    require(backend.applySwitchValue(binding, true) &&
-                storage::ScreenshotSettings().screenshotSoundNotification() &&
-                backend.applySwitchValue(shutterBinding, false) && backend.switchValue(binding),
-            "Mini sound preferences must be independently configurable");
+    constexpr auto binding =
+        settings::SettingsMultiSelectBinding::ScreenshotShutterSoundNotification;
+    const QVariantList defaults{QStringLiteral("direct_capture")};
+    const QVariantList normal{QStringLiteral("normal_screenshot")};
+    require(backend.multiSelectValue(binding) == defaults &&
+                backend.applyMultiSelectValue(binding, normal),
+            "Mini shutter sound must default to direct capture and allow normal screenshots");
     require(storage::ApplicationStorage::instance().configuration().flushNow().success,
-            "Mini sound preferences must be flushable");
+            "Mini shutter sound setting must be flushable");
     storage::ConfigurationStore reloaded(configurationPath, true, true, 60000);
-    require(reloaded.value(QStringLiteral("screenshot/screenshot_sound_notification")).toBool() &&
-                !reloaded.value(QStringLiteral("screenshot/shutter_sound_notification")).toBool(),
-            "Mini sound preferences must survive a configuration reload");
+    require(reloaded.value(QStringLiteral("screenshot/shutter_sound_notification"))
+                    .toVariant()
+                    .toList() == normal,
+            "Mini shutter sound selection must survive a reload");
     require(backend.resetSection(settings::SettingsSectionReset::ScreenshotCapture) &&
-                backend.switchValue(binding) && !backend.switchValue(shutterBinding),
-            "Mini system screenshot reset must preserve both sound preferences");
+                backend.multiSelectValue(binding) == normal,
+            "Mini system screenshot reset must preserve the shutter sound selection");
     require(backend.resetSection(settings::SettingsSectionReset::ScreenshotSettings) &&
-                !backend.switchValue(binding) && backend.switchValue(shutterBinding),
-            "Mini screenshot interaction reset must restore both sound defaults");
+                backend.multiSelectValue(binding) == defaults,
+            "Mini screenshot interaction reset must restore the shutter sound default");
 }
 
 void screenshotBehaviorReset(settings::BuiltInSettingsBackend& backend) {
     auto& configuration = storage::ApplicationStorage::instance().configuration();
-    for (const QString& key : {QStringLiteral("screenshot_selection/smart_selection"),
-                               QStringLiteral("screenshot/shutter_sound_notification"),
-                               QStringLiteral("screenshot/screenshot_sound_notification"),
-                               QStringLiteral("screenshot/confirm_before_exiting_via_shortcut")}) {
-        require(
-            configuration.setValue(key, !storage::ConfigurationSchema::defaultValue(key).toBool()),
-            "customize retained screenshot behavior before resetting");
-    }
-    require(configuration.setValue(QStringLiteral("screenshot/double_click_action"),
-                                   QStringLiteral("none")),
-            "customize screenshot click action before resetting");
+    require(configuration.setValue(QStringLiteral("screenshot_selection/smart_selection"),
+                                   QStringLiteral("disabled")),
+            "customize smart selection mode");
+    require(configuration.setValue(QStringLiteral("screenshot/confirm_before_exiting_via_shortcut"),
+                                   true),
+            "customize shortcut exit confirmation before resetting");
+    require(
+        configuration.setValue(
+            QStringLiteral("screenshot/keep_annotations_editable_after_pinning_to_screen"), true),
+        "customize pinned annotations before resetting screenshot behavior");
     require(backend.resetSection(settings::SettingsSectionReset::ScreenshotSettings),
             "Mini screenshot behavior reset must omit unavailable automatic QR recognition");
-    for (const QString& key : {QStringLiteral("screenshot_selection/smart_selection"),
-                               QStringLiteral("screenshot/shutter_sound_notification"),
-                               QStringLiteral("screenshot/screenshot_sound_notification"),
-                               QStringLiteral("screenshot/confirm_before_exiting_via_shortcut"),
-                               QStringLiteral("screenshot/double_click_action")})
+    for (const QString& key :
+         {QStringLiteral("screenshot_selection/smart_selection"),
+          QStringLiteral("screenshot/shutter_sound_notification"),
+          QStringLiteral("screenshot/confirm_before_exiting_via_shortcut"),
+          QStringLiteral("screenshot/keep_annotations_editable_after_pinning_to_screen")})
         requireDefault(key);
     require(!storage::ConfigurationSchema::contains(
                 QStringLiteral("screenshot/auto_recognize_qr_code")),

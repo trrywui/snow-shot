@@ -24,39 +24,23 @@
             <translation>Remove line breaks</translation>
         </message>
         <message>
-            <source>Smart Typesetting</source>
-            <translation>Smart Typesetting</translation>
+            <source>Smart typesetting</source>
+            <translation>Smart typesetting</translation>
         </message>
     </context>
     <context>
         <name>ScreenshotImageConversionController</name>
         <message>
-            <source>Cancel</source>
-            <translation>Cancel</translation>
-        </message>
-        <message>
             <source>Image conversion failed</source>
             <translation>Image conversion failed</translation>
         </message>
         <message>
-            <source>Image conversion settings</source>
-            <translation>Image conversion settings</translation>
-        </message>
-        <message>
-            <source>Model configuration changed. Retry to use the updated settings.</source>
-            <translation>Model configuration changed. Retry to use the updated settings.</translation>
+            <source>Model configuration changed. Retry to use the updated settings</source>
+            <translation>Model configuration changed. Retry to use the updated settings</translation>
         </message>
         <message>
             <source>No vision models are available</source>
             <translation>No vision models are available</translation>
-        </message>
-        <message>
-            <source>OK</source>
-            <translation>OK</translation>
-        </message>
-        <message>
-            <source>Retry</source>
-            <translation>Retry</translation>
         </message>
         <message>
             <source>The image conversion service is unavailable</source>
@@ -73,10 +57,6 @@
         <message>
             <source>Unable to load vision models</source>
             <translation>Unable to load vision models</translation>
-        </message>
-        <message>
-            <source>Vision Model</source>
-            <translation>Vision Model</translation>
         </message>
     </context>
     <context>
@@ -102,8 +82,8 @@
             <translation>Retry</translation>
         </message>
         <message>
-            <source>Select All</source>
-            <translation>Select All</translation>
+            <source>Select all</source>
+            <translation>Select all</translation>
         </message>
     </context>
     <context>
@@ -129,12 +109,16 @@
             <translation>Text recognition failed</translation>
         </message>
         <message>
-            <source>The bundled text recognition runtime is damaged or incompatible. Reinstall Snow Shot for this Mac.</source>
-            <translation>The bundled text recognition runtime is damaged or incompatible. Reinstall Snow Shot for this Mac.</translation>
+            <source>The bundled text recognition runtime is damaged or incompatible. Reinstall Snow Shot for this Mac</source>
+            <translation>The bundled text recognition runtime is damaged or incompatible. Reinstall Snow Shot for this Mac</translation>
         </message>
         <message>
-            <source>The packaged text recognition runtime is missing or damaged. Repair or reinstall Snow Shot from Microsoft Store.</source>
-            <translation>The packaged text recognition runtime is missing or damaged. Repair or reinstall Snow Shot from Microsoft Store.</translation>
+            <source>The packaged text recognition runtime is missing or damaged. Repair or reinstall Snow Shot from Microsoft Store</source>
+            <translation>The packaged text recognition runtime is missing or damaged. Repair or reinstall Snow Shot from Microsoft Store</translation>
+        </message>
+        <message>
+            <source>The text recognition component could not be started: %1</source>
+            <translation>The text recognition component could not be started: %1</translation>
         </message>
         <message>
             <source>Unable to open the recognized link</source>
@@ -152,12 +136,12 @@
             <translation>Barcode recognition failed</translation>
         </message>
         <message>
-            <source>Barcode recognition is unavailable</source>
-            <translation>Barcode recognition is unavailable</translation>
-        </message>
-        <message>
             <source>Barcode recognition request could not be prepared</source>
             <translation>Barcode recognition request could not be prepared</translation>
+        </message>
+        <message>
+            <source>Barcode recognition service is unavailable</source>
+            <translation>Barcode recognition service is unavailable</translation>
         </message>
         <message>
             <source>Converting to HTML</source>
@@ -166,6 +150,10 @@
         <message>
             <source>Converting to Markdown</source>
             <translation>Converting to Markdown</translation>
+        </message>
+        <message>
+            <source>Document recognition service is unavailable</source>
+            <translation>Document recognition service is unavailable</translation>
         </message>
         <message>
             <source>LaTeX recognition failed</source>
@@ -184,8 +172,8 @@
             <translation>LaTeX recognition service is unavailable</translation>
         </message>
         <message>
-            <source>Model configuration changed. Retry to use the updated settings.</source>
-            <translation>Model configuration changed. Retry to use the updated settings.</translation>
+            <source>Model configuration changed. Retry to use the updated settings</source>
+            <translation>Model configuration changed. Retry to use the updated settings</translation>
         </message>
         <message>
             <source>No barcode was recognized</source>
@@ -196,6 +184,10 @@
             <translation>No table cells were recognized</translation>
         </message>
         <message>
+            <source>Paragraph grouping is unavailable. Using the original OCR lines</source>
+            <translation>Paragraph grouping is unavailable. Using the original OCR lines</translation>
+        </message>
+        <message>
             <source>Preparing text recognition components</source>
             <translation>Preparing text recognition components</translation>
         </message>
@@ -204,8 +196,8 @@
             <translation>Preparing text recognition components (%1%)</translation>
         </message>
         <message>
-            <source>Recognition service changed. Retry to use the updated settings.</source>
-            <translation>Recognition service changed. Retry to use the updated settings.</translation>
+            <source>Recognition service changed. Retry to use the updated settings</source>
+            <translation>Recognition service changed. Retry to use the updated settings</translation>
         </message>
         <message>
             <source>Recognizing LaTeX formula</source>
@@ -216,6 +208,10 @@
             <translation>Recognizing barcode</translation>
         </message>
         <message>
+            <source>Recognizing document</source>
+            <translation>Recognizing document</translation>
+        </message>
+        <message>
             <source>Recognizing table</source>
             <translation>Recognizing table</translation>
         </message>
@@ -224,8 +220,8 @@
             <translation>Recognizing text</translation>
         </message>
         <message>
-            <source>Snow Shot's visual understanding model is unavailable. Choose another model or retry.</source>
-            <translation>Snow Shot's visual understanding model is unavailable. Choose another model or retry.</translation>
+            <source>Snow Shot's visual understanding model is unavailable. Choose another model or retry</source>
+            <translation>Snow Shot's visual understanding model is unavailable. Choose another model or retry</translation>
         </message>
         <message>
             <source>Some text could not be translated</source>
@@ -264,8 +260,12 @@
             <translation>Text recognition request could not be prepared</translation>
         </message>
         <message>
-            <source>The selected recognition model is unavailable. Choose another model or retry.</source>
-            <translation>The selected recognition model is unavailable. Choose another model or retry.</translation>
+            <source>The document file could not be opened</source>
+            <translation>The document file could not be opened</translation>
+        </message>
+        <message>
+            <source>The selected recognition model is unavailable. Choose another model or retry</source>
+            <translation>The selected recognition model is unavailable. Choose another model or retry</translation>
         </message>
         <message>
             <source>Translation failed</source>
@@ -307,12 +307,12 @@
             <translation>Delete</translation>
         </message>
         <message>
-            <source>Formula preview limit exceeded.</source>
-            <translation>Formula preview limit exceeded.</translation>
+            <source>Formula preview limit exceeded</source>
+            <translation>Formula preview limit exceeded</translation>
         </message>
         <message>
-            <source>Formula renderer is unavailable.</source>
-            <translation>Formula renderer is unavailable.</translation>
+            <source>Formula renderer is unavailable</source>
+            <translation>Formula renderer is unavailable</translation>
         </message>
         <message>
             <source>LaTeX formula preview</source>
@@ -335,6 +335,10 @@
             <translation>Paste</translation>
         </message>
         <message>
+            <source>Recognized document</source>
+            <translation>Recognized document</translation>
+        </message>
+        <message>
             <source>Rendering formula...</source>
             <translation>Rendering formula...</translation>
         </message>
@@ -347,12 +351,35 @@
             <translation>Retry recognition</translation>
         </message>
         <message>
-            <source>Select All</source>
-            <translation>Select All</translation>
+            <source>Select all</source>
+            <translation>Select all</translation>
         </message>
         <message>
-            <source>Unable to preview this formula. Check the LaTeX source.</source>
-            <translation>Unable to preview this formula. Check the LaTeX source.</translation>
+            <source>Unable to preview this formula. Check the LaTeX source</source>
+            <translation>Unable to preview this formula. Check the LaTeX source</translation>
+        </message>
+    </context>
+    <context>
+        <name>ScreenshotTableConversionController</name>
+        <message>
+            <source>No table cells were recognized</source>
+            <translation>No table cells were recognized</translation>
+        </message>
+        <message>
+            <source>Table recognition failed</source>
+            <translation>Table recognition failed</translation>
+        </message>
+        <message>
+            <source>Table recognition request could not be prepared</source>
+            <translation>Table recognition request could not be prepared</translation>
+        </message>
+        <message>
+            <source>Table recognition service is unavailable</source>
+            <translation>Table recognition service is unavailable</translation>
+        </message>
+        <message>
+            <source>The model returned no usable table after correction</source>
+            <translation>The model returned no usable table after correction</translation>
         </message>
     </context>
     <context>
@@ -368,6 +395,10 @@
         <message>
             <source>Copy</source>
             <translation>Copy</translation>
+        </message>
+        <message>
+            <source>Copy selected cells</source>
+            <translation>Copy selected cells</translation>
         </message>
         <message>
             <source>Cut</source>
@@ -402,8 +433,8 @@
             <translation>Reset table</translation>
         </message>
         <message>
-            <source>Select All</source>
-            <translation>Select All</translation>
+            <source>Select all</source>
+            <translation>Select all</translation>
         </message>
         <message>
             <source>Select the complete merged cell before pasting into this area</source>

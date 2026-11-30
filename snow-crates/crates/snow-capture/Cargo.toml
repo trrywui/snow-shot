@@ -23,6 +23,9 @@ criterion = "0.5"
 image.workspace = true
 proptest = "1.11.0"
 
+[build-dependencies]
+cc = "1.4.2"
+
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_UI_HiDpi"] }
 
@@ -38,6 +41,8 @@ windows = { workspace = true, features = ["Win32_UI_HiDpi"] }
 # instrumentation marker compiles to nothing: no API surface, no fields,
 # no clock reads, no code.
 stage-timing = []
+# Process-local synthetic pointer input for serial recording benchmarks.
+bench-follow-mouse = []
 
 [[bench]]
 name = "conversion_hot_path"
@@ -85,11 +90,13 @@ name = "dxgi_region_dirty_rect_benchmark"
 windows = { workspace = true, features = [
     "Foundation",
     "Foundation_Collections",
+    "Wdk_Graphics_Direct3D",
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
     "Win32_Devices_Display",
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D11",

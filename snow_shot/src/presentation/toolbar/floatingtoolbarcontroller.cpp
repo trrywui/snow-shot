@@ -1,9 +1,10 @@
 #include "snow_shot/presentation/floatingtoolbarcontroller.h"
 
+#include "snow_shot/presentation/collagedocument.h"
 #include "snow_shot/presentation/floatingtoolbarplacement.h"
 #include "snow_shot/presentation/components/pointerhoverevents.h"
 #include "snow_shot/presentation/screenshottoolbarmainpanel.h"
-#include "snow_shot/presentation/screenshottoolbarlayoutmodel.h"
+#include "snow_shot/presentation/floatingtoolbardescriptors.h"
 #include "snow_shot/presentation/styles/thememanager.h"
 #include "snow_shot/platform/focusedfullscreenwindow.h"
 #include "snow_shot/storage/applicationstorage.h"
@@ -51,6 +52,7 @@ QString text(const char* source) {
     return QCoreApplication::translate("FloatingToolbar", source);
 }
 constexpr auto kKind = storage::ScreenshotToolbarLayoutKind::FloatingTools;
+const auto kTranslationPageEnabled = QStringLiteral("extended_features/translation_page_enabled");
 
 class ToolbarShadow final : public QGraphicsDropShadowEffect {
   public:
@@ -137,9 +139,37 @@ class SnowflakeButton final : public QAbstractButton {
     bool m_dropReady = false;
 };
 
+std::optional<FloatingToolbarImageAction> imageDropAction() {
+    const auto value = storage::FloatingToolbarSettings().dropBehavior();
+    if (value == QStringLiteral("image_stitching"))
+        return FloatingToolbarImageAction::Stitch;
+    if (value == QStringLiteral("image_splitting"))
+        return FloatingToolbarImageAction::Split;
+    if (value == QStringLiteral("image_editing"))
+        return FloatingToolbarImageAction::Edit;
+    return std::nullopt;
+}
+
+QStringList imageDropFilePaths(const QMimeData* mime) {
+    auto paths = ScreenshotClipboardContentReader::localFilePaths(mime);
+    const auto extensions = ScreenshotClipboardContentReader::supportedImageFileExtensions();
+    paths.removeIf([&extensions](const QString& path) {
+        return !extensions.contains(QFileInfo(path).suffix(), Qt::CaseInsensitive);
+    });
+    return paths;
+}
+
+bool acceptsImageDrop(const QMimeData* mime) {
+    return ScreenshotClipboardContentReader::hasSupportedInlineImage(mime) ||
+           !imageDropFilePaths(mime).isEmpty();
+}
+
 class DropSurface final : public QWidget {
   public:
     std::function<void(ScreenshotClipboardContentSnapshot, QStringList)> dropped;
+    std::function<void(FloatingToolbarImageAction, ScreenshotClipboardContentSnapshot, QStringList,
+                       std::shared_ptr<ImageStitchingImportReservation>)>
+        imageDropped;
     std::function<void()> hoverChanged;
     std::function<void()> dropReadyChanged;
     explicit DropSurface()
@@ -197,33 +227,67 @@ class DropSurface final : public QWidget {
     }
     void dropEvent(QDropEvent* event) override {
         setDropReady(false);
-        if (!event->possibleActions().testFlag(Qt::CopyAction) ||
-            !acceptsScreenshotDrop(event->mimeData()) || !dropped)
+        event->ignore();
+        if (!event->possibleActions().testFlag(Qt::CopyAction))
+            return;
+        if (const auto action = imageDropAction()) {
+            dropImage(event, *action);
+            return;
+        }
+        if (!dropped || !acceptsScreenshotDrop(event->mimeData()))
             return;
         const auto paths = screenshotDropFilePaths(event->mimeData());
         if (!paths.isEmpty()) {
-            event->setDropAction(Qt::CopyAction);
-            event->accept();
+            acceptCopy(event);
             dropped({}, paths);
             return;
         }
         auto snapshot = ScreenshotClipboardContentReader::snapshotMimeData(
             event->mimeData(), devicePixelRatioF(), palette().color(QPalette::Base));
         if (snapshot && snapshot->isValid()) {
-            event->setDropAction(Qt::CopyAction);
-            event->accept();
+            acceptCopy(event);
             dropped(std::move(*snapshot), {});
         }
     }
 
   private:
+    static void acceptCopy(QDropEvent* event) {
+        event->setDropAction(Qt::CopyAction);
+        event->accept();
+    }
+
+    void dropImage(QDropEvent* event, FloatingToolbarImageAction action) {
+        if (!imageDropped)
+            return;
+        const auto* mime = event->mimeData();
+        auto paths = imageDropFilePaths(mime);
+        if (!paths.isEmpty()) {
+            acceptCopy(event);
+            imageDropped(action, {}, std::move(paths), {});
+            return;
+        }
+        if (!ScreenshotClipboardContentReader::hasSupportedInlineImage(mime))
+            return;
+        auto reservation = reserveImageStitchingImport(0);
+        if (!reservation)
+            return;
+        auto snapshot = ScreenshotClipboardContentReader::snapshotImageMimeData(
+            mime, devicePixelRatioF(),
+            [&reservation](qint64 bytes) { return reservation->resize(bytes); });
+        if (!snapshot)
+            return;
+        acceptCopy(event);
+        imageDropped(action, std::move(*snapshot), {}, std::move(reservation));
+    }
+
     void updateDropReady(QDropEvent* event) {
-        const bool ready = event->possibleActions().testFlag(Qt::CopyAction) && dropped &&
-                           acceptsScreenshotDrop(event->mimeData());
+        const auto* mime = event->mimeData();
+        const bool ready = event->possibleActions().testFlag(Qt::CopyAction) &&
+                           (imageDropAction() ? imageDropped && acceptsImageDrop(mime)
+                                              : dropped && acceptsScreenshotDrop(mime));
         setDropReady(ready);
         if (ready) {
-            event->setDropAction(Qt::CopyAction);
-            event->accept();
+            acceptCopy(event);
         } else {
             event->ignore();
         }
@@ -310,12 +374,14 @@ class FloatingToolbarController::Impl {
                              if (key == QStringLiteral("floating_toolbar/placement")) {
                                  if (!saving)
                                      restorePlacement();
-                             } else if (key.startsWith(QLatin1String("floating_toolbar/")) ||
+                             } else if (key == QStringLiteral("floating_toolbar/layout") ||
                                         key == QStringLiteral("screenshot/delay_seconds") ||
-                                        key == QStringLiteral("screenshot_ui/toolbar_size"))
-                                 queueRefresh(key == QStringLiteral("floating_toolbar/layout") ||
-                                              key == QStringLiteral("screenshot/delay_seconds") ||
-                                              key == QStringLiteral("screenshot_ui/toolbar_size"));
+                                        key == QStringLiteral("screenshot_ui/toolbar_size") ||
+                                        key == kTranslationPageEnabled) {
+                                 queueRefresh();
+                             } else if (key.startsWith(QLatin1String("floating_toolbar/"))) {
+                                 queueRefresh(false);
+                             }
                          });
         restorePlacement();
         queueRefresh();
@@ -408,6 +474,10 @@ class FloatingToolbarController::Impl {
         result->dropped = [this](auto snapshot, auto paths) {
             emit q.contentDropped(std::move(snapshot), std::move(paths));
         };
+        result->imageDropped = [this](auto action, auto snapshot, auto paths, auto reservation) {
+            emit q.imageContentDropped(action, std::move(snapshot), std::move(paths),
+                                       std::move(reservation));
+        };
         return result;
     }
     SnowflakeButton* snowflake(QWidget* parent) {
@@ -460,17 +530,20 @@ class FloatingToolbarController::Impl {
         place();
     }
     QString label(const QString& id) const {
-        for (const auto& item : toolbar_layout::editorDescriptors(kKind))
-            if (id == QLatin1String(item.id))
-                return QCoreApplication::translate(item.translationContext, item.label)
-                    .replace(QStringLiteral("%1"),
-                             QString::number(storage::ScreenshotSettings().delaySeconds()));
+        for (const auto& item : toolbar_layout::floatingToolbarEditorDescriptors()) {
+            if (id != QLatin1String(item.id))
+                continue;
+            const auto title = QCoreApplication::translate(item.translationContext, item.label);
+            return id == QStringLiteral("screenshot-delay")
+                       ? title.arg(storage::ScreenshotSettings().delaySeconds())
+                       : title;
+        }
         return {};
     }
     adqt::icons::IconRef toolIcon(const QString& id) const {
-        for (const auto& item : toolbar_layout::editorDescriptors(kKind))
+        for (const auto& item : toolbar_layout::floatingToolbarEditorDescriptors())
             if (id == QLatin1String(item.id))
-                return toolbar_layout::icon(item.icon);
+                return toolbar_layout::icon(item);
         return {};
     }
     void invoke(const QString& id) {
@@ -539,6 +612,11 @@ class FloatingToolbarController::Impl {
         ScreenshotToolPaletteOptionPopoverEditorConfig config;
         config.contentObjectName = QStringLiteral("floatingToolbarGroupContent");
         config.optionSpacing = 8;
+        // Keep every option on-screen when many tools share a group.
+        constexpr int popoverMargin = 40;
+        config.maximumColumns =
+            std::max(1, (bounds().width() - popoverMargin + config.optionSpacing) /
+                            (panel->buttonSize() + config.optionSpacing));
         for (int item = 0; item < group.items.size(); ++item)
             config.options.push_back({item, QString(), toolIcon(group.items[item])});
         const auto editor = materializeScreenshotToolPaletteOptionPopoverEditor(
@@ -580,9 +658,13 @@ class FloatingToolbarController::Impl {
         panel->resetContentLayout();
         const auto layout = toolbar_layout::normalizedLayout(
             storage::ScreenshotToolbarSettings().layout(kKind), kKind);
+        const bool translationPageEnabled = configuration->value(kTranslationPageEnabled).toBool();
         for (const auto& position : layout.positions) {
-            auto stack =
-                toolbar_layout::stackPresentation(position, [](const QString&) { return true; });
+            auto stack = toolbar_layout::stackPresentation(
+                position, [translationPageEnabled](const QString& id) {
+                    return auxiliaryToolAvailable(id, AuxiliaryToolSurface::FloatingToolbar,
+                                                  translationPageEnabled);
+                });
             if (stack.itemIds.isEmpty())
                 continue;
             Group group;
@@ -797,24 +879,20 @@ class FloatingToolbarController::Impl {
                             : QPoint(right() ? shown.x() - panel->x() - panel->width() - 4
                                              : shown.x() + iconSize() + 4 - panel->x(),
                                      shown.y() + (iconSize() - panel->height()) / 2 - panel->y());
-            if (toolbarMode) {
-                // Constrain the visible panel, then clip only its shadow at the monitor edge.
-                const QPoint panelPosition =
-                    floating_toolbar::constrain(desired + panel->pos(), panel->size(), bounds());
-                const QRect frame(panelPosition - panel->pos(), toolbarWindow->size());
-                const QRect visible = frame.intersected(bounds());
-                const QRect panelFrame(panelPosition, panel->size());
-                toolbarWindow->layout()->setContentsMargins(
-                    panelFrame.left() - visible.left(), panelFrame.top() - visible.top(),
-                    visible.right() - panelFrame.right(), visible.bottom() - panelFrame.bottom());
-                // Update the minimum window size before shrinking the shadow allocation.
-                toolbarWindow->layout()->activate();
-                toolbarWindow->setGeometry(visible);
-                toolbarWindow->layout()->setGeometry(toolbarWindow->rect());
-            } else {
-                toolbarWindow->move(
-                    floating_toolbar::constrain(desired, toolbarWindow->size(), bounds()));
-            }
+            // Constrain the visible panel in both modes. Clipping only its shadow keeps
+            // the hover toolbar centered on the icon near the top and bottom edges.
+            const QPoint panelPosition =
+                floating_toolbar::constrain(desired + panel->pos(), panel->size(), bounds());
+            const QRect frame(panelPosition - panel->pos(), toolbarWindow->size());
+            const QRect visible = frame.intersected(bounds());
+            const QRect panelFrame(panelPosition, panel->size());
+            toolbarWindow->layout()->setContentsMargins(
+                panelFrame.left() - visible.left(), panelFrame.top() - visible.top(),
+                visible.right() - panelFrame.right(), visible.bottom() - panelFrame.bottom());
+            // Update the minimum window size before shrinking the shadow allocation.
+            toolbarWindow->layout()->activate();
+            toolbarWindow->setGeometry(visible);
+            toolbarWindow->layout()->setGeometry(toolbarWindow->rect());
             if (auto* shadow = dynamic_cast<ToolbarShadow*>(panel->graphicsEffect()))
                 shadow->setVisibleMargins(toolbarWindow->layout()->contentsMargins());
             toolbarWindow->setUpdatesEnabled(true);
@@ -1032,18 +1110,25 @@ FloatingToolbarController::~FloatingToolbarController() {
 void FloatingToolbarController::refreshConfiguration() {
     m_impl->queueRefresh();
 }
+std::function<void()> FloatingToolbarController::beginCaptureActivity(const QString& source) {
+    m_impl->activities.insert(source);
+#ifdef Q_OS_WIN
+    const bool waitForHide =
+        m_impl->hideCapture && ((m_impl->iconWindow && m_impl->iconWindow->isVisible()) ||
+                                (m_impl->toolbarWindow && m_impl->toolbarWindow->isVisible()));
+#endif
+    m_impl->syncVisibility();
+#ifdef Q_OS_WIN
+    if (waitForHide)
+        return [] { static_cast<void>(DwmFlush()); };
+#endif
+    return {};
+}
+
 void FloatingToolbarController::setCaptureActive(const QString& source, bool active) {
     if (active) {
-        m_impl->activities.insert(source);
-        const bool wasVisible = (m_impl->iconWindow && m_impl->iconWindow->isVisible()) ||
-                                (m_impl->toolbarWindow && m_impl->toolbarWindow->isVisible());
-        m_impl->syncVisibility();
-#ifdef Q_OS_WIN
-        if (wasVisible && m_impl->hideCapture)
-            DwmFlush();
-#else
-        Q_UNUSED(wasVisible);
-#endif
+        if (auto wait = beginCaptureActivity(source))
+            wait();
     } else {
         if (!m_impl->activities.remove(source))
             return;

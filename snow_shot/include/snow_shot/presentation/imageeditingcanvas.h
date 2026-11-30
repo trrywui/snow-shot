@@ -5,6 +5,8 @@
 #include "snow_draw_engine_qt/snow_canvas_custom_renderer.h"
 #include <optional>
 
+class CanvasStatusReadout;
+
 namespace snow_shot::presentation {
 class ImageEditingCanvas final : public SnowCanvasWidget, private SnowCanvasCustomRenderer {
   public:
@@ -15,8 +17,16 @@ class ImageEditingCanvas final : public SnowCanvasWidget, private SnowCanvasCust
     Mode mode() const {
         return m_mode;
     }
-    void fit();
+    void fit(bool showZoomReadout = false);
     void actualSize();
+    void setRecognitionDisplay(bool active, bool showImage, bool showFiltered);
+    void setRecognitionBackground(QImage image = {}, const QRectF& canvasRect = {});
+    [[nodiscard]] const QImage& recognitionBackground() const {
+        return m_recognitionBackground;
+    }
+    [[nodiscard]] const QRectF& recognitionBackgroundRect() const {
+        return m_recognitionBackgroundRect;
+    }
     double zoom() const {
         return m_zoom;
     }
@@ -26,6 +36,7 @@ class ImageEditingCanvas final : public SnowCanvasWidget, private SnowCanvasCust
     std::function<void(ImageEditingDocument::CropAxis, int, int)> cropRequested;
     std::function<bool(QWheelEvent*)> styleWheel;
     std::function<void(bool)> historyRequested;
+    std::function<void()> viewportChanged;
 
   protected:
     void mousePressEvent(QMouseEvent* event) override;
@@ -39,7 +50,8 @@ class ImageEditingCanvas final : public SnowCanvasWidget, private SnowCanvasCust
 
   private:
     void syncImage();
-    void syncCamera();
+    void syncCamera(bool showZoomReadout = false);
+    double actualSizeZoom() const;
     QPointF pixelAt(QPointF view) const;
     QRectF cropStrip(int* pixelCount = nullptr) const;
     QRect cropPreviewDamage() const;
@@ -50,6 +62,7 @@ class ImageEditingCanvas final : public SnowCanvasWidget, private SnowCanvasCust
     void renderOriginalBackground(QPainter&, const SnowCanvasRenderContext&) override;
     void renderAfterCanvas(QPainter&, const SnowCanvasRenderContext&) override;
     ImageEditingDocument& m_document;
+    CanvasStatusReadout* m_zoomReadout;
     Mode m_mode = Mode::Pan;
     QPointF m_center;
     double m_zoom = 1;
@@ -60,5 +73,10 @@ class ImageEditingCanvas final : public SnowCanvasWidget, private SnowCanvasCust
     QPointF m_last;
     QPointF m_firstPixel;
     QPointF m_lastPixel;
+    QImage m_recognitionBackground;
+    QRectF m_recognitionBackgroundRect;
+    bool m_recognitionActive = false;
+    bool m_showImage = true;
+    bool m_showFiltered = false;
 };
 } // namespace snow_shot::presentation

@@ -129,6 +129,7 @@ pub(crate) enum Command {
 }
 #[derive(Clone)]
 pub(crate) struct DeferredCaptureControls {
+    pub viewport: crate::capture_viewport::CaptureViewportState,
     pub audio: AudioControlHandle,
     #[cfg(target_os = "macos")]
     pub exclusions: snow_macos::desktop::ExclusionControl,
@@ -183,6 +184,7 @@ impl DeferredRecordingSession {
             stop_boundary: Arc::new(Mutex::new(None)),
             control_clock: Arc::new(Mutex::new(None)),
             capture_controls: DeferredCaptureControls {
+                viewport: Default::default(),
                 audio,
                 #[cfg(target_os = "macos")]
                 exclusions: Default::default(),
@@ -253,6 +255,10 @@ impl DeferredRecordingSession {
             _ => RecordingState::Created,
         }
     }
+    pub fn capture_viewport(&self) -> Option<crate::CaptureViewport> {
+        self.capture_controls.viewport.snapshot()
+    }
+
     pub fn audio_control(&self) -> AudioControlHandle {
         self.capture_controls.audio.clone()
     }
@@ -949,8 +955,13 @@ fn run_capture(
                     frame.metadata().capture_transform(),
                 )?;
                 if geometry_generation != Some(frame.metadata().configuration_generation()) {
+                    // Moving viewports are streamed as PointerViewport input events.
+                    // The encoded source is already a fixed canvas; retaining every
+                    // pan in its footer would grow memory and the manifest without bound.
+                    let retain_geometry = geometry_generation.is_none() || !config.follow_mouse;
                     geometry_generation = Some(frame.metadata().configuration_generation());
-                    if let Some(transform) = frame.metadata().capture_transform() {
+                    if retain_geometry && let Some(transform) = frame.metadata().capture_transform()
+                    {
                         geometry.push(snow_recording_model::media::GeometryChange {
                             timestamp_ms: slot_ms,
                             generation: frame.metadata().configuration_generation(),
@@ -1024,6 +1035,9 @@ fn run_capture(
                         }
                     }
                 }
+                capture_controls
+                    .viewport
+                    .publish(frame.metadata().capture_transform());
                 source_changed = false;
                 frame_index.push(slot.pts)?;
                 admitted = true;
@@ -1419,6 +1433,7 @@ fn project_canvas_point(
     )
 }
 pub(crate) struct InputRecorder {
+    follow_mouse: bool,
     writer: InputStoreWriter,
     sequence: u64,
     last_ms: u64,
@@ -1431,6 +1446,8 @@ pub(crate) struct InputRecorder {
     keyboard: Option<KeyboardInput>,
     style: Option<crate::KeyboardOverlayConfig>,
     include_modifiers: bool,
+    keyboard_filter_config: snow_recording_effects::KeyboardFilterConfig,
+    keyboard_filter: snow_recording_effects::keyboard_filter::KeyboardFilter,
     mouse_generation: u64,
     key_generation: u64,
     shapes: VecDeque<CursorShapeRecord>,
@@ -1445,27 +1462,39 @@ impl InputRecorder {
     pub fn new(config: &DirectRecordingConfig, path: &Path, logical: (u32, u32)) -> Result<Self> {
         let (click_tx, clicks) = crossbeam_channel::bounded(128);
         let (movement_tx, movement) = crossbeam_channel::bounded(64);
-        let mouse = MouseHookObserver::start_with_movement(
-            (
-                config.region.x,
-                config.region.y,
-                config.region.width,
-                config.region.height,
-            ),
-            click_tx,
-            Some((movement_tx, movement.clone())),
-        )
+        let mouse = if config.follow_mouse {
+            MouseHookObserver::start_desktop_with_movement(
+                click_tx,
+                Some((movement_tx, movement.clone())),
+            )
+        } else {
+            MouseHookObserver::start_with_movement(
+                (
+                    config.region.x,
+                    config.region.y,
+                    config.region.width,
+                    config.region.height,
+                ),
+                click_tx,
+                Some((movement_tx, movement.clone())),
+            )
+        }
         .map_err(ScreenRecorderError::Encode)?;
         let keyboard = (config.show_keyboard && config.keyboard.is_some())
             .then(KeyboardInput::start)
             .transpose()
             .map_err(ScreenRecorderError::Encode)?;
         Ok(Self {
+            follow_mouse: config.follow_mouse,
             writer: InputStoreWriter::new(path)?,
             sequence: 0,
             last_ms: 0,
             logical,
-            region_origin: (config.region.x, config.region.y),
+            region_origin: if config.follow_mouse {
+                (0, 0)
+            } else {
+                (config.region.x, config.region.y)
+            },
             geometry: InputGeometry {
                 source: (config.region.width, config.region.height),
                 desktop: DesktopRect {
@@ -1486,7 +1515,11 @@ impl InputRecorder {
             movement,
             keyboard,
             style: config.keyboard.clone(),
-            include_modifiers: config.show_keyboard,
+            include_modifiers: config
+                .keyboard_filter
+                .include_mouse_modifiers(config.show_keyboard),
+            keyboard_filter_config: config.keyboard_filter,
+            keyboard_filter: Default::default(),
             mouse_generation: 0,
             key_generation: 0,
             shapes: VecDeque::new(),
@@ -1521,6 +1554,7 @@ impl InputRecorder {
         Ok(())
     }
     pub fn reset(&mut self, clock: &RecordingClock, at: Instant) -> Result<()> {
+        self.keyboard_filter.reset();
         while self.clicks.try_recv().is_ok() {}
         while self.movement.try_recv().is_ok() {}
         if let Some(keyboard) = &self.keyboard {
@@ -1553,6 +1587,7 @@ impl InputRecorder {
         if generation != self.mouse_generation || key_generation != self.key_generation {
             self.mouse_generation = generation;
             self.key_generation = key_generation;
+            self.keyboard_filter.reset();
             self.push(clock, now, RecordedInput::KeyboardReset)?;
         }
         let accept = |at: Instant| {
@@ -1610,9 +1645,14 @@ impl InputRecorder {
             if !accept(event.at) || event.generation != self.key_generation {
                 continue;
             }
-            if let Some(style) = &self.style {
-                let key = key_record(event.event(clock.active_elapsed_ms(event.at), style));
-                self.push(clock, now, RecordedInput::Key(key))?;
+            if let Some(style) = &self.style
+                && let Some(key) = filtered_key_record(
+                    &mut self.keyboard_filter,
+                    self.keyboard_filter_config,
+                    event.event(clock.active_elapsed_ms(event.at), style),
+                )
+            {
+                self.push(clock, now, key)?;
             }
         }
         while let Ok(event) = self.movement.try_recv() {
@@ -1698,10 +1738,29 @@ impl InputRecorder {
             destination: fitted_rect(source, self.logical)?,
         };
         if self.geometry != geometry {
+            if self.follow_mouse {
+                let transform = snow_recording_model::PointerTransform::between(
+                    self.geometry.desktop,
+                    self.geometry.destination,
+                    geometry.desktop,
+                    geometry.destination,
+                )?;
+                self.push(clock, at, RecordedInput::PointerViewport(transform))?;
+                if self.geometry.source != geometry.source
+                    || self.geometry.destination != geometry.destination
+                    || self.geometry.desktop.width != geometry.desktop.width
+                    || self.geometry.desktop.height != geometry.desktop.height
+                {
+                    self.last_shape = None;
+                    self.shapes.clear();
+                }
+            } else {
+                self.keyboard_filter.reset();
+                self.last_shape = None;
+                self.shapes.clear();
+                self.push(clock, at, RecordedInput::Reset)?;
+            }
             self.geometry = geometry;
-            self.last_shape = None;
-            self.shapes.clear();
-            self.push(clock, at, RecordedInput::Reset)?;
             return Ok(true);
         }
         Ok(false)
@@ -1843,6 +1902,16 @@ impl InputRecorder {
         Ok(())
     }
 }
+fn filtered_key_record(
+    filter: &mut snow_recording_effects::keyboard_filter::KeyboardFilter,
+    config: snow_recording_effects::KeyboardFilterConfig,
+    event: snow_recording_effects::keyboard_overlay::KeyEvent,
+) -> Option<RecordedInput> {
+    filter
+        .event(config, event)
+        .map(|key| RecordedInput::Key(key_record(key)))
+}
+
 fn key_record(event: snow_recording_effects::keyboard_overlay::KeyEvent) -> KeyEventRecord {
     KeyEventRecord {
         at_ms: event.at_ms,
@@ -1856,6 +1925,109 @@ fn key_record(event: snow_recording_effects::keyboard_overlay::KeyEvent) -> KeyE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follow_mouse_deferred_geometry_preserves_input_and_records_reprojection() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("follow-inputs");
+        let mut config = test_config(directory.path().join("out.mp4"));
+        config.follow_mouse = true;
+        config.region = crate::RecordingRegion::new(-200, 10, 100, 100);
+        let mut input = InputRecorder::new(&config, &path, (200, 200)).unwrap();
+        assert_eq!(input.hook_point((-150, 60)), (100, 100));
+        let clock = RecordingClock::new(Instant::now());
+        let source = DesktopRect {
+            space: DesktopSpace::PhysicalPixels,
+            x: -150.0,
+            y: 30.0,
+            width: 50.0,
+            height: 50.0,
+        };
+        let transform = DesktopTransform::new(source, PixelSize::new(50, 50).unwrap()).unwrap();
+        assert!(
+            input
+                .update_geometry(&clock, Instant::now(), (50, 50), Some(transform))
+                .unwrap()
+        );
+        assert_eq!(input.hook_point((-150, 60)), (0, 120));
+        assert!(
+            !input
+                .update_geometry(&clock, Instant::now(), (50, 50), Some(transform))
+                .unwrap()
+        );
+        input.writer.finish().unwrap();
+        let mut reader = snow_recording_model::InputStoreReader::open(&path).unwrap();
+        let event = reader.next_event().unwrap().unwrap();
+        let RecordedInput::PointerViewport(mapping) = event.event else {
+            panic!("moving capture must preserve effects instead of resetting input")
+        };
+        assert_eq!(mapping.project((100, 100)), (0, 120));
+        assert!(reader.next_event().unwrap().is_none());
+    }
+
+    #[test]
+    fn deferred_input_store_excludes_filtered_keys_and_keeps_complete_shortcuts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("filtered-inputs");
+        let mut writer = InputStoreWriter::new(&path).unwrap();
+        let mut filter = snow_recording_effects::keyboard_filter::KeyboardFilter::default();
+        let config = snow_recording_effects::KeyboardFilterConfig {
+            record_number_keys: false,
+            record_letters_and_symbols: false,
+            ..Default::default()
+        };
+        let input = |at_ms, key, down, modifiers| KeyEventRecord {
+            at_ms,
+            key,
+            down,
+            label: format!("key {key}"),
+            modifiers,
+        };
+        let events = [
+            input(0, 0x41, true, vec![]),
+            input(1, 0x41, false, vec![]),
+            input(2, 0x31, true, vec![]),
+            input(3, 0x31, false, vec![]),
+            input(4, 0xa2, true, vec![(0xa2, "Left Ctrl".into())]),
+            input(5, 0x43, true, vec![(0xa2, "Left Ctrl".into())]),
+            input(6, 0xa2, false, vec![]),
+            input(7, 0x43, false, vec![]),
+            input(8, 0x32, true, vec![(0xa0, "Left Shift".into())]),
+            input(9, 0x32, false, vec![]),
+            input(10, 0x45, true, vec![(0xa5, "AltGr".into())]),
+            input(11, 0x45, false, vec![]),
+        ];
+        for (sequence, event) in events.into_iter().enumerate() {
+            let at_ms = event.at_ms;
+            if let Some(event) = filtered_key_record(&mut filter, config, event) {
+                writer
+                    .push(&RecordedInputEvent {
+                        timestamp_ms: at_ms,
+                        sequence: sequence as u64,
+                        event,
+                    })
+                    .unwrap();
+            }
+        }
+        writer.finish().unwrap();
+        let mut reader = snow_recording_model::InputStoreReader::open(&path).unwrap();
+        let mut recorded = Vec::new();
+        while let Some(event) = reader.next_event().unwrap() {
+            let RecordedInput::Key(key) = event.event else {
+                panic!("unexpected input")
+            };
+            recorded.push((key.at_ms, key.key, key.down));
+        }
+        assert_eq!(
+            recorded,
+            [
+                (4, 0xa2, true),
+                (5, 0x43, true),
+                (6, 0xa2, false),
+                (7, 0x43, false)
+            ]
+        );
+    }
 
     #[test]
     fn recovered_source_index_matches_surviving_frames_and_initial_hold() {
@@ -1929,6 +2101,9 @@ mod tests {
     }
     fn test_config(output_path: PathBuf) -> DirectRecordingConfig {
         DirectRecordingConfig {
+            follow_mouse: false,
+            follow_mouse_options: Default::default(),
+            keyboard_filter: Default::default(),
             webcam: None,
             loop_animated_images: false,
             region: crate::RecordingRegion::new(0, 0, 16, 16),

@@ -28,6 +28,7 @@ option(SNOW_IMAGE_CODEC_HEIF "Enable HEIF, HEIC, HIF, and AVIF codecs." OFF)
 option(SNOW_IMAGE_CODEC_JXL "Enable JPEG XL codecs." OFF)
 option(SNOW_IMAGE_CODEC_EXR "Enable OpenEXR codecs." OFF)
 option(SNOW_IMAGE_CODEC_WEBP "Enable WebP codecs." OFF)
+option(SNOW_IMAGE_CODEC_TIFF "Enable the LibTIFF codec." OFF)
 option(SNOW_IMAGE_LINK_PNG_DEPENDENCIES
     "Link the PNG dependency into the static Snow Image target."
     ON
@@ -156,9 +157,14 @@ if(SNOW_IMAGE_CODEC_PNG)
             -Wall -Wextra -Wpedantic -Werror -Wconversion -Wshadow -Wstrict-prototypes)
     endif()
     list(APPEND SNOW_IMAGE_SOURCES src/codecs/png_codec.cpp src/codecs/png_codec.h
+        src/codecs/png_parallel.cpp src/codecs/png_parallel.h
         $<TARGET_OBJECTS:SnowImage_png_jump>)
     list(APPEND SNOW_IMAGE_PRIVATE_LIBRARIES PNG::PNG ZLIB::ZLIB)
     list(APPEND SNOW_IMAGE_PRIVATE_DEFINITIONS SNOW_IMAGE_HAS_PNG=1)
+    if(SNOW_IMAGE_BUILD_TESTS)
+        set_property(SOURCE src/codecs/png_parallel.cpp APPEND PROPERTY
+            COMPILE_DEFINITIONS SNOW_IMAGE_TEST_PNG_STRIPES=1)
+    endif()
 endif()
 
 if(SNOW_IMAGE_CODEC_JPEG)
@@ -266,6 +272,14 @@ if(SNOW_IMAGE_CODEC_WEBP)
     list(APPEND SNOW_IMAGE_SOURCES src/codecs/webp_codec.cpp src/codecs/webp_codec.h)
     list(APPEND SNOW_IMAGE_PRIVATE_LIBRARIES WebP::webp WebP::webpdemux WebP::libwebpmux)
     list(APPEND SNOW_IMAGE_PRIVATE_DEFINITIONS SNOW_IMAGE_HAS_WEBP=1)
+endif()
+
+if(SNOW_IMAGE_CODEC_TIFF)
+    find_package(TIFF 4.6.1 REQUIRED)
+    find_package(lcms2 CONFIG REQUIRED)
+    list(APPEND SNOW_IMAGE_SOURCES src/codecs/tiff_codec.cpp src/codecs/tiff_codec.h)
+    list(APPEND SNOW_IMAGE_PRIVATE_LIBRARIES TIFF::TIFF lcms2::lcms2)
+    list(APPEND SNOW_IMAGE_PRIVATE_DEFINITIONS SNOW_IMAGE_HAS_TIFF=1)
 endif()
 
 function(snow_image_configure_target target_name linkage)
@@ -376,6 +390,7 @@ if(SNOW_IMAGE_BUILD_STATIC)
         src/raster_serialization.cpp
         src/codecs/heif_codec.cpp
         src/codecs/jxl_codec.cpp
+        src/codecs/tiff_codec.cpp
         PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
     )
     add_library(snow_image::snow_image_static ALIAS snow_image_static)

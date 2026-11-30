@@ -40,11 +40,15 @@ pub struct PersistedEditorSession {
     spotlight_corner_radii: snow_draw_engine_core::CornerRadii,
     rectangle: RectangleShapeStyle,
     speech_bubble: RectangleShapeStyle,
+    #[serde(default)]
+    bound_styles: Option<crate::BoundCreationStyles>,
     arrow: ArrowStyle,
     #[serde(default)]
     distance: crate::DistanceStyle,
     #[serde(default)]
     angle: crate::AngleStyle,
+    #[serde(default)]
+    bracket: crate::BracketStyle,
     #[serde(default)]
     magnifier: crate::MagnifierStyle,
     line: super::ShapeStyle,
@@ -359,9 +363,11 @@ impl EditorSession {
             spotlight_corner_radii: state.default_spotlight_corner_radii,
             rectangle: state.default_rectangle_shape_style,
             speech_bubble: state.default_speech_bubble_style,
+            bound_styles: Some((*state.bound_styles).clone()),
             arrow: state.default_arrow_style,
             distance: state.default_distance_style,
             angle: state.default_angle_style,
+            bracket: state.default_bracket_style,
             magnifier: state.default_magnifier_style,
             line: state.default_line_style,
             free_draw: state.default_free_draw_style,
@@ -401,8 +407,10 @@ impl EditorSession {
         state.default_arrow_style = persisted.arrow;
         state.default_distance_style = persisted.distance;
         state.default_angle_style = persisted.angle;
+        state.default_bracket_style = persisted.bracket;
         state.default_magnifier_style = persisted.magnifier;
         crate::validate_angle_style(persisted.angle)?;
+        crate::validate_bracket_style(persisted.bracket)?;
         state.default_line_style = ShapeStyle {
             brush_mode: Default::default(),
             arrow_type: crate::style::normalized_line_arrow_type(persisted.line.arrow_type),
@@ -428,6 +436,14 @@ impl EditorSession {
         {
             state.default_pen_filter.strength = 0.5;
         }
+        let bound = persisted.bound_styles.unwrap_or_else(|| {
+            crate::BoundCreationStyles::from_standalone(
+                &TextStyle::from_text(&persisted.text),
+                persisted.arrow,
+            )
+        });
+        bound.validate()?;
+        state.bound_styles = std::sync::Arc::new(bound);
         state.default_text = persisted.text;
         state.default_serial_number = persisted.serial_number;
         state.serial_number_values_by_numeric_type =
@@ -618,6 +634,21 @@ impl EditorSession {
         self.editor
             .set_angle_style_patch(document, style, properties)
     }
+    pub fn bracket_style(&self, document: &DocumentModel) -> crate::BracketStyle {
+        self.editor.bracket_style(document)
+    }
+    pub fn bracket_style_mixed(&self, document: &DocumentModel) -> u32 {
+        self.editor.bracket_style_mixed(document)
+    }
+    pub fn set_bracket_style_patch(
+        &mut self,
+        document: &DocumentModel,
+        style: crate::BracketStyle,
+        properties: u32,
+    ) -> Result<Option<EditorCommand>, ErrorCode> {
+        self.editor
+            .set_bracket_style_patch(document, style, properties)
+    }
     pub fn adjust_angle_value(
         &mut self,
         document: &DocumentModel,
@@ -659,6 +690,18 @@ impl EditorSession {
 
     pub fn serial_number_style(&self, document: &DocumentModel) -> SerialNumberStyle {
         self.editor.serial_number_style(document)
+    }
+
+    pub fn serial_number_cursor_preview(
+        &self,
+        document: &DocumentModel,
+        view: &EditorViewportState,
+        position: Point<f64>,
+        modifiers: snow_draw_engine_interaction::Modifiers,
+    ) -> Result<snow_draw_engine_document::SerialNumberData, ErrorCode> {
+        self.editor.with_view(view, |editor| {
+            editor.serial_number_cursor_preview(document, position, modifiers)
+        })
     }
 
     pub fn serial_number_style_mixed(&self, document: &DocumentModel) -> u32 {
@@ -782,6 +825,61 @@ impl EditorSession {
         properties: u32,
     ) -> Result<(), ErrorCode> {
         self.editor.set_text_creation_style(style, properties)
+    }
+
+    pub fn text_creation_style(&self, scenario: crate::TextCreationScenario) -> TextStyle {
+        self.editor.text_creation_style(scenario)
+    }
+
+    pub fn text_style_targets(&self, document: &DocumentModel, draft: bool) -> u32 {
+        self.editor.text_style_targets(document, draft)
+    }
+
+    pub fn arrow_style_targets(&self, document: &DocumentModel) -> u32 {
+        self.editor.arrow_style_targets(document)
+    }
+
+    pub fn set_text_and_arrow_creation_styles(
+        &mut self,
+        text: TextStyle,
+        arrow: ArrowStyle,
+        bound: crate::BoundCreationStyles,
+    ) -> Result<(), ErrorCode> {
+        super::style::validate_text_style(&text)?;
+        super::style::validate_arrow_style(arrow)?;
+        bound.validate()?;
+        if matches!(
+            self.editor.state.interaction,
+            crate::InteractionState::CreatingSerialNumber(_)
+        ) {
+            self.editor.preserve_creation_colors();
+        }
+        let state = &mut self.editor.state;
+        state.default_text = super::text::text_with_style_attributes(&state.default_text, &text);
+        state.default_arrow_style = arrow;
+        if *state.bound_styles != bound {
+            state.bound_styles = std::sync::Arc::new(bound);
+        }
+        Ok(())
+    }
+
+    pub fn remember_draft_text_style(
+        &mut self,
+        document: &DocumentModel,
+        style: &TextStyle,
+        properties: u32,
+    ) -> Result<(), ErrorCode> {
+        super::style::validate_text_style(style)?;
+        if properties & !crate::TEXT_STYLE_ALL_PROPERTIES != 0 {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        let targets = self.editor.text_style_targets(document, true);
+        self.editor.patch_text_defaults(targets, style, properties);
+        Ok(())
+    }
+
+    pub fn set_creation_color(&mut self, color: snow_draw_engine_core::ColorRgba8) {
+        self.editor.set_creation_color(color);
     }
 
     pub fn set_text_style(
@@ -1249,6 +1347,7 @@ pub fn validate_editor_style_defaults(defaults: &EditorStyleDefaults) -> Result<
     super::style::validate_arrow_style(defaults.arrow)?;
     crate::validate_distance_style(defaults.distance)?;
     crate::validate_angle_style(defaults.angle)?;
+    crate::validate_bracket_style(defaults.bracket)?;
     for style in [
         defaults.line,
         defaults.free_draw,
@@ -1295,6 +1394,7 @@ fn validate_persisted_editor_styles(persisted: &PersistedEditorSession) -> Resul
     super::style::validate_speech_bubble_style(persisted.speech_bubble)?;
     crate::validate_distance_style(persisted.distance)?;
     crate::validate_angle_style(persisted.angle)?;
+    crate::validate_bracket_style(persisted.bracket)?;
     fn finite_non_negative(value: f64) -> bool {
         value.is_finite() && value >= 0.0
     }

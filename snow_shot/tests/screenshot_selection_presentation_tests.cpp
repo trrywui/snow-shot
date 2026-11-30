@@ -76,23 +76,301 @@ class PresentationTimerObserver final : public QObject {
     QEventLoop* waitingLoop = nullptr;
 };
 
-QImage decorationImage(Fixture& fixture) {
-    QImage image(fixture.overlay.canvas()->size(), QImage::Format_ARGB32_Premultiplied);
+QImage overlayDecorationImage(ScreenshotOverlayWindow& overlay) {
+    QImage image(overlay.canvas()->size(), QImage::Format_ARGB32_Premultiplied);
     image.fill(Qt::transparent);
     QPainter painter(&image);
-    fixture.overlay.screenshotRendererForTesting()->renderAfterCanvas(
-        painter,
-        {image.rect(), image.rect(), fixture.overlay.canvas()->canvasToViewTransform(), 1.0});
+    overlay.screenshotRendererForTesting()->renderAfterCanvas(
+        painter, {image.rect(), image.rect(), overlay.canvas()->canvasToViewTransform(), 1.0});
     painter.end();
     return image;
 }
 
-void enableRedPointerGuides(Fixture& fixture) {
+QImage decorationImage(Fixture& fixture) {
+    return overlayDecorationImage(fixture.overlay);
+}
+
+bool containsGuideColor(const QImage& image, const QColor& color) {
+    for (int y = 0; y < image.height(); ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+            if (image.pixelColor(x, y) == color)
+                return true;
+        }
+    }
+    return false;
+}
+
+void enableRedPointerGuides(Fixture& fixture, bool adaptive = false) {
+    fixture.preferences.adaptiveGuideColors = adaptive;
     fixture.preferences.cursorGuideLineColor = Qt::red;
     fixture.preferences.monitorCenterGuideLineColor = Qt::transparent;
     fixture.preferences.selectionCenterGuideLineColor = Qt::transparent;
     fixture.services->setUiPreferences(fixture.preferences);
     fixture.enableGuides();
+}
+
+void adaptiveGuideColorsUseTheirOwnCapturePixels() {
+    Fixture fixture(QSize(400, 300), false);
+    fixture.displays.startup->resumeLiveInput();
+    auto& display = fixture.displays.displayAt(0);
+    display.image.fill(QColor(48, 48, 48));
+    const QRectF selection(100, 80, 101, 101);
+    const QPointF pointer(275, 215);
+    const QPoint pointerPixel =
+        fixture.geometry.physicalPositionForLogicalPoint(fixture.displays, pointer) -
+        display.physicalRect.topLeft();
+    display.image.setPixelColor(150, 130, Qt::blue);
+    display.image.setPixelColor(display.image.width() / 2, display.image.height() / 2, Qt::green);
+    display.cursorPixelRect = QRect(pointerPixel, QSize(1, 1));
+    display.cursorPatch = QImage(1, 1, QImage::Format_RGBA8888);
+    display.cursorPatch.fill(Qt::red);
+    fixture.displays.cursorVisible = true;
+    fixture.coordinator.applyDisplayModels(fixture.displays);
+    fixture.preferences.cursorGuideLineColor = Qt::red;
+    fixture.preferences.selectionCenterGuideLineColor = Qt::blue;
+    fixture.preferences.monitorCenterGuideLineColor = Qt::green;
+    fixture.services->setUiPreferences(fixture.preferences);
+    fixture.requestSelection(selection);
+    fixture.requestPointer(pointer);
+    fixture.enableGuides();
+    auto guides = decorationImage(fixture);
+    require(containsGuideColor(guides, Qt::cyan) && containsGuideColor(guides, Qt::yellow) &&
+                containsGuideColor(guides, Qt::magenta),
+            "the cursor patch, selection center, and monitor center must resolve independently");
+
+    fixture.displays.cursorVisible = false;
+    fixture.services->updateOverlayState();
+    fixture.flushFrame();
+    guides = decorationImage(fixture);
+    require(containsGuideColor(guides, Qt::red) && !containsGuideColor(guides, Qt::cyan),
+            "hiding the captured cursor must refresh the guide at a stationary pointer");
+
+    fixture.preferences.adaptiveGuideColors = false;
+    fixture.services->setUiPreferences(fixture.preferences);
+    fixture.flushFrame();
+    guides = decorationImage(fixture);
+    require(containsGuideColor(guides, Qt::red) && containsGuideColor(guides, Qt::blue) &&
+                containsGuideColor(guides, Qt::green) && !containsGuideColor(guides, Qt::yellow) &&
+                !containsGuideColor(guides, Qt::magenta),
+            "disabling adaptation must restore all configured colors in the active capture");
+}
+
+void cursorGuideUsesTheMagnifierResizeAnchor() {
+    Fixture fixture(QSize(400, 300), false);
+    fixture.displays.startup->resumeLiveInput();
+    fixture.coordinator.setSelectionToolbarHidden(true);
+    auto& display = fixture.displays.displayAt(0);
+    display.image.fill(QColor(48, 48, 48));
+    const QRectF resized(60, 50, 130, 90);
+    display.image.setPixelColor(resized.bottomRight().toPoint(), Qt::red);
+    fixture.coordinator.applyDisplayModels(fixture.displays);
+    fixture.enableColorPicker(ScreenshotColorPickerDisplayMode::AlwaysShow);
+    enableRedPointerGuides(fixture, true);
+    require(fixture.interaction.enterSelectionDrag(ScreenshotSelectionDragMode::BottomRight),
+            "the guide sample test requires an active resize");
+    fixture.selection.setDraggedSelectionRect(resized, ScreenshotSelectionDragMode::BottomRight);
+    const QPointF pointer(260, 210);
+    fixture.requestPointer(pointer);
+    fixture.services->requestSelectionDragPresentation();
+    fixture.services->requestSelectionDragColorPickerPresentation(
+        fixture.geometry.canvasPositionForOverlayLocalPoint(fixture.displays, &fixture.overlay,
+                                                            pointer));
+    fixture.flushFrame();
+    require(fixture.coordinator.colorPicker()->currentColorText() == QStringLiteral("#FF0000") &&
+                containsGuideColor(decorationImage(fixture), Qt::cyan),
+            "during resize the cursor guide and picker must sample the constrained corner");
+}
+
+void adaptiveGuidesUseTheActiveMonitorAtMixedDpi() {
+    Fixture fixture(QSize(400, 300), false);
+    fixture.displays.startup->resumeLiveInput();
+    auto& firstDisplay = fixture.displays.displayAt(0);
+    firstDisplay.image.fill(QColor(48, 48, 48));
+    firstDisplay.image.setPixelColor(firstDisplay.image.width() / 2,
+                                     firstDisplay.image.height() / 2, Qt::green);
+
+    ScreenshotOverlayWindow secondOverlay(fixture.events,
+                                          new SnowCanvasWidget(fixture.canvasRuntime));
+    CapturedDisplayModel secondDisplay;
+    secondDisplay.stableId = QStringLiteral("second-monitor");
+    secondDisplay.logicalRect = QRect(460, 0, 240, 200);
+    const int secondPhysicalX = firstDisplay.physicalRect.right() + 121;
+    secondDisplay.physicalRect = QRect(secondPhysicalX, 0, 480, 400);
+    secondDisplay.logicalToPhysicalScale = 2.0;
+    secondDisplay.geometryResolved = true;
+    secondDisplay.active = true;
+    secondDisplay.image = QImage(480, 400, QImage::Format_RGBA8888);
+    secondDisplay.image.fill(QColor(48, 48, 48));
+    secondDisplay.image.setPixelColor(130, 160, Qt::red);
+    // This would invert the monitor guide if its center were sampled in logical pixels.
+    secondDisplay.image.setPixelColor(120, 100, Qt::green);
+    fixture.displays.appendDisplay(std::move(secondDisplay), &secondOverlay);
+    fixture.geometry.rebuild(fixture.displays);
+    fixture.coordinator.applyDisplayModels(fixture.displays);
+
+    fixture.preferences.cursorGuideLineColor = Qt::red;
+    fixture.preferences.selectionCenterGuideLineColor = Qt::transparent;
+    fixture.preferences.monitorCenterGuideLineColor = Qt::green;
+    fixture.services->setUiPreferences(fixture.preferences);
+    fixture.requestPointer(QPointF(75, 70));
+    fixture.enableGuides();
+    require(containsGuideColor(decorationImage(fixture), Qt::magenta),
+            "the first monitor guide must use the first monitor's center");
+
+    fixture.services->updatePointerPresentation(&secondOverlay, QPointF(65, 80));
+    fixture.flushFrame();
+    const auto guides = overlayDecorationImage(secondOverlay);
+    require(containsGuideColor(guides, Qt::cyan) && containsGuideColor(guides, Qt::green) &&
+                !containsGuideColor(guides, Qt::magenta) &&
+                !containsGuideColor(decorationImage(fixture), Qt::magenta),
+            "the active monitor must use its own physical pixels and clear the previous guide");
+
+    auto& first = fixture.displays.displayAt(0);
+    auto& second = fixture.displays.displayAt(1);
+    first.image.setPixelColor(first.image.width() - 1, 80, Qt::blue);
+    second.image.setPixelColor(0, 80, Qt::blue);
+    const QRectF spanningGap(first.canvasRect.right() - 30, 50, 182, 60);
+    fixture.preferences.selectionCenterGuideLineColor = Qt::blue;
+    fixture.services->setUiPreferences(fixture.preferences);
+    fixture.requestSelection(spanningGap);
+    fixture.flushFrame();
+    const auto gapGuides = decorationImage(fixture);
+    require(containsGuideColor(gapGuides, Qt::blue) && !containsGuideColor(gapGuides, Qt::yellow),
+            "a selection centered in a monitor gap must keep the configured color");
+    fixture.coordinator.clearGuideLines(fixture.displays);
+    fixture.displays.removeDisplayAt(1);
+}
+
+void requireGridAtSelectionEdges(ScreenshotOverlayWindow& overlay, const QRectF& bounds,
+                                 const QColor& color) {
+    const QImage image = overlayDecorationImage(overlay);
+    const QRectF view = overlay.canvas()->canvasToViewTransform().mapRect(bounds);
+    require(image.pixelColor(qFloor(view.left()), 0) == color &&
+                image.pixelColor(qFloor(view.right()), 0) == color &&
+                image.pixelColor(0, qFloor(view.top())) == color &&
+                image.pixelColor(0, qFloor(view.bottom())) == color,
+            "the grid must span the four edges of the displayed selection");
+}
+
+void selectionGridGuideFollowsPreviewAndConfirmedRegionBounds() {
+    Fixture fixture(QSize(400, 300));
+    const QColor gridColor(255, 0, 255, 127);
+    auto& display = fixture.displays.displayAt(0);
+    display.image.fill(Qt::magenta);
+    fixture.coordinator.applyDisplayModels(fixture.displays);
+    fixture.preferences.selectionMaskColor = Qt::transparent;
+    fixture.preferences.cursorGuideLineColor = Qt::transparent;
+    fixture.preferences.monitorCenterGuideLineColor = Qt::transparent;
+    fixture.preferences.selectionCenterGuideLineColor = Qt::cyan;
+    fixture.services->setUiPreferences(fixture.preferences);
+    fixture.enableGuides();
+    require(!containsGuideColor(decorationImage(fixture), gridColor),
+            "a transparent default must hide the grid even with session guides enabled");
+
+    fixture.preferences.selectionGridGuideLineColor = gridColor;
+    fixture.services->setUiPreferences(fixture.preferences);
+    fixture.flushFrame();
+    const QRectF initial = fixture.displayedSelection();
+    requireGridAtSelectionEdges(fixture.overlay, initial, gridColor);
+
+    const QRectF target = initial.translated(110.0, 75.0);
+    fixture.requestSelection(target);
+    fixture.flushFrame();
+    fixture.advanceClock(17);
+    fixture.flushFrame();
+    const QRectF preview = fixture.displayedSelection();
+    require(preview != initial && preview != target, "the grid test requires an animated preview");
+    requireGridAtSelectionEdges(fixture.overlay, preview, gridColor);
+    const QImage adaptive = decorationImage(fixture);
+    fixture.preferences.adaptiveGuideColors = false;
+    fixture.services->setUiPreferences(fixture.preferences);
+    fixture.flushFrame();
+    require(decorationImage(fixture) == adaptive,
+            "adaptive guide colors must preserve the grid color and opacity");
+
+    fixture.interaction.confirmSelection();
+    fixture.selection.setSelectionRect(QRect(48, 45, 31, 27));
+    fixture.selection.beginRegionOperation(ScreenshotSelectionModel::RegionOperation::Add);
+    fixture.selection.setSelectionRect(QRect(249, 174, 55, 41));
+    fixture.selection.commitRegionOperation();
+    fixture.services->updateOverlayState();
+    fixture.flushFrame();
+    requireGridAtSelectionEdges(fixture.overlay, QRectF(48, 45, 256, 170), gridColor);
+    const QImage compound = decorationImage(fixture);
+    require(compound.pixelColor(79, 0).alpha() == 0 && compound.pixelColor(249, 0).alpha() == 0,
+            "interior region edges must not add extra grid lines");
+
+    fixture.services->setGuideLinesVisible(false);
+    fixture.flushFrame();
+    require(!containsGuideColor(decorationImage(fixture), gridColor),
+            "turning off session guides must erase a stationary grid");
+    fixture.enableGuides();
+    requireGridAtSelectionEdges(fixture.overlay, QRectF(48, 45, 256, 170), gridColor);
+    fixture.requestSelection(QRectF());
+    fixture.flushFrame();
+    require(!containsGuideColor(decorationImage(fixture), gridColor),
+            "clearing the selection must erase the grid");
+}
+
+void selectionGridGuideBelongsToTheAssignedMonitor() {
+    Fixture fixture(QSize(400, 300), false);
+    fixture.displays.startup->resumeLiveInput();
+    const auto& firstDisplay = fixture.displays.displayAt(0);
+    ScreenshotOverlayWindow other(fixture.events, new SnowCanvasWidget(fixture.canvasRuntime));
+    CapturedDisplayModel otherDisplay;
+    otherDisplay.stableId = QStringLiteral("grid-monitor");
+    otherDisplay.logicalRect = QRect(firstDisplay.logicalRect.right() + 1, 0, 240, 200);
+    otherDisplay.physicalRect = QRect(firstDisplay.physicalRect.right() + 1, 0, 480, 400);
+    otherDisplay.logicalToPhysicalScale = 2.0;
+    otherDisplay.geometryResolved = true;
+    otherDisplay.active = true;
+    otherDisplay.image = QImage(480, 400, QImage::Format_RGBA8888);
+    otherDisplay.image.fill(Qt::black);
+    fixture.displays.appendDisplay(std::move(otherDisplay), &other);
+    fixture.geometry.rebuild(fixture.displays);
+    fixture.coordinator.applyDisplayModels(fixture.displays);
+    other.show();
+    Fixture::processEvents();
+
+    const QColor gridColor = Qt::magenta;
+    fixture.preferences.selectionGridGuideLineColor = gridColor;
+    fixture.preferences.selectionCenterGuideLineColor = Qt::transparent;
+    fixture.preferences.monitorCenterGuideLineColor = Qt::transparent;
+    fixture.preferences.cursorGuideLineColor = Qt::red;
+    fixture.preferences.adaptiveGuideColors = false;
+    fixture.services->setUiPreferences(fixture.preferences);
+    fixture.requestPointer(QPointF(10, 10));
+    fixture.enableGuides();
+    require(containsGuideColor(decorationImage(fixture), gridColor) &&
+                !containsGuideColor(overlayDecorationImage(other), gridColor),
+            "the first selection must paint its grid only on the first monitor");
+
+    fixture.services->updatePointerPresentation(&other, QPointF(20, 20));
+    fixture.flushFrame();
+    require(containsGuideColor(decorationImage(fixture), gridColor) &&
+                !containsGuideColor(overlayDecorationImage(other), gridColor),
+            "moving the pointer to another monitor must leave the selection grid in place");
+
+    fixture.requestPointer(QPointF(10, 10));
+    const auto& first = fixture.displays.displayAt(0).canvasRect;
+    const auto& second = fixture.displays.displayAt(1).canvasRect;
+    const QRectF spanning(QPointF(first.right() - 30, second.top() + 60),
+                          QPointF(second.left() + 140, second.top() + 156));
+    fixture.requestSelection(spanning);
+    fixture.flushFrame();
+    const QImage assigned = overlayDecorationImage(other);
+    const QRectF view = other.canvas()->canvasToViewTransform().mapRect(spanning);
+    require(!containsGuideColor(decorationImage(fixture), gridColor) &&
+                assigned.pixelColor(0, qFloor(view.top())) == gridColor &&
+                assigned.pixelColor(assigned.width() - 1, qFloor(view.bottom())) == gridColor &&
+                assigned.pixelColor(qFloor(view.right()), 0) == gridColor &&
+                assigned.pixelColor(0, 0) != gridColor,
+            "the assigned monitor must clip the spanning grid and clear the old owner's grid");
+
+    fixture.services->resetPresentation();
+    require(!containsGuideColor(overlayDecorationImage(other), gridColor),
+            "resetting capture presentation must clear the selection grid");
+    fixture.displays.removeDisplayAt(1);
 }
 
 void regionSnapGuidesReachPresentationFrames() {
@@ -1291,7 +1569,7 @@ void shortcutHintsFollowRegionOperationTransitions() {
         fixture.flushFrame();
         const QString regionHints = hints->accessibleName();
         require(!regionHints.contains(QStringLiteral("Move entire selection")) &&
-                    !regionHints.contains(QStringLiteral("Selection Aspect Ratio Snap")) &&
+                    !regionHints.contains(QStringLiteral("Selection aspect ratio snap")) &&
                     !regionHints.contains(QStringLiteral("Copy color")) &&
                     !regionHints.contains(QStringLiteral("Switch screenshot history")) &&
                     regionHints.contains(QStringLiteral("Duplicate latest region")),
@@ -1317,12 +1595,14 @@ void shortcutHintsFollowRegionOperationTransitions() {
                 hints->accessibleName().contains(QStringLiteral("Move entire selection")) &&
                 !hints->accessibleName().contains(
                     QStringLiteral("Keep selection width and height consistent")) &&
-                !hints->accessibleName().contains(QStringLiteral("Selection Aspect Ratio Snap")),
+                !hints->accessibleName().contains(QStringLiteral("Selection aspect ratio snap")),
             "committing an operation must restore whole-selection movement without resize hints");
         fixture.selection.setSelectionRect(QRect(700, 100, 200, 150));
         fixture.services->updateOverlayState();
         fixture.flushFrame();
         require(hints->accessibleName().contains(QStringLiteral("Move entire selection")) &&
+                    hints->accessibleName().contains(
+                        QStringLiteral("Keep selection width and height consistent")) &&
                     !hints->accessibleName().contains(QStringLiteral("Duplicate latest region")),
                 "replacing the multi-region capture must restore the single-selection hints");
     }
@@ -1432,6 +1712,35 @@ void externalSelectionInitializationCommitsTheCompleteHiddenStateOnce() {
                 fixture.paintObserver.canvasPaints == 0,
             "the committed hidden state must leave no duplicate presentation at the next frame");
     }
+}
+
+void externalMovementIsSampledAndPresentedAtOneDeadline() {
+    Fixture fixture(QSize(1200, 800), false);
+    fixture.displays.startup->resumeLiveInput();
+    fixture.interaction.returnToSelectionMode(false);
+    ScreenshotOverlayInputHandler input(
+        {fixture.captureState, fixture.interaction, fixture.selection, fixture.intelligentSelection,
+         fixture.geometry, fixture.displays, pickerInputActions(fixture)});
+    input.setExternalDragActive(true);
+    input.beginExternalSelectionDrag({10, 10}, {20, 20});
+    int samples = 0;
+    QPointF latest(30, 30);
+    fixture.onSampleExternalDrag = [&] {
+        ++samples;
+        input.updateExternalSelectionDrag(latest);
+    };
+    fixture.services->requestExternalDragFrame(fixture.overlay.screen());
+    latest = {80, 60};
+    require(samples == 0, "motion should stay buffered until the presentation frame");
+    fixture.flushFrame();
+    require(samples == 1 && fixture.displayedSelection() == QRectF(10, 10, 71, 51),
+            "one frame must both sample the newest endpoint and display its geometry");
+    fixture.flushFrame();
+    require(samples == 1, "a stationary external pointer must not resample");
+    fixture.services->requestExternalDragFrame(fixture.overlay.screen());
+    fixture.services->resetPresentation();
+    fixture.flushFrame();
+    require(samples == 1, "a retired capture must discard its pending sample");
 }
 
 void batchedExternalSelectionPreservesPointerGeometryAndEmptyGestures() {
@@ -2160,6 +2469,14 @@ int main(int argc, char* argv[]) {
         selectionDragsKeepTheColorPickerOpaque();
         return 0;
     }
+    if (application.arguments().contains(QStringLiteral("--adaptive-guides-only"))) {
+        adaptiveGuideColorsUseTheirOwnCapturePixels();
+        cursorGuideUsesTheMagnifierResizeAnchor();
+        adaptiveGuidesUseTheActiveMonitorAtMixedDpi();
+        selectionGridGuideFollowsPreviewAndConfirmedRegionBounds();
+        selectionGridGuideBelongsToTheAssignedMonitor();
+        return 0;
+    }
     if (application.arguments().contains(QStringLiteral("--toolbar-presenter-lifetime-only"))) {
         deferredToolbarRaiseEndsWithItsPresenter();
         nativeToolbarRaiseAllowsPresenterDeletion();
@@ -2210,6 +2527,7 @@ int main(int argc, char* argv[]) {
     queuedPickerInputSurvivesSelectionConfirmation();
     queuedPickerHoverYieldsToSelectionDrag();
     externalSelectionInitializationCommitsTheCompleteHiddenStateOnce();
+    externalMovementIsSampledAndPresentedAtOneDeadline();
     batchedExternalSelectionPreservesPointerGeometryAndEmptyGestures();
     batchedExternalSelectionPreservesContinuedDraggingAndHeldShortcuts();
     batchedExternalSelectionConsumesSpaceHeldBeforeInitialization();

@@ -1,12 +1,15 @@
 #include "palette_style_edit_test_support.h"
 #include "snow_shot/presentation/screenshottoolbarmainpanel.h"
 #include "snow_shot/presentation/screenshottoolpalette.h"
+#include "snow_shot/presentation/screenshotdrawingtoolbaroptions.h"
 #include "snow_shot/presentation/screenshottoolbarlayoutmodel.h"
+#include "snow_shot/presentation/shortcutdisplaytext.h"
 #include "snow_shot/presentation/styles/thememanager.h"
 #include "snow_shot/presentation/mainwindowskincontroller.h"
 #include "snow_shot/presentation/mainwindowskinwidget.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/configurationschema.h"
+#include "snow_shot/storage/settingsadapters.h"
 #include "../src/image/snowimageqtcodec.h"
 #include "../src/presentation/tools/screenshottoolpalettebuttons.h"
 
@@ -46,6 +49,7 @@
 #include <QPixmap>
 #include <QPointer>
 #include <QShowEvent>
+#include <QStyle>
 #include <QVector>
 #include <QTemporaryDir>
 #include <QScopeGuard>
@@ -358,7 +362,7 @@ void drawingSelectsInheritScaleWhenMaterialized() {
         toolbar.setPhysicalScale(scale);
         for (const auto tool :
              {ScreenshotToolPalette::Tool::Text, ScreenshotToolPalette::Tool::RectangleFilter,
-              ScreenshotToolPalette::Tool::SerialNumber, ScreenshotToolPalette::Tool::PenFilter,
+              ScreenshotToolPalette::Tool::SequenceNumber, ScreenshotToolPalette::Tool::BrushFilter,
               ScreenshotToolPalette::Tool::Text}) {
             toolbar.setActiveTool(tool);
             flushEvents();
@@ -513,12 +517,18 @@ void toolbarRowsShareShadowMetrics() {
             qobject_cast<QGraphicsDropShadowEffect*>(toolbar.mainPanel()->graphicsEffect());
         auto* style =
             qobject_cast<QGraphicsDropShadowEffect*>(toolbar.stylePanel()->graphicsEffect());
+#ifdef Q_OS_MACOS
+        require(main == nullptr && style == nullptr &&
+                    ScreenshotToolbarMainPanel::shadowMargins().isNull(),
+                "macOS toolbar rows use native window shadows without Qt effects or padding");
+#else
         require(main != nullptr && style != nullptr && main->blurRadius() == style->blurRadius() &&
                     main->offset() == style->offset() && main->color() == style->color(),
                 "main and secondary rows must use identical shadow metrics at every scale");
         require(qFuzzyCompare(main->blurRadius(), 18.0 * scale) &&
                     main->offset() == QPointF(0.0, 3.0 * scale),
                 "shared toolbar shadows must retain fractional DPI precision");
+#endif
     }
 }
 
@@ -599,6 +609,70 @@ void toolbarSeparatorsKeepMinimumWidthAtCompactScale() {
             "toolbar separator should retain at least one pixel at compact scale");
 }
 
+void actionButtonsRecoverAfterLoading() {
+    using snow_shot::storage::ScreenshotToolbarLayout;
+    const QString copyAction = QStringLiteral("copy_to_clipboard");
+    for (const bool grouped : {false, true}) {
+        for (const bool disablePalette : {false, true}) {
+            QWidget owner;
+            auto options = snow_shot::presentation::screenshotDrawingToolbarOptions();
+            options.actions = ScreenshotToolPalette::CopyAction | ScreenshotToolPalette::PinAction;
+            // Stacks are stored top to bottom; the bottom action is the initial trigger.
+            options.actionToolsLayout = ScreenshotToolbarLayout{
+                grouped
+                    ? QVector<QStringList>{{QStringLiteral("save-as-file"), QStringLiteral("copy")}}
+                    : QVector<QStringList>{{QStringLiteral("copy")},
+                                           {QStringLiteral("save-as-file")}},
+                {}};
+            ScreenshotToolPalette palette(options, &owner);
+            prepare(palette);
+            owner.show();
+            palette.show();
+            flushEvents();
+            auto* copySource = buttonWithTooltip(palette, QStringLiteral("Copy to clipboard"));
+            auto* saveSource = buttonWithTooltip(palette, QStringLiteral("Save as file"));
+            require(copySource && saveSource, "editor loading fixture has copy and save actions");
+            int copies = 0;
+            QObject::connect(&palette, &ScreenshotToolPalette::copyRequested, &palette,
+                             [&] { ++copies; });
+            // A locally unavailable action must stay disabled when its owner recovers.
+            saveSource->setEnabled(false);
+            QWidget* loadingOwner = disablePalette ? &palette : &owner;
+            for (int reload = 0; reload < 2; ++reload) {
+                loadingOwner->setEnabled(false);
+                // Image loading/recognition and toolbar scaling refresh the action groups.
+                palette.setOcrEnabled(false);
+                palette.setOcrEnabled(true);
+                palette.prepareForDisplay();
+                require(!palette.canActivateScreenshotShortcut(copyAction) &&
+                            !palette.activateScreenshotShortcut(copyAction) && copies == reload * 2,
+                        "copy shortcuts cannot bypass a temporarily disabled editor toolbar");
+                loadingOwner->setEnabled(true);
+                flushEvents();
+                require(copySource->isEnabled() && !saveSource->isEnabled() &&
+                            palette.canActivateScreenshotShortcut(copyAction),
+                        "copy recovers after loading without enabling unavailable actions");
+                adqt::widgets::AdButton* copyEntry = nullptr;
+                for (auto* button : palette.findChildren<adqt::widgets::AdButton*>()) {
+                    if (button->property("screenshotToolbarItemId").toString() ==
+                            QStringLiteral("copy") &&
+                        !button->isHidden()) {
+                        copyEntry = button;
+                        break;
+                    }
+                }
+                require(copyEntry && copyEntry->isEnabled(),
+                        "both standalone and stacked copy buttons recover after loading");
+                copyEntry->click();
+                require(copies == reload * 2 + 1,
+                        "clicking the recovered copy button dispatches exactly one command");
+                require(palette.activateScreenshotShortcut(copyAction) && copies == reload * 2 + 2,
+                        "copy shortcut dispatches after the editor toolbar recovers");
+            }
+        }
+    }
+}
+
 void cachedToolbarIconsFollowThemeColors() {
     auto& themeManager = snow_shot::presentation::styles::ThemeManager::instance();
     themeManager.setThemeAppearance(snow_shot::presentation::styles::ThemeAppearance::Light);
@@ -631,7 +705,7 @@ void cachedToolbarIconsFollowThemeColors() {
     auto* microphoneButton =
         buttonWithTooltip(recordingToolbar, QStringLiteral("Record microphone"));
     auto* systemAudioButton =
-        buttonWithTooltip(recordingToolbar, QStringLiteral("Record speakers"));
+        buttonWithTooltip(recordingToolbar, QStringLiteral("Record system audio"));
     auto* pauseButton = buttonWithTooltip(recordingToolbar, QStringLiteral("Pause recording"));
     auto* copyRecordingButton =
         buttonWithTooltip(recordingToolbar, QStringLiteral("Copy recording"));
@@ -735,10 +809,15 @@ void recordingToolbarUsesTheScreenshotMainPanelContract() {
 
     const auto* shadow =
         qobject_cast<QGraphicsDropShadowEffect*>(recordingToolbar.mainPanel()->graphicsEffect());
+#ifdef Q_OS_MACOS
+    require(shadow == nullptr && margins.isNull(),
+            "macOS recording toolbar retains the shared native-shadow contract");
+#else
     require(shadow != nullptr, "recording shadow should use the reference drop-shadow effect");
     require(qFuzzyCompare(shadow->blurRadius() + 1.0, 19.0) &&
                 shadow->offset() == QPointF(0.0, 3.0) && shadow->color() == QColor(0, 0, 0, 90),
             "recording shadow should preserve the reference visual parameters");
+#endif
 }
 
 void recordingAudioIconsFollowSettings() {
@@ -756,8 +835,8 @@ void recordingAudioIconsFollowSettings() {
     prepare(toolbar);
     auto* microphone =
         toolbar.findChild<adqt::widgets::AdButton*>(QStringLiteral("screenRecordingMicrophone"));
-    auto* speaker = buttonWithTooltip(toolbar, QStringLiteral("Record speakers"));
-    require(microphone != nullptr && speaker != nullptr, "recording audio controls exist");
+    auto* systemAudio = buttonWithTooltip(toolbar, QStringLiteral("Record system audio"));
+    require(microphone != nullptr && systemAudio != nullptr, "recording audio controls exist");
 
     QImage preview(480, 160, QImage::Format_ARGB32_Premultiplied);
     preview.fill(Qt::transparent);
@@ -770,7 +849,7 @@ void recordingAudioIconsFollowSettings() {
         const auto scheme = themeManager.themeColorScheme();
         painter.fillRect(0, row * 80, 480, 80, scheme.map.colorBgContainer);
         int column = 0;
-        for (auto* button : {microphone, speaker}) {
+        for (auto* button : {microphone, systemAudio}) {
             const bool isMicrophone = button == microphone;
             const auto setEnabled = [&](bool enabled) {
                 if (isMicrophone)
@@ -971,6 +1050,55 @@ void toolbarTooltipsUseApplicationBridge() {
                 "toolbar tooltips should be rendered by the application QtTooltipBridge");
     }
     require(tooltipTriggerCount > 0, "screenshot toolbar should expose tooltip triggers");
+}
+
+void mainToolbarTooltipsUseNormalHoverDelay() {
+    adqt::theme::ThemeManager::instance().applyTo(*qApp);
+    adqt::widgets::AdTooltip::installApplicationTooltips();
+    QWidget ordinaryControl;
+    const int normalDelay = ordinaryControl.style()->styleHint(QStyle::SH_ToolTip_WakeUpDelay,
+                                                               nullptr, &ordinaryControl);
+    require(normalDelay > 0, "ordinary controls should retain the normal tooltip delay");
+
+    for (const auto& options :
+         {screenshotOptions(), snow_shot::presentation::screenshotDrawingToolbarOptions(),
+          recordingOptions()}) {
+        ScreenshotToolPalette toolbar(options);
+        prepare(toolbar);
+        toolbar.resize(toolbar.contentSizeHint());
+        toolbar.show();
+        flushEvents();
+
+        ScreenshotToolbarPanel secondaryPanel(&toolbar);
+        QLabel secondaryControl(&secondaryPanel);
+        QWidget popup(toolbar.mainPanel(), Qt::Tool);
+        QLabel popupControl(&popup);
+        for (QWidget* control : {&secondaryControl, &popupControl}) {
+            require(control->style()->styleHint(QStyle::SH_ToolTip_WakeUpDelay, nullptr, control) ==
+                        normalDelay,
+                    "main toolbar tooltip timing should not extend to secondary rows or popups");
+        }
+
+        QWidget nestedContainer(toolbar.mainPanel());
+        QLabel lateControl(&nestedContainer);
+        require(lateControl.style()->styleHint(QStyle::SH_ToolTip_WakeUpDelay, nullptr,
+                                               &lateControl) == normalDelay,
+                "late-created nested main toolbar controls should retain the normal tooltip delay");
+
+        int tooltipTriggerCount = 0;
+        for (QWidget* control : toolbar.mainPanel()->findChildren<QWidget*>()) {
+            if (control->toolTip().isEmpty()) {
+                continue;
+            }
+            require(control->style()->styleHint(QStyle::SH_ToolTip_WakeUpDelay, nullptr, control) ==
+                        normalDelay,
+                    "every main toolbar tooltip should retain the normal hover delay");
+            ++tooltipTriggerCount;
+        }
+        require(tooltipTriggerCount >= 2, "exercise tooltip delays on multiple toolbar controls");
+        toolbar.hide();
+        flushEvents();
+    }
 }
 
 void cornerRadiusTextKeepsItsPhysicalSizeAcrossDpiChanges() {
@@ -1215,6 +1343,11 @@ void screenshotToolbarRendersShadowOutsideItsPanel() {
     painter.end();
 
     const QRect panel = toolbar.mainPanel()->geometry();
+#ifdef Q_OS_MACOS
+    require(panel == image.rect() && toolbar.mainPanel()->graphicsEffect() == nullptr &&
+                image.pixelColor(panel.center()).alpha() == 255,
+            "macOS toolbar renders its surface without reserving pixels for a Qt shadow");
+#else
     const QPoint topSample(panel.center().x(), panel.top() - 1);
     const QPoint bottomSample(panel.center().x(), panel.bottom() + 1);
     const QPoint leftSample(panel.left() - 1, panel.center().y());
@@ -1228,6 +1361,7 @@ void screenshotToolbarRendersShadowOutsideItsPanel() {
                 image.pixelColor(leftSample).alpha() < 255 &&
                 image.pixelColor(rightSample).alpha() < 255,
             "screenshot toolbar shadow should remain translucent outside the panel");
+#endif
 }
 
 void filterValuesDoNotRelayoutTheStableControlSet() {
@@ -1515,15 +1649,15 @@ void toolbarSkinProfilesAndLifecycle() {
         options.showMoveTool = index < 2;
         options.enableMoveOptionsToolbar = index == 0;
         options.showLineTool = true;
-        options.showFreeDrawTool = true;
+        options.showBrushTool = true;
         options.showHighlightTool = true;
-        options.showPenHighlightTool = index == 3;
+        options.showBrushHighlightTool = index == 3;
         options.showSpotlightTool = true;
         options.showEraserTool = true;
         options.showFilterTool = true;
         options.showWatermarkTool = true;
         options.showTextTool = true;
-        options.showSerialNumberTool = true;
+        options.showSequenceNumberTool = true;
         options.showOcrTool = index < 2;
         options.showTextTranslationTool = index < 2;
         options.showTableTool = index < 2;
@@ -1596,20 +1730,20 @@ void toolbarSkinProfilesAndLifecycle() {
         {Tool::Shape, "shape"},
         {Tool::Arrow, "arrow"},
         {Tool::Line, "line"},
-        {Tool::FreeDraw, "free-draw"},
+        {Tool::Brush, "free-draw"},
         {Tool::RectangleHighlight, "rectangle-highlight"},
-        {Tool::PenHighlight, "pen-highlight"},
+        {Tool::BrushHighlight, "pen-highlight"},
         {Tool::Eraser, "eraser"},
         {Tool::RectangleFilter, "rectangle-filter"},
         {Tool::Watermark, "watermark"},
         {Tool::Text, "text"},
-        {Tool::SerialNumber, "serial-number"},
+        {Tool::SequenceNumber, "serial-number"},
         {Tool::Ocr, "ocr"},
         {Tool::TextTranslation, "text-translation"},
         {Tool::Table, "table"},
         {Tool::Qr, "qr"},
         {Tool::ScrollingScreenshot, "scrolling-screenshot"},
-        {Tool::PenFilter, "pen-filter"},
+        {Tool::BrushFilter, "pen-filter"},
         {Tool::Spotlight, "spotlight"},
         {Tool::Markdown, "markdown"},
         {Tool::Html, "html"},
@@ -2031,12 +2165,176 @@ void printToolbarRoutingAndLayoutMigration() {
         require(prints == 2 && saves == 0, "Print source button must route once");
     }
 }
-void speechBubbleSharesSerialNumberToolbarGroup() {
+void liveWindowPinToolbarGroupAndLayoutMigration() {
+    namespace layout = snow_shot::presentation::toolbar_layout;
+    using Kind = snow_shot::storage::ScreenshotToolbarLayoutKind;
+    using Layout = snow_shot::storage::ScreenshotToolbarLayout;
+    const QString pin = QStringLiteral("pin-to-screen");
+    const QString live = QStringLiteral("pin-window-to-screen");
+    const bool supported = snow_shot::app::editionActionToolAvailable(live);
+    const QStringList group = supported ? QStringList{live, pin} : QStringList{pin};
+    require(layout::actionDefaultPositions().contains(group),
+            "live pin shares the default Pin to Screen position");
+    for (const Layout& input :
+         {Layout{{{pin}}, {}}, Layout{{{pin, QStringLiteral("save-as-file")}}, {}},
+          Layout{{{live}, {pin}}, {}}, Layout{{{pin}}, {live}}, Layout{{}, {pin}}}) {
+        const Layout normalized = layout::normalizedLayout(input, Kind::ActionTools);
+        QJsonArray positions;
+        for (const auto& position : input.positions)
+            positions.append(QJsonArray::fromStringList(position));
+        const auto stored = snow_shot::storage::ConfigurationSchema::normalize(
+            QStringLiteral("screenshot_toolbar/action_tools_layout"),
+            QJsonObject{{QStringLiteral("positions"), positions},
+                        {QStringLiteral("hidden"), QJsonArray::fromStringList(input.hidden)}});
+        QJsonArray expected;
+        for (const auto& position : normalized.positions)
+            expected.append(QJsonArray::fromStringList(position));
+        require(stored.valid &&
+                    stored.value.toObject().value(QStringLiteral("positions")) == expected &&
+                    stored.value.toObject().value(QStringLiteral("hidden")) ==
+                        QJsonArray::fromStringList(normalized.hidden) &&
+                    layout::normalizedLayout(normalized, Kind::ActionTools) == normalized,
+                "storage and presentation agree on idempotent live pin layout migration");
+    }
+    if (!supported)
+        return;
+    require(layout::normalizedLayout(Layout{{{pin}}, {}}, Kind::ActionTools).positions.first() ==
+                group,
+            "existing Pin placement gains live pin without changing its primary action");
+    require(layout::normalizedLayout(Layout{{{live}, {pin}}, {}}, Kind::ActionTools)
+                    .positions.first() == QStringList{live},
+            "explicit custom live pin placement is preserved");
+    require(layout::normalizedLayout(Layout{{}, {pin}}, Kind::ActionTools).hidden.contains(live),
+            "live pin inherits a hidden Pin group");
+    require(
+        layout::normalizedLayout(Layout{{{pin}}, {live}}, Kind::ActionTools).hidden.contains(live),
+        "explicitly hidden live pin remains hidden");
+    for (const bool configured : {false, true}) {
+        auto options = screenshotOptions();
+        options.actions = ScreenshotToolPalette::PinAction;
+        if (configured)
+            options.actionToolsLayout = Layout{layout::actionDefaultPositions(), {}};
+        ScreenshotToolPalette palette(options);
+        prepare(palette);
+        palette.show();
+        flushEvents();
+        adqt::widgets::AdButton* trigger = nullptr;
+        int triggers = 0;
+        for (auto* button : palette.findChildren<adqt::widgets::AdButton*>()) {
+            if (button->property("screenshotToolbarPositionItems").toStringList() == group) {
+                trigger = button;
+                ++triggers;
+            }
+        }
+        require(triggers == 1 && trigger && trigger->property("screenshotToolbarItemId") == pin,
+                "default and configured screenshot toolbars start with one Pin primary");
+        int pins = 0;
+        int lives = 0;
+        QObject::connect(&palette, &ScreenshotToolPalette::pinRequested, [&] { ++pins; });
+        QObject::connect(&palette, &ScreenshotToolPalette::pinWindowRequested, [&] { ++lives; });
+        trigger->click();
+        require(pins == 1 && lives == 0, "initial Pin primary dispatches exactly once");
+        auto* popover = trigger->findChild<adqt::widgets::AdPopover*>();
+        require(popover, "Pin group exposes the standard tool group popup");
+        popover->show();
+        flushEvents();
+        auto* content = popover->contentWidget();
+        auto* liveOption = content ? content->findChild<adqt::widgets::AdButton*>(
+                                         QStringLiteral("screenshotActionToolGroupOption-") + live)
+                                   : nullptr;
+        auto* pinOption = content ? content->findChild<adqt::widgets::AdButton*>(
+                                        QStringLiteral("screenshotActionToolGroupOption-") + pin)
+                                  : nullptr;
+        require(pinOption && liveOption &&
+                    content->layout()->indexOf(pinOption) < content->layout()->indexOf(liveOption),
+                "Pin primary leads the live pin option in the standard popup");
+        const auto liveShortcut =
+            snow_shot::presentation::formatShortcutListDisplayText({QStringLiteral("Alt+W")});
+        require(liveOption->toolTip().contains(liveShortcut),
+                "the live pin popup option must display its default Alt+W shortcut");
+        liveOption->click();
+        require(pins == 1 && lives == 1 && trigger->property("screenshotToolbarItemId") == live,
+                "live popup action dispatches once and becomes the group primary");
+        trigger->click();
+        require(pins == 1 && lives == 2, "changed primary continues routing the live action");
+        popover->show();
+        flushEvents();
+        content = popover->contentWidget();
+        liveOption = content ? content->findChild<adqt::widgets::AdButton*>(
+                                   QStringLiteral("screenshotActionToolGroupOption-") + live)
+                             : nullptr;
+        require(liveOption, "the lazy popup recreates its live option after action execution");
+        class LivePinTranslator final : public QTranslator {
+          public:
+            bool isEmpty() const override {
+                return false;
+            }
+            QString translate(const char* context, const char* source, const char*,
+                              int) const override {
+                if (qstrcmp(context, "ScreenshotToolPalette") == 0 &&
+                    qstrcmp(source, "Pin window to screen") == 0)
+                    return QStringLiteral("Translated live pin");
+                return {};
+            }
+        } translator;
+        require(QApplication::installTranslator(&translator), "install live pin test translator");
+        flushEvents();
+        require(liveOption->accessibleName() == QStringLiteral("Translated live pin") &&
+                    trigger->accessibleName() == QStringLiteral("Translated live pin"),
+                "the selected live primary and materialized option retranslate on LanguageChange");
+        QApplication::removeTranslator(&translator);
+        flushEvents();
+        require(palette.activateScreenshotShortcut(QStringLiteral("pin_to_screen")) && pins == 2 &&
+                    lives == 2 && trigger->property("screenshotToolbarItemId") == pin,
+                "the existing Pin shortcut selects and executes its standard primary");
+        require(palette.activateScreenshotShortcut(QStringLiteral("pin_window_to_screen")) &&
+                    pins == 2 && lives == 3 &&
+                    trigger->property("screenshotToolbarItemId") == live &&
+                    trigger->toolTip().contains(liveShortcut),
+                "the window pin shortcut must execute once, select its primary, and show its hint");
+        const snow_shot::storage::ScreenshotShortcutSettings shortcutSettings;
+        const QString shortcutId = QStringLiteral("pin_window_to_screen");
+        const auto defaults = shortcutSettings.shortcuts(shortcutId);
+        require(
+            shortcutSettings.setShortcuts(shortcutId, {QStringLiteral("Alt+J")}) &&
+                trigger->toolTip().contains(snow_shot::presentation::formatShortcutListDisplayText(
+                    {QStringLiteral("Alt+J")})) &&
+                !trigger->toolTip().contains(liveShortcut),
+            "the selected window pin tooltip must refresh immediately after rebinding");
+        require(shortcutSettings.setShortcuts(shortcutId, {}) &&
+                    trigger->toolTip() == QStringLiteral("Pin window to screen"),
+                "disabling the shortcut must remove its hint from the window pin tooltip");
+        require(shortcutSettings.setShortcuts(shortcutId, defaults),
+                "restore the window pin shortcut after tooltip checks");
+    }
+    for (const Layout& custom : {Layout{{{pin, live}}, {}}, Layout{{{pin}, {live}}, {}}}) {
+        auto options = screenshotOptions();
+        options.actions = ScreenshotToolPalette::PinAction;
+        options.actionToolsLayout = custom;
+        ScreenshotToolPalette palette(options);
+        prepare(palette);
+        int lives = 0;
+        QObject::connect(&palette, &ScreenshotToolPalette::pinWindowRequested, [&] { ++lives; });
+        adqt::widgets::AdButton* primary = nullptr;
+        for (auto* button : palette.findChildren<adqt::widgets::AdButton*>()) {
+            if (!button->property("screenshotToolbarPositionItems").toStringList().isEmpty() &&
+                button->property("screenshotToolbarItemId") == live) {
+                primary = button;
+                break;
+            }
+        }
+        require(primary, "a custom stack or independent position can use live pin as primary");
+        primary->click();
+        require(lives == 1, "custom live primary dispatches exactly one live action");
+    }
+}
+
+void speechBubbleSharesSequenceNumberToolbarGroup() {
     namespace layout = snow_shot::presentation::toolbar_layout;
     const QStringList group{QStringLiteral("speech-bubble"), QStringLiteral("serial-number")};
     for (bool configured : {false, true}) {
         auto options = screenshotOptions();
-        options.showSerialNumberTool = true;
+        options.showSequenceNumberTool = true;
         if (configured)
             options.toolbarLayout =
                 snow_shot::storage::ScreenshotToolbarLayout{layout::defaultPositions(), {}};
@@ -2061,13 +2359,13 @@ void speechBubbleSharesSerialNumberToolbarGroup() {
                 "grouped Speech Bubble does not occupy a standalone toolbar position");
         int serialRequests = 0;
         int bubbleRequests = 0;
-        QObject::connect(&palette, &ScreenshotToolPalette::serialNumberRequested,
+        QObject::connect(&palette, &ScreenshotToolPalette::sequenceNumberRequested,
                          [&] { ++serialRequests; });
         QObject::connect(&palette, &ScreenshotToolPalette::speechBubbleRequested,
                          [&] { ++bubbleRequests; });
         trigger->click();
         require(serialRequests == 1 && bubbleRequests == 0 &&
-                    palette.activeTool() == ScreenshotToolPalette::Tool::SerialNumber,
+                    palette.activeTool() == ScreenshotToolPalette::Tool::SequenceNumber,
                 "clicking the initial group button activates Serial Number once");
         auto* popover = trigger->findChild<adqt::widgets::AdPopover*>();
         require(popover != nullptr, "the shared group exposes a tool popup");
@@ -2091,7 +2389,7 @@ void speechBubbleSharesSerialNumberToolbarGroup() {
                 "the shared popup activates Speech Bubble once");
     }
     auto options = screenshotOptions();
-    options.showSerialNumberTool = false;
+    options.showSequenceNumberTool = false;
     ScreenshotToolPalette palette(options);
     prepare(palette);
     auto* bubble =
@@ -2147,7 +2445,7 @@ void speechBubbleReusesShapeControlsWithIndependentStyles() {
     auto* thought = group->button(3);
     require(thought != nullptr && group->buttons().size() == 4,
             "Thought Bubble is the fourth Speech Bubble type after Diamond");
-    require(thought->accessibleName() == QStringLiteral("Thought Bubble"),
+    require(thought->accessibleName() == QStringLiteral("Thought bubble"),
             "Thought Bubble has an accessible English label");
     class BubbleTranslator final : public QTranslator {
       public:
@@ -2157,7 +2455,7 @@ void speechBubbleReusesShapeControlsWithIndependentStyles() {
         QString translate(const char* context, const char* source, const char*,
                           int) const override {
             if (qstrcmp(context, "ScreenshotToolPalette") == 0 &&
-                qstrcmp(source, "Thought Bubble") == 0)
+                qstrcmp(source, "Thought bubble") == 0)
                 return QStringLiteral("Translated thought bubble");
             return {};
         }
@@ -2286,12 +2584,21 @@ int main(int argc, char** argv) {
             "initialize isolated toolbar test configuration");
     const auto shutdownStorage =
         qScopeGuard([] { snow_shot::storage::ApplicationStorage::instance().shutdown(); });
+    if (application.arguments().contains(QStringLiteral("--action-loading-only"))) {
+        actionButtonsRecoverAfterLoading();
+        return 0;
+    }
+    if (application.arguments().contains(QStringLiteral("--tooltips-only"))) {
+        toolbarTooltipsUseApplicationBridge();
+        mainToolbarTooltipsUseNormalHoverDelay();
+        return 0;
+    }
     if (application.arguments().contains(QStringLiteral("--recording-audio-only"))) {
         recordingAudioIconsFollowSettings();
         return 0;
     }
     if (application.arguments().contains(QStringLiteral("--speech-bubble-only"))) {
-        speechBubbleSharesSerialNumberToolbarGroup();
+        speechBubbleSharesSequenceNumberToolbarGroup();
         speechBubbleReusesShapeControlsWithIndependentStyles();
         return 0;
     }
@@ -2301,6 +2608,10 @@ int main(int argc, char** argv) {
     }
     if (application.arguments().contains(QStringLiteral("--print-only"))) {
         printToolbarRoutingAndLayoutMigration();
+        return 0;
+    }
+    if (application.arguments().contains(QStringLiteral("--live-window-pin-only"))) {
+        liveWindowPinToolbarGroupAndLayoutMigration();
         return 0;
     }
     if (application.arguments().contains(QStringLiteral("--skin-only"))) {
@@ -2316,6 +2627,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     smallToolbarIconStaysVerticallyCentered();
+    actionButtonsRecoverAfterLoading();
+    liveWindowPinToolbarGroupAndLayoutMigration();
     customToolbarWidgetsKeepCallerMetricsDuringScaling();
     hiddenToolbarPeersKeepVisibleReferenceMetrics();
     drawingSelectsInheritScaleWhenMaterialized();
@@ -2340,5 +2653,6 @@ int main(int argc, char** argv) {
     duplicateStyleStateDoesNotInvalidateToolbarGeometry();
     filterValuesDoNotRelayoutTheStableControlSet();
     spotlightConfigSurvivesStyleRowEviction();
+    mainToolbarTooltipsUseNormalHoverDelay();
     return 0;
 }

@@ -100,8 +100,8 @@ class ScreenRecordingSettingsBody final : public QWidget {
 
   private:
     void retranslate() {
-        m_modal.setWindowTitle(
-            QCoreApplication::translate("ScreenRecordingSettingsDialog", "Recording settings"));
+        m_modal.setWindowTitle(QCoreApplication::translate("ScreenRecordingSettingsDialog",
+                                                           "Screen recording settings"));
         m_modal.setAcceptText(QCoreApplication::translate("ScreenRecordingSettingsDialog", "Done"));
         for (auto* field : m_fields)
             field->retranslateUi();
@@ -121,9 +121,8 @@ class ScreenRecordingSettingsBody final : public QWidget {
 
 adqt::widgets::AdModal* createScreenRecordingSettingsDialog(QWidget* owner, QObject* parent) {
     using namespace adqt::widgets;
-    auto* modal = new AdModal(parent);
+    auto* modal = snow_shot::presentation::createScreenRecordingModal(parent, owner);
     modal->setObjectName(QStringLiteral("screenRecordingSettingsModal"));
-    configureScreenRecordingModal(*modal, owner);
     modal->setPreferredWidth(660);
     modal->setStandardButtons(AdModal::StandardButton::Ok);
     modal->setContentWidget(new ScreenRecordingSettingsBody(*modal));

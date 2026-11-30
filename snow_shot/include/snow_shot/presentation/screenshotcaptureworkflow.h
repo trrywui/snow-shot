@@ -18,10 +18,15 @@ class ScreenshotInteractionState;
 class ScreenshotIntelligentSelectionModel;
 class ScreenshotSelectionModel;
 
+enum class ScreenshotCaptureFocusDisposition { RestorePrevious, KeepCurrent };
+
 struct ScreenshotCapturePresentationCallbacks {
     std::function<void()> hideToolbar;
     std::function<void()> updateOverlayState;
     std::function<void()> updateColorPicker;
+    // Session readiness after captured pixels + initial selection join and visible reveal
+    // (or silent readiness). This is not a compositor/worker completion acknowledgement.
+    // Presentation callbacks are synchronous and may cancel or replace the session.
     std::function<void()> capturePresented;
     std::function<void()> beforeCapturePresented = []() {};
     std::function<void()> resetPresentation = []() {};
@@ -37,20 +42,24 @@ struct ScreenshotCaptureWorkflowContext {
     ScreenshotIntelligentSelectionModel& intelligentSelection;
     ScreenshotCapturePresentationCallbacks presentation;
     std::function<void()> captureTerminated = []() {};
-    std::function<bool()> smartSelectionEnabled = []() { return true; };
+    std::function<snow_shot::SmartSelectionMode()> smartSelectionMode = []() {
+        return snow_shot::SmartSelectionMode::WindowSubElement;
+    };
     std::function<void()> refreshCanvasCreationStyles = []() {};
     std::function<void()> restoreSelectionPreferences = []() {};
     std::function<bool()> restoreOriginalScreenColors = []() { return true; };
     std::function<bool()> showCursor = []() { return false; };
-    std::function<ScreenshotIntelligentSelectionTarget()> preferredSelectionTarget = []() {
-        return ScreenshotIntelligentSelectionTarget::WindowSubElement;
-    };
     std::function<void(bool, const QString&)> recaptureCompleted = [](bool, const QString&) {};
     std::function<QPoint()> cursorPosition = [] { return QCursor::pos(); };
     // Navigation's live desktop backup belongs to the ending capture, not its exports.
     std::function<void()> releaseCaptureHistory = []() {};
     std::function<bool()> screenshotSoundNotification = []() { return false; };
     std::function<void()> playShutterSound = []() {};
+    std::function<void(bool)> captureStarting = [](bool) {};
+    std::function<void(ScreenshotCaptureFocusDisposition)> captureEnding =
+        [](ScreenshotCaptureFocusDisposition) {};
+    // Runs after presentation teardown, unlike captureTerminated's model cleanup hook.
+    std::function<void()> captureEnded = []() {};
 };
 
 class ScreenshotCaptureWorkflow final : private ScreenshotCaptureWorkerEventSink {
@@ -68,11 +77,16 @@ class ScreenshotCaptureWorkflow final : private ScreenshotCaptureWorkerEventSink
     void startCapture(StartMode mode = StartMode::Normal,
                       ToolbarPreparation toolbarPreparation = ToolbarPreparation::Prewarm,
                       ToolbarVisibility toolbarVisibility = ToolbarVisibility::ShowAfterSelection,
-                      PresentationMode presentation = PresentationMode::Visible);
+                      PresentationMode presentation = PresentationMode::Visible,
+                      std::function<void()> beforeAcquisition = {});
     [[nodiscard]] bool startRecapture(const QVector<std::uint32_t>& excludedWindowIds = {});
     [[nodiscard]] bool recaptureInProgress() const;
     [[nodiscard]] bool suppressCaptureToolbar() const;
-    void cancelCapture();
+    // Explicit editing commands may replace a quick action's hidden toolbar policy.
+    // Silent capture sessions retain their presentation policy.
+    void enableCaptureToolbar();
+    void cancelCapture(ScreenshotCaptureFocusDisposition focus =
+                           ScreenshotCaptureFocusDisposition::RestorePrevious);
     void cancelCaptureForExport();
     void completeDeferredExportCleanup();
     void handleInitialSmartSelectionResolved(quint64 sessionId);
@@ -81,6 +95,7 @@ class ScreenshotCaptureWorkflow final : private ScreenshotCaptureWorkerEventSink
     void destroyUiSelectorService();
     void shutdownCaptureWorker();
     void handleDisplayConfigurationChanged();
+    void handleDisplayRecovery();
 
   private:
     void clearCapturePresentationReadiness();
@@ -88,7 +103,7 @@ class ScreenshotCaptureWorkflow final : private ScreenshotCaptureWorkerEventSink
     void clearDisplays();
     void finishCaptureSession(bool deferExportCleanup = false);
     void cleanupActiveSessionForRestart();
-    void beginCapturePreparation(quint64 sessionId);
+    void beginCapturePreparation(quint64 sessionId, std::function<void()> beforeAcquisition);
     [[nodiscard]] bool beginCapturePresentation(quint64 sessionId);
     void prepareOverlayPresentation(quint64 sessionId);
     void finishCapturePreparation(const ScreenshotCaptureResult& result);
@@ -102,7 +117,7 @@ class ScreenshotCaptureWorkflow final : private ScreenshotCaptureWorkerEventSink
     void handleLayoutRefreshed(quint64 requestId, bool ok) override;
     void prewarmOverlayPool();
     void initializeIdleResources(quint64 requestId);
-    void scheduleLayoutRefresh(quint64 refreshId, quint64 captureRequestId = 0);
+    void scheduleLayoutRefresh();
     void resetCanvasRuntimeState();
     [[nodiscard]] bool capturePresentationPrepared(quint64 sessionId) const;
 
@@ -117,14 +132,13 @@ class ScreenshotCaptureWorkflow final : private ScreenshotCaptureWorkerEventSink
     bool m_captureModelsClean = false;
     bool m_canvasRuntimeClean = false;
     bool m_deferredExportCleanup = false;
-    bool m_layoutRefreshInFlight = false;
-    quint64 m_layoutRefreshTraceRequestId = 0;
-    bool m_refreshAfterCapture = false;
     bool m_recaptureInProgress = false;
     bool m_captureSuspended = false;
     quint64 m_recaptureRequestId = 0;
     quint64 m_nextRecaptureRequestId = 0;
-    quint64 m_layoutChangeSerial = 0;
+    quint64 m_layoutRevision = 0;
+    quint64 m_appliedLayoutRevision = 0;
+    quint64 m_layoutRefreshInFlight = 0;
     StartMode m_startMode = StartMode::Normal;
     ToolbarPreparation m_toolbarPreparation = ToolbarPreparation::Prewarm;
     ToolbarVisibility m_toolbarVisibility = ToolbarVisibility::ShowAfterSelection;

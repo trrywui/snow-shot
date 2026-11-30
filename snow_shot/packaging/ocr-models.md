@@ -1,7 +1,7 @@
 # OCR runtime and V6 models
 
 Snow Shot uses CPU inference and optional GPU acceleration through the `simd-paddle-ocr-rs` Git submodule.
-Runtime **1.2.1** uses protocol **7**. Initialize submodules before building;
+Runtime **1.5.3** uses protocol **8**. Initialize submodules before building;
 the worker alone uses the library's pinned `nightly-2026-09-08` compiler.
 Other Rust packages keep their existing toolchain. The runtime takes verified
 local model paths, borrows child-owned BGR pixels, and returns owned text,
@@ -26,10 +26,14 @@ manifest, file types and sizes, completion markers, and bundled executable
 permissions and architecture. It does not hash the full files again, so same-size
 content changes after installation are not detected by startup validation.
 
-The default maximum-side detector policy selects limits of 960, 1500, or 2000
-according to the screenshot's longest side. Minimum-side mode uses 736. Accuracy
-First uses a recognition-width floor of 320; Speed First uses 48. Widths align to
-32 pixels. Recognition text and confidence can differ from the previous runtime.
+Text detection uses the pixels supplied to the worker. Each axis is padded on
+the right or bottom to a multiple of 32 with the average color of the four
+source corners. If the padded shape exceeds 8192 pixels on its longest edge or
+16,777,216 pixels in area, the detector first resizes proportionally. Both
+processing modes map detection boxes back to source pixels and crop those
+pixels for recognition. Accuracy First uses a
+recognition-width floor of 320. Speed First uses 48. Widths align to 32 pixels.
+Recognition text and confidence can differ from the previous runtime.
 The recognizer uses the model's Softmax probabilities for confidence. Empty
 lines and confidence below 0.5 are filtered. Residency defaults on in Full and off
 in Mini. Hot start defaults off in both editions and is effective only when
@@ -44,9 +48,9 @@ changing the preference; enabling it never enables residency or hot start.
 Windows builds require Python, CMake, and the C++ compiler for build-time
 shaderc compilation; deployed apps need no Vulkan SDK or shader compiler.
 
-Protocol 7 adds an acceleration preference to `PrepareSession`, plus separate
-configuration and asynchronous readiness messages. Image transfer and recognition
-result layouts are unchanged. Both sides explicitly reject older workers. See
+Protocol 8 uses a reserved resize byte and an acceleration preference in
+`PrepareSession`, plus separate configuration and asynchronous readiness messages.
+The host checks the exact worker version during the handshake. See
 [`PROTOCOL.md`](../../snow-crates/crates/snow-ocr-process/PROTOCOL.md).
 
 Recognition and callback delivery are FIFO across interactive and prefetch work.
@@ -74,7 +78,7 @@ Windows x64 and ARM64 ZIPs contain exactly the versioned worker executable and
 `runtime-manifest.json`. There are no inference DLLs. The trusted descriptors in
 this directory are generated from the actual built bytes, including archive and
 entry hashes. Preparation creates local artifacts; publication is a release step.
-Keep all earlier published archives unchanged. Publish the exact pinned 1.2.1
+Keep all earlier published archives unchanged. Publish the exact pinned 1.5.3
 archives before distributing this application revision.
 
 ```powershell
@@ -87,13 +91,13 @@ architecture, dependency imports, archive inventory and hashes, then emits the
 trusted descriptor and native-validation status. Cross-built ARM64 artifacts
 still require native validation before production publication.
 
-Full offline Windows packages bundle Small V6. Online and Mini variants acquire
+Full offline Windows packages bundle Small V6 and the independent line2para model. Online and Mini variants acquire
 the trusted runtime and selected model on demand. Offline staging and managed
 downloads use the same pinned descriptors. Rollback requires the preceding app
 and its matching runtime and manifest.
 
 macOS x64/ARM64 builds bundle the local worker, without ONNX Runtime dylibs, and
-use a generated schema-3 manifest. Full bundles Small V6; Mini bundles the worker
+use a generated schema-3 manifest. Full bundles Small V6 and line2para; Mini bundles the worker
 and downloads selected models. Runtime code updates only with the app. Models
 and manifests are sealed under `Contents/Resources/assets` and exposed through
 the relative `Contents/MacOS/assets` resource link. Hashes are finalized after
@@ -115,10 +119,10 @@ Supply verified models as `<model-root>/<cache-id>/<filename>` for real inferenc
 $env:SNOW_TEST_OCR_TEXT_FIXTURE = (Resolve-Path snow_shot/tests/baselines/ocr-model-versions.png).Path
 $test = 'build/windows-msvc-debug/snow_shot/test-bin/Debug/snow-shot-ocr-recognition-service-tests.exe'
 $modelRoot = (Resolve-Path build/ocr-versioned-models).Path
-$worker = (Resolve-Path artifacts/snow-ocr-runtime-1.2.1/snow-ocr-process-1.2.1-windows-x64.exe).Path
+$worker = (Resolve-Path artifacts/snow-ocr-runtime-1.5.3/snow-ocr-process-1.5.3-windows-x64.exe).Path
 & $test "--model-root=$modelRoot" "--worker=$worker"
 & $test "--model-root=$modelRoot" "--worker=$worker" --resident-models
-& $test "--downloaded-runtime=$((Resolve-Path artifacts/snow-ocr-runtime-1.2.1-windows-x64.zip).Path)"
+& $test "--downloaded-runtime=$((Resolve-Path artifacts/snow-ocr-runtime-1.5.3-windows-x64.zip).Path)"
 ```
 
 The downloaded-runtime check copies the prepared archive and models through the
@@ -129,3 +133,47 @@ cancellation, session replacement,
 and hot start. `--validate-model-set <detector> <recognizer> <dictionary>` checks
 initialization independently. Performance measurements require a performance
 preset; do not use Debug or packaging presets for benchmarks.
+
+## Detector sizing validation
+
+Build the validation worker with the Release performance preset. Use the
+worker path from the configured Cargo target directory. The corpus script uses
+Python with Pillow and the Windows Segoe UI and Microsoft YaHei fonts.
+
+~~~powershell
+cmake --build --preset build-windows-msvc-performance --target snow_ocr_process_build
+python scripts/test-snow-shot-ocr-detection-sizing.py --output build/ocr-sizing `
+  --worker build/windows-msvc-performance/cargo/x86_64-pc-windows-msvc/release/snow-ocr-process.exe `
+  --models artifacts/ocr-models-ppocrv6-small-463ea9f
+~~~
+
+The comparison uses authored screenshot fixtures and reference transcriptions.
+It writes the frozen source images and annotations, per-request timings, peak
+host and GPU memory, per-height quality counts, and missed-line details to the
+output directory. Use the same worker and fixture set for both policies.
+Set the OCR text fixture and run `--downloaded-runtime` once with an empty cache
+and again with `SNOW_TEST_OCR_PREVIOUS_RUNTIME` pointing to an extracted 1.5.1
+worker next to its runtime manifest to exercise the upgrade path.
+
+## On-demand paragraphs
+
+`paragraph_model` is separate from the three OCR model selections. Its pinned
+`line2para_1_2-epoch12-signed-1.625.onnx` (3,061,303 bytes) lives in
+`models/line2para-1-2-956253e`, with the
+same verified publication and completion-marker policy as OCR weights. Online
+and Mini packages include only its descriptor; offline, portable and development
+payloads include the weights. The macOS runtime-only package excludes them.
+
+Smart merge and Smart typesetting explicitly request grouping using the source
+image and original quadrilaterals. Recognition, prefetch and warm-up never run it
+or add groups to OCR output. Successful memberships are cached separately for the
+current source. Model membership is authoritative; Snow Shot's spatial ordering
+is independent of the model's output ordering. Downloads and inference have no
+automatic grouping retries. Failure uses the original unmerged lines and one
+Message, without action buttons. Translation-only source indices survive saving;
+older saved translations remain readable without running the model.
+
+The published export uses five ONNX inputs and the epoch-12 EMA checkpoint
+`5e5f3cda`. Its signed decoder uses threshold `1.625`, veto `-0.5` and support
+`-0.65`. The worker validates the input signature, checkpoint and policy
+together. Explicitly supplied legacy exports retain their own decoders.

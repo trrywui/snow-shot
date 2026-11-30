@@ -7,6 +7,7 @@ use snow_media::{
 };
 use snow_recording_effects::{
     InputEffectsState,
+    keyboard_filter::{KeyboardFilter, KeyboardFilterConfig},
     keyboard_overlay::{KeyboardOverlay, KeyboardOverlayConfig},
     mouse_effects::RenderClick,
     mouse_hook::ObservedMouseButton,
@@ -25,6 +26,7 @@ pub struct NativeEffectsConfig {
     pub clicks: bool,
     pub trail: bool,
     pub keyboard: Option<KeyboardOverlayConfig>,
+    pub keyboard_filter: KeyboardFilterConfig,
     pub show_keyboard: bool,
     pub record_mouse_clicks: bool,
     pub record_mouse_scrolling: bool,
@@ -34,6 +36,7 @@ pub struct NativeEffectsConfig {
 impl Default for NativeEffectsConfig {
     fn default() -> Self {
         Self {
+            keyboard_filter: Default::default(),
             click_rgba: [64, 160, 255, 220],
             trail_rgba: [255, 64, 80, 230],
             trail_duration_ms: 500,
@@ -59,6 +62,7 @@ pub(crate) struct Effects {
     pending_input: VecDeque<InputEvent>,
     show_cursor: bool,
     input_effects: InputEffectsState,
+    keyboard_filter: KeyboardFilter,
     trail: FrameTrail,
     generation: u64,
     status: InputStatus,
@@ -180,11 +184,9 @@ impl Effects {
         Self {
             input,
             cursor,
+            keyboard_filter: KeyboardFilter::default(),
             trail: FrameTrail::new(),
-            input_effects: InputEffectsState {
-                keyboard,
-                ..InputEffectsState::new(config.trail_duration_ms)
-            },
+            input_effects: InputEffectsState::new(config.trail_duration_ms).with_keyboard(keyboard),
             render_policy: snow_recording_model::EffectsConfig {
                 mouse_trail_rgba: if config.trail {
                     config.trail_rgba
@@ -214,11 +216,27 @@ impl Effects {
             rendered: RenderedEffects::default(),
         }
     }
+    fn key_event(&mut self, event: snow_recording_effects::keyboard_overlay::KeyEvent) {
+        if self.input_effects.pending_keys.len() == snow_recording_effects::state::MAX_PENDING_KEYS
+        {
+            self.keyboard_filter.reset();
+            self.input_effects.reset_keyboard(event.at_ms);
+        }
+        if let Some(event) = self
+            .keyboard_filter
+            .event(self.config.keyboard_filter, event)
+        {
+            self.input_effects.queue_key(event);
+            self.dirty = true;
+        }
+    }
+
     pub fn reset(&mut self, now: u64) {
         self.held_buttons = [false; 5];
         self.pending_input.clear();
         self.highlight.clear();
         self.trail.clear();
+        self.keyboard_filter.reset();
         self.input_effects.reset_inputs(now);
         self.dirty = true;
         if let Some(input) = &self.input {
@@ -240,6 +258,17 @@ impl Effects {
     ) -> Result<(Vec<Tile>, Option<String>)> {
         let geometry = (transform, destination);
         if self.last_geometry != Some(geometry) {
+            if let Some((previous, previous_destination)) = self.last_geometry {
+                let reproject = snow_recording_model::PointerTransform::between(
+                    previous.source,
+                    previous_destination,
+                    transform.source,
+                    destination,
+                )
+                .map_err(|error| ScreenRecorderError::InvalidConfig(error.to_string()))?;
+                self.input_effects.reproject_pointer(reproject, reproject);
+                self.trail.reproject(reproject);
+            }
             self.dirty = true;
             self.last_geometry = Some(geometry);
         }
@@ -260,6 +289,7 @@ impl Effects {
                 if self.pending_input.len() == 256 {
                     self.pending_input.clear();
                     self.held_buttons = [false; 5];
+                    self.keyboard_filter.reset();
                     self.input_effects.reset_keyboard(now);
                     self.dirty = true;
                 }
@@ -323,7 +353,7 @@ impl Effects {
                     modifiers: [false; 8],
                 };
                 let key = observation.event(at_ms, style, false);
-                self.input_effects.queue_key(key);
+                self.key_event(key);
             }
             if self.config.record_mouse_clicks {
                 let button = match event.kind {
@@ -354,11 +384,15 @@ impl Effects {
                                             event.modifiers,
                                         ),
                                 };
-                            self.input_effects.queue_key(observation.event(
-                                at_ms,
-                                style,
-                                self.config.show_keyboard,
-                            ));
+                            self.key_event(
+                                observation.event(
+                                    at_ms,
+                                    style,
+                                    self.config
+                                        .keyboard_filter
+                                        .include_mouse_modifiers(self.config.show_keyboard),
+                                ),
+                            );
                             self.dirty = true;
                         }
                     }
@@ -376,8 +410,7 @@ impl Effects {
                         self.generation,
                     )
             {
-                self.input_effects.queue_key(event.event(at_ms, style));
-                self.dirty = true;
+                self.key_event(event.event(at_ms, style));
             }
         }
         let cursor_shape = if let Some(cursor) = &mut self.cursor {
@@ -549,6 +582,28 @@ mod tests {
             transform,
             destination,
         )
+    }
+
+    #[test]
+    fn moving_viewport_reprojects_clicks_without_releasing_input_or_renewing_ages() {
+        let (mut effects, clock, transform, destination) = effects_fixture();
+        effects.held_buttons[0] = true;
+        effects.input_effects.click(RenderClick {
+            timestamp_ms: 600,
+            x: 100,
+            y: 64,
+            button: ObservedMouseButton::Left,
+        });
+        effects.draw(&clock, transform, destination, 617).unwrap();
+        let mut moved = transform;
+        moved.source.x += 50.0;
+        let (_, interruption) = effects.draw(&clock, moved, destination, 634).unwrap();
+        assert!(interruption.is_none());
+        assert!(effects.held_buttons[0]);
+        let click = effects.input_effects.clicks.front().unwrap();
+        assert_eq!((click.timestamp_ms, click.x, click.y), (600, 50, 64));
+        effects.draw(&clock, moved, destination, 651).unwrap();
+        assert_eq!(effects.input_effects.clicks.front().unwrap().x, 50);
     }
 
     #[test]

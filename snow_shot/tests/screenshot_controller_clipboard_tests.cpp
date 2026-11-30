@@ -1,15 +1,63 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "cloud_upload_test_support.h"
+#include "physical_key_test_support.h"
+#include "screenshot_clipboard_test_output.h"
+#include "snow_shot/presentation/screenshotclouduploadservice.h"
 #include "canvas_automatic_selection_test_support.h"
+#include "screenshot_controller_test_access.h"
+#include "snow_shot/app/applicationcontroller.h"
+#include "snow_shot/app/shellimagelaunch.h"
+#include "snow_shot/app/mcp/screenshotmcpsession.h"
+#include "snow_shot/network/snowshotapiclient.h"
+#include "snow_shot/presentation/directcapturecontroller.h"
+#include "snow_shot/presentation/directcaptureworkflow.h"
+#include "snow_shot/presentation/languagemanager.h"
+#include "snow_shot/presentation/mainwindow.h"
+#include "snow_shot/presentation/pinnedgeometry.h"
+#include "snow_shot/presentation/pinnedwindowgroupmanager.h"
 #include "snow_shot/presentation/screenshotoverlaywindow.h"
 #include "snow_shot/presentation/screenshotcontroller.h"
+#include "snow_shot/presentation/screenshothistoryservice.h"
+#include "snow_shot/presentation/screenshotocrrecognitionservice.h"
+#include "snow_shot/presentation/screenshotocrpresentation.h"
+#include "snow_shot/presentation/screenshotqrcontroller.h"
+#include "snow_shot/presentation/screenshotrecognitionfileexport.h"
+#include "snow_shot/presentation/screenshotrecognitionsessioncontroller.h"
+#include "snow_shot/presentation/screenshotrecognitionwindow.h"
 #include "snow_shot/presentation/screenshotexportartifact.h"
+#include "snow_shot/presentation/screenshotexportcoordinator.h"
+#include "snow_shot/presentation/screenshotselectionparams.h"
+#include "snow_shot/presentation/screenshotselectionsettingsstore.h"
+#include "snow_shot/presentation/screenshotselectionexportuiservices.h"
 #include "snow_shot/presentation/screenshotpinnedwindow.h"
 #include "snow_shot/presentation/styles/thememanager.h"
+#include "snow_shot/presentation/systemtraycontroller.h"
 #include "snow_shot/presentation/collagewindow.h"
+#include "snow_shot/presentation/collagewindowcoordinator.h"
 #include "snow_shot/presentation/imagesplitwindow.h"
+#include "snow_shot/presentation/imageeditingwindow.h"
+#include "snow_shot/presentation/screenshottoolpalette.h"
+#include "snow_shot/presentation/screenshottoolbarcommands.h"
+#include "snow_shot/presentation/screenshottoolbarwindow.h"
+#include "snow_shot/presentation/screenshotoverlayinputhandler.h"
+#include "snow_shot/presentation/screenshotselectionmodel.h"
+#include "snow_shot/presentation/screenshotinteractionstate.h"
+#include "snow_shot/presentation/screenshotintelligentselectionmodel.h"
+#include "widgets/modal.h"
+#include "widgets/message.h"
+#include "snow_shot/presentation/screenshotsavepreviewcanvas.h"
+#include "snow_shot/presentation/screenshotscrollingsnapshot.h"
+#include "snow_shot/presentation/screenshotairdropservice.h"
+#include "snow_shot/presentation/screenshotautofiltercontroller.h"
+#include "snow_shot/presentation/screenshotprintservice.h"
+#include "snow_shot/runtime/runtimeactivitytracker.h"
+#include "snow_stitch_images.h"
 #include "snow_shot/storage/applicationstorage.h"
+#include "snow_shot/storage/capturehistoryrepository.h"
+#include "snow_shot/storage/pinnedwindowrepository.h"
 #include "snow_shot/storage/settingsadapters.h"
 #include "../src/presentation/pinned/screenshotclipboardplacementgeometry.h"
+#include "snowimageqtcodec.h"
 
 #include "widgets/platform_compatibility.h"
 
@@ -21,17 +69,52 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QFileDialog>
+#include <QLineEdit>
 #include <QMimeData>
+#include <QMouseEvent>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QInputMethodEvent>
+#include <QPainter>
+#include <QPushButton>
 #include <QScopeGuard>
+#include <QSemaphore>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QTcpServer>
 #include <QThread>
+#include <QTimer>
 #include <QUrl>
+#include <QUuid>
+#include <QWheelEvent>
 
+#ifdef Q_OS_WIN
+#include <QTextStream>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#undef CopyFile // Keep ExportTask::CopyFile visible below.
+#endif
+
+#include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <limits>
+#include <stdexcept>
+#ifdef Q_OS_WIN
+#include <thread>
+#endif
+#include <vector>
 
 namespace {
+using snow_shot::storage::ExportTask;
+using snow_shot::storage::ExportTasks;
+using snow_shot::storage::ExportTrigger;
+
 void require(bool condition, const char* message) {
     if (!condition) {
         std::cerr << message << '\n';
@@ -54,7 +137,9 @@ QList<ScreenshotPinnedWindow*> visiblePins() {
     QList<ScreenshotPinnedWindow*> result;
     for (auto* widget : QApplication::topLevelWidgets()) {
         auto* pin = qobject_cast<ScreenshotPinnedWindow*>(widget);
-        if (pin && pin->isVisible() && !pin->persistenceSnapshot().image.isNull())
+        if (pin && pin->isVisible() &&
+            pin->automationState().value(QStringLiteral("ready")).toBool() &&
+            !pin->persistenceSnapshot().image.isNull())
             result.append(pin);
     }
     return result;
@@ -72,6 +157,1192 @@ QImage fixture() {
     image.setPixelColor(0, 0, QColor(201, 19, 79, 43));
     image.setColorSpace(QColorSpace::SRgb);
     return image;
+}
+
+#if SNOW_SHOT_ENABLE_DOCUMENT_RECOGNITION
+void documentQuickSaveCancelsOnShutdown(const QString& directory) {
+    const snow_shot::storage::ScreenshotSettings settings;
+    require(settings.setImageSaveDirectory(directory), "configure document output directory");
+    require(settings.setAutoSaveFilenameFormat(QStringLiteral("document-shutdown")),
+            "configure document output filename");
+    QTcpServer server;
+    require(server.listen(QHostAddress::LocalHost), "document test server listens");
+    SnowShotApiClient client(QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort()));
+    auto controller = std::make_unique<ScreenshotController>(nullptr, nullptr, nullptr, &client);
+    ScreenshotSelectionParams selection;
+    selection.selection = QRect(0, 0, 120, 80);
+    ScreenshotControllerTestAccess::prepareSelection(*controller, fixture(), selection);
+    ScreenshotControllerTestAccess::presentSelection(*controller);
+    auto& commands = ScreenshotControllerTestAccess::commands(*controller);
+    commands.setDocumentTool();
+    auto* session = controller->findChild<ScreenshotRecognitionSessionController*>();
+    require(session && session->active() &&
+                session->busy(ScreenshotRecognitionSessionController::Mode::Document),
+            "document fixture has an active pending request");
+    require(settings.setImageFormat(QStringLiteral("png")) &&
+                settings.setAutoSaveFilenameFormat(QStringLiteral("document-pending")),
+            "configure image fallback for the pending document");
+    commands.quickSaveSelection();
+    const QString pendingImage = QDir(directory).filePath(QStringLiteral("document-pending.png"));
+    waitUntil([&] { return !ScreenshotControllerTestAccess::exportActive(*controller); },
+              "pending document saves an image without waiting for recognition");
+    require(QImage(pendingImage).size() == QSize(120, 80) && QFile::remove(pendingImage),
+            "pending document produced a standard PNG");
+    require(settings.setAutoSaveFilenameFormat(QStringLiteral("document-shutdown")),
+            "restore the document result filename");
+    ScreenshotControllerTestAccess::prepareSelection(*controller, fixture(), selection);
+    ScreenshotControllerTestAccess::presentSelection(*controller);
+    commands.setDocumentTool();
+    session = controller->findChild<ScreenshotRecognitionSessionController*>();
+    require(session && session->active(), "document fixture has an active session");
+    session->cancelWorkflow();
+    auto results = session->cachedRecognitionResults();
+    auto document = std::make_shared<ScreenshotRecognizedDocument>();
+    document->html = QStringLiteral("<p>Document shutdown fixture</p>");
+    results.document = document;
+    session->seedRecognitionResults(std::move(results));
+    session->activate(ScreenshotRecognitionSessionController::Mode::Document);
+    require(session->fileExportSnapshot().has_value(), "document export is ready");
+
+    auto& coordinator = ScreenshotExportCoordinator::shared();
+    auto entered = std::make_shared<QSemaphore>();
+    auto release = std::make_shared<QSemaphore>();
+    const auto blocker = coordinator.submit(
+        controller.get(), ScreenshotExportCoordinator::Priority::Foreground,
+        [entered, release](const ScreenshotExportCancellation&) {
+            entered->release();
+            release->acquire();
+            return ScreenshotExportTaskResult{};
+        },
+        [](const ScreenshotExportTaskResult&) {}, std::numeric_limits<qint64>::max());
+    require(blocker.isValid() && entered->tryAcquire(1, 5000), "export worker is occupied");
+    const auto pendingBeforeSave = coordinator.pendingJobCount();
+    commands.quickSaveSelection();
+    const bool queued = coordinator.pendingJobCount() == pendingBeforeSave + 1;
+    controller.reset();
+    release->release();
+    waitUntil([&] { return coordinator.pendingJobCount() == 0; }, "export workers settle");
+    require(queued, "document save returns with work still queued");
+    require(!QFileInfo::exists(QDir(directory).filePath(QStringLiteral("document-shutdown.docx"))),
+            "shutdown cancels the queued save before publication");
+}
+#endif
+
+void mcpSelectionPreservesLiveInputTransactions() {
+    using namespace snow_shot::app::mcp;
+    const auto requireAdmission = [](bool condition, const char* message) {
+        if (!condition)
+            throw std::runtime_error(message);
+    };
+    enum class Gesture { Resize, Effect, Polyline, Curve, Freehand, Region, SmartPress, External };
+    for (const auto gesture :
+         {Gesture::Resize, Gesture::Effect, Gesture::Polyline, Gesture::Curve, Gesture::Freehand,
+          Gesture::Region, Gesture::SmartPress, Gesture::External}) {
+        ScreenshotController controller;
+        ScreenshotSelectionParams initial;
+        initial.selection = QRect(10, 12, 80, 50);
+        ScreenshotControllerTestAccess::prepareSelection(controller, fixture(), initial);
+        auto& input = ScreenshotControllerTestAccess::overlayInput(controller);
+        auto& selection = ScreenshotControllerTestAccess::selection(controller);
+        selection.setRegionType(ScreenshotRegionType::Rectangle);
+        auto& interaction = ScreenshotControllerTestAccess::interaction(controller);
+        auto& intelligent = ScreenshotControllerTestAccess::intelligentSelection(controller);
+
+        bool started = false;
+        int selectionCalls = 0;
+        int operationCancellations = 0;
+        ScreenshotMcpSession::Ports::CommandCompletion completeOperation;
+        ScreenshotMcpSession::Ports ports;
+        ports.state = [&] {
+            return started ? controller.mcpState()
+                           : QJsonObject{{QStringLiteral("capture_phase"), QStringLiteral("idle")}};
+        };
+        ports.begin = [&](const QJsonObject&, QString*) {
+            started = true;
+            return true;
+        };
+        ports.cancel = [] {};
+        ports.selection = [&](const QJsonObject& params, QString* error) {
+            ++selectionCalls;
+            return controller.mcpSetSelection(params, error);
+        };
+        ports.command = [&](const QString&, const QJsonObject&, auto completion) {
+            completeOperation = std::move(completion);
+        };
+        ports.cancelCommand = [&] { ++operationCancellations; };
+        ScreenshotMcpSession session(std::move(ports));
+        quint64 sequence = 0;
+        const auto call = [&](const QString& method, QJsonObject params,
+                              std::optional<quint64> revision = {}) {
+            ScreenshotMcpRequest request;
+            request.connectionId = 1;
+            request.requestId = request.idempotencyKey = QString::number(++sequence);
+            request.sessionId = session.state().value(QStringLiteral("session_id")).toString();
+            request.method = method;
+            request.params = std::move(params);
+            request.expectedRevision = revision.value_or(static_cast<quint64>(
+                session.state().value(QStringLiteral("revision")).toInteger()));
+            std::optional<ScreenshotMcpResponse> response;
+            session.request(request, [&](auto value) { response = std::move(value); });
+            if (method == QStringLiteral("snow_shot_screenshot_begin") && !response)
+                session.capturePresented();
+            requireAdmission(response.has_value(), "selection admission completes synchronously");
+            return *response;
+        };
+        requireAdmission(call(QStringLiteral("snow_shot_screenshot_begin"), {}).ok,
+                         "selection admission owns a ready editor session");
+        requireAdmission(call(QStringLiteral("snow_shot_screenshot_recognize"),
+                              {{QStringLiteral("kind"), QStringLiteral("text")}})
+                             .ok,
+                         "background recognition can coexist with local input");
+        if (gesture == Gesture::Resize) {
+            requireAdmission(input.beginSelectionResizeAtCanvasPosition(QPointF(90, 32)),
+                             "selection fixture starts a real border resize");
+            input.updateSelectionResizeAtCanvasPosition(QPointF(95, 32));
+        } else if (gesture == Gesture::Effect) {
+            ScreenshotInteractionState::EffectGesture effect;
+            effect.handle = ScreenshotSelectionEffectHandle::TopLeft;
+            effect.originalValue = selection.cornerRadius();
+            effect.rollback = [&, original = effect.originalValue] {
+                static_cast<void>(selection.setCornerRadius(original));
+            };
+            requireAdmission(interaction.beginEffectDrag(std::move(effect)),
+                             "effect transaction starts");
+            static_cast<void>(selection.setCornerRadius(5));
+        } else if (gesture == Gesture::Polyline || gesture == Gesture::Curve ||
+                   gesture == Gesture::Freehand) {
+            interaction.returnToSelectionMode(false);
+            input.setRegionType(gesture == Gesture::Polyline ? ScreenshotRegionType::Polyline
+                                : gesture == Gesture::Curve  ? ScreenshotRegionType::Curve
+                                                             : ScreenshotRegionType::Freehand);
+            input.handleMousePress(nullptr, QPointF(15, 15));
+            if (gesture != Gesture::Freehand) {
+                input.handleMouseRelease(nullptr, QPointF(15, 15));
+                input.handleMousePress(nullptr, QPointF(70, 15));
+                input.handleMouseRelease(nullptr, QPointF(70, 15));
+            }
+            requireAdmission(selection.constructionActive(), "custom region transaction starts");
+        } else if (gesture == Gesture::Region) {
+            input.beginRegionOperation(true);
+            requireAdmission(selection.regionOperationActive(),
+                             "region operand transaction starts");
+        } else if (gesture == Gesture::SmartPress) {
+            interaction.enterOverlayVisible(true);
+            intelligent.beginPress(QPointF(30, 30), initial.selection);
+        } else {
+            input.setExternalDragActive(true);
+        }
+
+        session.observe();
+        const auto revision =
+            static_cast<quint64>(session.state().value(QStringLiteral("revision")).toInteger());
+        const auto before = controller.mcpState();
+        const auto sessionBefore = session.state();
+        const auto modelRevision = selection.changeRevision();
+        const QJsonObject replacement{{QStringLiteral("bounds"), QJsonArray{20, 20, 25, 20}}};
+        requireAdmission(
+            call(QStringLiteral("snow_shot_screenshot_set_selection"), replacement, revision - 1)
+                        .errorCode == QStringLiteral("stale_revision") &&
+                selectionCalls == 0,
+            "stale revision is rejected before consulting input transaction admission");
+        requireAdmission(
+            call(QStringLiteral("snow_shot_screenshot_set_selection"), replacement, revision)
+                        .errorCode == QStringLiteral("busy") &&
+                selectionCalls == 1 && controller.mcpState() == before &&
+                selection.changeRevision() == modelRevision && operationCancellations == 0 &&
+                session.state() == sessionBefore,
+            "busy selection preserves the live input, recognition operation and protocol revision");
+
+        if (gesture == Gesture::Resize) {
+            input.finishSelectionResizeAtCanvasPosition(QPointF(100, 32));
+            requireAdmission(
+                !interaction.dragging() && selection.pixelSelection().left() == 10 &&
+                    selection.pixelSelection().right() >= 98,
+                "denied API replacement preserves resize originals through pointer release");
+        } else if (gesture == Gesture::Effect) {
+            requireAdmission(input.cancelEffectDrag() && selection.cornerRadius() == initial.radius,
+                             "denied API replacement preserves effect rollback ownership");
+            input.handleMouseRelease(nullptr, QPointF(30, 30));
+        } else if (gesture == Gesture::Polyline || gesture == Gesture::Curve) {
+            input.handleMousePress(nullptr, QPointF(40, 55));
+            input.handleMouseRelease(nullptr, QPointF(40, 55));
+            requireAdmission(input.handleRegionDoubleClick(nullptr, QPointF(40, 55)),
+                             "denied API replacement leaves a finishable custom draft");
+            input.handleMouseRelease(nullptr, QPointF(40, 55));
+            requireAdmission(!selection.constructionActive() &&
+                                 selection.selectionRegion().contains(QPointF(40, 30)),
+                             "custom draft commits its original vertices after API rejection");
+        } else if (gesture == Gesture::Freehand) {
+            input.handleMouseMove(nullptr, QPointF(70, 15));
+            input.handleMouseMove(nullptr, QPointF(70, 55));
+            input.handleMouseMove(nullptr, QPointF(15, 55));
+            input.handleMouseRelease(nullptr, QPointF(15, 15));
+            requireAdmission(
+                !selection.constructionActive() && selection.hasPixelSelection(),
+                "freehand release completes the same admitted stroke after API rejection");
+        } else if (gesture == Gesture::Region) {
+            requireAdmission(input.cancelRegionOperation() &&
+                                 selection.pixelSelection() == initial.selection,
+                             "denied API replacement leaves the operand rollback intact");
+        } else if (gesture == Gesture::SmartPress) {
+            input.handleMouseRelease(nullptr, QPointF(30, 30));
+            requireAdmission(!intelligent.pressActive() &&
+                                 selection.pixelSelection() == initial.selection,
+                             "smart release confirms the original frozen press candidate");
+        } else {
+            input.setExternalDragActive(false);
+        }
+        session.observe();
+        requireAdmission(
+            call(QStringLiteral("snow_shot_screenshot_set_selection"), replacement).ok &&
+                selection.pixelSelection() == QRect(20, 20, 25, 20) &&
+                operationCancellations == 1 &&
+                session.state().value(QStringLiteral("operations")).toArray().isEmpty(),
+            "the current API request succeeds after the input owner completes or cancels");
+        const auto committed = session.state();
+        completeOperation({{QStringLiteral("text"), QStringLiteral("obsolete")}}, {});
+        requireAdmission(
+            session.state() == committed,
+            "late recognition cannot restore operations discarded by an accepted selection");
+        session.shutdown();
+    }
+}
+
+ScreenshotOcrRecognitionService::Options isolatedRecognitionOptions(const QString& directory) {
+    ScreenshotOcrRecognitionService::Options options;
+    // Explicit local paths keep an unexpected recognition request away from downloads.
+    options.processPath = QDir(directory).filePath(QStringLiteral("missing-ocr-worker.exe"));
+    options.detectorModelPath = QDir(directory).filePath(QStringLiteral("missing-detector.onnx"));
+    options.recognizerModelPath =
+        QDir(directory).filePath(QStringLiteral("missing-recognizer.onnx"));
+    options.dictionaryPath = QDir(directory).filePath(QStringLiteral("missing-dictionary.txt"));
+    return options;
+}
+
+void captureActionsChooseToolBeforeFirstPresentation(const QString& directory) {
+    const snow_shot::storage::ScreenshotToolbarSettings toolbarSettings;
+    const snow_shot::storage::DrawingSettings drawingSettings;
+    const auto originalTool = toolbarSettings.lastDrawingTool();
+    const bool originalRemember = drawingSettings.rememberLastUsedTool();
+    const auto restoreSettings = qScopeGuard([&] {
+        static_cast<void>(toolbarSettings.setLastDrawingTool(originalTool));
+        static_cast<void>(drawingSettings.setRememberLastUsedTool(originalRemember));
+    });
+    require(drawingSettings.setRememberLastUsedTool(true), "enable remembered drawing tools");
+    using Action = ScreenshotController::CaptureAction;
+    for (const auto action : {Action::None, Action::RecognizeText, Action::RecognizeTextAndCopy,
+                              Action::RecognizeTextTranslation}) {
+        require(toolbarSettings.setLastDrawingTool(QStringLiteral("shape")),
+                "seed a competing remembered tool for every capture action");
+        ScreenshotOcrRecognitionService recognition(isolatedRecognitionOptions(directory));
+        ScreenshotController controller(nullptr, nullptr, &recognition);
+        ScreenshotSelectionParams selection;
+        selection.selection = QRect(10, 10, 60, 40);
+        ScreenshotControllerTestAccess::prepareSelection(controller, fixture(), selection);
+        ScreenshotControllerTestAccess::presentSelection(controller);
+        const QString expected = action == Action::None ? QStringLiteral("rectangle")
+                                 : action == Action::RecognizeTextTranslation
+                                     ? QStringLiteral("text_translation")
+                                     : QStringLiteral("ocr");
+        struct ToolbarObserver final : QObject {
+            ScreenshotController& controller;
+            QString expected;
+            int presentations = 0;
+            ToolbarObserver(ScreenshotController& capture, QString tool)
+                : controller(capture), expected(std::move(tool)) {}
+            bool eventFilter(QObject* watched, QEvent* event) override {
+                if (event->type() == QEvent::Show &&
+                    qobject_cast<ScreenshotToolbarWindow*>(watched)) {
+                    ++presentations;
+                    require(controller.mcpState().value(QStringLiteral("active_tool")).toString() ==
+                                expected,
+                            "the first toolbar presentation must already use the capture tool");
+                }
+                return false;
+            }
+        } observer(controller, expected);
+        qApp->installEventFilter(&observer);
+        ScreenshotControllerTestAccess::confirmCaptureSelection(controller, action);
+        qApp->removeEventFilter(&observer);
+        require(observer.presentations == 1 &&
+                    controller.mcpState().value(QStringLiteral("active_tool")).toString() ==
+                        expected,
+                "capture actions and remembered tools must activate synchronously exactly once");
+        controller.mcpCancelCapture();
+    }
+}
+
+QPointer<ScreenshotRecognitionWindow> visibleRecognitionWindow() {
+    for (QWidget* widget : QApplication::topLevelWidgets()) {
+        if (auto* window = qobject_cast<ScreenshotRecognitionWindow*>(widget);
+            window != nullptr && window->isVisible()) {
+            return window;
+        }
+    }
+    return {};
+}
+
+void localOcrCopyShortcut(const QString& directory) {
+    using Access = ScreenshotControllerTestAccess;
+    const snow_shot::storage::ScreenshotShortcutSettings shortcuts;
+    require(
+        shortcuts.setShortcuts(QStringLiteral("text_recognition_copy"), {QStringLiteral("F8")}) &&
+            snow_shot::storage::ScreenshotSettings().setAutoExecuteAfterTextRecognition(
+                QStringLiteral("enable_edit_mode")),
+        "configure explicit OCR copy");
+    enum class Selection { Confirmed, Smart, Cached, Superseded, ReplacedDuringCopy, PreviewCopy };
+    for (auto selection :
+         {Selection::Confirmed, Selection::Smart, Selection::Cached, Selection::Superseded,
+          Selection::ReplacedDuringCopy, Selection::PreviewCopy}) {
+        const bool smart = selection == Selection::Smart;
+        const bool previewCopy = selection == Selection::PreviewCopy;
+        const bool superseded = selection == Selection::Superseded || previewCopy;
+        if (superseded)
+            require(snow_shot::storage::ScreenshotSettings().setAutoExecuteAfterTextRecognition(
+                        QStringLiteral("copy_text_and_end_screenshot")),
+                    "configure automatic copy-and-end during supersession");
+        ScreenshotOcrRecognitionService recognition(isolatedRecognitionOptions(directory));
+        ScreenshotController controller(nullptr, nullptr, &recognition);
+        ScreenshotSelectionParams params;
+        params.selection = QRect(10, 10, 60, 40);
+        Access::prepareSelection(controller, fixture(), params);
+        auto* overlay = Access::presentSelection(controller);
+        const auto press = [&] {
+            for (auto type : {QEvent::KeyPress, QEvent::KeyRelease}) {
+                PhysicalKeyEvent event(type, Qt::Key_F8, Qt::NoModifier);
+                QApplication::sendEvent(overlay, &event);
+            }
+        };
+        QApplication::clipboard()->setText(QStringLiteral("Previous clipboard"));
+        if (smart) {
+            Access::interaction(controller).enterOverlayVisible(true);
+            Access::selection(controller).clearSelection();
+            press();
+            require(Access::interaction(controller).intelligentSelecting() &&
+                        !controller.findChild<ScreenshotRecognitionSessionController*>(),
+                    "an empty preview cannot trigger OCR");
+            Access::selection(controller).setSelectionRect(params.selection);
+        } else {
+            Access::confirmCaptureSelection(controller, ScreenshotController::CaptureAction::None);
+        }
+        if (selection == Selection::Cached)
+            Access::commands(controller).setOcrTool();
+        else
+            press();
+        auto* session = controller.findChild<ScreenshotRecognitionSessionController*>();
+        require(session && session->active() &&
+                    !Access::interaction(controller).intelligentSelecting(),
+                "local shortcut activates OCR for both confirmed and smart selections");
+        auto results = session->cachedRecognitionResults();
+        auto source = std::make_shared<ScreenshotOcrPresentation>();
+        source->selection = params.selection;
+        if (!smart)
+            source->lines.push_back(
+                {QStringLiteral("Selected area"), 1.0,
+                 QPolygonF{QPointF(12, 12), QPointF(46, 12), QPointF(46, 28), QPointF(12, 28)}});
+        source->prepareForRendering();
+        results.text = ScreenshotOcrRecognitionResult{source};
+        if (selection == Selection::Superseded)
+            QApplication::clipboard()->setText(QStringLiteral("Newer clipboard"));
+        if (selection == Selection::ReplacedDuringCopy) {
+            auto* clipboard = QApplication::clipboard();
+            QObject::connect(
+                clipboard, &QClipboard::dataChanged, &controller,
+                [clipboard, session] {
+                    require(!session->active() && !visibleRecognitionWindow(),
+                            "explicit copy closes capture before publishing");
+                    clipboard->setText(QStringLiteral("Newer clipboard"));
+                },
+                Qt::SingleShotConnection);
+        }
+        session->seedRecognitionResults(std::move(results));
+        if (previewCopy) {
+            auto view = visibleRecognitionWindow();
+            require(view, "explicit copy is still preparing its recognition result");
+            source->beginTextSelection(ScreenshotOcrTextPosition{0, 0});
+            source->updateTextSelection(ScreenshotOcrTextPosition{0, 8});
+            source->finishTextSelection();
+            view->updateOcrSelection();
+            require(view->copyVisibleContentToClipboard(),
+                    "a preview copy supersedes the pending explicit copy");
+        }
+        if (superseded) {
+            const auto expected =
+                previewCopy ? QStringLiteral("Selected") : QStringLiteral("Newer clipboard");
+            waitUntil([&] { return source->lines.first().backgroundFillColor.isValid(); },
+                      "a superseded explicit copy restores the OCR background");
+            require(session->active() && !session->editing() &&
+                        QApplication::clipboard()->text() == expected,
+                    "recovery keeps the capture open and preserves the newer clipboard");
+            press();
+        }
+        if (selection == Selection::Cached) {
+            session->beginTextEditing();
+            session->setTextDraft(QStringLiteral("Edited text"));
+            overlay->activateWindow();
+            overlay->setFocus();
+            press();
+        }
+        const auto expected = smart ? QString{}
+                              : selection == Selection::ReplacedDuringCopy
+                                  ? QStringLiteral("Newer clipboard")
+                                  : QStringLiteral("Selected area");
+        waitUntil(
+            [&] {
+                return QApplication::clipboard()->mimeData()->hasText() &&
+                       QApplication::clipboard()->text() == expected;
+            },
+            "explicit copy publishes its complete source unless a newer copy wins");
+        require(!session->active(), "explicit copy ends capture");
+    }
+}
+
+void oversizedQuickOcrReportsPixelLimit(const QString& directory) {
+    using Access = ScreenshotControllerTestAccess;
+    using Action = ScreenshotController::CaptureAction;
+    ScreenshotOcrRecognitionService recognition(isolatedRecognitionOptions(directory));
+    ScreenshotController controller(nullptr, nullptr, &recognition);
+    QImage image(3840, 2161, QImage::Format_RGB32);
+    image.fill(Qt::white);
+    ScreenshotSelectionParams params;
+    params.selection = image.rect();
+    Access::prepareSelection(controller, std::move(image), params);
+    auto* overlay = Access::presentSelection(controller);
+    require(overlay, "present the oversized capture");
+    Access::confirmCaptureSelection(controller, Action::RecognizeText);
+    require(Access::interaction(controller).movingSelection() &&
+                Access::selection(controller).pixelSelection() == params.selection &&
+                Access::pendingCaptureAction(controller) == Action::None &&
+                !controller.findChild<ScreenshotRecognitionSessionController*>(),
+            "Quick OCR keeps the oversized selection editable without starting recognition");
+    auto* messages = adqt::widgets::AdMessageService::instance(overlay);
+    require(messages, "the capture overlay owns a message service");
+    const auto expected =
+        QStringLiteral("Text recognition is unavailable for screenshots larger than 4K");
+    waitUntil(
+        [&] {
+            for (auto* message : messages->findChildren<adqt::widgets::AdMessageHandle*>()) {
+                if (message->isOpen() && message->content() == expected)
+                    return true;
+            }
+            return false;
+        },
+        "Quick OCR explains why the oversized selection cannot be recognized");
+}
+
+void copyAndEndWorkflowsSkipTextBackgrounds(const QString& directory) {
+    enum class Workflow { Ordinary, Quick, Translation, ExplicitCopy };
+    using Action = ScreenshotController::CaptureAction;
+    const snow_shot::storage::ScreenshotSettings settings;
+    auto& configuration = snow_shot::storage::ApplicationStorage::instance().configuration();
+    const auto previousFill = configuration.value(QStringLiteral("text_recognition/fill_style"));
+    const auto previousFollowUp = settings.autoExecuteAfterTextRecognition();
+    const auto previousTasks = settings.exportTasks(ExportTrigger::ScreenshotCopy);
+    const auto previousDirectory = settings.imageSaveDirectory();
+    QTemporaryDir exports;
+    require(exports.isValid() && settings.setImageSaveDirectory(exports.path()) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotCopy, ExportTask::AutoSave),
+            "configure an observable follow-up for image copies");
+#if SNOW_SHOT_ENABLE_QR_RECOGNITION
+    const bool previousAutomaticQr = settings.autoRecognizeQrCode();
+#endif
+#if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+    const snow_shot::storage::ScreenshotTranslationSettings translationSettings;
+    const auto previousTranslation = translationSettings.configuration();
+#endif
+    const auto restore = qScopeGuard([&] {
+        static_cast<void>(
+            configuration.setValue(QStringLiteral("text_recognition/fill_style"), previousFill));
+        static_cast<void>(settings.setAutoExecuteAfterTextRecognition(previousFollowUp));
+        settings.setExportTasks(ExportTrigger::ScreenshotCopy, previousTasks);
+        settings.setImageSaveDirectory(previousDirectory);
+#if SNOW_SHOT_ENABLE_QR_RECOGNITION
+        static_cast<void>(settings.setAutoRecognizeQrCode(previousAutomaticQr));
+#endif
+#if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+        static_cast<void>(translationSettings.setConfiguration(previousTranslation));
+#endif
+    });
+#if SNOW_SHOT_ENABLE_QR_RECOGNITION
+    require(settings.setAutoRecognizeQrCode(false),
+            "background policy coverage must not run automatic QR recognition");
+#endif
+#if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+    require(
+        translationSettings.setConfiguration(
+            {QStringLiteral("en"), QStringLiteral("zh-Hans"),
+             QStringLiteral("missing-background-policy-test-model"), QStringLiteral("original")}),
+        "translation workflow coverage must not use an external model");
+#endif
+    require(configuration.setValue(QStringLiteral("text_recognition/fill_style"),
+                                   QStringLiteral("background_fill")),
+            "use deterministic solid-fill preparation for workflow coverage");
+    ScreenshotOcrRecognitionService recognition(isolatedRecognitionOptions(directory));
+    for (const auto& followUp :
+         {QStringLiteral("no_action"), QStringLiteral("copy_text"),
+          QStringLiteral("quick_copy_text"), QStringLiteral("enable_edit_mode"),
+          QStringLiteral("copy_text_and_end_screenshot"),
+          QStringLiteral("quick_copy_text_and_end_screenshot")}) {
+        require(settings.setAutoExecuteAfterTextRecognition(followUp),
+                "select the workflow fixture follow-up");
+        for (const auto workflow :
+             {Workflow::Ordinary, Workflow::Quick, Workflow::Translation, Workflow::ExplicitCopy}) {
+            ScreenshotController controller(nullptr, nullptr, &recognition);
+            ScreenshotSelectionParams selection;
+            selection.selection = QRect(10, 10, 60, 40);
+            ScreenshotControllerTestAccess::prepareSelection(controller, fixture(), selection);
+            ScreenshotControllerTestAccess::presentSelection(controller);
+            QApplication::clipboard()->setText(QStringLiteral("Previous clipboard"));
+            if (workflow == Workflow::Ordinary) {
+                ScreenshotControllerTestAccess::commands(controller).setOcrTool();
+            } else {
+                ScreenshotControllerTestAccess::confirmCaptureSelection(
+                    controller, workflow == Workflow::Quick ? Action::RecognizeText
+                                : workflow == Workflow::Translation
+                                    ? Action::RecognizeTextTranslation
+                                    : Action::RecognizeTextAndCopy);
+            }
+            auto* session = controller.findChild<ScreenshotRecognitionSessionController*>();
+            require(session && session->active(), "workflow activates its recognition session");
+            auto results = session->cachedRecognitionResults();
+            auto presentation = std::make_shared<ScreenshotOcrPresentation>();
+            presentation->selection = selection.selection;
+            presentation->lines.push_back(
+                {QStringLiteral("Recognized text"), 1.0,
+                 QPolygonF{QPointF(15, 15), QPointF(60, 15), QPointF(60, 35), QPointF(15, 35)}});
+            presentation->prepareForRendering();
+            results.text = ScreenshotOcrRecognitionResult{presentation};
+#if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+            const bool switchToCachedOcr =
+                workflow == Workflow::Translation &&
+                followUp == QStringLiteral("copy_text_and_end_screenshot");
+            if (switchToCachedOcr) {
+                results.translatedText = std::make_shared<ScreenshotOcrPresentation>(*presentation);
+                results.translatedText->lines[0].text = QStringLiteral("Translated text");
+            }
+#endif
+            session->seedRecognitionResults(std::move(results));
+            QCoreApplication::processEvents();
+            const bool endCapture =
+                workflow == Workflow::ExplicitCopy ||
+                (workflow != Workflow::Translation &&
+                 (followUp == QStringLiteral("copy_text_and_end_screenshot") ||
+                  (workflow == Workflow::Quick &&
+                   followUp == QStringLiteral("quick_copy_text_and_end_screenshot"))));
+            if (endCapture) {
+                waitUntil(
+                    [&] {
+                        return !session->active() && QApplication::clipboard()->text() ==
+                                                         QStringLiteral("Recognized text");
+                    },
+                    "copy-and-end publishes the source after capture closes");
+                require(!presentation->lines[0].backgroundFillColor.isValid(),
+                        "copy-and-end skips solid-fill preparation");
+            } else if (workflow != Workflow::Translation && !session->editing()) {
+                waitUntil([&] { return presentation->lines[0].backgroundFillColor.isValid(); },
+                          "the visible OCR presentation receives its prepared background");
+            }
+            require(session->active() == !endCapture,
+                    "copy-and-end workflows preserve their session termination behavior");
+            const bool copied =
+                endCapture ||
+                (workflow != Workflow::Translation &&
+                 (followUp == QStringLiteral("copy_text") ||
+                  (workflow == Workflow::Quick && followUp == QStringLiteral("quick_copy_text"))));
+            require(QApplication::clipboard()->text() ==
+                        (copied ? QStringLiteral("Recognized text")
+                                : QStringLiteral("Previous clipboard")),
+                    "workflow background policy preserves automatic clipboard behavior");
+#if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+            if (switchToCachedOcr) {
+                ScreenshotToolbarWindow* toolbar = nullptr;
+                for (auto* widget : QApplication::topLevelWidgets()) {
+                    auto* candidate = qobject_cast<ScreenshotToolbarWindow*>(widget);
+                    if (candidate && candidate->isVisible()) {
+                        toolbar = candidate;
+                        break;
+                    }
+                }
+                require(session->translating() && toolbar &&
+                            toolbar->palette()->activeTool() ==
+                                ScreenshotToolPalette::Tool::TextTranslation,
+                        "translation must be active before switching to cached OCR");
+                require(toolbar->palette()->activateToolShortcut(ScreenshotToolPalette::Tool::Ocr),
+                        "switch to OCR through the screenshot toolbar");
+                require(session->active() && !session->translating() &&
+                            QApplication::clipboard()->text() ==
+                                QStringLiteral("Previous clipboard"),
+                        "cached OCR must finish activating before copying and ending capture");
+                waitUntil(
+                    [&] {
+                        return !session->active() && QApplication::clipboard()->text() ==
+                                                         QStringLiteral("Recognized text");
+                    },
+                    "switching to OCR copies the source text after capture closes");
+            }
+#endif
+            if (workflow == Workflow::Ordinary && followUp == QStringLiteral("no_action")) {
+                ScreenshotControllerTestAccess::commands(controller).copySelectionToClipboard();
+                waitUntil(
+                    [] {
+                        return QApplication::clipboard()->text() ==
+                               QStringLiteral("Recognized text");
+                    },
+                    "the primary copy exports the recognized text");
+                require(!session->active(), "the primary copy closes capture");
+            }
+            controller.mcpCancelCapture();
+        }
+    }
+    require(QDir(exports.path()).entryList(QDir::Files).isEmpty(),
+            "recognized text never runs image export tasks");
+}
+
+void queuedRecognitionDoesNotOverrideReselection(const QString& directory) {
+    ScreenshotOcrRecognitionService recognition(isolatedRecognitionOptions(directory));
+    ScreenshotSelectionParams selection;
+    selection.selection = QRect(10, 10, 60, 40);
+
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        ScreenshotController controller(nullptr, nullptr, &recognition);
+        ScreenshotControllerTestAccess::prepareSelection(controller, fixture(), selection);
+        QString error;
+        require(controller.mcpSetTool(QStringLiteral("ocr"), &error),
+                "queue recognition activation after selection confirmation");
+        require(controller.mcpState().value(QStringLiteral("active_tool")).toString() ==
+                    QStringLiteral("move"),
+                "recognition restoration waits until the input event finishes");
+        if (scenario == 0) {
+            ScreenshotControllerTestAccess::prepareSelection(controller, fixture(), selection);
+        } else if (scenario == 1) {
+            controller.mcpCancelCapture();
+            ScreenshotControllerTestAccess::prepareSelection(controller, fixture(), selection);
+        } else {
+            if (scenario == 3) {
+                require(controller.mcpSetTool(QStringLiteral("table"), &error),
+                        "a later recognition command replaces the queued tool");
+            }
+            require(controller.mcpSetTool(QStringLiteral("move"), &error),
+                    "an explicit Edit selection command supersedes queued recognition");
+        }
+        bool dispatched = false;
+        QTimer::singleShot(0, &controller, [&] { dispatched = true; });
+        waitUntil([&] { return dispatched; }, "dispatch queued recognition restoration");
+        require(controller.mcpState().value(QStringLiteral("active_tool")).toString() ==
+                    QStringLiteral("move"),
+                "stale recognition restoration cannot override selection or explicit tool changes");
+        require(!recognition.storageBusy() && recognition.liveWorkerCount() == 0,
+                "discarded recognition restoration must not request model work");
+    }
+}
+
+#if SNOW_SHOT_ENABLE_QR_RECOGNITION
+void automaticQrWaitsForStableConfirmation() {
+    class Decoder final : public ScreenshotQrRecognitionPort {
+      public:
+        RequestToken recognize(QImage image, QObject*, Completion finished,
+                               ScreenshotQrRecognitionMode mode) override {
+            require(mode == ScreenshotQrRecognitionMode::QrOnly,
+                    "the deferred confirmation requests only QR recognition");
+            inspections.append(image.size());
+            completion = std::move(finished);
+            return static_cast<RequestToken>(inspections.size());
+        }
+        void cancel(RequestToken) override {}
+
+        QList<QSize> inspections;
+        Completion completion;
+    };
+
+    const snow_shot::storage::ScreenshotSettings settings;
+    const bool previous = settings.autoRecognizeQrCode();
+    const auto restore = qScopeGuard([&] { settings.setAutoRecognizeQrCode(previous); });
+    require(settings.setAutoRecognizeQrCode(true), "enable the automatic QR fixture");
+
+    ScreenshotController controller;
+    const auto qrController = [&] { return controller.findChild<ScreenshotQrController*>(); };
+    auto decoder = std::make_unique<Decoder>();
+    auto* const scans = decoder.get();
+    ScreenshotControllerTestAccess::setQrRecognition(controller, std::move(decoder));
+    ScreenshotSelectionParams initial;
+    initial.selection = QRect(10, 10, 60, 45);
+    const auto confirm = [&] {
+        ScreenshotControllerTestAccess::prepareSelection(controller, fixture(), initial);
+        ScreenshotControllerTestAccess::confirmCaptureSelection(
+            controller, ScreenshotController::CaptureAction::None);
+    };
+    confirm();
+    require(!qrController(), "confirmation defers automatic recognition to the event loop");
+    controller.mcpCancelCapture();
+    QCoreApplication::processEvents();
+    require(!qrController(), "cancelling before dispatch avoids starting automatic recognition");
+
+    confirm();
+    auto& input = ScreenshotControllerTestAccess::overlayInput(controller);
+    QString error;
+    const QJsonObject replacement{{QStringLiteral("type"), QStringLiteral("rectangle")},
+                                  {QStringLiteral("bounds"), QJsonArray{20, 20, 25, 20}}};
+    require(controller.mcpSetSelection(replacement, &error),
+            "replace a pending native confirmation through MCP");
+    ScreenshotControllerTestAccess::commands(controller).setMoveTool();
+    QWheelEvent resize(QPointF(25, 25), QPointF(25, 25), {}, QPoint(0, 120), Qt::NoButton,
+                       Qt::NoModifier, Qt::NoScrollPhase, false);
+    require(input.handleWheel(nullptr, resize) &&
+                ScreenshotControllerTestAccess::selection(controller).pixelSelection().size() ==
+                    QSize(27, 22),
+            "wheel input resizes the confirmed selection before the first scan");
+    input.beginRegionOperation(true);
+    require(input.selectionTransactionActive(), "begin a region edit before automatic recognition");
+    QCoreApplication::processEvents();
+    require(!qrController(), "automatic recognition must wait for the active region edit");
+
+    require(input.cancelRegionOperation(), "roll back the region edit without a new confirmation");
+    QCoreApplication::processEvents();
+    auto* const qr = qrController();
+    require(qr && qr->busy(), "automatic recognition starts as soon as the selection is stable");
+    waitUntil([&] { return !scans->inspections.isEmpty(); },
+              "the resized selection must reach the automatic decoder");
+    require(scans->inspections == QList<QSize>{QSize(27, 22)},
+            "automatic QR renders the latest stable geometry once");
+    scans->completion({{QStringLiteral("fixture")},
+                       {},
+                       {{QStringLiteral("fixture"), QPolygonF{QPointF(2, 2), QPointF(12, 2),
+                                                              QPointF(12, 12), QPointF(2, 12)}}}});
+    require(qr->available(), "a detection from the final confirmation reaches the editor");
+
+    require(controller.mcpSetSelection(replacement, &error),
+            "adjust the confirmation after automatic recognition");
+    QCoreApplication::processEvents();
+    require(scans->inspections.size() == 1 && qr->available(),
+            "later confirmations reuse the current automatic result during the same capture");
+    controller.mcpCancelCapture();
+    require(!qr->available(), "ending the capture clears the automatic result");
+}
+#endif
+
+bool recognitionCopyErrorShown(const QString& expected) {
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        for (auto* message : widget->findChildren<adqt::widgets::AdMessageHandle*>()) {
+            if (message->isOpen() && message->type() == adqt::widgets::AdMessage::Type::Error &&
+                message->content() == expected)
+                return true;
+        }
+    }
+    return false;
+}
+
+void captureResultCopyEntryPoints(const QString& directory) {
+    using Access = ScreenshotControllerTestAccess;
+    require(snow_shot::storage::ScreenshotSettings().setAutoExecuteAfterTextRecognition(
+                QStringLiteral("no_action")),
+            "defer copying until the user requests it");
+    enum class Entry { Toolbar, Keyboard, SupersededOnClose };
+    for (const auto entry : {Entry::Toolbar, Entry::Keyboard, Entry::SupersededOnClose}) {
+        ScreenshotOcrRecognitionService recognition(isolatedRecognitionOptions(directory));
+        ScreenshotController controller(nullptr, nullptr, &recognition);
+        ScreenshotSelectionParams params;
+        params.selection = QRect(10, 10, 60, 40);
+        Access::prepareSelection(controller, fixture(), params);
+        const QPointer<ScreenshotOverlayWindow> overlay = Access::presentSelection(controller);
+        require(overlay && overlay->isVisible(), "present the capture copy overlay");
+        Access::confirmCaptureSelection(controller,
+                                        ScreenshotController::CaptureAction::RecognizeText);
+        auto* session = controller.findChild<ScreenshotRecognitionSessionController*>();
+        require(session && session->active(), "start the capture recognition session");
+        auto* clipboard = QApplication::clipboard();
+        clipboard->setText(QStringLiteral("Before result copy"));
+        if (entry == Entry::Toolbar) {
+            require(!session->hasTextResult(), "recognition has not produced a result yet");
+            Access::commands(controller).copySelectionToClipboard();
+            require(recognitionCopyErrorShown(session->clipboardUnavailableMessage()) &&
+                        session->active() &&
+                        session->workflowState().value(u"error").toString().isEmpty() &&
+                        clipboard->text() == QStringLiteral("Before result copy"),
+                    "early Copy reports the missing result without interrupting recognition");
+        }
+        auto results = session->cachedRecognitionResults();
+        auto presentation = std::make_shared<ScreenshotOcrPresentation>();
+        presentation->selection = params.selection;
+        presentation->lines.push_back(
+            {QStringLiteral("Capture result"), 1.0,
+             QPolygonF{QPointF(12, 12), QPointF(46, 12), QPointF(46, 28), QPointF(12, 28)}});
+        presentation->prepareForRendering();
+        results.text = ScreenshotOcrRecognitionResult{presentation};
+        session->seedRecognitionResults(std::move(results));
+        waitUntil([] { return bool(visibleRecognitionWindow()); }, "show the OCR result");
+        const auto confirmClosed = [session, overlay] {
+            require(!session->active() && !visibleRecognitionWindow() &&
+                        (!overlay || !overlay->isVisible()),
+                    "the recognition window is already closed during publication");
+        };
+        const auto published =
+            QObject::connect(clipboard, &QClipboard::dataChanged, &controller, confirmClosed);
+        if (entry == Entry::SupersededOnClose) {
+            QObject::connect(
+                &controller, &ScreenshotController::mcpCaptureTerminated, &controller,
+                [clipboard] { clipboard->setText(QStringLiteral("Newer clipboard")); },
+                Qt::SingleShotConnection);
+        }
+        if (entry == Entry::Keyboard) {
+            auto view = visibleRecognitionWindow();
+            view->activateWindow();
+            view->setFocus();
+            QApplication::processEvents();
+            for (auto type : {QEvent::KeyPress, QEvent::KeyRelease}) {
+                if (!view)
+                    break;
+                PhysicalKeyEvent event(type, Qt::Key_C, Qt::ControlModifier);
+                QApplication::sendEvent(view, &event);
+            }
+        } else {
+            QAbstractButton* copy = nullptr;
+            for (QWidget* widget : QApplication::topLevelWidgets()) {
+                auto* toolbar = qobject_cast<ScreenshotToolbarWindow*>(widget);
+                if (!toolbar || !toolbar->isVisible())
+                    continue;
+                for (auto* button : toolbar->findChildren<QAbstractButton*>()) {
+                    if (button->property("screenshotToolbarItemId").toString() ==
+                            QStringLiteral("copy") &&
+                        button->isVisible()) {
+                        copy = button;
+                        break;
+                    }
+                }
+                if (copy)
+                    break;
+            }
+            require(copy && copy->isEnabled(), "find the visible capture Copy button");
+            copy->click();
+        }
+        const auto expected = entry == Entry::SupersededOnClose ? QStringLiteral("Newer clipboard")
+                                                                : QStringLiteral("Capture result");
+        waitUntil([&] { return clipboard->text() == expected; },
+                  "the toolbar and shortcut publish unless a newer write wins");
+        QCoreApplication::processEvents();
+        require(clipboard->text() == expected, "a detached copy preserves a newer clipboard");
+        confirmClosed();
+        QObject::disconnect(published);
+    }
+}
+
+#if SNOW_SHOT_ENABLE_DOCUMENT_RECOGNITION
+void captureDocumentCopyDetaches() {
+    using Access = ScreenshotControllerTestAccess;
+    const snow_shot::storage::ScreenshotSettings settings;
+    const bool previousCopyAsFile = settings.copyImageFileToClipboard();
+    const auto restore =
+        qScopeGuard([&] { settings.setCopyImageFileToClipboard(previousCopyAsFile); });
+    QTcpServer server;
+    require(server.listen(QHostAddress::LocalHost), "document copy test server listens");
+    SnowShotApiClient client(QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort()));
+    enum class Output { Html, File, EmptyFile };
+    for (const auto output : {Output::Html, Output::File, Output::EmptyFile}) {
+        const bool asFile = output != Output::Html;
+        require(settings.setCopyImageFileToClipboard(asFile), "configure document copy format");
+        ScreenshotController controller(nullptr, nullptr, nullptr, &client);
+        ScreenshotSelectionParams selection;
+        selection.selection = QRect(0, 0, 120, 80);
+        Access::prepareSelection(controller, fixture(), selection);
+        Access::presentSelection(controller);
+        auto& commands = Access::commands(controller);
+        commands.setDocumentTool();
+        auto* session = controller.findChild<ScreenshotRecognitionSessionController*>();
+        require(session && session->active(), "activate the capture document session");
+        session->cancelWorkflow();
+        auto results = session->cachedRecognitionResults();
+        auto document = std::make_shared<ScreenshotRecognizedDocument>();
+        if (output != Output::EmptyFile)
+            document->html = QStringLiteral("<p>Detached document copy</p>");
+        results.document = std::move(document);
+        session->seedRecognitionResults(std::move(results));
+        session->activate(ScreenshotRecognitionSessionController::Mode::Document);
+
+        auto* clipboard = QApplication::clipboard();
+        clipboard->setText(QStringLiteral("Before document copy"));
+        const auto published =
+            QObject::connect(clipboard, &QClipboard::dataChanged, &controller, [session] {
+                require(!session->active() && !visibleRecognitionWindow(),
+                        "document copy closes capture before publishing");
+            });
+        commands.copySelectionToClipboard();
+        require(session->active() && clipboard->text() == QStringLiteral("Before document copy"),
+                "document copy keeps capture open during asynchronous preparation");
+        if (output == Output::EmptyFile) {
+            waitUntil(
+                [] {
+                    return recognitionCopyErrorShown(
+                        ScreenshotRecognitionFileExport::noResultMessage());
+                },
+                "an asynchronous document export error reaches the recognition window");
+            require(session->active() &&
+                        clipboard->text() == QStringLiteral("Before document copy"),
+                    "a failed document export leaves the capture and clipboard intact");
+            QObject::disconnect(published);
+            continue;
+        }
+        waitUntil(
+            [&] {
+                const auto* mime = clipboard->mimeData();
+                if (!asFile)
+                    return mime->html().contains(QStringLiteral("Detached document copy"));
+                if (!mime->hasUrls())
+                    return false;
+                QFile file(mime->urls().constFirst().toLocalFile());
+                return file.open(QIODevice::ReadOnly) &&
+                       file.readAll().contains("Detached document copy");
+            },
+            "the prepared document remains copyable after capture ends");
+        QObject::disconnect(published);
+    }
+}
+#endif
+
+void sendMouse(QWidget& target, QEvent::Type type, const QPointF& point, Qt::MouseButton button,
+               Qt::MouseButtons buttons) {
+    QMouseEvent event(type, point, target.mapToGlobal(point), button, buttons, Qt::NoModifier);
+    QApplication::sendEvent(&target, &event);
+}
+
+void recognitionWindowsFollowSelectionTransitions(const QString& directory) {
+    const snow_shot::storage::ScreenshotSettings settings;
+#if SNOW_SHOT_ENABLE_QR_RECOGNITION
+    require(settings.setAutoRecognizeQrCode(false),
+            "recognition transition tests must not run automatic QR recognition");
+#endif
+    require(settings.setAutoExecuteAfterTextRecognition(QStringLiteral("no_action")),
+            "recognition transition tests must not run automatic follow-up commands");
+    for (const QString& tool : {QStringLiteral("ocr"), QStringLiteral("text_translation")}) {
+        for (const bool resize : {false, true}) {
+            ScreenshotOcrRecognitionService recognition(isolatedRecognitionOptions(directory));
+            ScreenshotController controller(nullptr, nullptr, &recognition);
+            QImage image(240, 180, QImage::Format_RGB32);
+            image.fill(Qt::white);
+            ScreenshotSelectionParams params;
+            params.selection = QRect(40, 40, 120, 100);
+            ScreenshotControllerTestAccess::prepareSelection(controller, image, params);
+            auto* overlay = ScreenshotControllerTestAccess::presentSelection(controller);
+            require(overlay != nullptr && overlay->isVisible(), "present the capture overlay");
+            QString error;
+            const auto activeTool = [&] {
+                return controller.mcpState().value(QStringLiteral("active_tool")).toString();
+            };
+            require(controller.mcpSetTool(tool, &error), "activate recognition for selection");
+            waitUntil([&] { return activeTool() == tool && visibleRecognitionWindow(); },
+                      "recognition must present an input-bearing window");
+            const QPointer<ScreenshotRecognitionWindow> original = visibleRecognitionWindow();
+            if (resize) {
+                const QPointF edge(original->width() - 1, original->height() / 2);
+                sendMouse(*original, QEvent::MouseButtonPress, edge, Qt::LeftButton,
+                          Qt::LeftButton);
+                require(original && original->isVisible() && activeTool() == QStringLiteral("move"),
+                        "a resize must retain its recognition event receiver until release");
+                sendMouse(*original, QEvent::MouseMove, edge + QPointF(20, 0), Qt::NoButton,
+                          Qt::LeftButton);
+                require(original && original->isVisible(),
+                        "the recognition resize receiver must survive pointer movement");
+                sendMouse(*original, QEvent::MouseButtonRelease, edge + QPointF(20, 0),
+                          Qt::LeftButton, Qt::NoButton);
+            } else {
+                auto* canvas = overlay->canvas();
+                sendMouse(*canvas, QEvent::MouseButtonPress, {200, 160}, Qt::RightButton,
+                          Qt::RightButton);
+                sendMouse(*canvas, QEvent::MouseButtonRelease, {200, 160}, Qt::RightButton,
+                          Qt::NoButton);
+                require(!original || !original->isVisible(),
+                        "reselection must retire the old recognition input surface");
+                require(activeTool() == QStringLiteral("move") &&
+                            controller.mcpState()
+                                    .value(QStringLiteral("selection"))
+                                    .toObject()
+                                    .value(QStringLiteral("bounds"))
+                                    .toArray() == QJsonArray{0, 0, 0, 0},
+                        "outside right click must enter empty selection mode");
+                QCoreApplication::processEvents();
+                QWidget* receiver = QApplication::widgetAt(canvas->mapToGlobal(QPoint(60, 60)));
+                require(receiver != nullptr && receiver->window() == overlay,
+                        "the previous capture area must receive reselection input");
+                sendMouse(*canvas, QEvent::MouseButtonPress, {60, 60}, Qt::LeftButton,
+                          Qt::LeftButton);
+                sendMouse(*canvas, QEvent::MouseMove, {99, 89}, Qt::NoButton, Qt::LeftButton);
+                sendMouse(*canvas, QEvent::MouseButtonRelease, {99, 89}, Qt::LeftButton,
+                          Qt::NoButton);
+            }
+            require(activeTool() == tool && visibleRecognitionWindow(),
+                    "selection completion must restore recognition before returning to the event "
+                    "loop");
+            const auto bounds = controller.mcpState()
+                                    .value(QStringLiteral("selection"))
+                                    .toObject()
+                                    .value(QStringLiteral("bounds"))
+                                    .toArray();
+            require(resize ? bounds.at(2).toInt() > 120 : bounds == QJsonArray{60, 60, 40, 30},
+                    "the replacement selection must keep the completed gesture geometry");
+            const QPointer<ScreenshotRecognitionWindow> restored = visibleRecognitionWindow();
+            require(controller.mcpSetTool(QStringLiteral("move"), &error) &&
+                        (!restored || !restored->isVisible()) && !visibleRecognitionWindow(),
+                    "an explicit Move command must retire recognition rather than suspend it");
+            controller.mcpCancelCapture();
+        }
+    }
+}
+
+#if defined(Q_OS_WIN) || defined(_WIN32)
+void clipboardBitmapKeepsPendingGroupAndVisibility() {
+    auto& repository = snow_shot::storage::ApplicationStorage::instance().pinnedWindows();
+    snow_shot::presentation::PinnedWindowGroupManager groups(&repository);
+    ScreenshotController controller(nullptr, &groups);
+    QObject::connect(
+        &groups,
+        &snow_shot::presentation::PinnedWindowGroupManager::restoreActiveGroupWindowsRequested,
+        &controller, &ScreenshotController::restorePinnedWindows);
+    const QString originalGroup = groups.activeGroupId();
+    const auto otherGroup = groups.createGroup(QStringLiteral("Clipboard test"));
+    require(otherGroup.has_value(), "create another pin group");
+
+    const QImage source = fixture();
+    const auto startPin = [&] {
+        const auto before = repository.summariesIncludingPending();
+        QApplication::clipboard()->setImage(source);
+        controller.pinClipboardContentToScreen();
+        for (const auto& record : repository.summariesIncludingPending()) {
+            if (record.pending &&
+                std::none_of(before.cbegin(), before.cend(),
+                             [&](const auto& prior) { return prior.id == record.id; })) {
+                require(record.groupId == groups.activeGroupId(),
+                        "the pending bitmap must belong to the initiating group");
+                return record.id;
+            }
+        }
+        require(false, "the bitmap must have a reservation before the decode result is delivered");
+        return QString{};
+    };
+    const auto waitForSave = [&](const QString& id, bool hidden) {
+        waitUntil([&] { return repository.loadRecord(id).has_value(); },
+                  "the clipboard bitmap must persist");
+        const auto record = repository.loadRecord(id);
+        require(record && record->groupId == originalGroup && record->hidden == hidden &&
+                    record->image.convertToFormat(source.format()) == source,
+                "the saved bitmap must retain its original group, visibility, and pixels");
+        require(visiblePins().isEmpty(), "a hidden or inactive bitmap must stay off screen");
+    };
+
+    // Both commands run before the worker's queued GUI completion can be delivered.
+    const QString inactiveId = startPin();
+    require(groups.setActiveGroup(*otherGroup), "switch away while the bitmap is pending");
+    waitForSave(inactiveId, false);
+    require(groups.setActiveGroup(originalGroup), "switch back to the bitmap's original group");
+    waitUntil([&] { return groups.hasWindow(inactiveId); }, "restore the original group's pin");
+    closePins();
+    require(repository.remove(inactiveId).success, "clear the group switch fixture");
+
+    const QString hiddenId = startPin();
+    controller.togglePinnedWindowsVisibility();
+    const auto hidden = repository.summary(hiddenId);
+    require(hidden && hidden->pending && hidden->hidden, "Hide All must include the pending pin");
+    waitForSave(hiddenId, true);
+    controller.togglePinnedWindowsVisibility();
+    waitUntil([&] { return groups.hasWindow(hiddenId); }, "Show All must restore the bitmap");
+    closePins();
+    require(repository.remove(hiddenId).success, "clear the visibility fixture");
+
+    require(groups.setActiveGroup(*otherGroup), "activate the group to delete");
+    const QString deletedId = startPin();
+    require(groups.deleteSpecifiedGroup(*otherGroup),
+            "delete the group while its bitmap is pending");
+    waitUntil([] { return ScreenshotExportCoordinator::shared().pendingJobCount() == 0; },
+              "the deleted group's clipboard job must settle");
+    QCoreApplication::processEvents();
+    require(!repository.summary(deletedId) && visiblePins().isEmpty(),
+            "deleting the initiating group must not recreate the pin");
+}
+
+void directCapturePinsReadyPixels(ScreenshotController& controller) {
+    const QImage source = fixture();
+    const auto* screen = QGuiApplication::primaryScreen();
+    require(screen != nullptr, "direct capture pin needs a screen");
+    const auto fit = snow_shot::presentation::fitPinnedImageOnScreen(
+        *screen, source.size(), snow_shot::storage::PinToScreenSettings().autoResizeWindow());
+    require(fit.valid && fit.initialWindowSize == source.size(),
+            "direct capture fixture must fit at its native size");
+
+    controller.pinDirectCapture(source, screen->geometry());
+    const auto topLevels = QApplication::topLevelWidgets();
+    require(std::any_of(topLevels.cbegin(), topLevels.cend(),
+                        [](const QWidget* widget) {
+                            const auto* pin = qobject_cast<const ScreenshotPinnedWindow*>(widget);
+                            return pin && pin->isVisible() &&
+                                   !pin->persistenceSnapshot().image.isNull();
+                        }),
+            "direct capture must attach the raster before showing the pin");
+    waitUntil([] { return visiblePins().size() == 1; }, "the direct capture pin must be ready");
+    const auto record = visiblePins().constFirst()->persistenceSnapshot();
+    require(record.image.convertToFormat(source.format()) == source &&
+                record.nativeGeometry == fit.nativeGeometry &&
+                record.initialWindowSize == fit.initialWindowSize &&
+                record.creationSource == snow_shot::storage::PinnedWindowCreationSource::Screenshot,
+            "the ready capture pin must preserve pixels, native placement and capture origin");
+    closePins();
+}
+#endif
+
+void clipboardPinPrefersActiveScreenshotSelection(ScreenshotController& controller) {
+    using snow_shot::storage::PinnedWindowCreationSource;
+
+    const QImage screenshot = fixture();
+    QImage clipboardImage(40, 24, QImage::Format_RGB32);
+    clipboardImage.fill(Qt::green);
+    QApplication::clipboard()->setImage(clipboardImage);
+
+    ScreenshotSelectionParams selection;
+    selection.selection = QRect(10, 12, 60, 42);
+    ScreenshotControllerTestAccess::prepareSelection(controller, screenshot, selection);
+    const auto* overlay = ScreenshotControllerTestAccess::presentSelection(controller);
+    require(overlay && overlay->isVisible(),
+            "present the screenshot overlay for clipboard pinning");
+    ScreenshotControllerTestAccess::confirmCaptureSelection(
+        controller, ScreenshotController::CaptureAction::None);
+    controller.pinClipboardContentToScreen();
+    waitUntil([] { return visiblePins().size() == 1; }, "clipboard action must create a pin");
+    const auto screenshotPin = visiblePins().constFirst()->persistenceSnapshot();
+    require(screenshotPin.creationSource == PinnedWindowCreationSource::Screenshot &&
+                screenshotPin.image.size() == selection.selection.size(),
+            "clipboard action must pin the current screenshot selection");
+    closePins();
+
+    controller.pinClipboardContentToScreen();
+#if defined(Q_OS_WIN) || defined(_WIN32)
+    const auto topLevels = QApplication::topLevelWidgets();
+    require(std::none_of(topLevels.cbegin(), topLevels.cend(),
+                         [](const QWidget* widget) {
+                             return widget->isVisible() &&
+                                    qobject_cast<const ScreenshotPinnedWindow*>(widget);
+                         }),
+            "the clipboard pin must wait for its pixels before showing a window");
+#endif
+    waitUntil([] { return visiblePins().size() == 1; },
+              "clipboard action must still pin when idle");
+    const auto clipboardPin = visiblePins().constFirst()->persistenceSnapshot();
+    require(clipboardPin.creationSource == PinnedWindowCreationSource::Clipboard &&
+                clipboardPin.image.convertToFormat(QImage::Format_RGB32) == clipboardImage,
+            "clipboard action must pin the clipboard image after the capture closes");
+    closePins();
+
+    ScreenshotControllerTestAccess::prepareSelection(controller, screenshot, selection);
+    ScreenshotControllerTestAccess::presentSelection(controller);
+    ScreenshotControllerTestAccess::confirmCaptureSelection(
+        controller, ScreenshotController::CaptureAction::None);
+    auto& input = ScreenshotControllerTestAccess::overlayInput(controller);
+    input.beginRegionOperation(true);
+    require(input.regionOperationActive(), "a region operation blocks selection shortcuts");
+    controller.pinClipboardContentToScreen();
+    waitUntil([] { return visiblePins().size() == 1; },
+              "clipboard action must fall back when the selection shortcut is blocked");
+    const auto fallbackPin = visiblePins().constFirst()->persistenceSnapshot();
+    require(fallbackPin.creationSource == PinnedWindowCreationSource::Clipboard &&
+                fallbackPin.image.convertToFormat(QImage::Format_RGB32) == clipboardImage,
+            "the blocked overlay shortcut must leave the clipboard action available");
+    closePins();
+    controller.mcpCancelCapture();
 }
 
 void combinedCopiesPreserveImagePlacementAndAppearance(ScreenshotController& controller) {
@@ -119,7 +1390,12 @@ void combinedCopiesPreserveImagePlacementAndAppearance(ScreenshotController& con
             mime->setUrls({QUrl::fromLocalFile(path)});
             QApplication::clipboard()->setMimeData(mime);
             controller.pinClipboardContentToScreen();
-            waitUntil([] { return visiblePins().size() == 1; }, "combined copy must create a pin");
+            const auto scenario = QStringLiteral("combined copy must create a pin (format=%1, "
+                                                 "removed=%2)")
+                                      .arg(static_cast<int>(format))
+                                      .arg(removeFile)
+                                      .toUtf8();
+            waitUntil([] { return visiblePins().size() == 1; }, scenario.constData());
             const auto record = visiblePins().constFirst()->persistenceSnapshot();
             require(record.nativeGeometry == geometry && record.initialWindowSize == image.size(),
                     "combined clipboard pin must restore its image placement");
@@ -161,6 +1437,148 @@ void fileOnlyClipboardStillPinsEveryFile(ScreenshotController& controller) {
     closePins();
 }
 
+#if SNOW_SHOT_ENABLE_LATEX_RECOGNITION
+void clipboardFormulasPinAsImages(ScreenshotController& controller) {
+    const auto samePixels = [](const QImage& first, const QImage& second) {
+        if (first.isNull() || second.isNull() || first.size() != second.size())
+            return false;
+        // PNG decoding adds an explicit sRGB tag. Assert the pixel contents independently
+        // of color metadata, as in the pinned-window repository's round-trip fixtures.
+        const auto firstArgb = first.convertToFormat(QImage::Format_ARGB32);
+        const auto secondArgb = second.convertToFormat(QImage::Format_ARGB32);
+        const auto rowBytes = static_cast<std::size_t>(first.width()) * sizeof(QRgb);
+        for (int row = 0; row < first.height(); ++row) {
+            if (std::memcmp(firstArgb.constScanLine(row), secondArgb.constScanLine(row),
+                            rowBytes) != 0)
+                return false;
+        }
+        return true;
+    };
+    const snow_shot::storage::PinToScreenSettings settings;
+    const auto previousAction = settings.duplicateContentAction();
+    const auto restore =
+        qScopeGuard([&] { static_cast<void>(settings.setDuplicateContentAction(previousAction)); });
+    require(settings.setDuplicateContentAction(QStringLiteral("none")),
+            "formula pin duplicate policy must be deterministic");
+    auto* clipboard = QApplication::clipboard();
+    struct BeforeFormulaCompletion final : QObject {
+        ScreenshotController& controller;
+        std::function<void()> action;
+        bool fired = false;
+        explicit BeforeFormulaCompletion(ScreenshotController& owner) : controller(owner) {}
+        bool eventFilter(QObject* watched, QEvent* event) override {
+            if (watched == qApp && event->type() == QEvent::MetaCall && !fired &&
+                ScreenshotControllerTestAccess::clipboardFormulaPending(controller)) {
+                fired = true;
+                action();
+            }
+            return false;
+        }
+    } observer(controller);
+    observer.action = [&] {
+        require(controller.blocksApplicationUpdate() && controller.blocksMemoryTrimming(),
+                "pending formula rendering participates in application busy state");
+        const auto generation = ScreenshotControllerTestAccess::clipboardPinGeneration(controller);
+        controller.pinClipboardContentToScreen();
+        require(ScreenshotControllerTestAccess::clipboardPinGeneration(controller) == generation,
+                "a duplicate action must not cancel or replace the in-flight formula request");
+    };
+    qApp->installEventFilter(&observer);
+    clipboard->setText(QStringLiteral("\\[\\frac{x^2}{\\sqrt{y}}\\]"));
+    controller.pinClipboardContentToScreen();
+    waitUntil([] { return visiblePins().size() == 1; },
+              "clipboard formula must create an image pin");
+    qApp->removeEventFilter(&observer);
+    require(observer.fired, "duplicate pin action must be exercised during formula rendering");
+    const auto record = visiblePins().first()->persistenceSnapshot();
+    require(record.sourceKind == snow_shot::storage::PinnedWindowSourceKind::ImageData &&
+                record.originalText.isEmpty() && record.originalHtml.isEmpty() &&
+                record.image.pixelColor(0, 0) == QColor(Qt::white),
+            "formula pins must persist as opaque images without a text source");
+    QTemporaryDir directory;
+    require(directory.isValid(), "formula image persistence needs isolated storage");
+    {
+        snow_shot::storage::PinnedWindowRepository repository(directory.path());
+        require(repository.upsert(record).success && repository.flush().success,
+                "formula image must save through the normal image repository");
+    }
+    {
+        snow_shot::storage::PinnedWindowRepository repository(directory.path());
+        const auto restored = repository.loadRecord(record.id);
+        require(restored && restored->sourceKind == record.sourceKind &&
+                    samePixels(restored->image, record.image),
+                "formula image pixels must survive repository restart");
+    }
+    const auto exported = directory.filePath(QStringLiteral("formula.png"));
+    require(record.image.save(exported, "PNG") && samePixels(QImage(exported), record.image),
+            "formula images must export without losing their rendered pixels");
+    closePins();
+
+    clipboard->setText(QStringLiteral("$x") + QString(32000, QLatin1Char('\n')) +
+                       QStringLiteral("$"));
+    controller.pinClipboardContentToScreen();
+    waitUntil([] { return visiblePins().size() == 1; },
+              "formula pins must not depend on rendering an oversized text fallback");
+    require(visiblePins().first()->persistenceSnapshot().sourceKind ==
+                    snow_shot::storage::PinnedWindowSourceKind::ImageData &&
+                visiblePins().first()->persistenceSnapshot().originalText.isEmpty(),
+            "the controller must attempt a compact formula before laying out its source text");
+    closePins();
+
+    // Replace the clipboard while the old formula result is waiting on the GUI queue.
+    observer.fired = false;
+    observer.action = [&] {
+        clipboard->setImage(fixture());
+        controller.pinClipboardContentToScreen();
+    };
+    qApp->installEventFilter(&observer);
+    clipboard->setText(QStringLiteral("$\\alpha+\\beta$"));
+    controller.pinClipboardContentToScreen();
+    waitUntil([] { return visiblePins().size() == 1; },
+              "superseding clipboard image must be pinned");
+    qApp->removeEventFilter(&observer);
+    require(observer.fired && visiblePins().first()->persistenceSnapshot().image.convertToFormat(
+                                  QImage::Format_RGBA8888) == fixture(),
+            "a superseded formula must never publish over a newer clipboard request");
+    closePins();
+
+    auto* mime = new QMimeData;
+    mime->setImageData(fixture());
+    mime->setText(QStringLiteral("$x^2$"));
+    clipboard->setMimeData(mime);
+    controller.pinClipboardContentToScreen();
+    waitUntil([] { return visiblePins().size() == 1; },
+              "clipboard image must outrank formula text");
+    require(visiblePins().first()->persistenceSnapshot().image.convertToFormat(
+                QImage::Format_RGBA8888) == fixture(),
+            "formula recognition must preserve inline image precedence");
+    closePins();
+
+    clipboard->setText(QStringLiteral("$\\snowUndefined$"));
+    controller.pinClipboardContentToScreen();
+    QPointer<ScreenshotPinnedWindow> fallback;
+    waitUntil(
+        [&] {
+            for (auto* widget : QApplication::topLevelWidgets()) {
+                if (auto* pin = qobject_cast<ScreenshotPinnedWindow*>(widget);
+                    pin && pin->isVisible()) {
+                    if (pin->persistenceSnapshot().originalText ==
+                        QStringLiteral("$\\snowUndefined$")) {
+                        fallback = pin;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        },
+        "unsupported LaTeX must fall back to the original text pin");
+    require(fallback->persistenceSnapshot().sourceKind ==
+                snow_shot::storage::PinnedWindowSourceKind::ClipboardText,
+            "invalid formula source must preserve ordinary text persistence");
+    fallback->close();
+}
+#endif
+
 void imageToolsPreferInlineClipboardPixels() {
     const QImage image = fixture();
     QImage fileImage(image.size(), image.format());
@@ -180,14 +1598,17 @@ void imageToolsPreferInlineClipboardPixels() {
                image.convertToFormat(QImage::Format_ARGB32_Premultiplied);
     };
     {
-        snow_shot::presentation::CollageWindow collage;
-        collage.present();
-        collage.paste();
-        waitUntil([&] { return !collage.loading() && collage.document()->items().size() == 1; },
-                  "collage must import the combined clipboard");
-        require(samePixels(collage.document()->items().constFirst().image),
+        snow_shot::presentation::ImageStitchingWindow imageStitching;
+        imageStitching.present();
+        imageStitching.paste();
+        waitUntil(
+            [&] {
+                return !imageStitching.loading() && imageStitching.document()->items().size() == 1;
+            },
+            "collage must import the combined clipboard");
+        require(samePixels(imageStitching.document()->items().constFirst().image),
                 "collage must use inline pixels instead of the exported file");
-        collage.shutdown();
+        imageStitching.shutdown();
     }
     {
         snow_shot::presentation::ImageSplitWindowServices services;
@@ -204,7 +1625,2144 @@ void imageToolsPreferInlineClipboardPixels() {
         split.shutdown();
     }
 }
+
+QByteArray editablePinRectangle(int x, int y, const QColor& color) {
+    return QStringLiteral(
+               R"({"version":1,"operations":[{"type":"rectangle","bounds":[%1,%2,18,14],"style":{"fill":[%3,%4,%5,255],"stroke":[0,0,0,0]}}]})")
+        .arg(x)
+        .arg(y)
+        .arg(color.red())
+        .arg(color.green())
+        .arg(color.blue())
+        .toUtf8();
+}
+
+QImage editablePinImage(ScreenshotPinnedWindow& pin) {
+    QImage image;
+    bool done = false;
+    const auto artifact = pin.automationArtifact();
+    require(artifact &&
+                artifact->requestImage(&pin,
+                                       [&](ScreenshotExportImageResult result) {
+                                           require(result.succeeded(),
+                                                   "editable pin composite export succeeds");
+                                           image = std::move(result.image);
+                                           done = true;
+                                       }),
+            "editable pin composite export starts");
+    waitUntil([&] { return done; }, "editable pin composite export finishes");
+    return image;
+}
+
+bool samePixels(const QImage& a, const QImage& b) {
+    return a.convertToFormat(QImage::Format_ARGB32_Premultiplied) ==
+           b.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+}
+
+void earlyGlobalReleaseUsesCapturedPixelsBeforeShowing() {
+    using Action = ScreenshotController::CaptureAction;
+    using Access = ScreenshotControllerTestAccess;
+    QTemporaryDir output;
+    const snow_shot::storage::ScreenshotSettings settings;
+    require(output.isValid() && settings.setImageSaveDirectory(output.path()) &&
+                settings.setAutoSaveFilenameFormat(QStringLiteral("fast-release")) &&
+                settings.setImageFormat(QStringLiteral("png")) &&
+                settings.setHiDpiImageScaling(QStringLiteral("disabled")) &&
+                settings.setExportTasks(snow_shot::storage::ExportTrigger::ScreenshotPin, {}) &&
+                settings.setExportTasks(snow_shot::storage::ExportTrigger::ScreenshotSave, {}),
+            "fast release tests need isolated lossless image output");
+    struct OverlayShows final : QObject {
+        int count = 0;
+        bool eventFilter(QObject* object, QEvent* event) override {
+            if (event->type() == QEvent::Show && qobject_cast<ScreenshotOverlayWindow*>(object))
+                ++count;
+            return false;
+        }
+    } shows;
+    qApp->installEventFilter(&shows);
+    for (auto action :
+         {Action::Copy, Action::Pin, Action::QuickSave, Action::None, Action::StartVideo}) {
+        ScreenshotController controller;
+        QImage image(48, 48, QImage::Format_ARGB32_Premultiplied);
+        image.fill(Qt::green);
+        image.setPixelColor(3, 4, Qt::red);
+        image.setPixelColor(20, 15, Qt::blue);
+        image.setColorSpace(QColorSpace::SRgb);
+        const QImage expected = image.copy(QRect(3, 4, 18, 12));
+        Access::prepareSelection(controller, std::move(image), {});
+        int sampled = 0;
+        int finished = 0;
+        QObject observer;
+        QObject::connect(&controller, &ScreenshotController::globalMouseSampleRequested, &observer,
+                         [&](quint64 id, bool includeTerminal) {
+                             require(includeTerminal, "reveal must include the buffered release");
+                             ++sampled;
+                             controller.finishGlobalMouseCapture(id, {20, 15});
+                             controller.updateGlobalMouseCapture(id, {44, 44});
+                         });
+        QObject::connect(&controller, &ScreenshotController::globalMouseCaptureEnded, &observer,
+                         [&](quint64 id) {
+                             require(id == 7 && Access::selection(controller).pixelSelection() ==
+                                                    QRect(3, 4, 18, 12),
+                                     "fast release must commit the exact native rectangle");
+                             ++finished;
+                         });
+        Access::prepareGlobalMouseSelection(controller, action, 7, {3, 4});
+        const bool exports =
+            action == Action::Copy || action == Action::Pin || action == Action::QuickSave;
+        require(sampled == 1 && finished == int(exports) &&
+                    Access::interaction(controller).inactive() == exports,
+                "direct exports must retire capture before reveal while interactive actions wait");
+        if (action == Action::Pin) {
+            waitUntil([] { return visiblePins().size() == 1; },
+                      "fast release must present the pin");
+            require(samePixels(visiblePins().first()->persistenceSnapshot().image, expected),
+                    "the pin must contain the exact released rectangle");
+            closePins();
+        } else if (action == Action::QuickSave) {
+            const auto file = output.filePath(QStringLiteral("fast-release.png"));
+            waitUntil([&] { return samePixels(QImage(file), expected); },
+                      "quick save must write the released pixels");
+        } else if (action == Action::Copy) {
+            require(Access::exportActive(controller),
+                    "copy must schedule publication while hidden");
+        }
+        require(shows.count == 0, "buffered input must be resolved before any overlay is shown");
+    }
+}
+
+void globalReleaseUsesModifiersPressedSinceTheLastMovement() {
+    ScreenshotController controller;
+    QImage image(48, 48, QImage::Format_ARGB32_Premultiplied);
+    image.fill(Qt::green);
+    ScreenshotControllerTestAccess::prepareSelection(controller, std::move(image), {});
+    QObject::connect(&controller, &ScreenshotController::globalMouseSampleRequested,
+                     [&](quint64 id, bool) { controller.updateGlobalMouseCapture(id, {20, 15}); });
+    ScreenshotControllerTestAccess::prepareGlobalMouseSelection(
+        controller, ScreenshotController::CaptureAction::None, 9, {3, 4});
+    require(ScreenshotControllerTestAccess::overlayInput(controller)
+                .activateKeepSelectionAspectRatioShortcut(false),
+            "the active global marquee must accept its aspect shortcut");
+    controller.finishGlobalMouseCapture(9, {20, 15});
+    require(ScreenshotControllerTestAccess::selection(controller).pixelSelection() ==
+                QRect(3, 4, 18, 18),
+            "releasing at the last sampled pixel must include a newly held aspect shortcut");
+}
+
+#if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+void captureTranslationImageCopyDetaches(const QString& directory,
+                                         [[maybe_unused]] bool clipboardBusy = false) {
+    using Access = ScreenshotControllerTestAccess;
+    const snow_shot::storage::ScreenshotTranslationSettings settings;
+    const bool previousCopyAsImage = settings.copyTranslationResultsAsImage();
+    const auto restore =
+        qScopeGuard([&] { settings.setCopyTranslationResultsAsImage(previousCopyAsImage); });
+    require(settings.setCopyTranslationResultsAsImage(true), "enable translation image copy");
+    ScreenshotOcrRecognitionService recognition(isolatedRecognitionOptions(directory));
+    ScreenshotController controller(nullptr, nullptr, &recognition);
+    ScreenshotSelectionParams params;
+    params.selection = QRect(10, 10, 60, 40);
+    Access::prepareSelection(controller, fixture(), params);
+    Access::presentSelection(controller);
+    auto& commands = Access::commands(controller);
+    commands.setOcrTool();
+    auto* session = controller.findChild<ScreenshotRecognitionSessionController*>();
+    require(session && session->active(), "activate the capture translation session");
+    auto results = session->cachedRecognitionResults();
+    auto source = std::make_shared<ScreenshotOcrPresentation>();
+    source->selection = params.selection;
+    source->lines.push_back(
+        {QStringLiteral("Source"), 1.0,
+         QPolygonF{QPointF(12, 12), QPointF(46, 12), QPointF(46, 28), QPointF(12, 28)}});
+    source->prepareForRendering();
+    results.text = ScreenshotOcrRecognitionResult{source};
+    auto translated = std::make_shared<ScreenshotOcrPresentation>(*source);
+    translated->lines[0].text = QStringLiteral("Translated");
+    results.translatedText = std::move(translated);
+    session->seedRecognitionResults(std::move(results));
+    require(session->activateCachedTextTranslation(), "show the translated overlay");
+    const auto prepared = session->recognitionClipboardMimeData();
+    require(prepared && prepared->hasImage(), "the translated overlay prepares an image");
+    const auto expected = qvariant_cast<QImage>(prepared->imageData());
+    QImage sentinel(2, 2, QImage::Format_RGB32);
+    sentinel.fill(Qt::red);
+    require(ScreenshotClipboardService::publishImage(QApplication::clipboard(), sentinel),
+            "seed distinct clipboard pixels before translation image copy");
+    const auto previous = readScreenshotClipboardOutput();
+#ifdef Q_OS_WIN
+    if (clipboardBusy) {
+        QSemaphore ready;
+        QSemaphore release;
+        bool locked = false;
+        std::thread locker([&] {
+            QDeadlineTimer deadline(2000);
+            while (!(locked = OpenClipboard(nullptr) != FALSE) && !deadline.hasExpired())
+                QThread::msleep(1);
+            ready.release();
+            release.acquire();
+            if (locked)
+                CloseClipboard();
+        });
+        const auto unlock = qScopeGuard([&] {
+            release.release();
+            locker.join();
+        });
+        ready.acquire();
+        require(locked, "hold the native clipboard throughout the detached copy");
+        int notifications = 0;
+        QObject::connect(&controller, &ScreenshotController::exportTaskFailed, &controller,
+                         [&] { ++notifications; });
+
+        commands.copySelectionToClipboard();
+        require(!session->active() && Access::exportActive(controller),
+                "the detached translation image copy is pending");
+        waitUntil([&] { return !Access::exportActive(controller); },
+                  "retry exhaustion completes the detached translation image copy");
+        require(notifications == 0, "clipboard retry exhaustion sends no system notification");
+        return;
+    }
+#endif
+    commands.copySelectionToClipboard();
+    require(!session->active() && !visibleRecognitionWindow() &&
+                readScreenshotClipboardOutput() == previous,
+            "translation image copy closes capture before publishing the image");
+    waitUntil([&] { return samePixels(readScreenshotClipboardOutput().image, expected); },
+              "the prepared translation image survives capture teardown");
+}
+#endif
+
+void capturePinKeepsEditableAnnotations() {
+    auto& storage = snow_shot::storage::ApplicationStorage::instance();
+    const snow_shot::storage::ScreenshotSettings settings;
+    require(!settings.keepAnnotationsEditableAfterPinningToScreen(), "editable pins default off");
+    require(snow_shot::storage::PinToScreenSettings().setExitAnnotationModeBeforeClosing(false),
+            "close annotation fixtures directly");
+    // One controller exercises fresh and reused pin shells across both setting values.
+    ScreenshotController controller;
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        const bool editable = scenario != 0;
+        const bool redoOnly = scenario == 2;
+        const bool compact = scenario == 3;
+        const bool save = scenario == 1 || scenario == 4;
+        const bool copy = scenario != 4;
+        QTemporaryDir directory;
+        require(directory.isValid() &&
+                    settings.setKeepAnnotationsEditableAfterPinningToScreen(editable) &&
+                    settings.setExportTasks(ExportTrigger::ScreenshotPin,
+                                            ExportTasks{}
+                                                .setFlag(ExportTask::CopyImage, copy)
+                                                .setFlag(ExportTask::AutoSave, save)) &&
+                    settings.setCopyImageFileToClipboard(save) &&
+                    settings.setImageSaveDirectory(directory.path()) &&
+                    settings.setExportTasks(ExportTrigger::ScreenshotCopy,
+                                            save ? ExportTask::AutoSave : ExportTasks{}),
+                "configure editable pin and associated outputs");
+        QGuiApplication::clipboard()->setText(QStringLiteral("editable pin clipboard sentinel"));
+        auto policy = storage.captureHistory().policy();
+        policy.mode = redoOnly ? snow_shot::storage::CaptureHistoryMode::Disabled
+                               : snow_shot::storage::CaptureHistoryMode::Full;
+        require(storage.requestCaptureHistoryPolicy(policy),
+                "configure screenshot history independently");
+        ScreenshotSelectionParams selection;
+        selection.selection = QRect(10, 12, 90, 55);
+        selection.radius = compact ? 0 : 7;
+        selection.shadowWidth = 4;
+        if (compact) {
+            selection.region =
+                ScreenshotRegionGeometry(QRegion(10, 12, 30, 55) + QRect(70, 12, 30, 55));
+            selection.layoutCompaction = {true, 2};
+        }
+        ScreenshotSelectionSettingsStore selectionSettings;
+        selectionSettings.setLayoutCompaction(selection.layoutCompaction);
+        const auto base = fixture();
+        const auto styledBase = ScreenshotResultCompositor::compose(base.copy(selection.selection),
+                                                                    selection.resultStyle());
+        ScreenshotControllerTestAccess::prepareSelection(controller, base, selection);
+        auto& source = ScreenshotControllerTestAccess::runtime(controller);
+        require(source.clearDocumentPreservingViewports(),
+                "each capture starts with a fresh canvas");
+        require(
+            !source.applyAnnotationTransaction(editablePinRectangle(20, 22, Qt::red)).isEmpty() &&
+                !source.applyAnnotationTransaction(editablePinRectangle(75, 42, Qt::blue))
+                     .isEmpty() &&
+                source.undo() && (!redoOnly || source.undo()),
+            "capture annotations have undo and redo history before pinning");
+        const QByteArray expectedCheckpoint = source.documentCheckpoint();
+        SnowCanvasRuntime expected;
+        require(expected.restoreDocumentSession(source.serializeDocumentSession()),
+                "snapshot the source history");
+        const auto historyCount = storage.captureHistory().records().size();
+        ScreenshotControllerTestAccess::commands(controller).pinSelectionToScreen();
+        waitUntil(
+            [&] {
+                return visiblePins().size() == 1 &&
+                       !ScreenshotControllerTestAccess::exportActive(controller) &&
+                       !controller.blocksApplicationUpdate();
+            },
+            "editable pin and optional outputs finish");
+        auto* pin = visiblePins().first();
+        const auto state = pin->automationState();
+        require(!state.value(QStringLiteral("editing")).toBool(),
+                "editable pin keeps the normal initial mode");
+        auto snapshot = pin->persistenceSnapshot();
+        auto* canvas = pin->findChild<SnowCanvasWidget*>();
+        require(canvas != nullptr, "pin owns an editable canvas");
+        SnowCanvasRuntime imported;
+        require(imported.restoreDocumentSession(snapshot.canvasSession),
+                "pin session is restorable");
+        const QImage composite = editablePinImage(*pin);
+        if (save)
+            waitUntil([&] { return !QDir(directory.path()).entryList(QDir::Files).isEmpty(); },
+                      "pin automatic save finishes");
+        if (copy) {
+            waitUntil([&] { return !readScreenshotClipboardOutput().image.isNull(); },
+                      "pin clipboard task publishes");
+            const auto [copied, copyFile] = readScreenshotClipboardOutput();
+            require(samePixels(copied, composite) && (!copyFile.isEmpty() == save),
+                    "copy after pin uses the annotated composite and honors file copying");
+        } else {
+            require(QGuiApplication::clipboard()->text() ==
+                        QStringLiteral("editable pin clipboard sentinel"),
+                    "automatic saving without copy leaves the clipboard unchanged");
+        }
+        require(selectionSettings.layoutCompaction() == selection.layoutCompaction,
+                "editable pin leaves the stored layout compaction preference unchanged");
+        require(QDir(directory.path()).entryList(QDir::Files).size() == (save ? 1 : 0),
+                "overlapping pin and copy auto-save scenarios write once");
+        if (save) {
+            const auto files = QDir(directory.path()).entryList(QDir::Files);
+            require(samePixels(QImage(QDir(directory.path()).filePath(files.first())), composite),
+                    "automatic save includes transferred annotations");
+        }
+        if (!redoOnly) {
+            waitUntil([&] { return storage.captureHistory().records().size() > historyCount; },
+                      "pin history preview is published");
+            const auto preview = storage.captureHistory().loadResultImage(
+                storage.captureHistory().records().first());
+            require(preview && samePixels(*preview, composite),
+                    "history preview includes annotations and retains the original layout");
+        }
+        if (!editable) {
+            require(!imported.hasDocumentContent() && !imported.canUndo() && !imported.canRedo() &&
+                        samePixels(snapshot.image, composite),
+                    "disabled pins still flatten annotations and start without inherited history");
+            closePins();
+            continue;
+        }
+        require(imported.documentCheckpoint() == expectedCheckpoint,
+                "editable pin keeps the exact source document");
+        require(imported.canUndo() == !redoOnly && imported.canRedo(),
+                "editable pin keeps both history stacks");
+        require(samePixels(snapshot.image, styledBase),
+                "editable pin bakes selection effects into the background without annotations");
+        require(snapshot.canvasSourceRect == QRectF(selection.selection).adjusted(-4, -4, 4, 4) &&
+                    snapshot.contentCanvasRect == snapshot.canvasSourceRect &&
+                    snapshot.surfaceCanvasRect == snapshot.canvasSourceRect,
+                "editable pin uses the same styled surface coordinates as a flattened pin");
+        const auto liveStyle = decodeScreenshotResultStyle(snapshot.resultStyle);
+        require(liveStyle && liveStyle->cornerRadius == 0 && liveStyle->effectWidth() == 0 &&
+                    !liveStyle->region && liveStyle->backgroundOpacityPercent == 0,
+                "the pin does not apply baked selection effects again");
+        require(composite.size() == QSize(98, 63),
+                "editable pin keeps original dimensions and applies shadow once");
+        require(canvas->redo() && expected.redo(),
+                "transferred redo restores an undone annotation");
+        require(imported.restoreDocumentSession(pin->persistenceSnapshot().canvasSession) &&
+                    imported.documentCheckpoint() == expected.documentCheckpoint(),
+                "redo reaches exactly the source document state");
+        if (!redoOnly) {
+            require(canvas->undo() && expected.undo() && canvas->undo() && expected.undo(),
+                    "undo reaches through all inherited edits");
+            require(imported.restoreDocumentSession(pin->persistenceSnapshot().canvasSession) &&
+                        !imported.hasDocumentContent() && imported.canRedo(),
+                    "undo removes inherited annotations from the visible base");
+            const auto clean = editablePinImage(*pin);
+            require(samePixels(clean, styledBase),
+                    "undo leaves exactly the styled background without baked annotations");
+            require(canvas->redo() && expected.redo(), "restore first annotation for editing");
+        }
+        // Hit testing and a style mutation prove this is a selectable canvas object.
+        QString error;
+        static_cast<void>(pin->automationEdit(
+            QStringLiteral("tool"), {{QStringLiteral("tool"), QStringLiteral("select")}}, &error));
+        require(error.isEmpty(), "activate selection on imported annotations");
+        const QPointF point = canvas->canvasToViewTransform().map(QPointF(28, 29));
+        for (const auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+            QMouseEvent event(type, point, canvas->mapToGlobal(point.toPoint()), Qt::LeftButton,
+                              type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton,
+                              Qt::NoModifier);
+            QCoreApplication::sendEvent(canvas, &event);
+        }
+        require(canvas->canvasStyleToolbarState().selectedElementCount == 1 &&
+                    canvas->setSelectedOpacity(0.5),
+                "imported annotation is selectable and editable");
+        require(canvas->undo() &&
+                    imported.restoreDocumentSession(pin->persistenceSnapshot().canvasSession) &&
+                    imported.documentCheckpoint() == expected.documentCheckpoint(),
+                "new edits append to the inherited history and undo independently");
+        // Store a state with both undo and redo; source pixels must remain clean on disk.
+        snapshot = pin->persistenceSnapshot();
+        const QString id = snapshot.id;
+        pin->checkpointStorage();
+        waitUntil([&] { return storage.pinnedWindows().pendingSummaries().isEmpty(); },
+                  "editable pin source persistence completes");
+        closePins();
+        require(storage.pinnedWindows().flush().success, "editable pin state flush succeeds");
+        const auto stored = storage.pinnedWindows().loadRecord(id);
+        require(stored && samePixels(stored->image, styledBase) &&
+                    imported.restoreDocumentSession(stored->canvasSession) && imported.canUndo() &&
+                    imported.canRedo(),
+                "persisted pin keeps clean pixels and complete undo/redo history");
+        controller.showPinnedRecord(id);
+        waitUntil([&] { return visiblePins().size() == 1; }, "editable pin restores from storage");
+        pin = visiblePins().first();
+        canvas = pin->findChild<SnowCanvasWidget*>();
+        require(canvas && canvas->redo() && canvas->undo() && canvas->undo(),
+                "restored pin supports new-edit redo and inherited annotation undo");
+        require(imported.restoreDocumentSession(pin->persistenceSnapshot().canvasSession) &&
+                    !imported.hasDocumentContent(),
+                "restored undo removes the final inherited annotation");
+        if (redoOnly)
+            require(storage.captureHistory().records().size() == historyCount,
+                    "editable pin transfer does not require screenshot history storage");
+        closePins();
+    }
+    require(settings.setKeepAnnotationsEditableAfterPinningToScreen(false) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotPin, {}) &&
+                settings.setCopyImageFileToClipboard(false) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotCopy, {}),
+            "reset editable pin test settings");
+}
+
+void capturePinCommitsPendingText() {
+    const snow_shot::storage::ScreenshotSettings settings;
+    require(settings.setKeepAnnotationsEditableAfterPinningToScreen(true),
+            "enable pending text transfer");
+    auto& storage = snow_shot::storage::ApplicationStorage::instance();
+    auto policy = storage.captureHistory().policy();
+    policy.mode = snow_shot::storage::CaptureHistoryMode::Disabled;
+    require(storage.requestCaptureHistoryPolicy(policy),
+            "disable screenshot history for pending text transfer");
+    ScreenshotController controller;
+    ScreenshotSelectionParams selection;
+    selection.selection = QRect(0, 0, 120, 80);
+    ScreenshotControllerTestAccess::prepareSelection(controller, fixture(), selection);
+    auto* overlay = ScreenshotControllerTestAccess::presentSelection(controller);
+    auto* canvas = overlay ? overlay->canvas() : nullptr;
+    QString error;
+    require(canvas && controller.mcpSetTool(QStringLiteral("text"), &error),
+            "activate text on the screenshot canvas");
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    canvas->setInteractionEnabled(true);
+    const QPointF point = canvas->canvasToViewTransform().map(QPointF(20, 20));
+    for (const auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+        QMouseEvent event(type, point, canvas->mapToGlobal(point.toPoint()), Qt::LeftButton,
+                          type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton,
+                          Qt::NoModifier);
+        QCoreApplication::sendEvent(canvas, &event);
+    }
+    QInputMethodEvent input;
+    input.setCommitString(QStringLiteral("Pending annotation"));
+    QCoreApplication::sendEvent(canvas, &input);
+    require(canvas->hasActiveTextEditing(), "screenshot text is still an uncommitted draft");
+    ScreenshotControllerTestAccess::commands(controller).pinSelectionToScreen();
+    waitUntil(
+        [&] {
+            return visiblePins().size() == 1 &&
+                   !ScreenshotControllerTestAccess::exportActive(controller);
+        },
+        "pending text pin finishes without screenshot history");
+    auto* pin = visiblePins().first();
+    SnowCanvasRuntime imported;
+    require(imported.restoreDocumentSession(pin->persistenceSnapshot().canvasSession) &&
+                imported.canUndo() &&
+                imported.documentCheckpoint().contains("Pending annotation") && imported.undo() &&
+                !imported.hasDocumentContent(),
+            "pending text is committed once and remains undoable after pinning");
+    closePins();
+    require(settings.setKeepAnnotationsEditableAfterPinningToScreen(false),
+            "reset pending text transfer setting");
+}
+
+void capturePinSamplesOnlyCroppedImage() {
+    const snow_shot::storage::ScreenshotSettings settings;
+    require(settings.setKeepAnnotationsEditableAfterPinningToScreen(true) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotPin, ExportTask::CopyImage),
+            "enable sampling annotation transfer");
+    auto& storage = snow_shot::storage::ApplicationStorage::instance();
+    auto policy = storage.captureHistory().policy();
+    policy.mode = snow_shot::storage::CaptureHistoryMode::Disabled;
+    require(storage.requestCaptureHistoryPolicy(policy),
+            "disable capture history to verify pin source ownership");
+    const auto normalize = [](const QImage& value) {
+        auto pixels = value.convertToFormat(QImage::Format_ARGB32);
+        pixels.setColorSpace(QColorSpace::SRgb);
+        pixels.setDevicePixelRatio(1);
+        return pixels;
+    };
+    for (const bool magnifier : {false, true}) {
+        ScreenshotController controller;
+        QImage image(200, 140, QImage::Format_ARGB32_Premultiplied);
+        image.fill(Qt::blue);
+        image.setColorSpace(QColorSpace::SRgb);
+        {
+            QPainter painter(&image);
+            painter.fillRect(QRect(0, 0, 100, 140), Qt::green);
+        }
+        ScreenshotSelectionParams selection;
+        selection.selection = QRect(100, 0, 100, 140);
+        ScreenshotControllerTestAccess::prepareSelection(controller, image, selection);
+        auto& runtime = ScreenshotControllerTestAccess::runtime(controller);
+        SnowCanvasWidget editor(runtime);
+        editor.resize(200, 140);
+        editor.show();
+        QCoreApplication::processEvents();
+        require(editor.setViewportCamera(100, 70, 1) &&
+                    editor.setCanvasTool(magnifier ? SnowCanvasTool::Magnifier
+                                                   : SnowCanvasTool::RectangleFilter),
+                "create a sampling annotation in the source canvas");
+        const auto drag = [&](QPointF from, QPointF to) {
+            for (const auto type :
+                 {QEvent::MouseButtonPress, QEvent::MouseMove, QEvent::MouseButtonRelease}) {
+                const auto point = type == QEvent::MouseButtonPress ? from : to;
+                QMouseEvent event(type, point, editor.mapToGlobal(point.toPoint()),
+                                  type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                                  type == QEvent::MouseButtonRelease ? Qt::NoButton
+                                                                     : Qt::LeftButton,
+                                  Qt::NoModifier);
+                QCoreApplication::sendEvent(&editor, &event);
+            }
+        };
+        if (magnifier) {
+            drag({20, 50}, {40, 70});
+            drag({30, 60}, {30, 60});
+            drag({30, 104}, {160, 104});
+        } else {
+            SnowCanvasFilterStyle style;
+            style.type = SnowCanvasFilterType::GaussianBlur;
+            style.strength = 0.7;
+            require(editor.setCanvasFilterStyle(style, SnowCanvasFilterStylePropertyType |
+                                                           SnowCanvasFilterStylePropertyStrength),
+                    "configure blur sampling");
+            drag({90, 20}, {130, 100});
+        }
+        require(editor.resetEditingState() && runtime.canUndo(), "commit sampling annotation");
+        const auto expected = runtime.renderToImage(selection.selection, selection.selection.size(),
+                                                    {{image, QRectF(0, 0, 200, 140)}});
+        require(!expected.isNull(), "source sampling export succeeds");
+        if (magnifier)
+            require(expected.pixelColor(60, 60) == QColor(Qt::green),
+                    "magnifier samples pixels outside the crop");
+        const auto cropped = image.copy(selection.selection);
+        const auto expectedPin = runtime.renderToImage(
+            selection.selection, selection.selection.size(), {{cropped, selection.selection}});
+        require(!expectedPin.isNull(), "cropped sampling export succeeds");
+        if (magnifier)
+            require(normalize(expectedPin) != normalize(expected),
+                    "magnifier sampling outside the crop loses access to the full capture");
+        ScreenshotControllerTestAccess::commands(controller).pinSelectionToScreen();
+        waitUntil(
+            [&] {
+                return visiblePins().size() == 1 &&
+                       !ScreenshotControllerTestAccess::exportActive(controller) &&
+                       !controller.blocksApplicationUpdate();
+            },
+            "sampling annotation pin finishes");
+        auto* pin = visiblePins().first();
+        waitUntil(
+            [&] {
+                return normalize(readScreenshotClipboardOutput().image) == normalize(expectedPin);
+            },
+            "automatic copying uses the pin's cropped sampling and transferred annotations");
+        require(normalize(editablePinImage(*pin)) == normalize(expectedPin),
+                "pinned filters and magnifiers sample only the cropped image");
+        require(normalize(pin->persistenceSnapshot().image) == normalize(cropped),
+                "pin retains only the clean cropped background");
+        waitUntil([&] { return image.isDetached(); },
+                  "pin releases the full capture after producing its cropped background");
+        auto* canvas = pin->findChild<SnowCanvasWidget*>();
+        require(canvas && canvas->undo() && canvas->redo() &&
+                    normalize(editablePinImage(*pin)) == normalize(expectedPin),
+                "sampling stays within the crop through undo and redo");
+        const auto transform = [&](const QJsonObject& properties) {
+            QString error;
+            require(pin->automationUpdate(properties, &error) && error.isEmpty(),
+                    "change sampling pin orientation");
+        };
+        const auto resetAndVerify = [&] {
+            transform({{QStringLiteral("rotation"), QStringLiteral("reset")}});
+            require(canvas->undo() && canvas->redo() &&
+                        normalize(editablePinImage(*pin)) == normalize(expectedPin),
+                    "reset and undo/redo continue to sample only the cropped background");
+        };
+        for (const auto& properties :
+             {QJsonObject{{QStringLiteral("flip"), QStringLiteral("horizontal")}},
+              QJsonObject{{QStringLiteral("flip"), QStringLiteral("vertical")}},
+              QJsonObject{{QStringLiteral("rotation"), QStringLiteral("clockwise")}}}) {
+            transform(properties);
+            if (magnifier)
+                require(canvas->undo() && canvas->redo() &&
+                            editablePinImage(*pin).pixelColor(60, 60) == QColor(Qt::blue),
+                        "transformed magnifiers sample the oriented background");
+            resetAndVerify();
+        }
+        for (int turn = 0; turn < 4; ++turn)
+            transform({{QStringLiteral("rotation"), QStringLiteral("clockwise")}});
+        require(pin->persistenceSnapshot().imageTransform.isIdentity() && canvas->undo() &&
+                    canvas->redo() && normalize(editablePinImage(*pin)) == normalize(expectedPin),
+                "a full rotation preserves crop-limited sampling");
+        // Restore a transformed pin and check that reset still uses only the cropped image.
+        transform({{QStringLiteral("flip"), QStringLiteral("horizontal")}});
+        auto& repository = snow_shot::storage::ApplicationStorage::instance().pinnedWindows();
+        const auto id = pin->persistenceSnapshot().id;
+        pin->checkpointStorage();
+        waitUntil([&] { return repository.pendingSummaries().isEmpty(); },
+                  "cropped pin persistence completes");
+        closePins();
+        require(repository.flush().success, "cropped pin flushes to disk");
+        const auto stored = repository.loadRecord(id);
+        require(stored && !stored->imageTransform.isIdentity() &&
+                    normalize(stored->image) == normalize(cropped),
+                "transformed pins persist only their cropped background");
+        controller.showPinnedRecord(id);
+        waitUntil([&] { return visiblePins().size() == 1; }, "sampling pin restores from disk");
+        pin = visiblePins().first();
+        canvas = pin->findChild<SnowCanvasWidget*>();
+        require(canvas && !pin->persistenceSnapshot().imageTransform.isIdentity(),
+                "sampling pin restores its transformed orientation");
+        resetAndVerify();
+        closePins();
+    }
+    require(settings.setKeepAnnotationsEditableAfterPinningToScreen(false) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotPin, {}),
+            "reset sampling transfer settings");
+}
+
+void editablePinRejectsInvalidDocument() {
+    ScreenshotSelectionExportUiServices services;
+    ScreenshotPinnedSelectionRequest request;
+    request.selection = QRect(0, 0, 120, 80);
+    request.contentCanvasRect = request.surfaceCanvasRect = QRectF(request.selection);
+    request.initialWindowSize = request.selection.size();
+    request.geometry.nativeGeometry = QRect(40, 40, 120, 80);
+    request.geometry.canvasSourceRect = request.contentCanvasRect;
+    request.geometry.initialWindowSize = request.initialWindowSize;
+    request.screen = QGuiApplication::primaryScreen();
+    request.canvasSession = QByteArrayLiteral("invalid canvas session");
+    auto artifact =
+        std::make_shared<ScreenshotExportArtifact>(ScreenshotExportSource::fromImage(fixture()));
+    int completions = 0;
+    require(request.isPrepared() &&
+                !services.presentPinnedArtifact(
+                    request, artifact,
+                    [&](bool ok, auto) {
+                        require(!ok, "invalid canvas import must fail instead of flattening");
+                        ++completions;
+                    }),
+            "invalid canvas import rejects pin presentation");
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    require(completions == 1 && visiblePins().isEmpty() &&
+                snow_shot::storage::ApplicationStorage::instance()
+                    .pinnedWindows()
+                    .pendingSummaries()
+                    .isEmpty(),
+            "failed editable handoff completes once and releases its persistence reservation");
+    request.canvasSession = SnowCanvasRuntime().serializeDocumentSession();
+    artifact =
+        std::make_shared<ScreenshotExportArtifact>(ScreenshotExportSource::fromImage(fixture()));
+    bool ready = false;
+    require(services.presentPinnedArtifact(request, artifact,
+                                           [&](bool ok, auto) {
+                                               require(ok,
+                                                       "valid pin succeeds after a failed import");
+                                               ready = true;
+                                           }),
+            "reuse pin services after a rejected handoff");
+    waitUntil([&] { return ready && visiblePins().size() == 1; },
+              "valid pin after failed import finishes");
+    closePins();
+}
+
+void capturePinCopiesOnlyWhenEnabled() {
+    const snow_shot::storage::ScreenshotSettings settings;
+    require(!settings.exportTasks(ExportTrigger::ScreenshotPin).testFlag(ExportTask::CopyImage),
+            "copy after pinning defaults off");
+    for (const bool enabled : {false, true}) {
+        for (const bool copyFile : {false, true}) {
+            QTemporaryDir directory;
+            require(directory.isValid() &&
+                        settings.setExportTasks(ExportTrigger::ScreenshotPin,
+                                                enabled ? ExportTask::CopyImage : ExportTasks{}) &&
+                        settings.setCopyImageFileToClipboard(copyFile) &&
+                        settings.setExportTasks(ExportTrigger::ScreenshotCopy, {}) &&
+                        settings.setImageSaveDirectory(directory.path()),
+                    "configure capture pin copy independently of automatic saving");
+            QImage sentinel(3, 2, QImage::Format_ARGB32);
+            sentinel.fill(Qt::magenta);
+            sentinel.setColorSpace(QColorSpace::SRgb);
+            require(ScreenshotClipboardService::publishImage(QApplication::clipboard(), sentinel),
+                    "publish a sentinel through the production clipboard boundary");
+            ScreenshotController controller;
+            auto& history = snow_shot::storage::ApplicationStorage::instance().captureHistory();
+            const qsizetype historyCount = history.records().size();
+            const QImage image = fixture();
+            ScreenshotSelectionParams selection;
+            selection.selection = QRect(10, 12, 80, 50);
+            selection.radius = 8;
+            selection.shadowWidth = 4;
+            ScreenshotControllerTestAccess::prepareSelection(controller, image, selection);
+            ScreenshotControllerTestAccess::commands(controller).pinSelectionToScreen();
+            waitUntil(
+                [&] {
+                    return visiblePins().size() == 1 &&
+                           !ScreenshotControllerTestAccess::exportActive(controller);
+                },
+                "capture pin and optional copy must finish offscreen");
+            const QImage pinned = visiblePins().constFirst()->persistenceSnapshot().image;
+            require(!pinned.isNull(), "copy mode must preserve successful pinning");
+            if (enabled)
+                waitUntil(
+                    [&] { return readScreenshotClipboardOutput().image.size() == pinned.size(); },
+                    "post-pin clipboard write finishes");
+            const auto [copied, copiedFile] = readScreenshotClipboardOutput();
+            if (enabled) {
+                require(!copied.isNull() &&
+                            copied.convertToFormat(QImage::Format_ARGB32_Premultiplied) ==
+                                pinned.convertToFormat(QImage::Format_ARGB32_Premultiplied),
+                        "clipboard must match the pin including crop, rounded corners and shadow");
+                require(!copiedFile.isEmpty() == copyFile,
+                        "copy after pinning must honor image-file clipboard preferences");
+                if (copyFile)
+                    require(QFileInfo::exists(copiedFile),
+                            "combined copy must retain its temporary file");
+            } else {
+                require(copied.convertToFormat(QImage::Format_ARGB32_Premultiplied) ==
+                                sentinel.convertToFormat(QImage::Format_ARGB32_Premultiplied) &&
+                            copiedFile.isEmpty(),
+                        "disabled copy after pinning must leave the clipboard untouched");
+            }
+            require(QDir(directory.path()).entryList(QDir::Files).isEmpty(),
+                    "clipboard-only pinning must not create an automatic save");
+            waitUntil([&] { return history.records().size() == historyCount + 1; },
+                      "pinning must create one history record regardless of optional copying");
+            require(history.records().constFirst().source ==
+                        snow_shot::storage::CaptureHistorySource::PinnedToScreen,
+                    "the shared pin and copy export must retain the pin history source");
+            closePins();
+        }
+    }
+    // Both execution scenarios select the same output; they must create only one file.
+    QTemporaryDir directory;
+    require(directory.isValid() && settings.setCopyImageFileToClipboard(true) &&
+                settings.setImageSaveDirectory(directory.path()) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotPin,
+                                        ExportTask::AutoSave | ExportTask::CopyImage) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotCopy, ExportTask::AutoSave),
+            "configure overlapping pin and copy automatic saves");
+    ScreenshotController controller;
+    ScreenshotSelectionParams selection;
+    selection.selection = QRect(0, 0, 120, 80);
+    ScreenshotControllerTestAccess::prepareSelection(controller, fixture(), selection);
+    ScreenshotControllerTestAccess::commands(controller).pinSelectionToScreen();
+    waitUntil(
+        [&] {
+            return visiblePins().size() == 1 &&
+                   !ScreenshotControllerTestAccess::exportActive(controller) &&
+                   !controller.blocksApplicationUpdate();
+        },
+        "combined pin, clipboard and automatic save must finish");
+    waitUntil(
+        [&] {
+            return !readScreenshotClipboardOutput().filePath.isEmpty() &&
+                   QDir(directory.path()).entryList(QDir::Files).size() == 1;
+        },
+        "pin and copy must share one automatic save");
+    closePins();
+    const auto clipboardBeforeFailure = readScreenshotClipboardOutput();
+    ScreenshotControllerTestAccess::prepareSelection(controller, fixture(), {});
+    ScreenshotControllerTestAccess::commands(controller).pinSelectionToScreen();
+    waitUntil([&] { return !ScreenshotControllerTestAccess::exportActive(controller); },
+              "a rejected pin must finish its export");
+    require(visiblePins().isEmpty() && readScreenshotClipboardOutput() == clipboardBeforeFailure &&
+                QDir(directory.path()).entryList(QDir::Files).size() == 1,
+            "a rejected pin must not copy or save anything");
+    require(settings.setExportTasks(ExportTrigger::ScreenshotPin, {}) &&
+                settings.setCopyImageFileToClipboard(false) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotCopy, {}),
+            "restore screenshot copy settings");
+}
+
+void historyPinAccountsForDecodeBeforeDelivery() {
+    auto& history = snow_shot::storage::ApplicationStorage::instance().captureHistory();
+    auto& coordinator = ScreenshotExportCoordinator::shared();
+    qint64 previousWorkingBytes = 0;
+    for (const QSize size : {QSize(24, 16), QSize(120, 80)}) {
+        require(coordinator.pendingJobCount() == 0 && coordinator.activeWorkingBytes() == 0,
+                "history admission starts without unrelated export work");
+        QImage image(size, QImage::Format_RGBA8888);
+        image.fill(QColor(23, 117, 209, 127));
+        image.setColorSpace(QColorSpace::SRgb);
+        snow_shot::storage::CaptureHistoryDraft draft;
+        draft.contentKind = snow_shot::storage::CaptureHistoryContentKind::Image;
+        draft.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        draft.createdUtc = QDateTime::currentDateTimeUtc();
+        draft.canvasBounds = QRect(QPoint(), size);
+        draft.selection.rectangle = draft.canvasBounds;
+        draft.selection.shadowColor = Qt::black;
+        draft.canvasHistory = QByteArrayLiteral("{}");
+        draft.displays.append(
+            {QStringLiteral("history-admission"), QStringLiteral("Display"), image});
+        draft.resultImage = image;
+        const auto published = history.publish(std::move(draft)).get();
+        require(published.storage.success && published.record.result,
+                "publish a real isolated history image for decode admission");
+        ScreenshotController controller;
+        controller.pinHistoryRecord(published.record.id);
+        // Submission accounts for bytes immediately, and completion releases them only on
+        // GUI delivery. No timing assumption about the worker is needed for this observation.
+        const qint64 workingBytes = coordinator.activeWorkingBytes();
+        require(workingBytes >= image.sizeInBytes() + published.record.result->encodedBytes &&
+                    workingBytes > previousWorkingBytes,
+                "history pin reserves encoded input, decoded pixels and size-dependent scratch");
+        previousWorkingBytes = workingBytes;
+        waitUntil(
+            [&] {
+                return visiblePins().size() == 1 && coordinator.pendingJobCount() == 0 &&
+                       coordinator.activeWorkingBytes() == 0;
+            },
+            "history decode releases its working reservation after completing presentation");
+        require(samePixels(visiblePins().first()->persistenceSnapshot().image, image),
+                "accounted history decode preserves the requested image pixels");
+        closePins();
+    }
+}
+
+ScreenshotScrollingSnapshot scrollingSnapshot(QImage image) {
+    SnowStitchConfig config{};
+    require(snow_stitch_config_default(&config) != 0, "initialize scrolling fixture config");
+    auto* session = snow_stitch_session_create(&config);
+    require(session != nullptr, "create scrolling fixture session");
+    auto* owner = new QImage(std::move(image));
+    const QSize size = owner->size();
+    SnowStitchFrameOutcome outcome{};
+    require(snow_stitch_session_push_external_rgba(
+                session, uint32_t(size.width()), uint32_t(size.height()), owner->constBits(),
+                size_t(owner->sizeInBytes()),
+                [](void* context) { delete static_cast<QImage*>(context); }, owner, &outcome) != 0,
+            "seed scrolling fixture pixels");
+    auto* snapshot = snow_stitch_session_snapshot(session, 0, uint32_t(size.height()));
+    snow_stitch_session_destroy(session);
+    require(snapshot != nullptr, "create immutable scrolling fixture snapshot");
+    return ScreenshotScrollingSnapshot::adoptNative(snapshot, size);
+}
+
+void scrollingMcpExportCompletesWhenMaterializationIsRejected() {
+    auto& coordinator = ScreenshotExportCoordinator::shared();
+    ScreenshotController controller;
+    ScreenshotSelectionParams selection;
+    selection.selection = QRect(10, 12, 80, 50);
+    ScreenshotControllerTestAccess::prepareSelection(controller, fixture(), selection);
+    const auto snapshot = scrollingSnapshot(fixture());
+    ScreenshotControllerTestAccess::prepareScrollingSnapshot(controller, snapshot);
+    const auto rejected = controller.mcpExportArtifact(1.0);
+    require(rejected && rejected->isValid(), "create an accepted scrolling MCP source");
+    require(coordinator.pendingJobCount() == 0, "scrolling admission starts without export work");
+
+    QObject receiver;
+    const auto gate = std::make_shared<QSemaphore>();
+    std::vector<ScreenshotExportJobHandle> blockers;
+    const auto unblock = qScopeGuard([&] { gate->release(int(blockers.size())); });
+    // Keep both active workers and every pending slot occupied. None can retire before
+    // release, so rejection is independent of worker speed and owner-thread timer ordering.
+    for (int index = 0; index < 16; ++index) {
+        auto blocker = coordinator.submit(
+            &receiver, ScreenshotExportCoordinator::Priority::Foreground,
+            [gate](const auto&) {
+                gate->acquire();
+                return ScreenshotExportTaskResult{};
+            },
+            [](auto) {});
+        require(blocker.isValid(), "fill the bounded export coordinator");
+        blockers.push_back(std::move(blocker));
+    }
+    require(!coordinator
+                 .submit(
+                     &receiver, ScreenshotExportCoordinator::Priority::Foreground,
+                     [](const auto&) { return ScreenshotExportTaskResult{}; }, [](auto) {})
+                 .isValid(),
+            "the scrolling materialization will encounter a full coordinator");
+
+    int completions = 0;
+    require(rejected->requestImage(&receiver,
+                                   [&](ScreenshotExportImageResult result) {
+                                       require(
+                                           !result.succeeded() && result.image.isNull(),
+                                           "rejected scrolling materialization reports failure");
+                                       ++completions;
+                                   }),
+            "scrolling snapshot acquisition accepts the artifact request");
+    waitUntil([&] { return completions == 1; },
+              "queue rejection must terminalize the accepted scrolling MCP loader");
+    QCoreApplication::processEvents();
+    require(completions == 1 && coordinator.pendingJobCount() == int(blockers.size()),
+            "rejection completes once without adding work or waiting for unrelated exports");
+
+    gate->release(int(blockers.size()));
+    waitUntil([&] { return coordinator.pendingJobCount() == 0; },
+              "release every saturated export slot");
+    const auto retry = controller.mcpExportArtifact(1.0);
+    bool recovered = false;
+    require(retry && retry->requestImage(&receiver,
+                                         [&](ScreenshotExportImageResult result) {
+                                             require(result.succeeded() &&
+                                                         samePixels(result.image, fixture()),
+                                                     "a later scrolling export keeps its pixels");
+                                             recovered = true;
+                                         }),
+            "accept a new scrolling export after capacity returns");
+    waitUntil([&] { return recovered; }, "scrolling capture remains usable after queue rejection");
+}
+
+void scrollingMcpExportCompletesWhenSnapshotIsCancelled() {
+    ScreenshotController controller;
+    ScreenshotSelectionParams selection;
+    selection.selection = QRect(10, 12, 80, 50);
+    ScreenshotControllerTestAccess::prepareSelection(controller, fixture(), selection);
+    ScreenshotControllerTestAccess::prepareScrollingSnapshot(controller,
+                                                             scrollingSnapshot(fixture()));
+    const auto artifact = controller.mcpExportArtifact(1.0);
+    QObject receiver;
+    int completions = 0;
+    require(artifact &&
+                artifact->requestImage(&receiver,
+                                       [&](ScreenshotExportImageResult result) {
+                                           require(!result.succeeded(),
+                                                   "cancelled snapshot fails its live export");
+                                           ++completions;
+                                       }),
+            "accept the scrolling snapshot before capture cancellation");
+    require(completions == 0,
+            "cached scrolling snapshot completion is queued before capture cancellation");
+    controller.mcpCancelCapture();
+    waitUntil([&] { return completions == 1; },
+              "snapshot cancellation terminalizes the live artifact without an MCP timeout");
+    QCoreApplication::processEvents();
+    require(completions == 1 && !artifact->isCancelled() &&
+                !controller.mcpState()
+                     .value(QStringLiteral("scrolling"))
+                     .toObject()
+                     .value(QStringLiteral("active"))
+                     .toBool(),
+            "late cached snapshot cannot revive cancelled acquisition or finish it twice");
+}
+
+void scrollingCopyUsesHiDpiScalingWithEveryFileOption() {
+    auto& storage = snow_shot::storage::ApplicationStorage::instance();
+    const auto originalPolicy = storage.captureHistoryPolicy();
+    auto policy = originalPolicy;
+    policy.mode = snow_shot::storage::CaptureHistoryMode::ResultsOnly;
+    require(storage.requestCaptureHistoryPolicyAsync(policy).get().success,
+            "select results-only history");
+
+    const snow_shot::storage::ScreenshotSettings settings;
+    QTemporaryDir output;
+    require(output.isValid() && settings.setImageSaveDirectory(output.path()) &&
+                settings.setImageFormat(QStringLiteral("png")) && settings.setShowSaveResult(false),
+            "configure scrolling copy outputs");
+    for (const int flags : {0, 1, 2, 3}) {
+        require(settings.setHiDpiImageScaling(flags == 3 ? QStringLiteral("auto")
+                                                         : QStringLiteral("200")) &&
+                    settings.setAutoSaveFilenameFormat(QStringLiteral("scrolling_%1").arg(flags)) &&
+                    settings.setCopyImageFileToClipboard((flags & 2) != 0) &&
+                    settings.setExportTasks(ExportTrigger::ScreenshotCopy,
+                                            (flags & 1) ? ExportTask::AutoSave : ExportTasks{}),
+                "configure scrolling copy scenario");
+        ScreenshotController controller;
+        ScreenshotSelectionParams selection;
+        selection.selection = QRect(10, 12, 80, 50);
+        ScreenshotControllerTestAccess::prepareSelection(controller, fixture(), selection);
+        ScreenshotControllerTestAccess::setDisplayScale(controller, 2.0);
+        const auto snapshot = scrollingSnapshot(fixture());
+        const auto before = storage.captureHistory().recordsSnapshot().revision;
+        ScreenshotControllerTestAccess::prepareScrollingSnapshot(controller, snapshot);
+        ScreenshotControllerTestAccess::commands(controller).copySelectionToClipboard();
+        require(settings.setHiDpiImageScaling(QStringLiteral("disabled")),
+                "queued scrolling export must retain its accepted scale");
+        waitUntil([&] { return !ScreenshotControllerTestAccess::exportActive(controller); },
+                  "scaled scrolling copy completes");
+        const auto [copied, path] = readScreenshotClipboardOutput();
+        require(copied.size() == QSize(60, 40) && snapshot.rowSource().size == QSize(120, 80),
+                "plain and file scrolling copies scale once without changing the source");
+        waitUntil([&] { return storage.captureHistory().recordsSnapshot().revision > before; },
+                  "scrolling copy publishes its results-only record");
+        const auto record = storage.captureHistory().records().front();
+        require(record.contentKind == snow_shot::storage::CaptureHistoryContentKind::ResultOnly &&
+                    record.scrolling == true && record.result &&
+                    record.result->imageSize == copied.size() &&
+                    record.selection.rectangle == selection.selection &&
+                    record.displays.isEmpty() && record.canvasBytes == 0,
+                "the flat scrolling result retains output dimensions and the original viewport");
+        if (flags & 2)
+            require(!path.isEmpty() && QImage(path).size() == QSize(60, 40),
+                    "scrolling clipboard file uses the same scale");
+        if (flags & 1) {
+            const QString savedPath =
+                QDir(output.path()).filePath(QStringLiteral("scrolling_%1.png").arg(flags));
+            waitUntil([&] { return QImage(savedPath).size() == QSize(60, 40); },
+                      "scrolling auto-save uses the same scale");
+        }
+    }
+    require(settings.setCopyImageFileToClipboard(false) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotCopy, {}),
+            "reset scrolling copy settings");
+    require(storage.requestCaptureHistoryPolicyAsync(originalPolicy).get().success,
+            "restore history policy");
+}
+
+void hiDpiScalingAffectsOnlyCopiedAndSavedOutputs() {
+    const snow_shot::storage::ScreenshotSettings settings;
+    QTemporaryDir output;
+    require(output.isValid() && settings.setImageSaveDirectory(output.path()) &&
+                settings.setAutoSaveFilenameFormat(QStringLiteral("hidpi_{HH-mm-ss-zzz}")) &&
+                settings.setImageFormat(QStringLiteral("png")) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotPin, {}) &&
+                settings.setShowSaveResult(false),
+            "configure deterministic HiDPI output settings");
+    const QImage image = fixture();
+    for (const int scenario : {0, 1, 2, 3, 4}) {
+        const QString mode = scenario == 0   ? QStringLiteral("disabled")
+                             : scenario == 1 ? QStringLiteral("150")
+                             : scenario == 2 ? QStringLiteral("225")
+                             : scenario == 3 ? QStringLiteral("auto")
+                                             : QStringLiteral("350");
+        require(settings.setHiDpiImageScaling(mode) &&
+                    settings.setCopyImageFileToClipboard(scenario == 2) &&
+                    settings.setExportTasks(ExportTrigger::ScreenshotCopy,
+                                            scenario == 2 ? ExportTask::AutoSave : ExportTasks{}),
+                "configure HiDPI copy/save scenario");
+        ScreenshotController controller;
+        ScreenshotSelectionParams selection;
+        selection.selection = QRect(10, 12, 81, 51);
+        ScreenshotControllerTestAccess::prepareSelection(controller, image, selection);
+        ScreenshotControllerTestAccess::setDisplayScale(controller, 1.5);
+        auto& commands = ScreenshotControllerTestAccess::commands(controller);
+        const QSize expected = scenario == 0   ? QSize(81, 51)
+                               : scenario == 1 ? QSize(54, 34)
+                               : scenario == 2 ? QSize(36, 23)
+                               : scenario == 3 ? QSize(54, 34)
+                                               : QSize(23, 15);
+        auto& history = snow_shot::storage::ApplicationStorage::instance().captureHistory();
+        const qsizetype before = history.records().size();
+        if (scenario == 4) {
+            const auto explicitArtifact = controller.mcpExportArtifact(1.0);
+            QImage explicitImage;
+            require(explicitArtifact &&
+                        explicitArtifact->requestImage(
+                            &controller, [&](auto result) { explicitImage = result.image; }),
+                    "explicit MCP output must prepare");
+            waitUntil([&] { return !explicitImage.isNull(); }, "explicit MCP output completes");
+            require(explicitImage.size() == selection.selection.size(),
+                    "explicit MCP scale must remain independent of the setting");
+        }
+        if (scenario >= 3) {
+            commands.quickSaveSelection();
+        } else {
+            commands.copySelectionToClipboard();
+            // Changing the setting after acceptance must not change this export.
+            require(settings.setHiDpiImageScaling(QStringLiteral("disabled")),
+                    "mutate settings while output is queued");
+        }
+        waitUntil([&] { return !ScreenshotControllerTestAccess::exportActive(controller); },
+                  "HiDPI output completes");
+        if (scenario < 3) {
+            const auto [copied, path] = readScreenshotClipboardOutput();
+            require(copied.size() == expected, "clipboard dimensions must use the captured ratio");
+            if (scenario == 2)
+                require(!path.isEmpty() && QImage(path).size() == expected,
+                        "clipboard files and auto-save must use the same scaled image");
+        }
+        waitUntil([&] { return history.records().size() == before + 1; },
+                  "HiDPI output commits one history result");
+        const auto record = history.records().first();
+        const auto result = history.loadResultImage(record);
+        require(result && result->size() == expected && !record.displays.isEmpty() &&
+                    record.displays.first().imageSize == image.size(),
+                "history output must match export dimensions while source displays stay full size");
+        if (scenario >= 2) {
+            waitUntil(
+                [&] {
+                    for (const auto& name :
+                         QDir(output.path()).entryList({QStringLiteral("*.png")}, QDir::Files)) {
+                        if (QImage(QDir(output.path()).filePath(name)).size() == expected)
+                            return true;
+                    }
+                    return false;
+                },
+                "automatic and quick saves must write the scaled dimensions");
+        }
+    }
+    {
+        require(settings.setHiDpiImageScaling(QStringLiteral("200")) &&
+                    settings.setSaveAsFileDialog(QStringLiteral("snow_shot")),
+                "configure scaled save-dialog dimensions");
+        ScreenshotController dialogController;
+        ScreenshotSelectionParams selection;
+        selection.selection = QRect(10, 12, 80, 50);
+        ScreenshotControllerTestAccess::prepareSelection(dialogController, image, selection);
+        ScreenshotControllerTestAccess::presentSelection(dialogController);
+        ScreenshotControllerTestAccess::commands(dialogController).saveSelectionToFile();
+        require(settings.setHiDpiImageScaling(QStringLiteral("disabled")),
+                "change the setting after the save dialog snapshots its output");
+        QPointer<adqt::widgets::AdModal> modal;
+        waitUntil(
+            [&] {
+                modal = dialogController.findChild<adqt::widgets::AdModal*>(
+                    QStringLiteral("screenshotSaveAsFileModal"));
+                const auto* preview =
+                    modal && modal->contentWidget()
+                        ? modal->contentWidget()->findChild<ScreenshotSavePreviewCanvas*>()
+                        : nullptr;
+                return preview && preview->outputImage().size() == QSize(40, 25);
+            },
+            "save dialog starts from the scaled screenshot dimensions");
+        modal->reject();
+        waitUntil([&] { return !ScreenshotControllerTestAccess::exportActive(dialogController); },
+                  "cancelling the scaled dialog retires its output job");
+    }
+    require(settings.setHiDpiImageScaling(QStringLiteral("200")) &&
+                settings.setCopyImageFileToClipboard(false) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotCopy, {}),
+            "configure an unscaled pin");
+    ScreenshotController controller;
+    ScreenshotSelectionParams selection;
+    selection.selection = QRect(10, 12, 80, 50);
+    ScreenshotControllerTestAccess::prepareSelection(controller, image, selection);
+    ScreenshotControllerTestAccess::commands(controller).pinSelectionToScreen();
+    waitUntil(
+        [&] {
+            return visiblePins().size() == 1 &&
+                   !ScreenshotControllerTestAccess::exportActive(controller);
+        },
+        "full-resolution pin completes with HiDPI scaling enabled");
+    require(visiblePins().first()->persistenceSnapshot().image.size() == QSize(80, 50),
+            "pinning must preserve the full-resolution selection");
+    closePins();
+    require(settings.setHiDpiImageScaling(QStringLiteral("disabled")), "reset HiDPI test setting");
+}
+
+void pinOutputsUseHiDpiScaling() {
+    const snow_shot::storage::ScreenshotSettings settings;
+    auto& history = snow_shot::storage::ApplicationStorage::instance().captureHistory();
+    for (int sourceKind = 0; sourceKind < 3; ++sourceKind) {
+        const bool editable = sourceKind == 1;
+        const bool scrolling = sourceKind == 2;
+        for (int outputKind = 0; outputKind < 5; ++outputKind) {
+            const bool copy = outputKind < 3;
+            const bool copyFile = outputKind == 1 || outputKind == 2;
+            const bool save = outputKind == 2 || outputKind == 3;
+            QTemporaryDir directory;
+            require(directory.isValid() &&
+                        settings.setHiDpiImageScaling(outputKind == 2 ? QStringLiteral("auto")
+                                                                      : QStringLiteral("200")) &&
+                        settings.setKeepAnnotationsEditableAfterPinningToScreen(editable) &&
+                        settings.setExportTasks(ExportTrigger::ScreenshotPin,
+                                                ExportTasks{}
+                                                    .setFlag(ExportTask::CopyImage, copy)
+                                                    .setFlag(ExportTask::AutoSave, save)) &&
+                        settings.setCopyImageFileToClipboard(copyFile) &&
+                        settings.setExportTasks(ExportTrigger::ScreenshotCopy,
+                                                outputKind >= 2 ? ExportTask::AutoSave
+                                                                : ExportTasks{}) &&
+                        settings.setImageSaveDirectory(directory.path()) &&
+                        settings.setAutoSaveFilenameFormat(QStringLiteral("scaled-pin")) &&
+                        settings.setImageFormat(QStringLiteral("png")) &&
+                        settings.setShowSaveResult(false),
+                    "configure scaled pin outputs");
+            QApplication::clipboard()->setText(QStringLiteral("scaled pin clipboard sentinel"));
+            const qsizetype before = history.records().size();
+            ScreenshotController controller;
+            ScreenshotSelectionParams selection;
+            selection.selection = QRect(10, 12, 80, 50);
+            selection.radius = 6;
+            selection.shadowWidth = 4;
+            ScreenshotControllerTestAccess::prepareSelection(controller, fixture(), selection);
+            ScreenshotControllerTestAccess::setDisplayScale(controller, 2.0);
+            if (scrolling) {
+                ScreenshotControllerTestAccess::prepareScrollingSnapshot(
+                    controller, scrollingSnapshot(fixture()));
+            } else {
+                auto& runtime = ScreenshotControllerTestAccess::runtime(controller);
+                require(
+                    runtime.clearDocumentPreservingViewports() &&
+                        !runtime.applyAnnotationTransaction(editablePinRectangle(20, 22, Qt::red))
+                             .isEmpty(),
+                    "pin output includes the captured annotations");
+            }
+            ScreenshotControllerTestAccess::commands(controller).pinSelectionToScreen();
+            require(settings.setHiDpiImageScaling(QStringLiteral("disabled")),
+                    "pin outputs retain the scale accepted before the first frame");
+            waitUntil(
+                [&] {
+                    return visiblePins().size() == 1 &&
+                           !ScreenshotControllerTestAccess::exportActive(controller) &&
+                           !controller.blocksApplicationUpdate() &&
+                           history.records().size() == before + 1;
+                },
+                "pin, optional outputs and native history finish");
+            auto* pin = visiblePins().first();
+            const QImage native = editablePinImage(*pin);
+            const QSize nativeSize =
+                scrolling ? fixture().size()
+                          : ScreenshotResultCompositor::layoutForContent(selection.selection.size(),
+                                                                         selection.resultStyle())
+                                .outputRect.size();
+            require(native.size() == nativeSize &&
+                        pin->persistenceSnapshot().image.size() == nativeSize,
+                    "scaled exports preserve native pin pixels");
+            const auto record = history.records().first();
+            const auto historyImage = history.loadResultImage(record);
+            require(record.source == snow_shot::storage::CaptureHistorySource::PinnedToScreen &&
+                        historyImage && samePixels(*historyImage, native),
+                    "optional scaled outputs preserve one native pin history result");
+            const QSize scaledSize(qRound(nativeSize.width() * 0.5),
+                                   qRound(nativeSize.height() * 0.5));
+            QImage expected(scaledSize, QImage::Format_RGBA8888);
+            expected.setColorSpace(QColorSpace::SRgb);
+            // Use the native export rows retained in history as the resampling reference.
+            require(snow_shot::image_codec::resizeToRgba8(
+                        snow_shot::image_codec::srgbRowSource(*historyImage), scaledSize,
+                        expected.bits(), expected.bytesPerLine(), expected.sizeInBytes()),
+                    "prepare the expected downscaled composite");
+            if (save)
+                waitUntil([&] { return !QDir(directory.path()).entryList(QDir::Files).isEmpty(); },
+                          "scaled pin automatic save finishes");
+            if (copy) {
+                waitUntil([&] { return !readScreenshotClipboardOutput().image.isNull(); },
+                          "scaled pin copy finishes");
+                const auto [copied, path] = readScreenshotClipboardOutput();
+                if (!samePixels(copied, expected) || !path.isEmpty() != copyFile)
+                    std::cerr << "pin output mismatch: source=" << sourceKind
+                              << " output=" << outputKind << " copied=" << copied.width() << 'x'
+                              << copied.height() << " expected=" << expected.width() << 'x'
+                              << expected.height() << " file=" << !path.isEmpty() << '\n';
+                require(samePixels(copied, expected) && !path.isEmpty() == copyFile,
+                        "copy after pin scales the composite once and honors file copying");
+                if (copyFile)
+                    require(samePixels(QImage(path), expected),
+                            "clipboard files share the downscaled pixels");
+            } else {
+                require(QApplication::clipboard()->text() ==
+                            QStringLiteral("scaled pin clipboard sentinel"),
+                        "pin auto-save without copying leaves the clipboard untouched");
+            }
+            const auto files = QDir(directory.path()).entryList(QDir::Files);
+            require(files.size() == (save ? 1 : 0),
+                    "overlapping pin and copy actions produce at most one automatic save");
+            if (save)
+                require(
+                    samePixels(QImage(QDir(directory.path()).filePath(files.first())), expected),
+                    "pin auto-save shares the downscaled pixels even without copying");
+            closePins();
+        }
+    }
+    require(settings.setHiDpiImageScaling(QStringLiteral("disabled")) &&
+                settings.setKeepAnnotationsEditableAfterPinningToScreen(false) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotPin, {}) &&
+                settings.setCopyImageFileToClipboard(false) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotCopy, {}),
+            "restore pin output settings");
+}
+
+void recognitionImageOutputsMatch(const QString& directory) {
+    using Access = ScreenshotControllerTestAccess;
+    const snow_shot::storage::ScreenshotSettings settings;
+    const snow_shot::storage::TextRecognitionSettings textSettings;
+    cloud_upload_tests::S3Server server;
+    const auto profile = cloud_upload_tests::configuration(server.url());
+    require(settings.setImageSaveDirectory(directory) &&
+                settings.setImageFormat(QStringLiteral("png")) &&
+                settings.setHiDpiImageScaling(QStringLiteral("200")) &&
+                settings.setAutoExecuteAfterTextRecognition(QStringLiteral("no_action")) &&
+                snow_shot::storage::CloudUploadConfigurationSettings().setSettings(
+                    {{profile}, profile.id}),
+            "configure screenshot recognition image outputs");
+    for (bool includeRecognition : {false, true}) {
+        const QString name = includeRecognition ? QStringLiteral("recognized-capture")
+                                                : QStringLiteral("standard-capture");
+        require(settings.setAutoSaveFilenameFormat(name) &&
+                    textSettings.setSaveRecognitionResultAsImage(includeRecognition),
+                "configure the image output branch for this capture");
+        QImage printed, shared;
+        ScreenshotPrintService print([&](QWidget*, QImage image, auto completion) {
+            printed = std::move(image);
+            completion({ScreenshotPrintService::Status::Cancelled, {}});
+        });
+        ScreenshotAirDropService share([&](QWidget*, QString path, auto completion) {
+            shared = QImage(path);
+            completion({ScreenshotAirDropService::Status::Cancelled, {}});
+        });
+        ScreenshotOcrRecognitionService recognition(isolatedRecognitionOptions(directory));
+        ScreenshotController controller(nullptr, nullptr, &recognition);
+        controller.setPrintService(&print);
+        controller.setAirDropService(&share);
+        ScreenshotSelectionParams selection;
+        selection.selection = QRect(10, 12, 80, 50);
+        Access::prepareSelection(controller, fixture(), selection);
+        Access::presentSelection(controller);
+        require(
+            !Access::runtime(controller)
+                 .applyAnnotationTransaction(QByteArrayLiteral(
+                     R"({"version":1,"operations":[{"type":"rectangle","bounds":[24,43,12,8]}]})"))
+                 .isEmpty(),
+            "add drawing content before OCR");
+        auto& commands = Access::commands(controller);
+        commands.setOcrTool();
+        waitUntil([] { return bool(visibleRecognitionWindow()); }, "show the on-image OCR view");
+        auto displayed = std::make_shared<ScreenshotOcrPresentation>();
+        displayed->selection = selection.selection;
+        ScreenshotOcrLine line;
+        line.text = QStringLiteral("Partial OCR");
+        line.quad = {QPointF(15, 20), QPointF(75, 20), QPointF(75, 35), QPointF(15, 35)};
+        displayed->lines.append(line);
+        visibleRecognitionWindow()->setOcrPresentation(std::move(displayed));
+
+        commands.printSelection();
+        waitUntil([&] { return !printed.isNull() && !print.busy(); }, "print the capture snapshot");
+        commands.airDropSelection();
+        waitUntil([&] { return !shared.isNull() && !share.busy(); }, "share the capture snapshot");
+        const auto previousUploads = server.count;
+        commands.uploadSelectionToCloud();
+        waitUntil(
+            [&] {
+                return server.count > previousUploads &&
+                       !controller.findChild<ScreenshotCloudUploadJob*>();
+            },
+            "upload the capture snapshot");
+        commands.quickSaveSelection();
+        waitUntil([&] { return !Access::exportActive(controller); }, "save the capture snapshot");
+        const QImage saved(QDir(directory).filePath(name + QStringLiteral(".png")));
+        require(saved.size() == (includeRecognition ? QSize(80, 50) : QSize(40, 25)) &&
+                    samePixels(saved, QImage::fromData(server.body)) && samePixels(saved, shared) &&
+                    printed == ScreenshotPrintService::opaqueImage(saved),
+                "all capture outputs use the same image and configured output dimensions");
+    }
+}
+
+void systemSaveFreezesCaptureAndHistory(const QString& directory) {
+    using Access = ScreenshotControllerTestAccess;
+    namespace storage = snow_shot::storage;
+    const storage::ScreenshotSettings settings;
+    auto& applicationStorage = storage::ApplicationStorage::instance();
+    const auto previousPolicy = applicationStorage.captureHistoryPolicy();
+    auto policy = previousPolicy;
+    policy.mode = storage::CaptureHistoryMode::Full;
+    require(applicationStorage.requestCaptureHistoryPolicyAsync(policy).get().success &&
+                settings.setHiDpiImageScaling(QStringLiteral("disabled")) &&
+                settings.setSaveAsFileDialog(QStringLiteral("system")) &&
+                settings.setLastManualSaveFormat(QStringLiteral("png")) &&
+                settings.setShowSaveResult(false),
+            "configure system Save with full capture history");
+    const bool nativeDialogsDisabled = QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+    const auto restore = qScopeGuard([&] {
+        QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, nativeDialogsDisabled);
+        require(applicationStorage.requestCaptureHistoryPolicyAsync(previousPolicy).get().success,
+                "restore capture history policy after system Save");
+    });
+    auto& history = applicationStorage.captureHistory();
+    for (const bool scrolling : {false, true}) {
+        ScreenshotController controller;
+        ScreenshotSelectionParams selection;
+        selection.selection = QRect(10, 12, 80, 50);
+        auto image = fixture();
+        image.fill(Qt::blue);
+        Access::prepareSelection(controller, image, selection);
+        if (scrolling)
+            Access::prepareScrollingSnapshot(controller, scrollingSnapshot(image));
+        else
+            Access::presentSelection(controller);
+        const auto canvasHistory = Access::runtime(controller).serializeDocumentHistory();
+        const auto revision = history.recordsSnapshot().revision;
+        const QString path = QDir(directory).filePath(
+            scrolling ? QStringLiteral("frozen-scrolling.png") : QStringLiteral("frozen-save.png"));
+        bool changedDuringDialog = false;
+        QTimer editAndSave;
+        editAndSave.setInterval(5);
+        QObject::connect(&editAndSave, &QTimer::timeout, &controller, [&] {
+            auto* dialog = qobject_cast<QFileDialog*>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            editAndSave.stop();
+            if (scrolling) {
+                auto next = image;
+                next.fill(Qt::red);
+                Access::prepareScrollingSnapshot(controller, scrollingSnapshot(next));
+                changedDuringDialog = true;
+            } else {
+                changedDuringDialog =
+                    controller.mcpApplyAnnotations(editablePinRectangle(20, 22, Qt::red), nullptr,
+                                                   nullptr) &&
+                    Access::runtime(controller).serializeDocumentHistory() != canvasHistory;
+            }
+            auto* filename = dialog->findChild<QLineEdit*>(QStringLiteral("fileNameEdit"));
+            require(filename, "system Save shows a filename editor");
+            filename->setText(path);
+            QMetaObject::invokeMethod(dialog, "accept", Qt::QueuedConnection);
+        });
+        editAndSave.start();
+        Access::commands(controller).saveSelectionToFile();
+        waitUntil([&] { return history.recordsSnapshot().revision > revision; },
+                  "system Save publishes capture history");
+        require(changedDuringDialog, "the capture changed during the system Save dialog");
+        const auto record = history.records().front();
+        require(record.scrolling == scrolling && record.selection.rectangle == selection.selection,
+                "history retains the original capture selection and mode");
+        const QImage saved(path);
+        const auto resultImage = history.loadResultImage(record);
+        const auto payload = history.load(record);
+        require(payload && payload->canvasHistory == canvasHistory,
+                "the restorable canvas history predates the dialog-time edit");
+        require(saved.size() == (scrolling ? image.size() : selection.selection.size()),
+                "system Save writes the original capture dimensions");
+        require(saved.pixelColor(10, 10) == QColor(Qt::blue),
+                "system Save writes the pixels before the dialog-time edit");
+        require(resultImage && samePixels(saved, *resultImage),
+                "the history result and saved file contain the same pixels");
+    }
+}
+
+void followUpPinsUseNativeImageResolution() {
+    using Access = ScreenshotControllerTestAccess;
+    const snow_shot::storage::ScreenshotSettings settings;
+    cloud_upload_tests::S3Server server;
+    const auto profile = cloud_upload_tests::configuration(server.url());
+    require(settings.setKeepAnnotationsEditableAfterPinningToScreen(false) &&
+                settings.setHiDpiImageScaling(QStringLiteral("200")) &&
+                settings.setImageFormat(QStringLiteral("png")) &&
+                snow_shot::storage::CloudUploadConfigurationSettings().setSettings(
+                    {{profile}, profile.id}),
+            "configure scaled output and flattened follow-up pins");
+    for (auto trigger : {ExportTrigger::ScreenshotPrint, ExportTrigger::ScreenshotAirDrop,
+                         ExportTrigger::ScreenshotUpload}) {
+        require(settings.setExportTasks(trigger, ExportTask::Pin), "enable the follow-up pin");
+        for (const bool scrolling : {false, true}) {
+            QSize exportedSize;
+            ScreenshotPrintService print([&](QWidget*, QImage image, auto completion) {
+                exportedSize = image.size();
+                completion({ScreenshotPrintService::Status::Submitted, {}});
+            });
+            ScreenshotAirDropService share([&](QWidget*, QString path, auto completion) {
+                exportedSize = QImage(path).size();
+                completion({ScreenshotAirDropService::Status::Shared, {}});
+            });
+            ScreenshotController controller;
+            controller.setPrintService(&print);
+            controller.setAirDropService(&share);
+            ScreenshotSelectionParams selection;
+            selection.selection = QRect(10, 12, 80, 50);
+            const auto image = fixture();
+            Access::prepareSelection(controller, image, selection);
+            if (scrolling)
+                Access::prepareScrollingSnapshot(controller, scrollingSnapshot(image));
+            else
+                Access::presentSelection(controller);
+            auto& commands = Access::commands(controller);
+            if (trigger == ExportTrigger::ScreenshotPrint)
+                commands.printSelection();
+            else if (trigger == ExportTrigger::ScreenshotAirDrop)
+                commands.airDropSelection();
+            else
+                commands.uploadSelectionToCloud();
+            waitUntil([] { return visiblePins().size() == 1; }, "follow-up pin becomes ready");
+            if (trigger == ExportTrigger::ScreenshotUpload)
+                exportedSize = QImage::fromData(server.body).size();
+            const auto nativeSize = scrolling ? image.size() : selection.selection.size();
+            require(exportedSize == nativeSize / 2 &&
+                        visiblePins().first()->persistenceSnapshot().image.size() == nativeSize,
+                    "primary output is scaled and the follow-up pin is at source resolution");
+            closePins();
+        }
+        require(settings.setExportTasks(trigger, {}), "clear the follow-up pin");
+    }
+}
+
+void captureExportCancelsQueuedAutoFilter() {
+    using Access = ScreenshotControllerTestAccess;
+    QTemporaryDir directory;
+    const snow_shot::storage::ScreenshotSettings settings;
+    const QString oldDirectory = settings.imageSaveDirectory();
+    const QString oldFileName = settings.autoSaveFilenameFormat();
+    const auto oldTasks = settings.exportTasks(ExportTrigger::ScreenshotSave);
+    const auto restore = qScopeGuard([&] {
+        settings.setImageSaveDirectory(oldDirectory);
+        settings.setAutoSaveFilenameFormat(oldFileName);
+        settings.setExportTasks(ExportTrigger::ScreenshotSave, oldTasks);
+    });
+    require(directory.isValid() && settings.setImageSaveDirectory(directory.path()) &&
+                settings.setAutoSaveFilenameFormat(QStringLiteral("auto-filter-cancel")) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotSave, {}),
+            "isolate the Quick Save output");
+
+    QObject receiver;
+    const auto gate = std::make_shared<QSemaphore>();
+    auto unblock = qScopeGuard([&] { gate->release(); });
+    auto& coordinator = ScreenshotExportCoordinator::shared();
+    const auto blocker = coordinator.submit(
+        &receiver, ScreenshotExportCoordinator::Priority::Foreground,
+        [gate](const auto&) {
+            gate->acquire();
+            return ScreenshotExportTaskResult{};
+        },
+        [](auto) {}, std::numeric_limits<qint64>::max());
+    require(blocker.isValid(), "reserve coordinator memory ahead of detection");
+    ScreenshotController controller;
+    ScreenshotSelectionParams selection;
+    selection.selection = QRect(10, 12, 80, 50);
+    Access::prepareSelection(controller, fixture(), selection);
+    require(Access::presentSelection(controller), "show the capture before running Auto Filter");
+    auto& commands = Access::commands(controller);
+    commands.setCanvasTool(SnowCanvasTool::AutoFilter);
+    auto* filter = controller.findChild<ScreenshotAutoFilterController*>();
+    require(filter && filter->detecting(), "Auto Filter is queued while admission is blocked");
+    commands.quickSaveSelection();
+    require(!filter->detecting(), "capture export cancels the pending detector before teardown");
+    gate->release();
+    unblock.dismiss();
+    waitUntil([&] { return !Access::exportActive(controller); }, "Quick Save completes");
+    require(QFileInfo::exists(directory.filePath(QStringLiteral("auto-filter-cancel.png"))),
+            "detector cancellation preserves the frozen output");
+}
+
+void captureCancellationReleasesNativeDialogs() {
+    using Access = ScreenshotControllerTestAccess;
+    ScreenshotPrintService::Completion nativePrint;
+    ScreenshotAirDropService::Completion nativeShare;
+    int nativeCancels = 0;
+    ScreenshotPrintService printing(
+        [&](QWidget*, QImage, auto done, ScreenshotPrintService::CancelNative& cancelNative) {
+            nativePrint = std::move(done);
+            cancelNative = [&] { ++nativeCancels; };
+        },
+        {}, nullptr);
+    ScreenshotAirDropService sharing(
+        [&](QWidget*, QString, auto done, ScreenshotAirDropService::CancelNative& cancelNative) {
+            nativeShare = std::move(done);
+            cancelNative = [&] { ++nativeCancels; };
+        },
+        nullptr);
+    ScreenshotController controller;
+    controller.setPrintService(&printing);
+    controller.setAirDropService(&sharing);
+    ScreenshotSelectionParams selection;
+    selection.selection = QRect(10, 12, 80, 50);
+    auto& commands = Access::commands(controller);
+    for (const bool print : {true, false}) {
+        for (const bool finishSnapshot : {false, true}) {
+            Access::prepareSelection(controller, fixture(), selection);
+            require(Access::presentSelection(controller), "show the capture before native export");
+            if (print)
+                commands.printSelection();
+            else
+                commands.airDropSelection();
+            require(controller.property("saveDialogOpen").toBool(), "native output blocks input");
+            if (finishSnapshot)
+                waitUntil([&] { return nativePrint || nativeShare; }, "native backend starts");
+            const auto expectedCancels = nativeCancels + (finishSnapshot ? 1 : 0);
+            controller.mcpCancelCapture();
+            require(!controller.property("saveDialogOpen").toBool() &&
+                        printing.busy() == (print && finishSnapshot) && !sharing.busy() &&
+                        nativeCancels == expectedCancels,
+                    "capture cancellation releases input while an active print drains");
+            if (nativePrint)
+                std::exchange(nativePrint, {})({ScreenshotPrintService::Status::Submitted, {}});
+            if (nativeShare)
+                std::exchange(nativeShare, {})({ScreenshotAirDropService::Status::Shared, {}});
+            waitUntil(
+                [&] {
+                    const auto activity =
+                        snow_shot::runtime::RuntimeActivityTracker::shared().snapshot();
+                    return !printing.busy() && activity.activeCount == 0;
+                },
+                "retired native output drains its snapshot work");
+            require(!nativePrint && !nativeShare && !controller.property("saveDialogOpen").toBool(),
+                    "retired snapshot and late callbacks do not reopen the native output");
+        }
+    }
+}
+
+void exportTaskClipboardOrder() {
+    using Clipboard = ScreenshotClipboardService;
+    auto* clipboard = QApplication::clipboard();
+    QObject receiver;
+    const auto earlier = Clipboard::reservePublication();
+    static_cast<void>(Clipboard::deferPublication());
+    auto* mime = new QMimeData;
+    mime->setText(QStringLiteral("pending copy"));
+    bool committed = false;
+    require(Clipboard::commitMimeData(clipboard, &receiver, mime, earlier,
+                                      [&](ScreenshotClipboardCommitResult result) {
+                                          require(result.succeeded() && !result.superseded,
+                                                  "a deferred task must not block an earlier copy");
+                                          committed = true;
+                                      })
+                .isValid(),
+            "queue a pending explicit copy");
+    waitUntil([&] { return committed; }, "an abandoned follow-up leaves the pending copy eligible");
+
+    QTemporaryDir directory;
+    const snow_shot::storage::ScreenshotSettings settings;
+    require(directory.isValid() && settings.setImageSaveDirectory(directory.path()) &&
+                settings.setAutoSaveFilenameFormat(QStringLiteral("clipboard-order")) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotSave, ExportTask::CopyFile) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotPrint, ExportTask::CopyImage),
+            "configure copy follow-ups for saves and prints");
+    const auto restore = qScopeGuard([&] {
+        settings.setExportTasks(ExportTrigger::ScreenshotSave, {});
+        settings.setExportTasks(ExportTrigger::ScreenshotPrint, {});
+    });
+
+    ScreenshotPrintService::Completion submitPrint;
+    ScreenshotPrintService printService(
+        [&](QWidget*, QImage, auto completion) { submitPrint = std::move(completion); });
+    ScreenshotController controller;
+    controller.setPrintService(&printService);
+    ScreenshotSelectionParams selection;
+    selection.selection = QRect(10, 12, 80, 50);
+    auto& commands = ScreenshotControllerTestAccess::commands(controller);
+    QImage newerCopy(3, 2, QImage::Format_RGBA8888);
+    newerCopy.fill(Qt::magenta);
+    newerCopy.setColorSpace(QColorSpace::SRgb);
+    const auto copyNewerImage = [clipboard, &newerCopy] {
+        require(Clipboard::publishImage(clipboard, newerCopy), "publish a newer explicit copy");
+    };
+    const auto hasNewerCopy = [&] {
+        const auto [image, path] = readScreenshotClipboardOutput();
+        return samePixels(image, newerCopy) && path.isEmpty();
+    };
+    const auto idle = [&] {
+        return !ScreenshotControllerTestAccess::exportActive(controller) &&
+               snow_shot::runtime::RuntimeActivityTracker::shared().snapshot().activeCount == 0;
+    };
+
+    ScreenshotControllerTestAccess::prepareSelection(controller, fixture(), selection);
+    commands.quickSaveSelection();
+    require(ScreenshotControllerTestAccess::exportActive(controller),
+            "the earlier Quick Save is still in progress");
+    copyNewerImage();
+    waitUntil(idle, "Quick Save and its clipboard follow-up settle");
+    require(QFileInfo::exists(directory.filePath(QStringLiteral("clipboard-order.png"))) &&
+                hasNewerCopy(),
+            "a late Quick Save writes the file and preserves the newer copy");
+
+    ScreenshotControllerTestAccess::prepareSelection(controller, fixture(), selection);
+    ScreenshotControllerTestAccess::presentSelection(controller);
+    QWidget source;
+    source.show();
+    QWidget modal(&source, Qt::Dialog);
+    modal.setWindowModality(Qt::WindowModal);
+    modal.show();
+    commands.printSelection();
+    waitUntil([&] { return bool(submitPrint); },
+              "an unrelated dialog allows the selection to print");
+    copyNewerImage();
+    std::exchange(submitPrint, {})({ScreenshotPrintService::Status::Submitted, {}});
+    waitUntil([&] { return !printService.busy() && idle(); },
+              "print and its clipboard follow-up settle");
+    require(hasNewerCopy(), "a late print preserves the newer copy");
+}
+
+void exportTaskPinsKeepEditableAnnotations() {
+    using Access = ScreenshotControllerTestAccess;
+    const snow_shot::storage::ScreenshotSettings settings;
+    QTemporaryDir directory;
+    require(directory.isValid() && settings.setImageSaveDirectory(directory.path()) &&
+                settings.setKeepAnnotationsEditableAfterPinningToScreen(true) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotCopy, ExportTask::Pin) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotSave, ExportTask::Pin),
+            "configure editable follow-up pins");
+    const auto restore = qScopeGuard([&] {
+        settings.setKeepAnnotationsEditableAfterPinningToScreen(false);
+        settings.setExportTasks(ExportTrigger::ScreenshotCopy, {});
+        settings.setExportTasks(ExportTrigger::ScreenshotSave, {});
+    });
+
+    ScreenshotController controller;
+    ScreenshotSelectionParams selection;
+    selection.selection = QRect(10, 12, 90, 55);
+    selection.radius = 7;
+    selection.shadowWidth = 4;
+    const auto image = fixture();
+    const auto cropped = ScreenshotResultCompositor::compose(image.copy(selection.selection),
+                                                             selection.resultStyle());
+    for (bool save : {false, true}) {
+        Access::prepareSelection(controller, image, selection);
+        auto& runtime = Access::runtime(controller);
+        require(runtime.clearDocumentPreservingViewports() &&
+                    !runtime.applyAnnotationTransaction(editablePinRectangle(20, 22, Qt::red))
+                         .isEmpty() &&
+                    !runtime.applyAnnotationTransaction(editablePinRectangle(75, 42, Qt::blue))
+                         .isEmpty() &&
+                    runtime.undo(),
+                "capture has editable annotations with undo and redo history");
+        const auto checkpoint = runtime.documentCheckpoint();
+        if (save)
+            Access::commands(controller).quickSaveSelection();
+        else
+            Access::commands(controller).copySelectionToClipboard();
+        // Replace the capture before the follow-up can request its background.
+        QImage next = image;
+        next.fill(Qt::yellow);
+        Access::prepareSelection(controller, next, selection);
+        require(runtime.clearDocumentPreservingViewports(), "replace the live canvas contents");
+        waitUntil(
+            [&] {
+                const auto pins = visiblePins();
+                return pins.size() == 1 && !Access::exportActive(controller) &&
+                       !pins.first()->persistenceSnapshot().image.isNull();
+            },
+            "follow-up pin settles after capture replacement");
+        const auto pin = visiblePins().first()->persistenceSnapshot();
+        SnowCanvasRuntime imported;
+        require(imported.restoreDocumentSession(pin.canvasSession) &&
+                    imported.documentCheckpoint() == checkpoint && imported.canUndo() &&
+                    imported.canRedo() && samePixels(pin.image, cropped),
+                "follow-up pins retain the original clean background and both history stacks");
+        closePins();
+    }
+}
+
+void exportTaskErrorsSurviveCaptureTeardown() {
+    using Access = ScreenshotControllerTestAccess;
+    auto& language = snow_shot::presentation::LanguageManager::instance();
+    language.initialize();
+    const auto restoreLanguage =
+        qScopeGuard([&] { static_cast<void>(language.setLanguage(QStringLiteral("en_US"))); });
+    const snow_shot::storage::ScreenshotSettings settings;
+    require(settings.setExportTasks(ExportTrigger::ScreenshotAirDrop, ExportTask::AutoSave) &&
+                settings.setAutoSaveFilenameFormat(QStringLiteral("{'}")),
+            "force the automatic save to fail after a successful AirDrop");
+    const auto restore =
+        qScopeGuard([&] { settings.setExportTasks(ExportTrigger::ScreenshotAirDrop, {}); });
+    QStringList errors;
+    ScreenshotAirDropService airDrop([](QWidget*, QString, auto completion) {
+        completion({ScreenshotAirDropService::Status::Shared, {}});
+    });
+    ScreenshotController controller;
+    controller.setAirDropService(&airDrop);
+    QObject::connect(&controller, &ScreenshotController::exportTaskFailed, &controller,
+                     [&](const QString& error) { errors.append(error); });
+    ScreenshotSelectionParams selection;
+    selection.selection = QRect(10, 12, 80, 50);
+    const auto* detailText = "The screenshot filename format is invalid";
+    const auto* summaryText = "Automatic screenshot saving failed: %1";
+    QWidget source;
+    source.show();
+    QWidget modal(&source, Qt::Dialog);
+    modal.setWindowModality(Qt::WindowModal);
+    modal.show();
+    for (const auto& locale : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW")}) {
+        require(language.setLanguage(locale), "load the follow-up error locale");
+        const auto detail = QCoreApplication::translate("ScreenshotImageFileService", detailText);
+        const auto summary = QCoreApplication::translate("ScreenshotExportArtifact", summaryText);
+        require(detail != QString::fromLatin1(detailText) &&
+                    summary != QString::fromLatin1(summaryText),
+                "both the summary and the automatic save detail are translated");
+        Access::prepareSelection(controller, fixture(), selection);
+        const QPointer<ScreenshotOverlayWindow> overlay = Access::presentSelection(controller);
+        require(overlay && overlay->isVisible(), "show the capture before AirDrop");
+        Access::commands(controller).airDropSelection();
+        waitUntil([&] { return !errors.isEmpty(); }, "report the failed auto-save after AirDrop");
+        require((!overlay || !overlay->isVisible()) && errors == QStringList{summary.arg(detail)},
+                "a closed capture reports the localized failure once");
+        errors.clear();
+    }
+}
+
+void scopedCopyTasksFollowTheCurrentExport() {
+    using Access = ScreenshotControllerTestAccess;
+    namespace storage = snow_shot::storage;
+    auto& appStorage = storage::ApplicationStorage::instance();
+    const auto previousPolicy = appStorage.captureHistoryPolicy();
+    auto policy = previousPolicy;
+    policy.mode = storage::CaptureHistoryMode::Full;
+    const storage::ScreenshotSettings settings;
+    QTemporaryDir output;
+    const auto trigger = ExportTrigger::ScreenshotCopy;
+    require(
+        output.isValid() && appStorage.requestCaptureHistoryPolicyAsync(policy).get().success &&
+            settings.setImageSaveDirectory(output.path()) &&
+            settings.setAutoSaveFilenameFormat(QStringLiteral("scrolling")) &&
+            settings.setImageFormat(QStringLiteral("png")) &&
+            settings.setSelectedExportTaskIds(trigger, {QStringLiteral("auto_save.scrolling"),
+                                                        QStringLiteral("pin_to_screen.normal")}),
+        "configure distinct scrolling and normal copy tasks");
+    const auto restore = qScopeGuard([&] {
+        settings.setExportTasks(trigger, {});
+        require(appStorage.requestCaptureHistoryPolicyAsync(previousPolicy).get().success,
+                "restore the capture history policy after testing scoped copy tasks");
+    });
+
+    ScreenshotSelectionParams selection;
+    selection.selection = QRect(10, 12, 80, 50);
+    QString recordId;
+    {
+        ScreenshotController controller;
+        Access::prepareSelection(controller, fixture(), selection);
+        Access::prepareScrollingSnapshot(controller, scrollingSnapshot(fixture()));
+        const auto revision = appStorage.captureHistory().recordsSnapshot().revision;
+        Access::commands(controller).copySelectionToClipboard();
+        waitUntil(
+            [&] {
+                return !Access::exportActive(controller) &&
+                       appStorage.captureHistory().recordsSnapshot().revision > revision &&
+                       QFileInfo::exists(output.filePath(QStringLiteral("scrolling.png")));
+            },
+            "scrolling copy saves its file and history entry");
+        const auto record = appStorage.captureHistory().records().front();
+        require(record.scrolling == true && visiblePins().isEmpty(),
+                "live scrolling copy skips the normal pin");
+        recordId = record.id;
+    }
+
+    ScreenshotController editor;
+    ScreenshotSelectionParams live;
+    live.selection = QRect(1, 1, 10, 10);
+    Access::prepareSelection(editor, fixture(), live);
+    auto& history = Access::history(editor);
+    require(history.navigateToRecord(recordId),
+            "open the scrolling record in the screenshot editor");
+    waitUntil([&] { return !history.navigationInProgress(); }, "history editor finishes loading");
+    require(Access::selection(editor).pixelSelection() == selection.selection,
+            "the editor restored the saved selection");
+    Access::commands(editor).copySelectionToClipboard();
+    waitUntil([&] { return !Access::exportActive(editor) && !visiblePins().isEmpty(); },
+              "copying the history entry pins it");
+    require(visiblePins().size() == 1 && QDir(output.path()).entryList(QDir::Files).size() == 1,
+            "a history editor copy runs the normal pin and skips scrolling auto-save");
+    closePins();
+}
+
+void scopedDirectCopyTasksFollowTheTarget() {
+    using namespace snow_shot::presentation;
+    namespace storage = snow_shot::storage;
+    auto& appStorage = storage::ApplicationStorage::instance();
+    const auto previousPolicy = appStorage.captureHistoryPolicy();
+    auto policy = previousPolicy;
+    policy.mode = storage::CaptureHistoryMode::Disabled;
+    const storage::ScreenshotSettings settings;
+    const auto trigger = ExportTrigger::ScreenshotCopy;
+    const auto previousTasks = settings.selectedExportTaskIds(trigger);
+    const auto previousDirectory = settings.imageSaveDirectory();
+    const auto previousFilename = settings.autoSaveFilenameFormat();
+    const auto previousFormat = settings.imageFormat();
+    const auto previousCopyFile = settings.copyImageFileToClipboard();
+    const auto previousShutter = settings.shutterSoundTargets();
+    const auto restore = qScopeGuard([&] {
+        settings.setSelectedExportTaskIds(trigger, previousTasks);
+        settings.setImageSaveDirectory(previousDirectory);
+        settings.setAutoSaveFilenameFormat(previousFilename);
+        settings.setImageFormat(previousFormat);
+        settings.setCopyImageFileToClipboard(previousCopyFile);
+        settings.setShutterSoundTargets(previousShutter);
+        require(appStorage.requestCaptureHistoryPolicyAsync(previousPolicy).get().success,
+                "restore the capture history policy after testing scoped direct copy tasks");
+    });
+    QTemporaryDir output;
+    require(output.isValid() && appStorage.requestCaptureHistoryPolicyAsync(policy).get().success &&
+                settings.setImageSaveDirectory(output.path()) &&
+                settings.setAutoSaveFilenameFormat(QStringLiteral("direct-monitor")) &&
+                settings.setImageFormat(QStringLiteral("png")) &&
+                settings.setCopyImageFileToClipboard(false) &&
+                settings.setShutterSoundTargets({}) &&
+                settings.setSelectedExportTaskIds(trigger,
+                                                  {QStringLiteral("pin_to_screen.focused_window"),
+                                                   QStringLiteral("auto_save.current_monitor")}),
+            "configure independent direct capture tasks");
+
+    DirectCaptureController controller;
+    DirectCaptureControllerTestAccess::setFrameAcquirer(
+        controller, [](const DirectCaptureRequest& request) {
+            require(!QThread::isMainThread() && request.apiMode == capture::ScreenshotApiMode::Auto,
+                    "the default API preference must reach acquisition unresolved on its worker");
+            DirectCaptureFrame frame;
+            frame.image = QImage(9, 7, QImage::Format_RGBA8888);
+            frame.image.fill(request.target == DirectCaptureTarget::FocusedWindow ? Qt::red
+                                                                                  : Qt::blue);
+            frame.physicalBounds = QRect(QPoint(), frame.image.size());
+            frame.logicalBounds = frame.physicalBounds;
+            return frame;
+        });
+    QList<QColor> pins;
+    QStringList errors;
+    QObject::connect(
+        &controller, &DirectCaptureController::pinRequested, &controller,
+        [&](const QImage& image, const QRect&) { pins.append(image.pixelColor(0, 0)); });
+    QObject::connect(&controller, &DirectCaptureController::operationFailed, &controller,
+                     [&](const QString& error, bool) { errors.append(error); });
+
+    controller.captureFocusedWindow();
+    waitUntil([&] { return !controller.blocksApplicationUpdate(); },
+              "focused window copy finishes");
+    require(errors.isEmpty() && pins == QList<QColor>{Qt::red} &&
+                readScreenshotClipboardOutput().image.pixelColor(0, 0) == QColor(Qt::red),
+            "focused window capture copies and pins the red frame");
+
+    const auto path = output.filePath(QStringLiteral("direct-monitor.png"));
+    controller.captureCurrentMonitor();
+    waitUntil([&] { return !controller.blocksApplicationUpdate() && QFileInfo::exists(path); },
+              "current monitor copy finishes and auto-saves");
+    require(errors.isEmpty() && pins == QList<QColor>{Qt::red} &&
+                readScreenshotClipboardOutput().image.pixelColor(0, 0) == QColor(Qt::blue) &&
+                QImage(path).pixelColor(0, 0) == QColor(Qt::blue) &&
+                QDir(output.path()).entryList(QDir::Files).size() == 1,
+            "current monitor capture copies and saves the blue frame");
+}
+
+void userExportTasks() {
+    namespace storage = snow_shot::storage;
+    QTemporaryDir directory;
+    cloud_upload_tests::S3Server server;
+    server.hold = true;
+    const auto profile = cloud_upload_tests::configuration(server.url());
+    const storage::ScreenshotSettings settings;
+    require(directory.isValid() &&
+                storage::CloudUploadConfigurationSettings().setSettings({{profile}, profile.id}) &&
+                settings.setSelectedExportTaskIds(ExportTrigger::ScreenshotSave,
+                                                  {QStringLiteral("copy_file.normal"),
+                                                   QStringLiteral("pin_to_screen"),
+                                                   QStringLiteral("pin_to_screen.normal"),
+                                                   QStringLiteral("upload_to_cloud.normal")}) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotPin, ExportTask::AutoSave) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotCopy, ExportTask::AutoSave) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotUpload, ExportTask::AutoSave) &&
+                settings.setImageSaveDirectory(directory.path()) &&
+                settings.setHiDpiImageScaling(QStringLiteral("200")) &&
+                settings.setImageFormat(QStringLiteral("jpeg")) && settings.setImageQuality(38) &&
+                settings.setAutoSaveFilenameFormat(QStringLiteral("saved-view")) &&
+                settings.setCopyImageFileToClipboard(true),
+            "configure three independent post-save tasks");
+    auto& appStorage = storage::ApplicationStorage::instance();
+    auto policy = appStorage.captureHistory().policy();
+    policy.mode = snow_shot::storage::CaptureHistoryMode::Disabled;
+    require(appStorage.requestCaptureHistoryPolicy(policy), "isolate disk outputs");
+    ScreenshotController controller;
+    ScreenshotSelectionParams selection;
+    selection.selection = QRect(10, 12, 80, 50);
+    const auto image = fixture();
+    ScreenshotControllerTestAccess::prepareSelection(controller, image, selection);
+    ScreenshotControllerTestAccess::commands(controller).quickSaveSelection();
+    waitUntil([&] { return !ScreenshotControllerTestAccess::exportActive(controller); },
+              "primary save completes");
+    ScreenshotControllerTestAccess::prepareSelection(controller, fixture(), selection);
+    const auto copiedFilePath = [] {
+        // File-only copies use the Qt clipboard with the offscreen platform plugin.
+        const auto* mime = QApplication::clipboard()->mimeData();
+        return mime && !mime->hasImage() && mime->urls().size() == 1
+                   ? mime->urls().front().toLocalFile()
+                   : QString{};
+    };
+    waitUntil(
+        [&] {
+            return server.count == 1 && visiblePins().size() == 1 && !copiedFilePath().isEmpty();
+        },
+        "all selected follow-up tasks complete across a new capture");
+    const auto path = copiedFilePath();
+    QFile saved(path);
+    require(
+        saved.open(QIODevice::ReadOnly) && saved.readAll() == server.body &&
+            QFileInfo(path).absolutePath() == directory.path() &&
+            QImage(path).size() == QSize(40, 25) &&
+            server.headers.toLower().contains("content-type: image/jpeg"),
+        "Copy file publishes only the new export and the server receives its exact resized JPEG");
+    require(editablePinImage(*visiblePins().first()).size() == selection.selection.size(),
+            "the post-save pin keeps native resolution");
+    for (auto* socket : server.server.findChildren<QTcpSocket*>()) {
+        require(socket->state() == QAbstractSocket::ConnectedState,
+                "new capture preserves pending background upload");
+        socket->write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        socket->disconnectFromHost();
+    }
+    waitUntil([&] { return !controller.findChild<ScreenshotCloudUploadJob*>(); },
+              "background upload completes");
+    require(copiedFilePath() == path && QDir(directory.path()).entryList(QDir::Files).size() == 1,
+            "background uploads preserve the clipboard and follow-up pins and uploads never run "
+            "another row");
+    closePins();
+    controller.mcpCopySelectionToClipboard();
+    waitUntil([&] { return !ScreenshotControllerTestAccess::exportActive(controller); },
+              "automation copy completes");
+    require(QDir(directory.path()).entryList(QDir::Files).size() == 1,
+            "automation exports skip user-defined follow-ups");
+}
+
 } // namespace
+
+#ifdef Q_OS_MACOS
+namespace {
+void screenshotSessionFocusRouting() {
+    using namespace snow_shot::platform::macos;
+    struct Background final : ScreenshotBackgroundWindow {
+        Background(ScreenshotController& controller, int& suppressions, int& restorations)
+            : controller(controller), suppressions(suppressions), restorations(restorations) {}
+        void suppress() override {
+            ++suppressions;
+        }
+        void restoreBehind() override {
+            require(controller.captureAvailable(), "background must follow presentation teardown");
+            ++restorations;
+        }
+        ScreenshotController& controller;
+        int& suppressions;
+        int& restorations;
+    };
+    struct Target final : ScreenshotFocusTarget {
+        Target(ScreenshotController& controller, int& restores, int& live)
+            : controller(controller), restores(restores), live(live) {
+            ++this->live;
+        }
+        ~Target() override {
+            --live;
+        }
+        bool canRestore() const override {
+            return true;
+        }
+        bool isExternalApplication() const override {
+            return true;
+        }
+        void restore() override {
+            require(controller.captureAvailable(), "focus must return only after session teardown");
+            ++restores;
+        }
+        ScreenshotController& controller;
+        int& restores;
+        int& live;
+    };
+    QTemporaryDir output;
+    require(output.isValid(), "focus routing needs isolated output storage");
+    const snow_shot::storage::ScreenshotSettings settings;
+    require(settings.setImageSaveDirectory(output.path()) &&
+                settings.setLastManualSaveDirectory(output.path()) &&
+                settings.setSaveAsFileDialog(QStringLiteral("system")) &&
+                settings.setShowSaveResult(false) &&
+                settings.setExportTasks(ExportTrigger::ScreenshotPin, {}),
+            "focus routing must isolate save and pin settings");
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+    for (int action = 0; action < 8; ++action) {
+        int restores = 0;
+        int live = 0;
+        int suppressions = 0;
+        int backgroundRestores = 0;
+        {
+            ScreenshotController controller;
+            ScreenshotSelectionParams selection;
+            selection.selection = QRect(0, 0, 100, 60);
+            ScreenshotControllerTestAccess::prepareSelection(controller, fixture(), selection);
+            ScreenshotControllerTestAccess::installSessionFocus(
+                controller, [&] { return std::make_unique<Target>(controller, restores, live); },
+                std::make_unique<ScreenshotBackgroundWindowGuard>(
+                    ScreenshotBackgroundWindowGuard::Ports{[&] {
+                                                               return std::make_unique<Background>(
+                                                                   controller, suppressions,
+                                                                   backgroundRestores);
+                                                           },
+                                                           [] { return true; }}));
+            auto* overlay = ScreenshotControllerTestAccess::presentSelection(controller);
+            // Exercise the actual overlay's frozen/live-desktop transitions without
+            // acquiring frames or requiring Screen Recording permission offscreen.
+            for (bool scrolling : {true, false, true, false}) {
+                overlay->setScrollingCaptureMode(scrolling);
+                QCoreApplication::processEvents();
+                require(suppressions == 1 && backgroundRestores == 0,
+                        "scrolling and return to editing must retain background suppression");
+            }
+            auto& commands = ScreenshotControllerTestAccess::commands(controller);
+            if (action == 0) {
+                ScreenshotControllerTestAccess::prepareScrollingSnapshot(
+                    controller, scrollingSnapshot(fixture()));
+                commands.setScrollingScreenshotAutoScroll(false);
+                commands.setMoveTool();
+                QCoreApplication::processEvents();
+                require(suppressions == 1 && backgroundRestores == 0 &&
+                            !controller.captureAvailable(),
+                        "stopping the scrolling controller must retain the capture's lease");
+            }
+            switch (action) {
+            case 0:
+                controller.mcpCancelCapture();
+                controller.mcpCancelCapture();
+                break;
+            case 1:
+                ScreenshotControllerTestAccess::commands(controller).copySelectionToClipboard();
+                break;
+            case 2:
+                commands.quickSaveSelection();
+                break;
+            case 3:
+            case 4: {
+                bool dialogHandled = false;
+                QTimer closeDialog;
+                closeDialog.setInterval(10);
+                QObject::connect(&closeDialog, &QTimer::timeout, &controller, [&] {
+                    for (auto* widget : QApplication::topLevelWidgets()) {
+                        auto* dialog = qobject_cast<QFileDialog*>(widget);
+                        if (!dialog || !dialog->isVisible())
+                            continue;
+                        closeDialog.stop();
+                        dialogHandled = true;
+                        if (action == 3) {
+                            dialog->selectFile(output.filePath(QStringLiteral("manual.png")));
+                            QMetaObject::invokeMethod(dialog, "accept", Qt::QueuedConnection);
+                        } else {
+                            dialog->reject();
+                        }
+                        return;
+                    }
+                });
+                closeDialog.start();
+                commands.saveSelectionToFile();
+                require(dialogHandled, "manual save must exercise the real file dialog");
+                if (action == 4) {
+                    QCoreApplication::processEvents();
+                    require(restores == 0 && live == 1 && !controller.captureAvailable(),
+                            "cancelling Save must retain the session and its original target");
+                    controller.mcpCancelCapture();
+                }
+                break;
+            }
+            case 5:
+                ScreenshotControllerTestAccess::commands(controller).pinSelectionToScreen();
+                break;
+            case 6:
+                commands.startScreenRecording();
+                break;
+            case 7:
+                break; // Destruction of an active session must not reactivate another app.
+            }
+            if (action < 7) {
+                waitUntil([&] { return live == 0; },
+                          "terminal action must release its focus target");
+                require(restores == (action < 5 ? 1 : 0),
+                        "copy/save/cancel restore focus; pin/recording preserve destination focus");
+                waitUntil([&] { return !ScreenshotControllerTestAccess::exportActive(controller); },
+                          "focus fixture export must settle");
+                QCoreApplication::processEvents();
+                require(restores == (action < 5 ? 1 : 0),
+                        "late export completion must not restore focus again");
+                require(backgroundRestores == 1,
+                        "all terminal actions must restore background visibility once");
+            }
+        }
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QCoreApplication::processEvents();
+        require(live == 0 && (action != 7 || restores == 0),
+                "shutdown must discard the target and pending restoration");
+        require(action != 7 || backgroundRestores == 0,
+                "shutdown must release the lease without showing the main window");
+        closePins();
+    }
+}
+} // namespace
+#endif
 
 int runScreenshotControllerClipboardTests(int argc, char** argv) {
     QStandardPaths::setTestModeEnabled(true);
@@ -213,8 +3771,10 @@ int runScreenshotControllerClipboardTests(int argc, char** argv) {
     adqt::widgets::initializePlatformCompatibility(application);
     QTemporaryDir directory;
     auto& storage = snow_shot::storage::ApplicationStorage::instance();
-    require(directory.isValid() &&
-                storage.initialize({directory.path(), directory.path(), 60000}).success,
+    snow_shot::storage::StorageInitializationOptions options{directory.path(), directory.path(),
+                                                             60000};
+    options.isolateAuxiliaryStorage = true;
+    require(directory.isValid() && storage.initialize(options).success,
             "clipboard controller tests need isolated storage");
     const snow_shot::storage::PinToScreenSettings settings;
     require(settings.setAutomaticTextRecognition(false) &&
@@ -222,6 +3782,364 @@ int runScreenshotControllerClipboardTests(int argc, char** argv) {
                 settings.setShowBorderByDefault(true) && settings.setShowShadowByDefault(false),
             "clipboard controller settings must be isolated and deterministic");
     static_cast<void>(snow_shot::presentation::styles::ThemeManager::instance());
+    if (application.arguments().contains(QStringLiteral("--global-mouse-release-only"))) {
+        const auto shutdown = qScopeGuard([&] { storage.shutdown(); });
+        earlyGlobalReleaseUsesCapturedPixelsBeforeShowing();
+        globalReleaseUsesModifiersPressedSinceTheLastMovement();
+        return EXIT_SUCCESS;
+    }
+    if (application.arguments().contains(QStringLiteral("--export-tasks"))) {
+        captureExportCancelsQueuedAutoFilter();
+        captureCancellationReleasesNativeDialogs();
+        exportTaskClipboardOrder();
+        exportTaskPinsKeepEditableAnnotations();
+        exportTaskErrorsSurviveCaptureTeardown();
+        scopedCopyTasksFollowTheCurrentExport();
+        scopedDirectCopyTasksFollowTheTarget();
+        userExportTasks();
+        storage.shutdown();
+        return EXIT_SUCCESS;
+    }
+    const bool resultCopy =
+        application.arguments().contains(QStringLiteral("--recognition-result-copy-only"));
+    if (resultCopy ||
+        application.arguments().contains(QStringLiteral("--ocr-copy-shortcut-only"))) {
+        const auto shutdown = qScopeGuard([&] { storage.shutdown(); });
+#if SNOW_SHOT_ENABLE_QR_RECOGNITION
+        require(snow_shot::storage::ScreenshotSettings().setAutoRecognizeQrCode(false),
+                "OCR copy coverage uses only the seeded text recognition result");
+#endif
+        if (resultCopy) {
+            captureResultCopyEntryPoints(directory.path());
+#if SNOW_SHOT_ENABLE_DOCUMENT_RECOGNITION
+            captureDocumentCopyDetaches();
+#endif
+#if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+            captureTranslationImageCopyDetaches(directory.path());
+#ifdef Q_OS_WIN
+            captureTranslationImageCopyDetaches(directory.path(), /*clipboardBusy=*/true);
+#endif
+#endif
+        } else {
+            localOcrCopyShortcut(directory.path());
+        }
+        return EXIT_SUCCESS;
+    }
+    if (application.arguments().contains(QStringLiteral("--ocr-copy-workflows-only"))) {
+        const auto shutdown = qScopeGuard([&] { storage.shutdown(); });
+#if SNOW_SHOT_ENABLE_QR_RECOGNITION
+        require(snow_shot::storage::ScreenshotSettings().setAutoRecognizeQrCode(false),
+                "Quick OCR coverage isolates the text recognition command");
+#endif
+        oversizedQuickOcrReportsPixelLimit(directory.path());
+        copyAndEndWorkflowsSkipTextBackgrounds(directory.path());
+        return EXIT_SUCCESS;
+    }
+    if (application.arguments().contains(QStringLiteral("--selection-priority-only"))) {
+        const auto shutdown = qScopeGuard([&] { storage.shutdown(); });
+        ScreenshotController controller;
+        clipboardPinPrefersActiveScreenshotSelection(controller);
+        return EXIT_SUCCESS;
+    }
+    if (application.arguments().contains(QStringLiteral("--system-notification-window-tests"))) {
+        using namespace snow_shot::presentation;
+        using Status = snow_shot::platform::SystemNotificationResult::Status;
+        const auto shutdown = qScopeGuard([&] { storage.shutdown(); });
+        LanguageManager::instance().initialize();
+        styles::ThemeManager::instance().initialize(application);
+        snow_shot::app::ApplicationController controller(application);
+        auto* tray = controller.findChild<SystemTrayController*>();
+        require(tray, "the application owns a tray notification controller");
+
+        const auto findMainWindow = []() -> MainWindow* {
+            for (auto* widget : QApplication::topLevelWidgets()) {
+                if (auto* window = qobject_cast<MainWindow*>(widget))
+                    return window;
+            }
+            return nullptr;
+        };
+        const auto reportDelivery = [&] {
+            const snow_shot::platform::SystemNotificationRequest request{
+                QStringLiteral("Recording export completed"), QStringLiteral("fixture.mp4")};
+            for (auto status : {Status::Unavailable, Status::Denied, Status::Failed})
+                emit tray->notificationDeliveryFinished(request, {status, {}});
+            QCoreApplication::processEvents();
+        };
+
+        reportDelivery();
+        require(!findMainWindow(), "rejected notifications must not create the main window");
+        controller.showMainWindow();
+        auto* window = findMainWindow();
+        require(window && window->isVisible(), "the main window opens on request");
+        window->hide();
+        reportDelivery();
+        require(!window->isVisible(), "rejected notifications must not show the hidden window");
+
+        controller.showMainWindow();
+        int activations = 0;
+        QObject::connect(window, &MainWindow::aboutToShowAndActivate, &controller,
+                         [&] { ++activations; });
+        const auto messages = window->findChildren<adqt::widgets::AdMessageHandle*>().size();
+        reportDelivery();
+        require(activations == 0, "rejected notifications must not activate the visible window");
+        require(window->findChildren<adqt::widgets::AdMessageHandle*>().size() == messages,
+                "rejected notifications must not show messages in the visible window");
+        return EXIT_SUCCESS;
+    }
+    if (application.arguments().contains(QStringLiteral("--stitching-image-editing-only"))) {
+        using namespace snow_shot::presentation;
+        const auto shutdown = qScopeGuard([&] { storage.shutdown(); });
+        require(storage.configuration().setValues({{QStringLiteral("mcp/enabled"), false},
+                                                   {QStringLiteral("tray/enabled"), false}}),
+                "isolate the application stitching smoke test");
+        LanguageManager::instance().initialize();
+        styles::ThemeManager::instance().initialize(application);
+        snow_shot::app::ApplicationController controller(application);
+        controller.showMainWindow();
+        MainWindow* mainWindow = nullptr;
+        for (auto* widget : QApplication::topLevelWidgets()) {
+            if (auto* window = qobject_cast<MainWindow*>(widget))
+                mainWindow = window;
+        }
+        require(mainWindow, "the app exposes the history stitching entry point");
+        mainWindow->screenshotHistoryStitchImagesRequested({});
+        auto* stitching = controller.findChild<ImageStitchingWindowCoordinator*>();
+        require(stitching && stitching->window(), "the app presents the stitching window");
+        auto* window = stitching->window();
+        auto stitchingSettings = window->document()->settings();
+        stitchingSettings.background = Qt::transparent;
+        window->document()->setSettings(stitchingSettings);
+        const auto source = fixture();
+        const auto id = window->document()->append(source, QStringLiteral("fixture"));
+        auto* edit = window->modal()->footerWidget()->findChild<QPushButton*>(
+            QStringLiteral("collageImageEditing"));
+        require(id && edit && edit->isEnabled(), "a static result enables the editing action");
+        edit->click();
+
+        auto* editing = controller.findChild<ImageEditingWindowCoordinator*>();
+        require(editing && editing->windows().size() == 1 && editing->windows().first(),
+                "the app creates an independent editor on click");
+        auto* editor = editing->windows().first().data();
+        waitUntil([&] { return !editor->loading(); }, "the app editor loads the stitching result");
+        require(editor->modal()->isOpen() && editor->document()->image() == source,
+                "the result is loaded as the visible editor document");
+        require(window->modal()->isOpen() && window->document()->rotate(id, true) &&
+                    editor->document()->image() == source,
+                "the original stitching window stays open and independently editable");
+        std::cout << "Stitching image editing app smoke test passed\n";
+        return EXIT_SUCCESS;
+    }
+#if SNOW_SHOT_ENABLE_DOCUMENT_RECOGNITION
+    if (application.arguments().contains(QStringLiteral("--document-save-shutdown-tests"))) {
+        const auto shutdown = qScopeGuard([&] { storage.shutdown(); });
+        documentQuickSaveCancelsOnShutdown(directory.path());
+        return EXIT_SUCCESS;
+    }
+#endif
+    if (application.arguments().contains(QStringLiteral("--history-pin-admission-tests"))) {
+        const auto shutdown = qScopeGuard([&] { storage.shutdown(); });
+        historyPinAccountsForDecodeBeforeDelivery();
+        return EXIT_SUCCESS;
+    }
+    if (application.arguments().contains(QStringLiteral("--mcp-scrolling-admission-tests"))) {
+        const auto shutdown = qScopeGuard([&] { storage.shutdown(); });
+        scrollingMcpExportCompletesWhenMaterializationIsRejected();
+        scrollingMcpExportCompletesWhenSnapshotIsCancelled();
+        return EXIT_SUCCESS;
+    }
+    if (application.arguments().contains(QStringLiteral("--mcp-selection-admission-tests"))) {
+        const auto shutdown = qScopeGuard([&] { storage.shutdown(); });
+        try {
+            mcpSelectionPreservesLiveInputTransactions();
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return EXIT_FAILURE;
+        }
+        return EXIT_SUCCESS;
+    }
+#if SNOW_SHOT_ENABLE_LATEX_RECOGNITION
+    if (application.arguments().contains(QStringLiteral("--formula-only"))) {
+        {
+            ScreenshotController controller;
+            clipboardFormulasPinAsImages(controller);
+        }
+        QApplication::clipboard()->clear();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        storage.shutdown();
+        return EXIT_SUCCESS;
+    }
+#endif
+    if (application.arguments().contains(QStringLiteral("--hidpi-scaling-tests"))) {
+        scrollingCopyUsesHiDpiScalingWithEveryFileOption();
+        hiDpiScalingAffectsOnlyCopiedAndSavedOutputs();
+        pinOutputsUseHiDpiScaling();
+        QApplication::clipboard()->clear();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        storage.shutdown();
+        return EXIT_SUCCESS;
+    }
+    if (application.arguments().contains(QStringLiteral("--recognition-image-outputs-tests"))) {
+        const auto shutdown = qScopeGuard([&] { storage.shutdown(); });
+        recognitionImageOutputsMatch(directory.path());
+        systemSaveFreezesCaptureAndHistory(directory.path());
+        followUpPinsUseNativeImageResolution();
+        return EXIT_SUCCESS;
+    }
+    if (application.arguments().contains(QStringLiteral("--controller-reselection-tests"))) {
+        const auto shutdown = qScopeGuard([&] { storage.shutdown(); });
+        captureActionsChooseToolBeforeFirstPresentation(directory.path());
+        queuedRecognitionDoesNotOverrideReselection(directory.path());
+#if SNOW_SHOT_ENABLE_QR_RECOGNITION
+        automaticQrWaitsForStableConfirmation();
+#endif
+        recognitionWindowsFollowSelectionTransitions(directory.path());
+        return EXIT_SUCCESS;
+    }
+#ifdef Q_OS_MACOS
+    if (application.arguments().contains(QStringLiteral("--session-focus-tests"))) {
+        const auto shutdown = qScopeGuard([&] { storage.shutdown(); });
+        screenshotSessionFocusRouting();
+        return 0;
+    }
+#endif
+    if (application.arguments().contains(QStringLiteral("--shell-file-startup-tests"))) {
+        const auto shutdown = qScopeGuard([&] { storage.shutdown(); });
+        auto& configuration = storage.configuration();
+        QMap<QString, QJsonValue> isolated{
+            {QStringLiteral("tray/enabled"), false},
+            {QStringLiteral("mcp/enabled"), false},
+            {QStringLiteral("updates/mode"), QStringLiteral("manual")}};
+        const auto snapshot = configuration.snapshot();
+        for (auto it = snapshot.cbegin(); it != snapshot.cend(); ++it) {
+            if (it.key().startsWith(QStringLiteral("global_shortcuts/")) && it.value().isArray())
+                isolated.insert(it.key(), QJsonArray{});
+            if (it.key().startsWith(QStringLiteral("global_mouse/")) && it.value().isObject())
+                isolated.insert(it.key(), QJsonObject{});
+        }
+        require(configuration.setValues(isolated),
+                "startup fixture disables global input and updates");
+        snow_shot::presentation::LanguageManager::instance().initialize();
+        snow_shot::presentation::styles::ThemeManager::instance().initialize(application);
+        const auto path = directory.filePath(QStringLiteral("startup.png"));
+        const auto source = fixture();
+        require(source.save(path, "PNG"), "write shell startup fixture");
+        for (const auto& selected : {path, directory.filePath(QStringLiteral("missing.png")),
+                                     QStringLiteral("relative.png")}) {
+            snow_shot::app::ApplicationController controller(application);
+            int maintenance = 0;
+            controller.start(snow_shot::app::shellImageLaunchArguments({selected}), [&] {
+                ++maintenance;
+                if (selected == path) {
+                    const auto pins = visiblePins();
+                    require(pins.size() == 1 &&
+                                pins.first()
+                                    ->automationState()
+                                    .value(QStringLiteral("ready"))
+                                    .toBool() &&
+                                pins.first()->persistenceSnapshot().image == source,
+                            "startup maintenance runs only after the requested content frame");
+                }
+            });
+            require(maintenance == 0,
+                    "maintenance does not delay dispatch or run in the launch stack");
+            waitUntil([&] { return maintenance == 1; },
+                      "startup resumes after presentation or failure");
+            controller.start({}, [&] { ++maintenance; });
+            require(maintenance == 1, "startup maintenance runs only once");
+            closePins();
+        }
+#ifdef Q_OS_WIN
+        {
+            const auto previousLocal = qgetenv("LOCALAPPDATA");
+            qputenv("LOCALAPPDATA", directory.path().toUtf8());
+            const auto restoreLocal = qScopeGuard([&] { qputenv("LOCALAPPDATA", previousLocal); });
+            const QDir batches(directory.filePath(QStringLiteral("SnowShot/ExplorerSelections")));
+            require(batches.mkpath(QStringLiteral(".")), "create an isolated Explorer inbox");
+            snow_shot::app::ApplicationController controller(application);
+            const auto submitStitch = [&](const QStringList& paths) {
+                const auto token = QUuid::createUuid().toString();
+                QFile batch(batches.filePath(token));
+                require(batch.open(QIODevice::WriteOnly), "write Explorer selection");
+                QTextStream stream(&batch);
+                stream.setEncoding(QStringConverter::Utf16LE);
+                stream << "2\n";
+                for (const auto& item : paths)
+                    stream << item << '\n';
+                stream.flush();
+                batch.close();
+                controller.handleLaunchRequest({QStringLiteral("--explorer-selection"), token});
+                require(!batch.exists(), "consume the batch exactly once");
+            };
+            submitStitch({path, directory.filePath(QStringLiteral("notes.md")),
+                          directory.filePath(QStringLiteral("missing.png")), path});
+            auto* stitching =
+                controller.findChild<snow_shot::presentation::ImageStitchingWindowCoordinator*>();
+            require(stitching && stitching->window(), "Explorer dispatch opens stitching");
+            auto* window = stitching->window();
+            waitUntil([&] { return window->document()->items().size() == 2; },
+                      "mixed Explorer batch loads all readable images into one document");
+            submitStitch({path});
+            waitUntil([&] { return window->document()->items().size() == 3; },
+                      "another Explorer selection appends to the same open document");
+        }
+#endif
+        {
+            ScreenshotController controller;
+            int completed = 0;
+            controller.pinFilesToScreen({path}, [&] { ++completed; });
+            waitUntil([&] { return completed == 1; }, "first shell pin finishes");
+            require(settings.setDuplicateContentAction(QStringLiteral("none")),
+                    "consume duplicates");
+            controller.pinFilesToScreen({path}, [&] { ++completed; });
+            waitUntil([&] { return completed == 2; }, "duplicate also finishes the launch");
+            require(visiblePins().size() == 1, "duplicate completion creates no second window");
+            controller.pinFilesToScreen({}, [&] { ++completed; });
+            require(completed == 3, "empty launches also finish");
+            closePins();
+        }
+        return EXIT_SUCCESS;
+    }
+    if (application.arguments().contains(QStringLiteral("--image-editor-pin-tests"))) {
+        const auto shutdown = qScopeGuard([&] { storage.shutdown(); });
+        ScreenshotController controller;
+        snow_shot::presentation::ImageEditingServices services;
+        services.pin = [&controller](QImage image, auto completion) {
+            ScreenshotClipboardContent content;
+            content.image = std::move(image);
+            return controller.mcpPinContent(std::move(content), std::move(completion));
+        };
+        snow_shot::presentation::ImageEditingWindow editor(std::move(services));
+        snow_shot::presentation::ImageEditingSource source;
+        source.image = fixture();
+        source.canvasRect = QRectF(QPointF(), QSizeF(source.image.size()));
+        editor.present(source);
+        require(editor.document()->crop(
+                    snow_shot::presentation::ImageEditingDocument::CropAxis::Rows, 4, 12),
+                "editor controller fixture contains a cropped image");
+        const auto expected = editor.document()->image();
+        int exports = 0;
+        QObject::connect(&editor, &snow_shot::presentation::ImageEditingWindow::exportFinished,
+                         &editor, [&](bool success) {
+                             require(success, "editor image pins through the controller");
+                             ++exports;
+                         });
+        editor.palette()->pinRequested();
+        waitUntil([&] { return exports == 1 && visiblePins().size() == 1; },
+                  "edited image creates its own pinned window");
+        const auto first = visiblePins().first()->persistenceSnapshot();
+        require(first.image == expected && editor.modal()->isOpen() && !editor.dirty() &&
+                    source.image == fixture(),
+                "controller pins edited pixels without closing the editor or changing its source");
+        editor.palette()->pinRequested();
+        waitUntil([&] { return exports == 2 && visiblePins().size() == 2; },
+                  "a second editor activation creates a separate pin");
+        require(visiblePins()[0]->persistenceSnapshot().id !=
+                    visiblePins()[1]->persistenceSnapshot().id,
+                "successive editor pins have independent persistent identities");
+        editor.shutdown();
+        closePins();
+        return EXIT_SUCCESS;
+    }
     if (application.arguments().contains(QStringLiteral("--automatic-selection-tests"))) {
         canvas_automatic_selection_test::exercise([](auto verify) {
             ScreenshotController controller;
@@ -244,10 +4162,33 @@ int runScreenshotControllerClipboardTests(int argc, char** argv) {
         storage.shutdown();
         return 0;
     }
+    if (application.arguments().contains(QStringLiteral("--editable-pin-tests"))) {
+        capturePinKeepsEditableAnnotations();
+        capturePinCommitsPendingText();
+        capturePinSamplesOnlyCroppedImage();
+        editablePinRejectsInvalidDocument();
+        QApplication::clipboard()->clear();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        storage.shutdown();
+        return EXIT_SUCCESS;
+    }
+    if (application.arguments().contains(QStringLiteral("--copy-after-pin-tests"))) {
+        capturePinCopiesOnlyWhenEnabled();
+        QApplication::clipboard()->clear();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        storage.shutdown();
+        return EXIT_SUCCESS;
+    }
+#if defined(Q_OS_WIN) || defined(_WIN32)
+    clipboardBitmapKeepsPendingGroupAndVisibility();
+#endif
     {
         ScreenshotController controller;
         combinedCopiesPreserveImagePlacementAndAppearance(controller);
         fileOnlyClipboardStillPinsEveryFile(controller);
+#if defined(Q_OS_WIN) || defined(_WIN32)
+        directCapturePinsReadyPixels(controller);
+#endif
     }
     imageToolsPreferInlineClipboardPixels();
     QApplication::clipboard()->clear();

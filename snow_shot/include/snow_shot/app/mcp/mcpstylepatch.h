@@ -1,5 +1,6 @@
 #ifndef SNOW_SHOT_APP_MCP_MCPSTYLEPATCH_H
 #define SNOW_SHOT_APP_MCP_MCPSTYLEPATCH_H
+#include "snow_shot/presentation/screenshotcanvastoolmapping.h"
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QHash>
@@ -51,28 +52,12 @@ inline QJsonObject mcpDistanceAnnotationsWithPixelScale(QJsonObject payload, con
 }
 
 inline const QHash<QString, SnowCanvasTool>& mcpCanvasTools() {
-    static const QHash<QString, SnowCanvasTool> tools{
-        {QStringLiteral("select"), SnowCanvasTool::Select},
-        {QStringLiteral("rectangle"), SnowCanvasTool::Shape},
-        {QStringLiteral("speech_bubble"), SnowCanvasTool::SpeechBubble},
-        {QStringLiteral("arrow"), SnowCanvasTool::Arrow},
-        {QStringLiteral("distance"), SnowCanvasTool::Distance},
-        {QStringLiteral("angle"), SnowCanvasTool::Angle},
-        {QStringLiteral("magnifier"), SnowCanvasTool::Magnifier},
-        {QStringLiteral("line"), SnowCanvasTool::Line},
-        {QStringLiteral("freehand"), SnowCanvasTool::FreeDraw},
-        {QStringLiteral("rectangle_highlight"), SnowCanvasTool::RectangleHighlight},
-        {QStringLiteral("pen_highlight"), SnowCanvasTool::PenHighlight},
-        {QStringLiteral("eraser"), SnowCanvasTool::Eraser},
-        {QStringLiteral("rectangle_eraser"), SnowCanvasTool::RectangleEraser},
-        {QStringLiteral("brush_eraser"), SnowCanvasTool::BrushEraser},
-        {QStringLiteral("rectangle_filter"), SnowCanvasTool::RectangleFilter},
-        {QStringLiteral("pen_filter"), SnowCanvasTool::PenFilter},
-        {QStringLiteral("text"), SnowCanvasTool::Text},
-        {QStringLiteral("serial_number"), SnowCanvasTool::SerialNumber},
-        {QStringLiteral("watermark"), SnowCanvasTool::Watermark},
-        {QStringLiteral("spotlight"), SnowCanvasTool::Spotlight},
-        {QStringLiteral("auto_filter"), SnowCanvasTool::AutoFilter}};
+    static const auto tools = [] {
+        QHash<QString, SnowCanvasTool> result;
+        for (const auto& tool : snow_shot::presentation::screenshotCanvasActiveTools)
+            result.insert(tool.automationId, tool.canvasTool);
+        return result;
+    }();
     return tools;
 }
 template <class Commands, class Canvas>
@@ -85,7 +70,8 @@ inline bool mcpStylePatch(Commands& commands, Canvas& canvas, const QJsonObject&
         target == QStringLiteral("angle")
             ? QStringList{QStringLiteral("degrees"), QStringLiteral("radians")}
             : QStringList{QStringLiteral("px"), QStringLiteral("cm"), QStringLiteral("m"),
-                          QStringLiteral("km"), QStringLiteral("mm")};
+                          QStringLiteral("km"), QStringLiteral("mm"), QStringLiteral("pt"),
+                          QStringLiteral("in"), QStringLiteral("ft"), QStringLiteral("um")};
     QStringList shapes{QStringLiteral("rectangle"), QStringLiteral("ellipse"),
                        QStringLiteral("diamond")};
     if (target == QStringLiteral("speech_bubble"))
@@ -187,6 +173,8 @@ inline bool mcpStylePatch(Commands& commands, Canvas& canvas, const QJsonObject&
                    QStringLiteral("factor"),         QStringLiteral("unit"),
                    QStringLiteral("decimal_places"), QStringLiteral("endpoint_scale"),
                    QStringLiteral("endpoint_style")};
+    else if (target == QStringLiteral("bracket"))
+        allowed = {QStringLiteral("stroke"), QStringLiteral("stroke_width")};
     else if (target == QStringLiteral("angle"))
         allowed = {QStringLiteral("stroke"), QStringLiteral("stroke_width"), QStringLiteral("unit"),
                    QStringLiteral("decimal_places"), QStringLiteral("angle_type")};
@@ -284,7 +272,8 @@ inline bool mcpStylePatch(Commands& commands, Canvas& canvas, const QJsonObject&
             if (it.key() == QStringLiteral("decimal_places") &&
                 (value > 3 || std::floor(value) != value))
                 return false;
-            if ((target == QStringLiteral("distance") || target == QStringLiteral("angle")) &&
+            if ((target == QStringLiteral("distance") || target == QStringLiteral("bracket") ||
+                 target == QStringLiteral("angle")) &&
                 it.key() == QStringLiteral("stroke_width") && (value < 1 || value > 72))
                 return false;
         } else {
@@ -378,6 +367,22 @@ inline bool mcpStylePatch(Commands& commands, Canvas& canvas, const QJsonObject&
             return canvas.commitStyleEdit(SnowCanvasMagnifierEdit{style, flags, editTarget});
         else
             return canvas.setMagnifierStyleFromToolbar(style, flags, creationDefaults);
+    } else if (target == QStringLiteral("bracket")) {
+        auto style = state.bracketStyle;
+        style.stroke = color("stroke", style.stroke);
+        style.strokeWidth = number("stroke_width", style.strokeWidth);
+        const quint32 flags = (patch.contains(QStringLiteral("stroke")) ? 1u : 0u) |
+                              (patch.contains(QStringLiteral("stroke_width")) ? 2u : 0u);
+        const auto editTarget = state.source == SnowCanvasStyleToolbarSource::SelectedBracket
+                                    ? SnowCanvasStyleEditTarget::Selection
+                                    : SnowCanvasStyleEditTarget::Creation;
+        if constexpr (requires {
+                          canvas.commitStyleEdit(
+                              SnowCanvasBracketStyleEdit{style, flags, editTarget});
+                      })
+            return canvas.commitStyleEdit(SnowCanvasBracketStyleEdit{style, flags, editTarget});
+        else
+            return canvas.setBracketStyleFromToolbar(style, flags);
     } else if (target == QStringLiteral("angle")) {
         auto style = state.angleStyle;
         style.angleType = static_cast<SnowCanvasAngleType>(
@@ -537,6 +542,9 @@ inline bool mcpStylePatch(Commands& commands, Canvas& canvas, const QJsonObject&
             flags |= properties.value(it.key());
         if constexpr (requires { canvas.applyStyleEdit(SnowCanvasSerialNumberEdit{style, flags}); })
             return canvas.applyStyleEdit(SnowCanvasSerialNumberEdit{style, flags});
+        else if constexpr (requires { commands.setSequenceNumberStyleFromToolbar(style, flags); })
+            return dispatch(
+                [&] { return commands.setSequenceNumberStyleFromToolbar(style, flags); });
         else
             return dispatch([&] { return commands.setSerialNumberStyleFromToolbar(style, flags); });
     } else if (target.endsWith(QStringLiteral("filter"))) {

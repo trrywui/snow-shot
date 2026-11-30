@@ -2,6 +2,93 @@
 <!DOCTYPE TS>
 <TS version="2.1" language="en_US" sourcelanguage="en_US">
     <context>
+        <name>ImageCompressionWindow</name>
+        <message>
+            <source>Allow Snow Shot to access Finder in System Settings &gt; Privacy &amp; Security &gt; Automation, then try again</source>
+            <translation>Allow Snow Shot to access Finder in System Settings &gt; Privacy &amp; Security &gt; Automation, then try again</translation>
+        </message>
+        <message>
+            <source>Cancel</source>
+            <translation>Cancel</translation>
+        </message>
+        <message>
+            <source>Copy</source>
+            <translation>Copy</translation>
+        </message>
+        <message>
+            <source>Could not read the selected image files. Please try again</source>
+            <translation>Could not read the selected image files. Please try again</translation>
+        </message>
+        <message>
+            <source>Drag an image file here, or choose select image</source>
+            <translation>Drag an image file here, or choose select image</translation>
+        </message>
+        <message>
+            <source>Drop one image file at a time</source>
+            <translation>Drop one image file at a time</translation>
+        </message>
+        <message>
+            <source>Drop one image to compress</source>
+            <translation>Drop one image to compress</translation>
+        </message>
+        <message>
+            <source>Drop one image to replace the current image</source>
+            <translation>Drop one image to replace the current image</translation>
+        </message>
+        <message>
+            <source>Export completed</source>
+            <translation>Export completed</translation>
+        </message>
+        <message>
+            <source>Image compression</source>
+            <translation>Image compression</translation>
+        </message>
+        <message>
+            <source>Images</source>
+            <translation>Images</translation>
+        </message>
+        <message>
+            <source>Loading image…</source>
+            <translation>Loading image…</translation>
+        </message>
+        <message>
+            <source>Replace</source>
+            <translation>Replace</translation>
+        </message>
+        <message>
+            <source>Replace file</source>
+            <translation>Replace file</translation>
+        </message>
+        <message>
+            <source>Replace the existing file "%1"?</source>
+            <translation>Replace the existing file "%1"?</translation>
+        </message>
+        <message>
+            <source>Save</source>
+            <translation>Save</translation>
+        </message>
+        <message>
+            <source>Select an image to compress</source>
+            <translation>Select an image to compress</translation>
+        </message>
+        <message>
+            <source>Select image</source>
+            <translation>Select image</translation>
+        </message>
+        <message>
+            <source>The image could not be copied</source>
+            <translation>The image could not be copied</translation>
+        </message>
+        <message>
+            <source>The image could not be loaded</source>
+            <translation>The image could not be loaded</translation>
+        </message>
+        <message>
+            <source>The screenshot export queue is full</source>
+            <translation>The screenshot export queue is full</translation>
+        </message>
+    </context>
+    <context>
         <name>ScreenshotAirDropService</name>
         <message>
             <source>AirDrop is unavailable on this Mac</source>
@@ -58,32 +145,36 @@
     <context>
         <name>ScreenshotCloudUploadJob</name>
         <message>
-            <source>Cloud upload failed (HTTP %1%2).</source>
-            <translation>Cloud upload failed (HTTP %1%2).</translation>
+            <source>Cloud upload failed (HTTP %1%2)</source>
+            <translation>Cloud upload failed (HTTP %1%2)</translation>
         </message>
         <message>
-            <source>Cloud upload failed because of a network error or timeout.</source>
-            <translation>Cloud upload failed because of a network error or timeout.</translation>
+            <source>Cloud upload failed because of a network error or timeout</source>
+            <translation>Cloud upload failed because of a network error or timeout</translation>
         </message>
         <message>
-            <source>The cloud upload configuration or image is unavailable.</source>
-            <translation>The cloud upload configuration or image is unavailable.</translation>
+            <source>The cloud upload configuration or image is unavailable</source>
+            <translation>The cloud upload configuration or image is unavailable</translation>
         </message>
         <message>
-            <source>The image could not be opened for upload.</source>
-            <translation>The image could not be opened for upload.</translation>
+            <source>The image could not be opened for upload</source>
+            <translation>The image could not be opened for upload</translation>
         </message>
         <message>
-            <source>The image could not be prepared for upload.</source>
-            <translation>The image could not be prepared for upload.</translation>
+            <source>The image could not be prepared for upload</source>
+            <translation>The image could not be prepared for upload</translation>
         </message>
         <message>
-            <source>The screenshot export queue is full.</source>
-            <translation>The screenshot export queue is full.</translation>
+            <source>The screenshot export queue is full</source>
+            <translation>The screenshot export queue is full</translation>
         </message>
     </context>
     <context>
         <name>ScreenshotExportArtifact</name>
+        <message>
+            <source>Automatic screenshot saving failed: %1</source>
+            <translation>Automatic screenshot saving failed: %1</translation>
+        </message>
         <message>
             <source>Image source unavailable</source>
             <translation>Image source unavailable</translation>
@@ -120,6 +211,10 @@
             <translation>JPEG image (*.jpg *.jpeg)</translation>
         </message>
         <message>
+            <source>No automatic screenshot folder is available</source>
+            <translation>No automatic screenshot folder is available</translation>
+        </message>
+        <message>
             <source>No output file was selected</source>
             <translation>No output file was selected</translation>
         </message>
@@ -132,8 +227,16 @@
             <translation>PNG image (*.png)</translation>
         </message>
         <message>
+            <source>TIFF image (*.tif *.tiff)</source>
+            <translation>TIFF image (*.tif *.tiff)</translation>
+        </message>
+        <message>
             <source>The encoded image is empty</source>
             <translation>The encoded image is empty</translation>
+        </message>
+        <message>
+            <source>The image could not be encoded</source>
+            <translation>The image could not be encoded</translation>
         </message>
         <message>
             <source>The output directory could not be created</source>
@@ -142,6 +245,22 @@
         <message>
             <source>The save was cancelled</source>
             <translation>The save was cancelled</translation>
+        </message>
+        <message>
+            <source>The screenshot filename format is invalid</source>
+            <translation>The screenshot filename format is invalid</translation>
+        </message>
+        <message>
+            <source>The screenshot folder could not be created: %1</source>
+            <translation>The screenshot folder could not be created: %1</translation>
+        </message>
+        <message>
+            <source>The screenshot image is empty</source>
+            <translation>The screenshot image is empty</translation>
+        </message>
+        <message>
+            <source>The screenshot image source is empty</source>
+            <translation>The screenshot image source is empty</translation>
         </message>
         <message>
             <source>WebP image (*.webp)</source>
@@ -197,6 +316,26 @@
             <translation>Cancel</translation>
         </message>
         <message>
+            <source>Cannot create output directory</source>
+            <translation>Cannot create output directory</translation>
+        </message>
+        <message>
+            <source>Cannot publish document output</source>
+            <translation>Cannot publish document output</translation>
+        </message>
+        <message>
+            <source>Cannot replace document output</source>
+            <translation>Cannot replace document output</translation>
+        </message>
+        <message>
+            <source>Cannot stage document</source>
+            <translation>Cannot stage document</translation>
+        </message>
+        <message>
+            <source>Cannot stage document images</source>
+            <translation>Cannot stage document images</translation>
+        </message>
+        <message>
             <source>Excel workbook (*.xlsx)</source>
             <translation>Excel workbook (*.xlsx)</translation>
         </message>
@@ -217,8 +356,8 @@
             <translation>No output file was selected</translation>
         </message>
         <message>
-            <source>No recognition result is available to save</source>
-            <translation>No recognition result is available to save</translation>
+            <source>No recognition result is available to save.</source>
+            <translation>No recognition result is available to save.</translation>
         </message>
         <message>
             <source>Replace</source>
@@ -247,6 +386,14 @@
             <translation>The Excel workbook could not be created</translation>
         </message>
         <message>
+            <source>The document file could not be created</source>
+            <translation>The document file could not be created</translation>
+        </message>
+        <message>
+            <source>The document file could not be opened</source>
+            <translation>The document file could not be opened</translation>
+        </message>
+        <message>
             <source>The output directory could not be created</source>
             <translation>The output directory could not be created</translation>
         </message>
@@ -273,6 +420,21 @@
         <message>
             <source>The temporary directory could not be created</source>
             <translation>The temporary directory could not be created</translation>
+        </message>
+        <message>
+            <source>Word document (*.docx);;PDF document (*.pdf);;Markdown document (*.md);;LaTeX document (*.tex)</source>
+            <translation>Word document (*.docx);;PDF document (*.pdf);;Markdown document (*.md);;LaTeX document (*.tex)</translation>
+        </message>
+    </context>
+    <context>
+        <name>ScreenshotRecognizedDocument</name>
+        <message>
+            <source>Document recognition returned no document</source>
+            <translation>Document recognition returned no document</translation>
+        </message>
+        <message>
+            <source>[Image unavailable]</source>
+            <translation>[Image unavailable]</translation>
         </message>
     </context>
     <context>
@@ -438,6 +600,10 @@
             <translation>Percentage</translation>
         </message>
         <message>
+            <source>Pixels</source>
+            <translation>Pixels</translation>
+        </message>
+        <message>
             <source>Please enter a name</source>
             <translation>Please enter a name</translation>
         </message>
@@ -494,6 +660,10 @@
             <translation>Size unit</translation>
         </message>
         <message>
+            <source>TIFF</source>
+            <translation>TIFF</translation>
+        </message>
+        <message>
             <source>The clipboard could not be updated: %1</source>
             <translation>The clipboard could not be updated: %1</translation>
         </message>
@@ -522,8 +692,8 @@
             <translation>The image dimensions exceed the export limit</translation>
         </message>
         <message>
-            <source>The save paths could not be stored</source>
-            <translation>The save paths could not be stored</translation>
+            <source>The save path settings could not be saved</source>
+            <translation>The save path settings could not be saved</translation>
         </message>
         <message>
             <source>The saved file no longer exists</source>
@@ -561,16 +731,20 @@
             <source>Width</source>
             <translation>Width</translation>
         </message>
-        <message>
-            <source>pixel</source>
-            <translation>pixel</translation>
-        </message>
     </context>
     <context>
         <name>ScreenshotSavePreviewCanvas</name>
         <message>
             <source>Export comparison preview</source>
             <translation>Export comparison preview</translation>
+        </message>
+        <message>
+            <source>Fit image to window</source>
+            <translation>Fit image to window</translation>
+        </message>
+        <message>
+            <source>View at actual size (100%)</source>
+            <translation>View at actual size (100%)</translation>
         </message>
     </context>
 </TS>

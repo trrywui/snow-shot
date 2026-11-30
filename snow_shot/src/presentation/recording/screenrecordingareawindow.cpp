@@ -6,6 +6,8 @@
 #include "snow_shot/presentation/screenshotstylebinding.h"
 
 #include <numbers>
+#include <cmath>
+#include <limits>
 
 #include "snow_shot/presentation/screenshotgeometry.h"
 #include "snow_shot/presentation/screenshotcanvastoolstyles.h"
@@ -56,12 +58,27 @@ namespace {
 constexpr QColor kIdleColor(0x40, 0x96, 0xff);
 constexpr QColor kRecordingColor(0xf5, 0x22, 0x2d);
 constexpr QColor kPausedColor(0xfa, 0xad, 0x14);
-constexpr qreal kResizeHitWidth = 6.0;
-constexpr int kFrameInset = snow_shot::presentation::recording::screenRecordingPhysicalFrameInset;
+constexpr int kResizeHitWidth = 6;
 constexpr int kMoveButtonGap = 8;
 } // namespace
 
 namespace {
+QRect resizeExterior(const QRectF& selection) {
+    return selection.adjusted(-kResizeHitWidth, -kResizeHitWidth, kResizeHitWidth, kResizeHitWidth)
+        .toAlignedRect();
+}
+
+QPoint logicalPixel(const QPointF& position) {
+    return QPoint(qFloor(position.x()), qFloor(position.y()));
+}
+
+QRectF resizeInterior(const QRectF& selection) {
+    // Preserve a usable interior when either dimension of the selection is small.
+    const qreal horizontal = qMin<qreal>(kResizeHitWidth, selection.width() / 4.0);
+    const qreal vertical = qMin<qreal>(kResizeHitWidth, selection.height() / 4.0);
+    return selection.adjusted(horizontal, vertical, -horizontal, -vertical);
+}
+
 QPoint regionPointer(const QPointF& logicalPosition) {
 #if defined(Q_OS_WIN)
     if (QGuiApplication::platformName() == QStringLiteral("windows")) {
@@ -100,6 +117,18 @@ QRect nativeClientGeometry(const QWidget& window) {
     Q_UNUSED(window);
 #endif
     return {};
+}
+
+QRegion borderPaintRegion(const QRectF& frame, const QRectF& selection, qreal padding,
+                          qreal scale) {
+    const auto border = snow_shot::presentation::recording::screenRecordingAreaBorderGeometry(
+        frame, selection, padding, scale);
+    QRegion region;
+    for (const QRectF& strip : {border.top, border.bottom, border.left, border.right}) {
+        if (!strip.isEmpty())
+            region += strip.toAlignedRect();
+    }
+    return region;
 }
 } // namespace
 
@@ -161,13 +190,17 @@ void ScreenRecordingAreaWindow::setTrimming(bool enabled) {
     cancelRegionInteraction();
     cancelWebcamInteraction();
     m_trimming = enabled;
-    if (enabled)
-        setFixedSize(size());
-    else {
+    if (!enabled) {
         setMinimumSize(0, 0);
         setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
     }
-    m_canvas->setVisible(!enabled);
+    if (m_inputMode == InputMode::RegionEditing && !m_followCaptureActive &&
+        m_recordingRegion.isValid()) {
+        placeRecordingRegion(m_recordingRegion);
+    } else if (enabled) {
+        setFixedSize(size());
+    }
+    m_canvas->setVisible(!enabled && !m_followCaptureActive);
     if (!enabled)
         m_previewFrame = {};
     applyInputMode();
@@ -184,6 +217,123 @@ void ScreenRecordingAreaWindow::setPreviewFrame(const QImage& frame) {
 
 QRect ScreenRecordingAreaWindow::recordingRegion() const {
     return m_recordingRegion;
+}
+
+void ScreenRecordingAreaWindow::setFollowCaptureActive(bool active) {
+    if (m_followCaptureActive == active)
+        return;
+    cancelRegionInteraction();
+    cancelWebcamInteraction();
+    const bool restoreScreen = !active && m_captureScreen;
+    m_followCaptureActive = active;
+    m_captureScreen.clear();
+    m_captureViewport = active ? QRectF(m_recordingRegion) : QRectF();
+    m_canvas->setVisible(!active && !m_trimming);
+    if (active) {
+        layoutCaptureViewport();
+    } else {
+        placeRecordingRegion(m_recordingRegion, restoreScreen);
+        m_captureLogicalRegion = {};
+    }
+    applyInputMode();
+}
+
+void ScreenRecordingAreaWindow::setFollowPointerTracking(bool enabled) {
+    if (m_followPointerTracking == enabled)
+        return;
+    m_followPointerTracking = enabled;
+    m_regionInputRouter.reset();
+    if (enabled)
+        layoutRegionDragHandle();
+}
+
+void ScreenRecordingAreaWindow::setCaptureViewport(const QRectF& viewport, QScreen* screen) {
+    if (!m_followCaptureActive || !viewport.isValid() || viewport.isEmpty())
+        return;
+    for (qreal value : {viewport.x(), viewport.y(), viewport.width(), viewport.height(),
+                        viewport.right(), viewport.bottom()}) {
+        if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<int>::max() / 2.0)
+            return;
+    }
+    if (m_captureViewport == viewport && m_captureScreen == screen)
+        return;
+    m_captureViewport = viewport;
+    m_captureScreen = screen;
+    layoutCaptureViewport();
+}
+
+QRectF ScreenRecordingAreaWindow::captureViewport() const {
+    return m_followCaptureActive ? m_captureViewport : QRectF(m_recordingRegion);
+}
+
+void ScreenRecordingAreaWindow::layoutCaptureViewport() {
+    if (m_settingRegion || !m_captureViewport.isValid())
+        return;
+    SNOW_SHOT_RECORDING_PERF_COUNTER("area.follow_layouts", 1);
+    const QScopedValueRollback<bool> settingRegion(m_settingRegion, true);
+#ifdef Q_OS_MACOS
+    const QRectF logicalRegion = m_captureViewport;
+    const qreal scale = 1.0;
+#else
+    QScreen* target = m_captureScreen.data();
+    if (!target)
+        target = ScreenshotGeometryMapper::screenForPhysicalRect(m_captureViewport.toAlignedRect());
+    const qreal scale = target ? target->devicePixelRatio() : 1.0;
+    const QPointF physicalOrigin =
+        target ? ScreenshotGeometryMapper::physicalRectForScreen(*target).topLeft() : QPoint();
+    const QPointF logicalOrigin = target ? target->geometry().topLeft() : QPoint();
+    const QRectF logicalRegion(logicalOrigin +
+                                   (m_captureViewport.topLeft() - physicalOrigin) / scale,
+                               m_captureViewport.size() / scale);
+#endif
+    const auto geometry = snow_shot::presentation::recording::screenRecordingFollowFrameGeometry(
+        logicalRegion, scale);
+    m_captureLogicalRegion = logicalRegion;
+    const bool scaleChanged = m_captureScale != scale;
+    m_captureScale = scale;
+    m_captureWindowGeometry = geometry.windowGeometry;
+#ifndef Q_OS_MACOS
+    if (m_captureScreen && windowHandle() && windowHandle()->screen() != target) {
+        windowHandle()->setScreen(target);
+        applyNativePassThrough(true);
+    }
+#endif
+    setGeometry(m_captureWindowGeometry);
+    synchronizeCaptureViewport();
+    if (scaleChanged)
+        update();
+    // The hidden canvas keeps its original geometry and viewport throughout follow.
+}
+
+void ScreenRecordingAreaWindow::synchronizeCaptureViewport() {
+    if (!m_followCaptureActive || !m_captureLogicalRegion.isValid())
+        return;
+    // Native move/paint notifications only reconcile the committed origin. Reuse
+    // the mapping from the last viewport/DPI change instead of placing it again.
+    const qreal scale = m_captureScale;
+    QRectF selection;
+#ifdef Q_OS_WIN
+    const QRect client = nativeClientGeometry(*this);
+    if (isVisible() && client.isValid())
+        selection = QRectF((m_captureViewport.topLeft() - client.topLeft()) / scale,
+                           m_captureViewport.size() / scale);
+    else
+#endif
+        selection = m_captureLogicalRegion.translated(-QPointF(mapToGlobal(QPoint())));
+    const auto metrics = snow_shot::presentation::recording::screenRecordingAreaFrameMetrics(scale);
+    const QRectF frame = metrics.expandedRect(selection);
+    const qreal padding = metrics.paddingWidth;
+    if (m_selectionRect != selection || m_frameRect != frame || m_paddingWidth != padding) {
+        // Follow has no painted interior. Clear the old border as well as painting
+        // the new one; mode changes and backing-store resizes still repaint fully.
+        const QRegion damage =
+            borderPaintRegion(m_frameRect, m_selectionRect, m_paddingWidth, scale) |
+            borderPaintRegion(frame, selection, padding, scale);
+        m_selectionRect = selection;
+        m_frameRect = frame;
+        m_paddingWidth = padding;
+        update(damage);
+    }
 }
 
 bool ScreenRecordingAreaWindow::canRestoreRecordingRegion() const {
@@ -218,10 +368,11 @@ void ScreenRecordingAreaWindow::setRecordingRegion(const QRect& requestedRegion)
         static_cast<void>(m_canvasRuntime->clearDocumentPreservingViewports());
 }
 
-void ScreenRecordingAreaWindow::placeRecordingRegion(const QRect& region) {
+void ScreenRecordingAreaWindow::placeRecordingRegion(const QRect& region, bool restoreFromFollow) {
     const QScopedValueRollback<bool> settingRegion(m_settingRegion, true);
     m_recordingRegion = region;
 #ifdef Q_OS_MACOS
+    Q_UNUSED(restoreFromFollow);
     const QRectF logicalRegion(region);
     const qreal scale = 1.0;
 #else
@@ -230,13 +381,20 @@ void ScreenRecordingAreaWindow::placeRecordingRegion(const QRect& region) {
         ScreenshotGeometryMapper::logicalRectFForPhysicalRect(region, screen);
     const qreal scale = screen != nullptr ? screen->devicePixelRatio() : 1.0;
 #endif
-    const auto frameGeometry =
-        snow_shot::presentation::recording::screenRecordingAreaFrameGeometry(logicalRegion, scale);
+    // Reserve room for the grab area without enlarging the painted frame.
+    const qreal resizeInset =
+        m_inputMode == InputMode::RegionEditing && !m_trimming ? kResizeHitWidth : 0.0;
+    const auto frameGeometry = snow_shot::presentation::recording::screenRecordingAreaFrameGeometry(
+        logicalRegion, scale, resizeInset);
     m_frameRect = frameGeometry.frameRect;
     m_selectionRect = frameGeometry.selectionRect;
     m_paddingWidth = frameGeometry.paddingWidth;
     if (m_trimming)
         setFixedSize(frameGeometry.windowGeometry.size());
+#ifndef Q_OS_MACOS
+    if (restoreFromFollow && screen && windowHandle() && windowHandle()->screen() != screen)
+        windowHandle()->setScreen(screen);
+#endif
     setGeometry(frameGeometry.windowGeometry);
     m_physicalInsets = QMarginsF(m_selectionRect.left() * scale, m_selectionRect.top() * scale,
                                  (width() - m_selectionRect.right()) * scale,
@@ -282,10 +440,14 @@ void ScreenRecordingAreaWindow::setInputMode(InputMode mode) {
         return;
     }
     cancelWebcamInteraction();
+    const bool resizeInsetChanged =
+        (m_inputMode == InputMode::RegionEditing) != (mode == InputMode::RegionEditing);
     m_inputMode = mode;
     m_angleWheelSteps.reset();
     cancelRegionInteraction();
     m_gestureButton = Qt::NoButton;
+    if (resizeInsetChanged && !m_trimming && !m_followCaptureActive && m_recordingRegion.isValid())
+        placeRecordingRegion(m_recordingRegion);
     applyInputMode();
 }
 
@@ -305,7 +467,7 @@ void ScreenRecordingAreaWindow::setDrawingBlocked(bool blocked) {
 }
 
 bool ScreenRecordingAreaWindow::drawingBlocked() const {
-    return m_drawingBlocked;
+    return m_drawingBlocked || m_followCaptureActive;
 }
 
 void ScreenRecordingAreaWindow::startCountdown(int seconds) {
@@ -406,7 +568,13 @@ void ScreenRecordingAreaWindow::layoutRegionDragHandle() {
     if (m_trimming || !editable) {
         if (m_regionDragHandle)
             m_regionDragHandle->hide();
-        m_regionInputRouter.reset();
+        if (!m_followCaptureActive || !m_followPointerTracking || !isVisible()) {
+            m_regionInputRouter.reset();
+        } else if (!m_regionInputRouter) {
+            m_regionInputRouter = std::make_unique<RecordingRegionInputRouter>(
+                [this](const QPoint& point) { emit followPointerMoved(point); },
+                RecordingRegionInputRouter::Events::Movement);
+        }
         return;
     }
     if (!m_regionDragHandle) {
@@ -425,10 +593,11 @@ void ScreenRecordingAreaWindow::layoutRegionDragHandle() {
     }
     const int side =
         qMin(RecordingRegionDragHandle::controlSize, qMin(bounds.width(), bounds.height()));
-    const int inset =
-        qMin(kMoveButtonGap, qMax(0, (qMin(bounds.width(), bounds.height()) - side) / 2));
+    const int rightInset = qMin(kMoveButtonGap, (bounds.width() - side) / 2);
+    const int bottomInset = qMin(kMoveButtonGap, (bounds.height() - side) / 2);
     m_regionDragHandle->setFixedSize(side, side);
-    m_regionDragHandle->move(bounds.right() + 1 - side - inset, bounds.bottom() + 1 - side - inset);
+    m_regionDragHandle->move(bounds.right() + 1 - side - rightInset,
+                             bounds.bottom() + 1 - side - bottomInset);
     m_regionDragHandle->show();
     m_regionDragHandle->raise();
     // Webcam controls take priority where the two controls overlap in a small region.
@@ -445,13 +614,11 @@ QRegion ScreenRecordingAreaWindow::regionInteractionRegion() const {
         return {};
     if (m_trimming)
         return QRegion(rect());
-    const qreal horizontalHitWidth = qMin(kResizeHitWidth, m_selectionRect.width() / 4.0);
-    const qreal verticalHitWidth = qMin(kResizeHitWidth, m_selectionRect.height() / 4.0);
-    const QRect interior(QPoint(qFloor(m_selectionRect.left() + horizontalHitWidth) + 1,
-                                qFloor(m_selectionRect.top() + verticalHitWidth) + 1),
-                         QPoint(qCeil(m_selectionRect.right() - horizontalHitWidth) - 1,
-                                qCeil(m_selectionRect.bottom() - verticalHitWidth) - 1));
-    QRegion input = QRegion(rect()) - QRegion(interior);
+    const QRectF inner = resizeInterior(m_selectionRect);
+    const QRect interior(QPoint(qFloor(inner.left()) + 1, qFloor(inner.top()) + 1),
+                         QPoint(qCeil(inner.right()) - 1, qCeil(inner.bottom()) - 1));
+    QRegion input =
+        QRegion(resizeExterior(m_selectionRect).intersected(rect())) - QRegion(interior);
     if (m_regionDragHandle && m_regionDragHandle->isVisible() && m_regionDragHandle->isEnabled())
         input |= m_regionDragHandle->geometry();
     if (m_webcamControl && m_webcamControl->isVisible())
@@ -473,7 +640,7 @@ void ScreenRecordingAreaWindow::updateNativeMouseRouting(const QPoint& desktopPo
     // system mouse hook never waits for these native window operations.
     applyNativePassThrough(!m_regionDragActive &&
                            !(m_webcamControl && m_webcamControl->interacting()) &&
-                           !regionInteractionRegion().contains(local.toPoint()));
+                           !regionInteractionRegion().contains(logicalPixel(local)));
 }
 
 QColor ScreenRecordingAreaWindow::inputSurfaceColor() const {
@@ -660,31 +827,31 @@ void ScreenRecordingAreaWindow::setRegionCursor(Qt::Edges edges) {
 }
 
 bool ScreenRecordingAreaWindow::regionEditingEnabled() const {
-    return !m_windowBlocked &&
+    return !m_followCaptureActive && !m_windowBlocked &&
            (m_trimming ||
             (m_inputMode == InputMode::RegionEditing &&
              m_state == ScreenshotToolPalette::RecordingState::Idle && !m_drawingBlocked));
 }
 
 bool ScreenRecordingAreaWindow::drawingEnabled() const {
-    return m_inputMode == InputMode::Drawing && !m_drawingBlocked && !m_windowBlocked;
+    return m_inputMode == InputMode::Drawing && !drawingBlocked() && !m_windowBlocked;
 }
 
 Qt::Edges ScreenRecordingAreaWindow::resizeEdgesAt(const QPointF& position) const {
-    if (m_trimming || !regionEditingEnabled() || !rect().contains(position.toPoint())) {
+    if (m_trimming || !regionEditingEnabled() ||
+        !resizeExterior(m_selectionRect).intersected(rect()).contains(logicalPixel(position))) {
         return {};
     }
     Qt::Edges edges;
-    const qreal horizontalHitWidth = qMin(kResizeHitWidth, m_selectionRect.width() / 4.0);
-    const qreal verticalHitWidth = qMin(kResizeHitWidth, m_selectionRect.height() / 4.0);
-    if (position.x() <= m_selectionRect.left() + horizontalHitWidth) {
+    const QRectF interior = resizeInterior(m_selectionRect);
+    if (position.x() <= interior.left()) {
         edges |= Qt::LeftEdge;
-    } else if (position.x() >= m_selectionRect.right() - horizontalHitWidth) {
+    } else if (position.x() >= interior.right()) {
         edges |= Qt::RightEdge;
     }
-    if (position.y() <= m_selectionRect.top() + verticalHitWidth) {
+    if (position.y() <= interior.top()) {
         edges |= Qt::TopEdge;
-    } else if (position.y() >= m_selectionRect.bottom() - verticalHitWidth) {
+    } else if (position.y() >= interior.bottom()) {
         edges |= Qt::BottomEdge;
     }
     return edges;
@@ -782,6 +949,10 @@ void ScreenRecordingAreaWindow::finishRegionInteraction() {
 }
 
 void ScreenRecordingAreaWindow::layoutSelection() {
+    if (m_followCaptureActive) {
+        layoutCaptureViewport();
+        return;
+    }
 #ifdef Q_OS_MACOS
     const qreal scale = 1.0;
 #else
@@ -790,14 +961,15 @@ void ScreenRecordingAreaWindow::layoutSelection() {
     QRectF selection = QRectF(rect()).marginsRemoved(
         QMarginsF(m_physicalInsets.left() / scale, m_physicalInsets.top() / scale,
                   m_physicalInsets.right() / scale, m_physicalInsets.bottom() / scale));
-    const qreal frameInset = kFrameInset / scale;
-    QRectF frame = selection.adjusted(-frameInset, -frameInset, frameInset, frameInset);
-    const qreal padding = 1.0 / scale;
+    const auto metrics = snow_shot::presentation::recording::screenRecordingAreaFrameMetrics(scale);
+    QRectF frame = metrics.expandedRect(selection);
+    qreal padding = metrics.paddingWidth;
     const auto nativeGeometry = snow_shot::presentation::recording::screenRecordingObservedGeometry(
         nativeClientGeometry(*this), scale, m_physicalInsets.toMargins());
     if (nativeGeometry.recordingRegion.isValid()) {
         selection = nativeGeometry.selectionRect;
         frame = nativeGeometry.frameRect;
+        padding = nativeGeometry.paddingWidth;
     }
     if (m_selectionRect == selection && m_frameRect == frame && m_paddingWidth == padding) {
         return;
@@ -829,6 +1001,13 @@ void ScreenRecordingAreaWindow::scheduleGeometrySynchronization() {
 
 void ScreenRecordingAreaWindow::synchronizeWindowGeometry() {
     if (m_settingRegion || !m_recordingRegion.isValid()) {
+        return;
+    }
+    if (m_followCaptureActive) {
+        if (geometry() != m_captureWindowGeometry)
+            layoutCaptureViewport();
+        else
+            synchronizeCaptureViewport();
         return;
     }
 #if defined(Q_OS_WIN) || defined(_WIN32)
@@ -904,11 +1083,21 @@ bool ScreenRecordingAreaWindow::event(QEvent* event) {
         m_regionInputRouter.reset();
     }
     const bool handled = QWidget::event(event);
+    if (event->type() == QEvent::WinIdChange)
+        emit captureSurfaceChanged();
     // A translucent backing-store flush can round the native surface by one pixel
     // after the last resize event, without delivering another logical resize.
-    if (event->type() == QEvent::UpdateRequest || event->type() == QEvent::DevicePixelRatioChange ||
+    if (event->type() == QEvent::DevicePixelRatioChange ||
         event->type() == QEvent::ScreenChangeInternal) {
-        synchronizeWindowGeometry();
+        if (m_followCaptureActive)
+            layoutCaptureViewport();
+        else
+            synchronizeWindowGeometry();
+    } else if (event->type() == QEvent::UpdateRequest) {
+        // A pending native position notification already observes the post-flush
+        // geometry. Otherwise reconcile now without allocating another GUI event.
+        if (!m_followCaptureActive || !m_geometrySyncPending)
+            synchronizeWindowGeometry();
     }
     return handled;
 }
@@ -998,7 +1187,7 @@ bool ScreenRecordingAreaWindow::nativeEvent(const QByteArray& eventType, void* m
             ScreenToClient(msg->hwnd, &point);
             const QPointF local(point.x / devicePixelRatioF(), point.y / devicePixelRatioF());
             const bool interactive = drawingEnabled();
-            *result = interactive || regionInteractionRegion().contains(local.toPoint())
+            *result = interactive || regionInteractionRegion().contains(logicalPixel(local))
                           ? HTCLIENT
                           : HTTRANSPARENT;
             return true;
@@ -1084,7 +1273,8 @@ void ScreenRecordingAreaWindow::paintEvent(QPaintEvent* event) {
     }
     painter.setRenderHint(QPainter::Antialiasing, false);
     const auto border = snow_shot::presentation::recording::screenRecordingAreaBorderGeometry(
-        m_frameRect, m_selectionRect, m_paddingWidth);
+        m_frameRect, m_selectionRect, m_paddingWidth,
+        m_followCaptureActive ? m_captureScale : devicePixelRatioF());
     painter.fillRect(border.top, color);
     painter.fillRect(border.bottom, color);
     painter.fillRect(border.left, color);

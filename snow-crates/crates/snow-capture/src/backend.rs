@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::Instant;
 
 use crate::capture_session::CaptureTargetInfo;
@@ -57,6 +56,13 @@ pub enum CaptureBackendKind {
     ScreenCaptureKit,
 }
 
+/// Resource-free automatic selection, scoped to the display topology that produced it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CaptureBackendSelection {
+    pub kind: CaptureBackendKind,
+    pub display_generation: Option<u64>,
+}
+
 impl CaptureBackendKind {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -75,6 +81,16 @@ pub struct AutoBackendPolicy {
 }
 
 impl AutoBackendPolicy {
+    /// Try a requested backend first, preserving the platform's remaining fallback order.
+    pub fn prefer(kind: CaptureBackendKind) -> Self {
+        let mut policy = Self::default();
+        if kind != CaptureBackendKind::Auto {
+            policy.priority.retain(|candidate| *candidate != kind);
+            policy.priority.insert(0, kind);
+        }
+        policy
+    }
+
     pub fn normalized_priority(&self) -> Vec<CaptureBackendKind> {
         let mut normalized = Vec::new();
         for kind in &self.priority {
@@ -102,8 +118,8 @@ impl Default for AutoBackendPolicy {
 
 #[cfg(not(target_os = "macos"))]
 pub const DEFAULT_AUTO_BACKEND_PRIORITY: [CaptureBackendKind; 3] = [
-    CaptureBackendKind::DxgiDuplication,
     CaptureBackendKind::WindowsGraphicsCapture,
+    CaptureBackendKind::DxgiDuplication,
     CaptureBackendKind::Gdi,
 ];
 
@@ -146,6 +162,12 @@ impl Default for CaptureSampleMetadata {
 }
 
 pub(crate) trait MonitorCapturer: Send {
+    /// Persistent native windows may retain verified geometry while desktop
+    /// discovery omits them (for example during minimization). The default
+    /// keeps ordinary snapshot and recording inspection policies unchanged.
+    fn retained_target_info(&self) -> Option<crate::CaptureTargetInfo> {
+        None
+    }
     fn set_cancellation(&mut self, _token: snow_core::cancellation::CancellationToken) {}
     /// Match a native producer's rate to the stream's effective acquisition rate.
     /// Zero leaves the producer uncapped within its supported native limits.
@@ -177,6 +199,15 @@ pub(crate) trait MonitorCapturer: Send {
     fn backend_kind(&self) -> CaptureBackendKind {
         CaptureBackendKind::Auto
     }
+
+    /// Remember only a successful automatic choice when the capturer is dropped.
+    /// Preparing a candidate alone must not establish a successful selection.
+    fn backend_selection(&self) -> Option<CaptureBackendSelection> {
+        None
+    }
+
+    /// Try the remembered choice first, retaining the normal fallback policy.
+    fn restore_backend_selection(&mut self, _selection: CaptureBackendSelection) {}
 
     /// Prepare resources that are safe to retain while no capture is active.
     /// Implementations must not leave DXGI duplication or a WGC capture
@@ -326,6 +357,12 @@ pub(crate) trait CaptureBackend: Send + Sync {
     fn display_generation(&self) -> Option<u64> {
         None
     }
+    /// Validate display-cache freshness before reusing geometry or a region plan.
+    /// Backends with optional notification listeners can refresh on demand here;
+    /// an unavailable display must propagate an error instead of validating stale data.
+    fn checked_display_generation(&self) -> CaptureResult<Option<u64>> {
+        Ok(self.display_generation())
+    }
     fn refresh_display_configuration(&self) -> CaptureResult<()> {
         Ok(())
     }
@@ -333,6 +370,13 @@ pub(crate) trait CaptureBackend: Send + Sync {
         &self,
         monitor: &MonitorId,
     ) -> CaptureResult<Box<dyn MonitorCapturer>>;
+    fn create_monitor_capturer_for_mode(
+        &self,
+        monitor: &MonitorId,
+        _mode: CaptureMode,
+    ) -> CaptureResult<Box<dyn MonitorCapturer>> {
+        self.create_monitor_capturer(monitor)
+    }
     fn create_window_capturer(
         &self,
         _window: &WindowId,
@@ -341,12 +385,4 @@ pub(crate) trait CaptureBackend: Send + Sync {
             "window capture is not supported by this backend".into(),
         ))
     }
-}
-
-pub(crate) fn backend_for_kind_with_auto_policy(
-    kind: CaptureBackendKind,
-    auto_policy: AutoBackendPolicy,
-    auto_policy_is_explicit: bool,
-) -> CaptureResult<Arc<dyn CaptureBackend>> {
-    crate::platform::build_backend(kind, auto_policy, auto_policy_is_explicit)
 }

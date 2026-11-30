@@ -24,6 +24,11 @@ class ScreenshotToolbarCommandSink {
   public:
     virtual void replicateStyleEdit(const SnowCanvasStyleEdit&, SnowCanvasWidget*) {}
     virtual ~ScreenshotToolbarCommandSink() = default;
+    using Action = void (ScreenshotToolbarCommandSink::*)();
+    virtual bool invoke(Action action) {
+        (this->*action)();
+        return true;
+    }
 
     virtual void undoCanvasEdit() {}
     virtual void redoCanvasEdit() {}
@@ -47,48 +52,27 @@ class ScreenshotToolbarCommandSink {
     virtual void setSelectionDisplayUnit(ScreenshotSelectionDisplayUnit) {}
     virtual void setSelectionToolbarHidden(bool) {}
     virtual void setMoveTool() = 0;
-    virtual void setSelectTool() = 0;
-    virtual void setShapeTool() = 0;
-    virtual void setSpeechBubbleTool() {}
-    virtual void setArrowTool() = 0;
-    virtual void setLineTool() = 0;
-    virtual void setDistanceTool() {}
-    virtual void setAngleTool() {}
-    virtual void setFreeDrawTool() = 0;
-    virtual void setHighlightTool() = 0;
-    virtual void setPenHighlightTool() = 0;
-    virtual void setSpotlightTool() {}
-    virtual void setMagnifierTool() {}
-    virtual void setEraserTool() = 0;
-    virtual void setRectangleEraserTool() {}
-    virtual void setBrushEraserTool() {}
-    virtual void setFilterTool() = 0;
-    virtual void setRectangleFilterTool() {
-        setFilterTool();
-    }
-    virtual void setPenFilterTool() {}
-    virtual void setAutoFilterTool() {}
+    virtual void setCanvasTool(SnowCanvasTool tool) = 0;
     virtual void fillAutoFilterCategory(const QString&) {}
-    virtual void setWatermarkTool() = 0;
     virtual void setWatermarkConfigFromToolbar(const SnowCanvasWatermarkConfig& config) = 0;
     virtual void previewWatermarkFromToolbar(const SnowCanvasWatermarkConfig& config) = 0;
     virtual void setSpotlightConfigFromToolbar(const SnowCanvasSpotlightConfig&) {}
     virtual void previewSpotlightFromToolbar(const SnowCanvasSpotlightConfig&) {}
     virtual void setFilterStyleFromToolbar(const SnowCanvasFilterStyle& style,
                                            quint32 properties) = 0;
-    virtual void setTextTool() = 0;
-    virtual void setSerialNumberTool() = 0;
     virtual void setOcrTool() = 0;
+    virtual void recognizeTextAndCopy() {}
     virtual void setTextTranslationTool() {
         setOcrTool();
     }
+    virtual void setDocumentTool() {}
+    virtual void openDocumentFile() {}
     virtual void setTableTool() {}
     virtual void setQrTool() {}
     virtual void setLatexTool() {}
     virtual void setRecognitionModel(const QString&) {}
     virtual void setMarkdownTool() {}
     virtual void setHtmlTool() {}
-    virtual void openImageConversionSettings() {}
     virtual void mergeTableSelection() {}
     virtual void splitTableSelection() {}
     virtual void resetTable() {}
@@ -108,6 +92,8 @@ class ScreenshotToolbarCommandSink {
     virtual void applyTextFormatting(const QString&) {}
     virtual void applyTextPunctuation(const QString&) {}
     virtual void applyTextTargetLanguage(const QString&) {}
+    virtual void requestTextTranslationServices() {}
+    virtual void applyTextTranslationService(const QString&) {}
     virtual void startScrollingScreenshot() = 0;
     virtual void restartScrollingScreenshot() {}
     virtual void splitScrollingScreenshot() {}
@@ -119,6 +105,7 @@ class ScreenshotToolbarCommandSink {
     virtual void updateScrollingSelectionMove(QPoint) {}
     virtual void endScrollingSelectionMove() {}
     virtual void pinSelectionToScreen() = 0;
+    virtual void pinWindowSelectionToScreen() {}
     virtual void printSelection() {}
     virtual void airDropSelection() {}
     virtual void saveSelectionToFile() {}
@@ -130,10 +117,10 @@ class ScreenshotToolbarCommandSink {
     virtual void setShapeStyleFromToolbar(const SnowCanvasShapeStyle& style, quint32 properties,
                                           SnowCanvasShapeKind kind) = 0;
     virtual void setTextStyleFromToolbar(const SnowCanvasTextStyle& style, quint32 properties) = 0;
-    virtual void setSerialNumberStyleFromToolbar(const SnowCanvasSerialNumberStyle& style) = 0;
-    virtual void decrementSelectedSerialNumbers() = 0;
-    virtual void incrementSelectedSerialNumbers() = 0;
-    virtual void createTextForSelectedSerialNumber() = 0;
+    virtual void setSequenceNumberStyleFromToolbar(const SnowCanvasSerialNumberStyle& style) = 0;
+    virtual void decrementSelectedSequenceNumbers() = 0;
+    virtual void incrementSelectedSequenceNumbers() = 0;
+    virtual void createTextForSelectedSequenceNumber() = 0;
     virtual void reorderSelectedElements(SnowCanvasSelectionOrder) {}
     virtual void alignSelectedElements(SnowCanvasSelectionAlignment) {}
     virtual void setSelectedElementsOpacity(qreal) {}

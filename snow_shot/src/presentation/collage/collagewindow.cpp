@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "snow_shot/presentation/collagewindow.h"
+#include "snow_shot/presentation/components/windowconfirmation.h"
+#include "snow_shot/presentation/imagesplitdocument.h"
 #include "snow_shot/presentation/collagesettingsstore.h"
 #include "snow_shot/presentation/components/collageeditorwidget.h"
 #include "snow_shot/presentation/components/icons/snowshoticons.h"
@@ -46,60 +48,66 @@ using adqt::widgets::AdMessageService;
 using adqt::widgets::AdModal;
 
 [[maybe_unused]] constexpr const char* labels[] = {
-    QT_TRANSLATE_NOOP("CollageWindow", "%1: %2"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Add images"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Allow Snow Shot to access Finder in System Settings > "
-                                       "Privacy & Security > Automation, then try again."),
-    QT_TRANSLATE_NOOP("CollageWindow", "All images will be removed from this collage."),
-    QT_TRANSLATE_NOOP("CollageWindow", "Cancel"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Clear all"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Clear all images?"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Clipboard image"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Collage"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Copy"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Copying collage…"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Copying could not be started. Try again."),
-    QT_TRANSLATE_NOOP("CollageWindow",
-                      "Could not read the selected image files. Please try again."),
-    QT_TRANSLATE_NOOP("CollageWindow", "Discard"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Discard this collage?"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Export could not be started. Try again."),
-    QT_TRANSLATE_NOOP("CollageWindow", "Image loading could not be started. Try again."),
-    QT_TRANSLATE_NOOP("CollageWindow", "Images"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Loading images: %1 of %2"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Pinned window %1"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Preparing collage…"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Reading selected image files…"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Replace image"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Save"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Save as file"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Saving collage…"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Save PDF document"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Select destination folder"),
-    QT_TRANSLATE_NOOP("CollageWindow", "PDF documents"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Exporting PDF page %1 of %2: %3%"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Canceling PDF export…"),
-    QT_TRANSLATE_NOOP("CollageWindow",
-                      "PDF export was canceled. Your images and edits are preserved."),
-    QT_TRANSLATE_NOOP("CollageWindow", "Saved pages: %1\nFiles:\n%2\n%3"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Pages %1–%2 were not saved."),
-    QT_TRANSLATE_NOOP("CollageWindow", "Page %1 was not saved."),
-    QT_TRANSLATE_NOOP("CollageWindow", "The PDFs could not be exported. Try again."),
-    QT_TRANSLATE_NOOP("CollageWindow", "Saving could not be started. Try again."),
-    QT_TRANSLATE_NOOP("CollageWindow", "Screenshot %1"),
-    QT_TRANSLATE_NOOP("CollageWindow", "Some images could not be loaded:\n%1"),
-    QT_TRANSLATE_NOOP("CollageWindow", "The final screenshot is unavailable"),
-    QT_TRANSLATE_NOOP("CollageWindow", "The file manager is unavailable. Open it and try again."),
-    QT_TRANSLATE_NOOP("CollageWindow",
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "%1: %2"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Add images"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow",
+                      "Allow Snow Shot to access Finder in System Settings > "
+                      "Privacy & Security > Automation, then try again"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow",
+                      "All images will be removed from this stitching session"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Cancel"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Clear all"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Clear all images?"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Clipboard image"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Image editing"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Image stitching"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Copy"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Copying stitched image…"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Copying could not be started. Try again"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow",
+                      "Could not read the selected image files. Please try again"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Discard"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Discard this stitching session?"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Export could not be started. Try again"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Image loading could not be started. Try again"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Images"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Loading images: %1 of %2"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Pinned window %1"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Preparing stitched image…"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Reading selected image files…"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Replace image"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Save"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Save as file"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Saving stitched image…"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Save PDF document"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Select destination folder"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "PDF documents"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Exporting PDF page %1 of %2: %3%"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Canceling PDF export…"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow",
+                      "PDF export was canceled. Your images and edits are preserved"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Saved pages: %1\nFiles:\n%2\n%3"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Pages %1–%2 were not saved"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Page %1 was not saved"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "The PDFs could not be exported. Try again"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Saving could not be started. Try again"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Screenshot %1"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "Some images could not be loaded:\n%1"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "The final screenshot is unavailable"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow",
+                      "The file manager is unavailable. Open it and try again"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow",
                       "The file manager took too long to return the selected files. Please try "
-                      "again."),
-    QT_TRANSLATE_NOOP("CollageWindow", "The image could not be decoded or is no longer available"),
-    QT_TRANSLATE_NOOP("CollageWindow", "The images and edits in this collage will be discarded."),
-    QT_TRANSLATE_NOOP("CollageWindow", "The layout settings could not be remembered: %1"),
+                      "again"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow",
+                      "The image could not be decoded or is no longer available"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow",
+                      "The images and edits in this stitching session will be discarded"),
+    QT_TRANSLATE_NOOP("ImageStitchingWindow", "The layout settings could not be remembered: %1"),
 };
 
-QString collageText(const char* value) {
-    return QCoreApplication::translate("CollageWindow", value);
+QString imageStitchingText(const char* value) {
+    return QCoreApplication::translate("ImageStitchingWindow", value);
 }
 
 QString imageFilter() {
@@ -108,21 +116,22 @@ QString imageFilter() {
          ScreenshotClipboardContentReader::supportedImageFileExtensions())
         patterns.append(QStringLiteral("*.") + extension);
     // Qt requires ASCII parentheses around the patterns, regardless of the display language.
-    return QStringLiteral("%1 (%2)").arg(collageText("Images"), patterns.join(u' '));
+    return QStringLiteral("%1 (%2)").arg(imageStitchingText("Images"), patterns.join(u' '));
 }
 
 QString selectedFileErrorText(platform::SelectedFileError error) {
     switch (error) {
     case platform::SelectedFileError::PermissionDenied:
-        return collageText("Allow Snow Shot to access Finder in System Settings > Privacy & "
-                           "Security > Automation, then try again.");
+        return imageStitchingText("Allow Snow Shot to access Finder in System Settings > Privacy & "
+                                  "Security > Automation, then try again");
     case platform::SelectedFileError::Timeout:
-        return collageText("The file manager took too long to return the selected files. Please "
-                           "try again.");
+        return imageStitchingText(
+            "The file manager took too long to return the selected files. Please "
+            "try again");
     case platform::SelectedFileError::Unavailable:
-        return collageText("The file manager is unavailable. Open it and try again.");
+        return imageStitchingText("The file manager is unavailable. Open it and try again");
     case platform::SelectedFileError::QueryFailed:
-        return collageText("Could not read the selected image files. Please try again.");
+        return imageStitchingText("Could not read the selected image files. Please try again");
     case platform::SelectedFileError::None:
         return {};
     }
@@ -144,12 +153,30 @@ struct ImportItem {
     std::optional<SelectedFilesImport> selection = std::nullopt;
     std::optional<ScreenshotClipboardLocalImage> file = std::nullopt;
     std::optional<ScreenshotClipboardContentSnapshot> clipboard = std::nullopt;
-    std::shared_ptr<CollageImportReservation> reservation = {};
+    std::shared_ptr<ImageStitchingImportReservation> reservation = {};
+    std::shared_ptr<const ImageSplitSnapshot> split = {};
+    qint64 splitIndex = 0;
+    std::shared_ptr<bool> explorerBatchPresented = {};
 };
 
 struct ImportedImage {
     QImage preview;
-    std::shared_ptr<CollageImportReservation> reservation;
+    std::shared_ptr<ImageStitchingImportReservation> reservation;
+
+    ScreenshotExportTaskResult prepare(QImage image) {
+        preview = prepareImageStitchingPreview(image);
+        if (preview.isNull())
+            return ScreenshotExportTaskResult::failure(
+                ScreenshotExportFailureStage::Source,
+                imageStitchingText("The image could not be decoded or is no longer available"));
+        ScreenshotExportTaskResult result;
+        result.image = std::move(image);
+        return result;
+    }
+};
+struct PdfExportSnapshot final {
+    QVector<ImageStitchingItem> items;
+    ImageStitchingPdfSettings settings;
 };
 struct PdfProgressState final {
     std::atomic<qsizetype> completedPages{0};
@@ -159,7 +186,7 @@ struct PdfProgressState final {
 };
 } // namespace
 
-struct CollageWindow::Impl {
+struct ImageStitchingWindow::Impl {
     enum class Status : quint8 {
         None,
         Loading,
@@ -170,21 +197,23 @@ struct CollageWindow::Impl {
         ImportFailures,
         PdfSaving,
         PdfCancelling,
-        PdfPartial,
         External
     };
-    CollageWindow& q;
-    CollageWindowServices services;
-    CollageDocument* document;
-    components::CollageEditorWidget* editor;
-    AdModal* modal;
-    AdButton* cancelButton;
-    AdButton* copyButton;
-    AdButton* saveButton;
+    ImageStitchingWindow& q;
+    ImageStitchingWindowServices services;
+    ImageStitchingDocument* document;
+    components::ImageStitchingEditorWidget* editor = nullptr;
+    AdModal* modal = nullptr;
+    AdButton* cancelButton = nullptr;
+    AdButton* editButton = nullptr;
+    AdButton* copyButton = nullptr;
+    AdButton* saveButton = nullptr;
     QPointer<AdModal> confirmation;
     QPointer<QFileDialog> fileDialog;
     QPointer<AdMessageHandle> statusMessage;
+    QPointer<AdMessageHandle> exportReport;
     ScreenshotExportJobHandle job;
+    ScreenshotExportQueue importQueue{ScreenshotExportCoordinator::shared(), nullptr, 1};
     ScreenshotManualSaveHandle nativeSave;
     ScreenshotClipboardCommitScope clipboard;
     std::shared_ptr<ScreenshotExportArtifact> artifact;
@@ -194,9 +223,12 @@ struct CollageWindow::Impl {
     QStringList failures;
     QList<platform::SelectedFileError> selectionFailures;
     qsizetype importIndex = 0;
+    qint64 importStarted = 0;
+    qint64 importTotal = 0;
     quint64 generation = 0;
     bool importing = false;
     bool exporting = false;
+    QVector<ImportItem> deferredFiles;
     bool closing = false;
     bool confirmationPending = false;
     bool copying = false;
@@ -204,29 +236,38 @@ struct CollageWindow::Impl {
     bool confirmationClear = false;
     quint64 confirmationGeneration = 0;
     bool pdfExporting = false;
-    bool choosingPdf = false;
+    std::optional<PdfExportSnapshot> pendingPdfExport;
     bool pdfCancelRequested = false;
     QTimer* pdfProgressTimer;
     std::shared_ptr<PdfProgressState> pdfProgress;
     std::shared_ptr<std::atomic_bool> pdfCancellation;
-    CollagePdfExportResult lastPdfResult;
+    ImageStitchingPdfExportResult lastPdfResult;
     QSet<QString> pendingPdfSettingFields;
     WindowShortcutManager* pasteShortcuts = nullptr;
 
-    Impl(CollageWindow& owner, CollageWindowServices ports)
-        : q(owner), services(std::move(ports)), document(new CollageDocument(&q)),
-          editor(new components::CollageEditorWidget(document)), modal(new AdModal(&q)),
+    Impl(ImageStitchingWindow& owner, ImageStitchingWindowServices ports)
+        : q(owner), services(std::move(ports)), document(new ImageStitchingDocument(&q)),
           pdfProgressTimer(new QTimer(&q)) {
         auto& storage = storage::ApplicationStorage::instance();
         if (!storage.isInitialized())
             static_cast<void>(storage.initialize());
-        document->setSettings(CollageSettingsStore(storage.configuration()).read());
-        document->setPdfSettings(CollageSettingsStore(storage.configuration()).readPdf());
+        document->setSettings(ImageStitchingSettingsStore(storage.configuration()).read());
+        document->setPdfSettings(ImageStitchingSettingsStore(storage.configuration()).readPdf());
         pdfProgressTimer->setInterval(100);
         QObject::connect(pdfProgressTimer, &QTimer::timeout, &q, [this] {
-            if (pdfExporting && !choosingPdf && !pdfCancelRequested)
+            if (pdfExporting && !pendingPdfExport && !pdfCancelRequested)
                 showStatus(Status::PdfSaving);
         });
+        QObject::connect(document, &ImageStitchingDocument::customGridAdjusted, &q,
+                         [this](const QStringList& fields) { persistSettings(fields); });
+        QObject::connect(qApp, &QCoreApplication::aboutToQuit, &q, &ImageStitchingWindow::shutdown);
+    }
+
+    void ensureUi() {
+        if (modal)
+            return;
+        editor = new components::ImageStitchingEditorWidget(document);
+        modal = new AdModal(&q);
         modal->setObjectName(QStringLiteral("collageModal"));
         modal->setMode(AdModal::Mode::Window);
         modal->setCentered(true);
@@ -252,44 +293,45 @@ struct CollageWindow::Impl {
         layout->addWidget(editor->outputDescriptionWidget(), 1, Qt::AlignVCenter);
         editor->outputDescriptionWidget()->show();
         cancelButton = new AdButton(footer);
+        editButton = new AdButton(footer);
         copyButton = new AdButton(footer);
         saveButton = new AdButton(footer);
         cancelButton->setObjectName(QStringLiteral("collageCancel"));
+        editButton->setObjectName(QStringLiteral("collageImageEditing"));
         copyButton->setObjectName(QStringLiteral("collageCopy"));
         saveButton->setObjectName(QStringLiteral("collageSave"));
         saveButton->setButtonStyle(AdButton::ButtonStyle::Solid);
         saveButton->setAccentRole(AdButton::AccentRole::Primary);
-        for (auto* button : {cancelButton, copyButton, saveButton}) {
+        for (auto* button : {cancelButton, editButton, copyButton, saveButton}) {
             button->setFocusPolicy(Qt::StrongFocus);
             layout->addWidget(button);
         }
         modal->setFooterWidget(footer);
-        QObject::connect(cancelButton, &AdButton::clicked, &q, &CollageWindow::requestClose);
-        QObject::connect(copyButton, &AdButton::clicked, &q, &CollageWindow::copy);
-        QObject::connect(saveButton, &AdButton::clicked, &q, &CollageWindow::save);
+        QObject::connect(cancelButton, &AdButton::clicked, &q, &ImageStitchingWindow::requestClose);
+        QObject::connect(editButton, &AdButton::clicked, &q, [this] { openImageEditing(); });
+        QObject::connect(copyButton, &AdButton::clicked, &q, &ImageStitchingWindow::copy);
+        QObject::connect(saveButton, &AdButton::clicked, &q, &ImageStitchingWindow::save);
         QObject::connect(modal, &AdModal::closeRequested, &q,
                          [this](AdModal::CloseReason) { q.requestClose(); });
         QObject::connect(modal, &AdModal::finished, &q, [this](AdModal::DialogCode) {
-            cancelWork();
             closing = true;
+            cancelWork();
             emit q.closed();
         });
-        QObject::connect(document, &CollageDocument::changed, &q, [this] { updateActions(); });
-        QObject::connect(editor, &components::CollageEditorWidget::addImagesRequested, &q,
+        QObject::connect(document, &ImageStitchingDocument::changed, &q,
+                         [this] { updateActions(); });
+        QObject::connect(editor, &components::ImageStitchingEditorWidget::addImagesRequested, &q,
                          [this] { chooseFiles(0); });
-        QObject::connect(editor, &components::CollageEditorWidget::imageFilesDropped, &q,
-                         &CollageWindow::addFiles);
-        QObject::connect(editor, &components::CollageEditorWidget::replaceImageRequested, &q,
+        QObject::connect(editor, &components::ImageStitchingEditorWidget::imageFilesDropped, &q,
+                         [this](const QStringList& paths) { q.addFiles(paths); });
+        QObject::connect(editor, &components::ImageStitchingEditorWidget::replaceImageRequested, &q,
                          [this](quint64 id) { chooseFiles(id); });
-        QObject::connect(editor, &components::CollageEditorWidget::clearRequested, &q,
-                         &CollageWindow::requestClear);
-        QObject::connect(editor, &components::CollageEditorWidget::settingsEdited, &q,
+        QObject::connect(editor, &components::ImageStitchingEditorWidget::clearRequested, &q,
+                         &ImageStitchingWindow::requestClear);
+        QObject::connect(editor, &components::ImageStitchingEditorWidget::settingsEdited, &q,
                          [this](const QString& field) { persistSettings({field}); });
-        QObject::connect(document, &CollageDocument::customGridAdjusted, &q,
-                         [this](const QStringList& fields) { persistSettings(fields); });
         QObject::connect(&LanguageManager::instance(), &LanguageManager::languageChanged, &q,
                          [this] { retranslate(); });
-        QObject::connect(qApp, &QCoreApplication::aboutToQuit, &q, &CollageWindow::shutdown);
         pasteShortcuts = new WindowShortcutManager(&q);
         WindowShortcutManager::Binding binding;
         binding.id = QStringLiteral("collagePaste");
@@ -318,37 +360,41 @@ struct CollageWindow::Impl {
             for (const auto& field : fields)
                 pendingPdfSettingFields.insert(field.mid(4));
             const auto settings = document->pdfSettings();
-            if (!validateCollagePdfSettings(settings).isEmpty())
+            if (!validateImageStitchingPdfSettings(settings).isEmpty())
                 return;
-            const auto persistable = CollageSettingsStore::persistablePdfFields(
+            const auto persistable = ImageStitchingSettingsStore::persistablePdfFields(
                 pendingPdfSettingFields.values(), settings);
             if (persistable.isEmpty())
                 return;
-            if (!CollageSettingsStore(configuration).writePdf(persistable, settings))
-                externalStatus(collageText("The layout settings could not be remembered: %1")
+            if (!ImageStitchingSettingsStore(configuration).writePdf(persistable, settings))
+                externalStatus(imageStitchingText("The layout settings could not be remembered: %1")
                                    .arg(configuration.lastError()));
             else
                 for (const auto& field : persistable)
                     pendingPdfSettingFields.remove(field);
             return;
         }
-        if (!CollageSettingsStore(configuration).write(fields, document->settings()))
-            externalStatus(collageText("The layout settings could not be remembered: %1")
+        if (!ImageStitchingSettingsStore(configuration).write(fields, document->settings()))
+            externalStatus(imageStitchingText("The layout settings could not be remembered: %1")
                                .arg(configuration.lastError()));
     }
 
     void retranslate() {
-        modal->setWindowTitle(collageText("Collage"));
-        cancelButton->setText(collageText("Cancel"));
-        copyButton->setText(collageText("Copy"));
-        saveButton->setText(collageText("Save"));
+        modal->setWindowTitle(imageStitchingText("Image stitching"));
+        cancelButton->setText(imageStitchingText("Cancel"));
+        editButton->setText(imageStitchingText("Image editing"));
+        copyButton->setText(imageStitchingText("Copy"));
+        saveButton->setText(imageStitchingText("Save"));
         editor->retranslateUi();
-        for (auto* button : {cancelButton, copyButton, saveButton})
+        for (auto* button : {cancelButton, editButton, copyButton, saveButton})
             button->setAccessibleName(button->text());
         if (confirmation)
             translateConfirmation();
         if (status != Status::External)
             showStatus(status);
+        if (exportReport && exportReport->isOpen() &&
+            exportReport->key() == QStringLiteral("collagePdfExportResult"))
+            showPdfReport();
     }
 
     QStringList importFailures() const {
@@ -363,71 +409,78 @@ struct CollageWindow::Impl {
         QString message;
         switch (next) {
         case Status::Loading:
-            message = collageText("Loading images: %1 of %2").arg(importIndex).arg(imports.size());
+            message =
+                imageStitchingText("Loading images: %1 of %2").arg(importStarted).arg(importTotal);
             break;
         case Status::ReadingSelection:
-            message = collageText("Reading selected image files…");
+            message = imageStitchingText("Reading selected image files…");
             break;
         case Status::Preparing:
-            message = collageText("Preparing collage…");
+            message = imageStitchingText("Preparing stitched image…");
             break;
         case Status::Copying:
-            message = collageText("Copying collage…");
+            message = imageStitchingText("Copying stitched image…");
             break;
         case Status::Saving:
-            message = collageText("Saving collage…");
+            message = imageStitchingText("Saving stitched image…");
             break;
         case Status::ImportFailures:
-            message = collageText("Some images could not be loaded:\n%1")
+            message = imageStitchingText("Some images could not be loaded:\n%1")
                           .arg(importFailures().join(u'\n'));
             break;
         case Status::PdfSaving:
             if (pdfProgress)
-                message = collageText("Exporting PDF page %1 of %2: %3%")
+                message = imageStitchingText("Exporting PDF page %1 of %2: %3%")
                               .arg(std::max<qsizetype>(1, pdfProgress->pageNumber.load()))
                               .arg(pdfProgress->totalPages.load())
                               .arg(pdfProgress->pagePercent.load());
             break;
         case Status::PdfCancelling:
-            message = collageText("Canceling PDF export…");
+            message = imageStitchingText("Canceling PDF export…");
             break;
-        case Status::PdfPartial: {
-            QString reason =
-                lastPdfResult.cancelled
-                    ? collageText("PDF export was canceled. Your images and edits are preserved.")
-                    : lastPdfResult.errorMessage();
-            if (reason.isEmpty())
-                reason = collageText("The PDFs could not be exported. Try again.");
-            if (!lastPdfResult.completedPages.isEmpty()) {
-                QStringList pages;
-                for (auto page : lastPdfResult.completedPages)
-                    pages.append(QString::number(page));
-                const auto firstRemaining = lastPdfResult.completedPages.last() + 1;
-                if (firstRemaining <= lastPdfResult.totalCount)
-                    reason +=
-                        u'\n' + (firstRemaining == lastPdfResult.totalCount
-                                     ? collageText("Page %1 was not saved.").arg(firstRemaining)
-                                     : collageText("Pages %1–%2 were not saved.")
-                                           .arg(firstRemaining)
-                                           .arg(lastPdfResult.totalCount));
-                reason = collageText("Saved pages: %1\nFiles:\n%2\n%3")
-                             .arg(pages.join(QStringLiteral(", ")), lastPdfResult.paths.join(u'\n'),
-                                  reason);
-            }
-            AdMessage::Request request;
-            request.key = QStringLiteral("collageStatus");
-            request.content = reason;
-            request.durationMs = 0;
-            statusMessage = lastPdfResult.cancelled
-                                ? AdMessageService::info(std::move(request), editor->window())
-                                : AdMessageService::error(std::move(request), editor->window());
-            return;
-        }
         case Status::None:
         case Status::External:
             break;
         }
         showMessage(message, next == Status::ImportFailures);
+    }
+
+    void clearExportReport() {
+        if (exportReport)
+            exportReport->close();
+        exportReport.clear();
+    }
+
+    void showPdfReport() {
+        QString reason =
+            lastPdfResult.cancelled
+                ? imageStitchingText("PDF export was canceled. Your images and edits are preserved")
+                : lastPdfResult.errorMessage();
+        if (reason.isEmpty())
+            reason = imageStitchingText("The PDFs could not be exported. Try again");
+        if (!lastPdfResult.completedPages.isEmpty()) {
+            QStringList pages;
+            for (auto page : lastPdfResult.completedPages)
+                pages.append(QString::number(page));
+            const auto firstRemaining = lastPdfResult.completedPages.last() + 1;
+            if (firstRemaining <= lastPdfResult.totalCount)
+                reason +=
+                    u'\n' + (firstRemaining == lastPdfResult.totalCount
+                                 ? imageStitchingText("Page %1 was not saved").arg(firstRemaining)
+                                 : imageStitchingText("Pages %1–%2 were not saved")
+                                       .arg(firstRemaining)
+                                       .arg(lastPdfResult.totalCount));
+            reason =
+                imageStitchingText("Saved pages: %1\nFiles:\n%2\n%3")
+                    .arg(pages.join(QStringLiteral(", ")), lastPdfResult.paths.join(u'\n'), reason);
+        }
+        AdMessage::Request request;
+        request.key = QStringLiteral("collagePdfExportResult");
+        request.content = reason;
+        request.durationMs = 0;
+        exportReport = lastPdfResult.cancelled
+                           ? AdMessageService::info(std::move(request), editor->window())
+                           : AdMessageService::error(std::move(request), editor->window());
     }
 
     void showMessage(const QString& message, bool error = false) {
@@ -437,6 +490,8 @@ struct CollageWindow::Impl {
             statusMessage = nullptr;
             return;
         }
+        if (!q.isOpen())
+            return;
         AdMessage::Request request;
         request.key = QStringLiteral("collageStatus");
         request.content = message;
@@ -454,23 +509,30 @@ struct CollageWindow::Impl {
     }
 
     void translateConfirmation() {
-        confirmation->setWindowTitle(confirmationClear ? collageText("Clear all images?")
-                                                       : collageText("Discard this collage?"));
+        confirmation->setWindowTitle(confirmationClear
+                                         ? imageStitchingText("Clear all images?")
+                                         : imageStitchingText("Discard this stitching session?"));
         confirmation->setText(
             confirmationClear
-                ? collageText("All images will be removed from this collage.")
-                : collageText("The images and edits in this collage will be discarded."));
-        confirmation->setAcceptText(confirmationClear ? collageText("Clear all")
-                                                      : collageText("Discard"));
-        confirmation->setRejectText(collageText("Cancel"));
+                ? imageStitchingText("All images will be removed from this stitching session")
+                : imageStitchingText(
+                      "The images and edits in this stitching session will be discarded"));
+        confirmation->setAcceptText(confirmationClear ? imageStitchingText("Clear all")
+                                                      : imageStitchingText("Discard"));
+        confirmation->setRejectText(imageStitchingText("Cancel"));
     }
 
     void updateActions() {
-        const bool pdf = document->outputType() == CollageOutputType::PdfDocument;
-        const bool valid = pdf ? !document->items().isEmpty() &&
-                                     validateCollagePdfSettings(document->pdfSettings()).isEmpty()
-                               : document->layout().isValid();
+        if (!editor)
+            return;
+        const bool pdf = document->outputType() == ImageStitchingOutputType::PdfDocument;
+        const bool valid =
+            pdf ? !document->items().isEmpty() &&
+                      validateImageStitchingPdfSettings(document->pdfSettings()).isEmpty()
+                : document->layout().isValid();
         const bool ready = !closing && !importing && !exporting && !confirmationPending && valid;
+        editButton->setVisible(!pdf);
+        editButton->setEnabled(!pdf && ready && services.openImageEditing);
         copyButton->setVisible(!pdf);
         copyButton->setEnabled(ready);
         saveButton->setEnabled(ready);
@@ -481,13 +543,26 @@ struct CollageWindow::Impl {
         editor->setExportBusy(exporting);
     }
 
+    void openImageEditing() {
+        if (!modal->isOpen() || !editButton->isEnabled())
+            return;
+        services.openImageEditing(ScreenshotExportSource::fromProducer(
+            [items = document->items(),
+             settings = document->settings()](const ScreenshotExportCancellation& cancellation) {
+                return renderImageStitchingResult(items, settings, [cancellation] {
+                    return cancellation.isCancellationRequested();
+                });
+            }));
+    }
+
     bool canPaste() const {
-        return modal->isOpen() && !closing && !importing && !exporting && !confirmationPending &&
-               !fileDialog && !choosingPdf;
+        return q.isOpen() && !closing && !importing && !exporting && !confirmationPending &&
+               !fileDialog;
     }
 
     void cancelWork() {
         ++generation;
+        importQueue.cancel();
         job.cancel();
         job = {};
         if (pdfCancellation)
@@ -496,7 +571,7 @@ struct CollageWindow::Impl {
         pdfCancellation.reset();
         pdfProgress.reset();
         pdfExporting = false;
-        choosingPdf = false;
+        pendingPdfExport.reset();
         pdfCancelRequested = false;
         clipboard.cancelAll();
         nativeSave.cancel();
@@ -511,6 +586,8 @@ struct CollageWindow::Impl {
         importing = false;
         exporting = false;
         imports.clear();
+        deferredFiles.clear();
+        clearExportReport();
         showStatus(Status::None);
         updateActions();
         if (fileDialog)
@@ -522,32 +599,39 @@ struct CollageWindow::Impl {
     void finishExport(bool success, const QString& error = {}) {
         if (closing)
             return;
-        closing = success;
+        closing = success && deferredFiles.isEmpty();
         artifact.reset();
         clipboardReservation.reset();
         showStatus(Status::None);
-        const QPointer<CollageWindow> guard(&q);
+        const QPointer<ImageStitchingWindow> guard(&q);
         const quint64 token = generation;
         emit q.exportFinished(success);
         if (!guard || token != generation)
             return;
         exporting = false;
         updateActions();
-        if (success) {
+        if (!success && !error.isEmpty()) {
+            AdMessage::Request notice;
+            notice.key = QStringLiteral("collageExportResult");
+            notice.content = error;
+            exportReport = AdMessageService::error(std::move(notice), editor->window());
+        }
+        if (!deferredFiles.isEmpty()) {
+            closing = false;
+            beginImport(std::exchange(deferredFiles, {}));
+        } else if (success) {
             modal->accept();
-        } else {
-            status = error.isEmpty() ? Status::None : Status::External;
-            showMessage(error, true);
         }
     }
 
     void askConfirmation(bool clear, std::function<void()> accepted) {
         if (closing || confirmationPending)
             return;
+        ensureUi();
         confirmationPending = true;
         const auto confirmationToken = ++confirmationGeneration;
         updateActions();
-        const QPointer<CollageWindow> guard(&q);
+        const QPointer<ImageStitchingWindow> guard(&q);
         auto complete = [guard, confirmationToken, accepted = std::move(accepted)](bool yes) {
             if (!guard || guard->m_impl->closing || !guard->m_impl->confirmationPending ||
                 confirmationToken != guard->m_impl->confirmationGeneration)
@@ -561,21 +645,17 @@ struct CollageWindow::Impl {
             services.confirm(editor->window(), clear, std::move(complete));
             return;
         }
-        auto* dialog = new AdModal(&q);
+        auto* dialog = modal_window::createConfirmation(&q, editor->window());
         confirmation = dialog;
         confirmationClear = clear;
         dialog->setObjectName(QStringLiteral("collageDiscardConfirmation"));
-        dialog->setMode(AdModal::Mode::Window);
-        dialog->setOwnerWindow(editor->window());
-        dialog->setWindowModality(Qt::WindowModal);
-        dialog->setPreset(AdModal::Preset::Confirm);
+
         translateConfirmation();
         dialog->setAcceptAccentRole(AdButton::AccentRole::Danger);
         QObject::connect(dialog, &AdModal::finished, &q,
                          [complete = std::move(complete)](AdModal::DialogCode code) {
                              complete(code == AdModal::DialogCode::Accepted);
                          });
-        QObject::connect(dialog, &AdModal::finished, dialog, &QObject::deleteLater);
         dialog->present();
     }
 
@@ -586,8 +666,8 @@ struct CollageWindow::Impl {
         fileDialog = dialog;
         dialog->setAttribute(Qt::WA_DeleteOnClose);
         dialog->setWindowModality(Qt::WindowModal);
-        dialog->setWindowTitle(replacement ? collageText("Replace image")
-                                           : collageText("Add images"));
+        dialog->setWindowTitle(replacement ? imageStitchingText("Replace image")
+                                           : imageStitchingText("Add images"));
         dialog->setNameFilter(imageFilter());
         dialog->setFileMode(replacement ? QFileDialog::ExistingFile : QFileDialog::ExistingFiles);
         QObject::connect(dialog, &QFileDialog::filesSelected, &q,
@@ -605,7 +685,11 @@ struct CollageWindow::Impl {
     void beginImport(QVector<ImportItem> requested) {
         if (closing || exporting || requested.isEmpty())
             return;
+        qint64 requestedCount = 0;
+        for (const auto& item : requested)
+            requestedCount += item.split ? item.split->layout.outputCount() : 1;
         if (importing) {
+            importTotal += requestedCount;
             imports.append(std::move(requested));
             showStatus(status == Status::ReadingSelection ? Status::ReadingSelection
                                                           : Status::Loading);
@@ -615,6 +699,8 @@ struct CollageWindow::Impl {
         failures.clear();
         selectionFailures.clear();
         importIndex = 0;
+        importStarted = 0;
+        importTotal = requestedCount;
         importing = true;
         ++generation;
         updateActions();
@@ -626,8 +712,10 @@ struct CollageWindow::Impl {
         if (closing || token != generation)
             return;
         importArtifact.reset();
+        bool failed = !result.succeeded();
         if (!result.succeeded()) {
-            failures.append(collageText("%1: %2").arg(request.label, result.error));
+            if (!request.explorerBatchPresented)
+                failures.append(imageStitchingText("%1: %2").arg(request.label, result.error));
         } else {
             const bool accepted =
                 request.replacement
@@ -635,11 +723,27 @@ struct CollageWindow::Impl {
                                         std::move(decoded->preview))
                     : document->append(std::move(result.image), request.label,
                                        std::move(decoded->preview)) != 0;
-            if (!accepted)
-                failures.append(collageText("%1: %2").arg(request.label, document->lastError()));
+            if (accepted && request.explorerBatchPresented &&
+                !std::exchange(*request.explorerBatchPresented, true))
+                q.present();
+            if (!accepted && !request.explorerBatchPresented)
+                failures.append(
+                    imageStitchingText("%1: %2").arg(request.label, document->lastError()));
+            failed = !accepted;
         }
+        if (failed)
+            discardRemainingSplit(request);
         decoded->reservation.reset();
         nextImport();
+    }
+
+    void discardRemainingSplit(const ImportItem& request) {
+        // A failed crop or admission must not enqueue millions of identical failures.
+        if (request.split && importIndex < imports.size() &&
+            imports.at(importIndex).split == request.split) {
+            importTotal -= request.split->layout.outputCount() - imports.at(importIndex).splitIndex;
+            imports[importIndex++] = {};
+        }
     }
 
     void importLive(const ImportItem& request, const std::shared_ptr<ImportedImage>& decoded,
@@ -657,60 +761,53 @@ struct CollageWindow::Impl {
             return;
         }
         if (!snapshot.source.isValid() || snapshot.outputSize.isEmpty()) {
-            fail(collageText("The image could not be decoded or is no longer available"));
+            fail(imageStitchingText("The image could not be decoded or is no longer available"));
             return;
         }
         QString error;
-        const qint64 bytes = collageImageImportBytes(snapshot.outputSize, &error);
+        const qint64 bytes = imageStitchingImageImportBytes(snapshot.outputSize, &error);
         if (bytes == 0) {
             fail(error);
             return;
         }
-        decoded->reservation = reserveCollageImport(bytes, &error);
+        decoded->reservation =
+            reserveImageStitchingImport(std::max(bytes, snapshot.renderingBytes), &error);
         if (!decoded->reservation) {
             fail(error);
             return;
         }
         importArtifact = std::make_shared<ScreenshotExportArtifact>(snapshot.source);
-        if (!importArtifact->requestImage(
-                &q, [this, request, decoded, token](ScreenshotExportImageResult rendered) {
-                    if (closing || token != generation)
-                        return;
-                    importArtifact.reset();
-                    if (!rendered.succeeded()) {
-                        finishImport(request, decoded, token,
-                                     ScreenshotExportTaskResult::failure(
-                                         ScreenshotExportFailureStage::Render, rendered.error));
-                        return;
-                    }
-                    job = ScreenshotExportCoordinator::shared().submit(
-                        &q, ScreenshotExportCoordinator::Priority::Background,
-                        [image = std::move(rendered.image),
-                         decoded](const ScreenshotExportCancellation& cancellation) {
-                            if (cancellation.isCancellationRequested())
-                                return ScreenshotExportTaskResult::failure(
-                                    ScreenshotExportFailureStage::Cancelled, {});
-                            decoded->preview =
-                                image.width() <= 256 && image.height() <= 256
-                                    ? image
-                                    : snowCanvasScaleImage(
-                                          image, image.size().scaled(256, 256, Qt::KeepAspectRatio),
-                                          Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-                            ScreenshotExportTaskResult result;
-                            result.image = image;
-                            return result;
-                        },
-                        [this, request, decoded, token](ScreenshotExportTaskResult result) {
-                            finishImport(request, decoded, token, std::move(result));
-                        });
-                    if (!job.isValid())
-                        finishImport(
-                            request, decoded, token,
-                            ScreenshotExportTaskResult::failure(
-                                ScreenshotExportFailureStage::Queue,
-                                collageText("Image loading could not be started. Try again.")));
-                }))
-            fail(collageText("Image loading could not be started. Try again."));
+        if (!importArtifact->requestImage(&q, [this, request, decoded,
+                                               token](ScreenshotExportImageResult rendered) {
+                if (closing || token != generation)
+                    return;
+                importArtifact.reset();
+                if (!rendered.succeeded()) {
+                    finishImport(request, decoded, token,
+                                 ScreenshotExportTaskResult::failure(
+                                     ScreenshotExportFailureStage::Render, rendered.error));
+                    return;
+                }
+                job = ScreenshotExportCoordinator::shared().submit(
+                    &q, ScreenshotExportCoordinator::Priority::Background,
+                    [image = std::move(rendered.image),
+                     decoded](const ScreenshotExportCancellation& cancellation) mutable {
+                        if (cancellation.isCancellationRequested())
+                            return ScreenshotExportTaskResult::failure(
+                                ScreenshotExportFailureStage::Cancelled, {});
+                        return decoded->prepare(std::move(image));
+                    },
+                    [this, request, decoded, token](ScreenshotExportTaskResult result) {
+                        finishImport(request, decoded, token, std::move(result));
+                    });
+                if (!job.isValid())
+                    finishImport(
+                        request, decoded, token,
+                        ScreenshotExportTaskResult::failure(
+                            ScreenshotExportFailureStage::Queue,
+                            imageStitchingText("Image loading could not be started. Try again")));
+            }))
+            fail(imageStitchingText("Image loading could not be started. Try again"));
     }
 
     void importSelection(const SelectedFilesImport& request, quint64 token) {
@@ -748,11 +845,14 @@ struct CollageWindow::Impl {
                 if (closing || token != generation)
                     return;
                 imports.removeAt(--importIndex);
+                --importStarted;
+                --importTotal;
                 if (!result.succeeded()) {
                     selectionFailures.append(platform::SelectedFileError::QueryFailed);
                 } else if (selection->error != platform::SelectedFileError::None) {
                     selectionFailures.append(selection->error);
                 } else {
+                    importTotal += files->size();
                     for (qsizetype index = 0; index < files->size(); ++index) {
                         const auto& file = files->at(index);
                         ImportItem item{{}, {}, file.absolutePath, file.absolutePath, 0};
@@ -788,7 +888,18 @@ struct CollageWindow::Impl {
         // caches while subsequent imports are pending. The worker/completion owns this request.
         // Moving a small std::function may retain its callable in the source. Explicitly
         // empty the consumed slot so completed image producers retire before the batch ends.
-        const ImportItem request = std::exchange(imports[importIndex++], ImportItem{});
+        ImportItem request;
+        auto& queued = imports[importIndex];
+        if (queued.split) {
+            request = queued;
+            request.label =
+                QStringLiteral("%1 (%2)").arg(request.split->imageName).arg(request.splitIndex + 1);
+            if (++queued.splitIndex == queued.split->layout.outputCount())
+                imports[importIndex++] = {};
+        } else {
+            request = std::exchange(imports[importIndex++], ImportItem{});
+        }
+        ++importStarted;
         showStatus(request.selection ? Status::ReadingSelection : Status::Loading);
         const quint64 token = generation;
         if (request.selection) {
@@ -800,14 +911,37 @@ struct CollageWindow::Impl {
             importLive(request, decoded, token);
             return;
         }
+        if (!request.pinnedId.isEmpty() && services.requestPinnedSnapshot) {
+            const QPointer<ImageStitchingWindow> guard(&q);
+            const QString id = request.pinnedId;
+            services.requestPinnedSnapshot(
+                id, [guard, request = std::move(request), decoded,
+                     token](std::optional<ScreenshotPinnedImageSnapshot> snapshot) mutable {
+                    if (!guard || guard->m_impl->closing || token != guard->m_impl->generation)
+                        return;
+                    if (snapshot) {
+                        request.live = std::move(snapshot);
+                        guard->m_impl->importLive(request, decoded, token);
+                    } else {
+                        guard->m_impl->importStored(request, decoded, token);
+                    }
+                });
+            return;
+        }
+        importStored(request, decoded, token);
+    }
+
+    void importStored(const ImportItem& request, const std::shared_ptr<ImportedImage>& decoded,
+                      quint64 token) {
         const auto historyReader = services.readHistory;
-        job = ScreenshotExportCoordinator::shared().submit(
-            &q, ScreenshotExportCoordinator::Priority::Background,
-            [request, decoded, historyReader, swatchStyle = capturePinnedColorSwatchStyle()](
+        const bool queued = importQueue.enqueue(
+            ScreenshotExportCoordinator::Priority::Background,
+            [request, decoded, historyReader,
+             preparation = captureScreenshotPinnedRenderPreparation()](
                 const ScreenshotExportCancellation& cancellation) {
                 QString error;
-                decoded->reservation =
-                    request.reservation ? request.reservation : reserveCollageImport(0, &error);
+                decoded->reservation = request.reservation ? request.reservation
+                                                           : reserveImageStitchingImport(0, &error);
                 if (!decoded->reservation)
                     return ScreenshotExportTaskResult::failure(ScreenshotExportFailureStage::Source,
                                                                error);
@@ -815,7 +949,19 @@ struct CollageWindow::Impl {
                     return cancellation.isCancellationRequested();
                 };
                 QImage image;
-                if (request.clipboard) {
+                if (request.split) {
+                    const QRect region = request.split->layout.regionAt(request.splitIndex);
+                    const qint64 bytes = imageStitchingImageImportBytes(region.size(), &error);
+                    const qint64 nativeBytes =
+                        ((qint64(region.width()) * request.split->image.depth() + 31) / 32) * 4 *
+                        region.height();
+                    if (bytes == 0 ||
+                        !decoded->reservation->resize(std::max(bytes, nativeBytes * 2), &error))
+                        return ScreenshotExportTaskResult::failure(
+                            ScreenshotExportFailureStage::Source, error);
+                    if (!cancelled())
+                        image = snowCanvasCopyImage(request.split->image, region);
+                } else if (request.clipboard) {
                     image = readImageImportClipboard(
                         *request.clipboard, cancelled, [decoded, &error](qint64 bytes) {
                             return decoded->reservation->resize(bytes, &error);
@@ -823,12 +969,14 @@ struct CollageWindow::Impl {
                 } else if (request.record) {
                     const QSize size =
                         request.record->result ? request.record->result->imageSize : QSize();
-                    const qint64 bytes = size.isEmpty() ? 0 : collageImageImportBytes(size, &error);
+                    const qint64 bytes =
+                        size.isEmpty() ? 0 : imageStitchingImageImportBytes(size, &error);
                     if (bytes == 0 || !decoded->reservation->resize(bytes, &error))
                         return ScreenshotExportTaskResult::failure(
                             ScreenshotExportFailureStage::Source,
-                            error.isEmpty() ? collageText("The final screenshot is unavailable")
-                                            : error);
+                            error.isEmpty()
+                                ? imageStitchingText("The final screenshot is unavailable")
+                                : error);
                     const auto result = historyReader
                                             ? historyReader(*request.record)
                                             : storage::ApplicationStorage::instance()
@@ -837,13 +985,15 @@ struct CollageWindow::Impl {
                     if (result)
                         image = *result;
                 } else if (!request.pinnedId.isEmpty()) {
-                    image = readImageImportPinnedRecord(
-                                request.pinnedId, cancelled,
-                                [decoded, &error](qint64 bytes) {
-                                    return decoded->reservation->resize(bytes, &error);
-                                },
-                                swatchStyle)
-                                .image;
+                    auto source = readImageImportPinnedRecord(
+                        request.pinnedId, cancelled,
+                        [decoded, &error](qint64 bytes) {
+                            return decoded->reservation->resize(bytes, &error);
+                        },
+                        preparation);
+                    image = std::move(source.image);
+                    if (!source.error.isEmpty())
+                        error = std::move(source.error);
                 } else {
                     image = readImageImportFile(
                         request.path, request.file, cancelled, [decoded, &error](qint64 bytes) {
@@ -857,25 +1007,19 @@ struct CollageWindow::Impl {
                     return ScreenshotExportTaskResult::failure(
                         ScreenshotExportFailureStage::Source,
                         error.isEmpty()
-                            ? collageText(
+                            ? imageStitchingText(
                                   "The image could not be decoded or is no longer available")
                             : error);
-                decoded->preview =
-                    image.width() <= 256 && image.height() <= 256
-                        ? image
-                        : snowCanvasScaleImage(image,
-                                               image.size().scaled(256, 256, Qt::KeepAspectRatio),
-                                               Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-                ScreenshotExportTaskResult result;
-                result.image = std::move(image);
-                return result;
+                return decoded->prepare(std::move(image));
             },
             [this, request, decoded, token](ScreenshotExportTaskResult result) {
                 finishImport(request, decoded, token, std::move(result));
             });
-        if (!job.isValid()) {
-            failures.append(collageText("%1: %2").arg(
-                request.label, collageText("Image loading could not be started. Try again.")));
+        if (!queued) {
+            failures.append(imageStitchingText("%1: %2").arg(
+                request.label,
+                imageStitchingText("Image loading could not be started. Try again")));
+            discardRemainingSplit(request);
             QTimer::singleShot(0, &q, [this, token] {
                 if (token == generation)
                     nextImport();
@@ -885,7 +1029,7 @@ struct CollageWindow::Impl {
 
     void publishCopy(quint64 token) {
         const storage::ScreenshotSettings settings;
-        const QPointer<CollageWindow> guard(&q);
+        const QPointer<ImageStitchingWindow> guard(&q);
         const auto complete = [guard, token](bool success, const QString& error) {
             if (guard && !guard->m_impl->closing && token == guard->m_impl->generation)
                 guard->m_impl->finishExport(success, error);
@@ -915,7 +1059,7 @@ struct CollageWindow::Impl {
                                                            std::move(prepared.payload), committed));
                     },
                     ScreenshotPdfOptions{screenshot_pdf::pageSizeForKey(settings.pdfPageSize())}))
-                finishExport(false, collageText("Copying could not be started. Try again."));
+                finishExport(false, imageStitchingText("Copying could not be started. Try again"));
         } else if (!artifact->requestClipboard(&q, [this, token, committed](
                                                        ScreenshotExportClipboardResult result) {
                        if (closing || token != generation)
@@ -927,12 +1071,12 @@ struct CollageWindow::Impl {
                        static_cast<void>(clipboard.commit(QApplication::clipboard(), &q,
                                                           std::move(result.payload), committed));
                    })) {
-            finishExport(false, collageText("Copying could not be started. Try again."));
+            finishExport(false, imageStitchingText("Copying could not be started. Try again"));
         }
     }
 
     void publishSave(quint64 token) {
-        const QPointer<CollageWindow> guard(&q);
+        const QPointer<ImageStitchingWindow> guard(&q);
         auto complete = [guard, token](bool success, const QString& error) {
             if (guard && token == guard->m_impl->generation)
                 guard->m_impl->finishExport(success, error);
@@ -946,7 +1090,7 @@ struct CollageWindow::Impl {
             if (!ScreenshotSaveAsFileDialog::open(
                     &q, editor->window(), artifact, {},
                     [complete](bool success) { complete(success, {}); }, nullptr, Qt::WindowModal))
-                complete(false, collageText("Saving could not be started. Try again."));
+                complete(false, imageStitchingText("Saving could not be started. Try again"));
             return;
         }
         nativeSave = ScreenshotManualSaveService::open(
@@ -960,22 +1104,22 @@ struct CollageWindow::Impl {
                     guard->m_impl->showStatus(Status::Saving);
             });
         if (!nativeSave.isValid())
-            complete(false, collageText("Saving could not be started. Try again."));
+            complete(false, imageStitchingText("Saving could not be started. Try again"));
     }
 
-    void finishPdfExport(CollagePdfExportResult result) {
+    void finishPdfExport(ImageStitchingPdfExportResult result) {
         if (closing || !pdfExporting)
             return;
         pdfProgressTimer->stop();
         job = {};
-        choosingPdf = false;
+        pendingPdfExport.reset();
         pdfCancelRequested = false;
         pdfCancellation.reset();
         pdfProgress.reset();
         lastPdfResult = std::move(result);
         const bool success = lastPdfResult.succeeded();
         showStatus(Status::None);
-        const QPointer<CollageWindow> guard(&q);
+        const QPointer<ImageStitchingWindow> guard(&q);
         const quint64 token = generation;
         emit q.pdfExportFinished(lastPdfResult);
         if (!guard || token != generation)
@@ -985,12 +1129,28 @@ struct CollageWindow::Impl {
             return;
         pdfExporting = false;
         exporting = false;
-        closing = success;
+        closing = success && deferredFiles.isEmpty();
         updateActions();
-        if (success)
+        if (!success)
+            showPdfReport();
+        if (!deferredFiles.isEmpty())
+            beginImport(std::exchange(deferredFiles, {}));
+        else if (success)
             modal->accept();
-        else
-            showStatus(Status::PdfPartial);
+    }
+
+    void cancelPdfDestination() {
+        ImageStitchingPdfExportResult result;
+        result.totalCount = pdfProgress->totalPages.load();
+        result.cancelled = true;
+        // Drop the snapshot before rejecting the dialog, which can reply synchronously.
+        pendingPdfExport.reset();
+        const QPointer<ImageStitchingWindow> guard(&q);
+        const quint64 token = generation;
+        if (fileDialog)
+            fileDialog->reject();
+        if (guard && token == generation)
+            finishPdfExport(std::move(result));
     }
 
     void requestPdfCancellation() {
@@ -999,14 +1159,8 @@ struct CollageWindow::Impl {
         pdfCancelRequested = true;
         if (pdfCancellation)
             pdfCancellation->store(true);
-        if (choosingPdf) {
-            // A chooser port may reply later; choosingPdf is cleared by the terminal completion.
-            CollagePdfExportResult result;
-            result.totalCount = document->items().size();
-            result.cancelled = true;
-            if (fileDialog)
-                fileDialog->reject();
-            finishPdfExport(std::move(result));
+        if (pendingPdfExport) {
+            cancelPdfDestination();
             return;
         }
         job.cancel();
@@ -1014,11 +1168,10 @@ struct CollageWindow::Impl {
         updateActions();
     }
 
-    void writePdf(QVector<CollageItem> items, CollagePdfSettings settings,
-                  CollagePdfDestination destination, quint64 token) {
-        choosingPdf = false;
-        auto result = std::make_shared<CollagePdfExportResult>();
-        result->totalCount = items.size();
+    void writePdf(QVector<ImageStitchingItem> items, ImageStitchingPdfSettings settings,
+                  ImageStitchingPdfDestination destination, quint64 token) {
+        auto result = std::make_shared<ImageStitchingPdfExportResult>();
+        result->totalCount = imageStitchingPdfPageCount(items.size(), settings);
         const auto cancellation = pdfCancellation;
         const auto progress = pdfProgress;
         const auto writer = services.exportPdf;
@@ -1031,16 +1184,16 @@ struct CollageWindow::Impl {
                 const auto cancelled = [cancellation, jobCancellation] {
                     return cancellation->load() || jobCancellation.isCancellationRequested();
                 };
-                const auto report = [progress](const CollagePdfExportProgress& value) {
+                const auto report = [progress](const ImageStitchingPdfExportProgress& value) {
                     progress->completedPages.store(value.completedPages);
                     progress->totalPages.store(value.totalPages);
                     progress->pageNumber.store(value.pageNumber);
                     progress->pagePercent.store(
                         qRound(std::clamp(value.pageFraction, 0.0, 1.0) * 100));
                 };
-                *result = writer
-                              ? writer(items, settings, destination, cancelled, report)
-                              : exportCollagePdf(items, settings, destination, cancelled, report);
+                *result = writer ? writer(items, settings, destination, cancelled, report)
+                                 : exportImageStitchingPdf(items, settings, destination, cancelled,
+                                                           report);
                 return ScreenshotExportTaskResult{};
             },
             [this, result, token](const ScreenshotExportTaskResult& task) {
@@ -1052,13 +1205,13 @@ struct CollageWindow::Impl {
                     if (result->error.isEmpty() && !result->cancelled)
                         result->error =
                             task.error.isEmpty()
-                                ? collageText("The PDFs could not be exported. Try again.")
+                                ? imageStitchingText("The PDFs could not be exported. Try again")
                                 : task.error;
                 }
                 finishPdfExport(std::move(*result));
             });
         if (!job.isValid()) {
-            result->error = collageText("Export could not be started. Try again.");
+            result->error = imageStitchingText("Export could not be started. Try again");
             finishPdfExport(std::move(*result));
         }
     }
@@ -1066,35 +1219,35 @@ struct CollageWindow::Impl {
     void startPdfExport() {
         if (closing || exporting || importing || confirmationPending || fileDialog ||
             document->items().isEmpty() ||
-            !validateCollagePdfSettings(document->pdfSettings()).isEmpty())
+            !validateImageStitchingPdfSettings(document->pdfSettings()).isEmpty())
             return;
+        ensureUi();
+        clearExportReport();
         pdfExporting = true;
         exporting = true;
         copying = false;
-        choosingPdf = true;
         pdfCancelRequested = false;
         pdfCancellation = std::make_shared<std::atomic_bool>(false);
         pdfProgress = std::make_shared<PdfProgressState>();
-        const auto items = document->items();
         const auto settings = document->pdfSettings();
-        pdfProgress->totalPages.store(items.size());
+        pendingPdfExport = PdfExportSnapshot{document->items(), settings};
+        pdfProgress->totalPages.store(
+            imageStitchingPdfPageCount(pendingPdfExport->items.size(), settings));
         const auto token = ++generation;
         updateActions();
-        const QPointer<CollageWindow> guard(&q);
-        auto chosen = [guard, items, settings, token](std::optional<CollagePdfDestination> choice) {
+        const QPointer<ImageStitchingWindow> guard(&q);
+        auto chosen = [guard, token](std::optional<ImageStitchingPdfDestination> choice) {
             if (!guard)
                 return;
             auto& d = *guard->m_impl;
-            if (d.closing || token != d.generation || !d.pdfExporting || !d.choosingPdf)
+            if (d.closing || token != d.generation || !d.pendingPdfExport)
                 return;
             if (!choice || choice->path.isEmpty()) {
-                CollagePdfExportResult result;
-                result.totalCount = items.size();
-                result.cancelled = true;
-                d.finishPdfExport(std::move(result));
+                d.cancelPdfDestination();
                 return;
             }
-            d.writePdf(items, settings, std::move(*choice), token);
+            auto snapshot = std::exchange(d.pendingPdfExport, std::nullopt);
+            d.writePdf(std::move(snapshot->items), snapshot->settings, std::move(*choice), token);
         };
         if (services.choosePdfDestination) {
             services.choosePdfDestination(editor->window(), settings.exportMode, std::move(chosen));
@@ -1104,14 +1257,15 @@ struct CollageWindow::Impl {
         fileDialog = dialog;
         dialog->setAttribute(Qt::WA_DeleteOnClose);
         dialog->setWindowModality(Qt::WindowModal);
-        const bool combined = settings.exportMode == CollagePdfExportMode::Combined;
-        dialog->setWindowTitle(combined ? collageText("Save PDF document")
-                                        : collageText("Select destination folder"));
+        const bool combined = settings.exportMode == ImageStitchingPdfExportMode::Combined;
+        dialog->setWindowTitle(combined ? imageStitchingText("Save PDF document")
+                                        : imageStitchingText("Select destination folder"));
         dialog->setDirectory(storage::ScreenshotSettings().lastManualSaveDirectory());
         if (combined) {
             dialog->setAcceptMode(QFileDialog::AcceptSave);
             dialog->setFileMode(QFileDialog::AnyFile);
-            dialog->setNameFilter(QStringLiteral("%1 (*.pdf)").arg(collageText("PDF documents")));
+            dialog->setNameFilter(
+                QStringLiteral("%1 (*.pdf)").arg(imageStitchingText("PDF documents")));
             dialog->setDefaultSuffix(QStringLiteral("pdf"));
             dialog->setOption(QFileDialog::DontConfirmOverwrite, false);
             dialog->selectFile(QStringLiteral("SnowShot_%1.pdf")
@@ -1123,7 +1277,9 @@ struct CollageWindow::Impl {
         }
         QObject::connect(
             dialog, &QDialog::finished, &q,
-            [dialog, chosen = std::move(chosen), combined](int code) mutable {
+            [this, dialog, chosen = std::move(chosen), combined](int code) {
+                if (fileDialog == dialog)
+                    fileDialog.clear();
                 const auto files = dialog->selectedFiles();
                 if (code != QDialog::Accepted || files.isEmpty())
                     chosen(std::nullopt);
@@ -1134,15 +1290,15 @@ struct CollageWindow::Impl {
                         path += QStringLiteral(".pdf");
                     // Qt confirmed the exact typed path. A suffix adjustment never
                     // authorizes replacing a different destination.
-                    chosen(CollagePdfDestination{path, combined && path == files.first() &&
-                                                           QFileInfo::exists(path)});
+                    chosen(ImageStitchingPdfDestination{path, combined && path == files.first() &&
+                                                                  QFileInfo::exists(path)});
                 }
             });
         dialog->open();
     }
 
     void startExport(bool copy) {
-        if (document->outputType() == CollageOutputType::PdfDocument) {
+        if (document->outputType() == ImageStitchingOutputType::PdfDocument) {
             if (!copy)
                 startPdfExport();
             return;
@@ -1150,13 +1306,15 @@ struct CollageWindow::Impl {
         if (closing || exporting || importing || confirmationPending ||
             !document->layout().isValid())
             return;
+        ensureUi();
         copying = copy;
+        clearExportReport();
         exporting = true;
         const quint64 token = ++generation;
         updateActions();
         showStatus(Status::Preparing);
         if (copy && !services.copy && !storage::ScreenshotSettings().copyImageFileToClipboard()) {
-            const auto capacity = estimateCollageClipboard(document->layout().size);
+            const auto capacity = estimateImageStitchingClipboard(document->layout().size);
             if (!capacity.isValid()) {
                 finishExport(false, capacity.error);
                 return;
@@ -1169,7 +1327,7 @@ struct CollageWindow::Impl {
             &q, ScreenshotExportCoordinator::Priority::Foreground,
             [items, settings, rows](const ScreenshotExportCancellation& cancellation) {
                 QString error;
-                *rows = prepareCollageRows(
+                *rows = prepareImageStitchingRows(
                     items, settings,
                     [cancellation] { return cancellation.isCancellationRequested(); }, &error);
                 return rows->isValid() ? ScreenshotExportTaskResult{}
@@ -1187,7 +1345,7 @@ struct CollageWindow::Impl {
                 if (copy && !storage::ScreenshotSettings().copyImageFileToClipboard() &&
                     !services.copy) {
                     QString error;
-                    clipboardReservation = reserveCollageClipboard(rows->size, &error);
+                    clipboardReservation = reserveImageStitchingClipboard(rows->size, &error);
                     if (!clipboardReservation) {
                         finishExport(false, error);
                         return;
@@ -1207,20 +1365,26 @@ struct CollageWindow::Impl {
                     publishSave(token);
             });
         if (!job.isValid())
-            finishExport(false, collageText("Export could not be started. Try again."));
+            finishExport(false, imageStitchingText("Export could not be started. Try again"));
     }
 };
 
-CollageWindow::CollageWindow(QObject* parent, CollageWindowServices services)
+ImageStitchingWindow::ImageStitchingWindow(QObject* parent, ImageStitchingWindowServices services)
     : QObject(parent), m_impl(std::make_unique<Impl>(*this, std::move(services))) {}
-CollageWindow::~CollageWindow() {
-    shutdown();
+ImageStitchingWindow::~ImageStitchingWindow() {
+    if (isOpen()) {
+        shutdown();
+    } else if (!m_impl->closing) {
+        m_impl->closing = true;
+        m_impl->cancelWork();
+    }
 }
 
-void CollageWindow::present(const QVector<storage::CaptureHistoryRecord>& records) {
+void ImageStitchingWindow::present(const QVector<storage::CaptureHistoryRecord>& records) {
     if (m_impl->closing || m_impl->exporting)
         return;
-    const bool firstPresentation = !m_impl->modal->isOpen();
+    m_impl->ensureUi();
+    const bool firstPresentation = !isOpen();
     if (firstPresentation) {
         QScreen* screen = QGuiApplication::screenAt(QCursor::pos());
         if (!screen)
@@ -1232,43 +1396,65 @@ void CollageWindow::present(const QVector<storage::CaptureHistoryRecord>& record
     }
     m_impl->modal->present();
     m_impl->pasteShortcuts->addScopeWindow(m_impl->editor->window());
-    if (firstPresentation)
+    if (firstPresentation) {
         installWindowCloseShortcut(m_impl->editor->window(), [this] { requestClose(); });
+        if (m_impl->status != Impl::Status::External)
+            m_impl->showStatus(m_impl->status);
+    }
     QVector<ImportItem> requested;
     for (const auto& record : records)
-        requested.append({record, {}, {}, collageText("Screenshot %1").arg(record.id), 0});
+        requested.append({record, {}, {}, imageStitchingText("Screenshot %1").arg(record.id), 0});
     m_impl->beginImport(std::move(requested));
 }
 
-void CollageWindow::presentPinnedRecords(const QStringList& recordIds) {
+void ImageStitchingWindow::presentPinnedRecords(const QStringList& recordIds) {
     present();
     QVector<ImportItem> requested;
     for (const QString& id : recordIds)
-        requested.append({{}, id, {}, collageText("Pinned window %1").arg(id), 0});
+        requested.append({{}, id, {}, imageStitchingText("Pinned window %1").arg(id), 0});
     m_impl->beginImport(std::move(requested));
 }
 
-void CollageWindow::presentPinnedWindows(const QVector<ScreenshotPinnedImageSnapshot>& snapshots) {
+void ImageStitchingWindow::presentPinnedWindows(
+    const QVector<ScreenshotPinnedImageSnapshot>& snapshots) {
     present();
     QVector<ImportItem> requested;
     requested.reserve(snapshots.size());
     for (const auto& snapshot : snapshots) {
         ImportItem item;
-        item.label = collageText("Pinned window %1").arg(snapshot.label);
+        item.label = imageStitchingText("Pinned window %1").arg(snapshot.label);
         item.live = snapshot;
         requested.append(std::move(item));
     }
     m_impl->beginImport(std::move(requested));
 }
 
-void CollageWindow::addFiles(const QStringList& paths) {
-    QVector<ImportItem> requested;
-    for (const QString& path : paths)
-        requested.append({{}, {}, path, path, 0});
-    m_impl->beginImport(std::move(requested));
+bool ImageStitchingWindow::presentSplitImagesAsPdf(ImageSplitSnapshot snapshot) {
+    if (m_impl->closing || m_impl->exporting || m_impl->confirmationPending || !snapshot.isValid())
+        return false;
+    ImportItem request;
+    request.split = std::make_shared<const ImageSplitSnapshot>(std::move(snapshot));
+    m_impl->document->setOutputType(ImageStitchingOutputType::PdfDocument);
+    present();
+    m_impl->beginImport({std::move(request)});
+    return true;
 }
 
-void CollageWindow::paste() {
+void ImageStitchingWindow::addFiles(const QStringList& paths, bool skipUnreadable) {
+    QVector<ImportItem> requested;
+    const auto presented = skipUnreadable ? std::make_shared<bool>(false) : nullptr;
+    for (const QString& path : paths) {
+        ImportItem item{{}, {}, path, path, 0};
+        item.explorerBatchPresented = presented;
+        requested.append(std::move(item));
+    }
+    if (skipUnreadable && m_impl->exporting)
+        m_impl->deferredFiles.append(std::move(requested));
+    else
+        m_impl->beginImport(std::move(requested));
+}
+
+void ImageStitchingWindow::paste() {
     auto& d = *m_impl;
     if (!d.canPaste())
         return;
@@ -1279,7 +1465,7 @@ void CollageWindow::paste() {
         return;
     }
     QString error;
-    auto reservation = reserveCollageImport(0, &error);
+    auto reservation = reserveImageStitchingImport(0, &error);
     bool rejected = !reservation;
     auto snapshot = ScreenshotClipboardContentReader::snapshotImage(
         clipboard, editor()->devicePixelRatioF(), [&](qint64 bytes) {
@@ -1293,42 +1479,44 @@ void CollageWindow::paste() {
     }
     if (!snapshot)
         return;
-    ImportItem item;
-    item.label = collageText("Clipboard image");
-    item.clipboard = std::move(snapshot);
-    item.reservation = std::move(reservation);
-    d.beginImport({std::move(item)});
+    addImageSnapshot(std::move(*snapshot), std::move(reservation),
+                     imageStitchingText("Clipboard image"));
 }
 
-void CollageWindow::addSelectedFiles(std::shared_ptr<platform::SelectedFileBackend> backend,
-                                     platform::SelectedFileTarget target) {
+void ImageStitchingWindow::addImageSnapshot(
+    ScreenshotClipboardContentSnapshot snapshot,
+    std::shared_ptr<ImageStitchingImportReservation> reservation, QString label) {
+    ImportItem item;
+    item.label = std::move(label);
+    item.clipboard = std::move(snapshot);
+    item.reservation = std::move(reservation);
+    m_impl->beginImport({std::move(item)});
+}
+
+void ImageStitchingWindow::addSelectedFiles(std::shared_ptr<platform::SelectedFileBackend> backend,
+                                            platform::SelectedFileTarget target) {
     if (!backend)
         return;
     ImportItem request;
     request.selection = SelectedFilesImport{std::move(backend), target};
     m_impl->beginImport({std::move(request)});
 }
-void CollageWindow::replaceFile(quint64 id, const QString& path) {
+void ImageStitchingWindow::replaceFile(quint64 id, const QString& path) {
     m_impl->beginImport({ImportItem{{}, {}, path, path, id}});
 }
-void CollageWindow::requestClose() {
+void ImageStitchingWindow::requestClose() {
     if (m_impl->closing)
         return;
     if (m_impl->pdfExporting) {
         m_impl->requestPdfCancellation();
         return;
     }
-    const auto discard = [this] {
-        m_impl->closing = true;
-        m_impl->cancelWork();
-        m_impl->modal->reject();
-    };
     if (m_impl->document->items().isEmpty())
-        discard();
+        shutdown();
     else
-        m_impl->askConfirmation(false, discard);
+        m_impl->askConfirmation(false, [this] { shutdown(); });
 }
-void CollageWindow::requestClear() {
+void ImageStitchingWindow::requestClear() {
     if (m_impl->exporting || m_impl->document->items().isEmpty())
         return;
     m_impl->askConfirmation(true, [this] {
@@ -1342,32 +1530,39 @@ void CollageWindow::requestClear() {
         m_impl->updateActions();
     });
 }
-void CollageWindow::copy() {
+void ImageStitchingWindow::copy() {
     m_impl->startExport(true);
 }
-void CollageWindow::save() {
+void ImageStitchingWindow::save() {
     m_impl->startExport(false);
 }
-void CollageWindow::shutdown() {
+void ImageStitchingWindow::shutdown() {
     if (!m_impl || m_impl->closing)
         return;
+    const bool wasOpen = isOpen();
     m_impl->closing = true;
     m_impl->cancelWork();
-    m_impl->modal->reject();
+    if (wasOpen)
+        m_impl->modal->reject();
+    else
+        emit closed();
 }
-bool CollageWindow::busy() const {
+bool ImageStitchingWindow::isOpen() const {
+    return m_impl->modal && m_impl->modal->isOpen();
+}
+bool ImageStitchingWindow::busy() const {
     return m_impl->exporting;
 }
-bool CollageWindow::loading() const {
+bool ImageStitchingWindow::loading() const {
     return m_impl->importing;
 }
-CollageDocument* CollageWindow::document() const {
+ImageStitchingDocument* ImageStitchingWindow::document() const {
     return m_impl->document;
 }
-components::CollageEditorWidget* CollageWindow::editor() const {
+components::ImageStitchingEditorWidget* ImageStitchingWindow::editor() const {
     return m_impl->editor;
 }
-AdModal* CollageWindow::modal() const {
+AdModal* ImageStitchingWindow::modal() const {
     return m_impl->modal;
 }
 

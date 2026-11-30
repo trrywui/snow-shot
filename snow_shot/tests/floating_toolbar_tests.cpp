@@ -1,4 +1,5 @@
 #include "snow_shot/presentation/floatingtoolbarcontroller.h"
+#include "snow_shot/presentation/collagedocument.h"
 #include "snow_shot/presentation/floatingtoolbarplacement.h"
 #include "snow_shot/presentation/screenshottoolbarmainpanel.h"
 #include "snow_shot/presentation/globalshortcutmanager.h"
@@ -10,6 +11,7 @@
 #include "snow_shot/presentation/styles/thememanager.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/configurationstore.h"
+#include "snow_shot/storage/configurationschema.h"
 #include "snow_shot/storage/floatingtoolbarsettings.h"
 #include "widgets/button.h"
 #include "widgets/context_menu.h"
@@ -31,6 +33,7 @@
 #include <QEnterEvent>
 #include <QHoverEvent>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QMenu>
 #include <QPointer>
 #include <QMimeData>
@@ -54,6 +57,18 @@ using namespace snow_shot::presentation;
 namespace storage = snow_shot::storage;
 namespace geometry = snow_shot::presentation::floating_toolbar;
 namespace {
+struct OptionalAction {
+    const char* id;
+    const char* label;
+};
+const QVector<OptionalAction> kOptionalActions{
+    {"screenshot-history", "Screenshot history"},
+    {"global-canvas", "Full-screen canvas"},
+    {"stitch-selected-images", "Stitch selected images"},
+    {"split-selected-images", "Split selected images"},
+    {"edit-selected-images", "Edit selected images"},
+};
+
 void require(bool result, const char* message) {
     if (!result) {
         std::cerr << message << '\n';
@@ -109,6 +124,56 @@ void verifySettings() {
                 defaults.positions.back().back() == QStringLiteral("text-recognition"),
             "default row contains four positions with OCR as group entry");
     require(defaults.hidden.contains(QStringLiteral("save-as-file")), "save-as-file starts hidden");
+    for (const auto& action : kOptionalActions) {
+        const QString id = QString::fromLatin1(action.id);
+        require(defaults.hidden.count(id) == 1 &&
+                    std::none_of(defaults.positions.cbegin(), defaults.positions.cend(),
+                                 [&id](const auto& position) { return position.contains(id); }),
+                "optional desktop actions start hidden exactly once");
+        const auto exposed = toolbar_layout::moveItemToPosition(
+            defaults, storage::ScreenshotToolbarLayoutKind::FloatingTools, id, 0);
+        require(exposed.positions.front() == QStringList{id} && !exposed.hidden.contains(id),
+                "the floating editor can expose each optional action");
+        const auto hiddenAgain = toolbar_layout::moveItemToHidden(
+            exposed, storage::ScreenshotToolbarLayoutKind::FloatingTools, id,
+            static_cast<int>(defaults.hidden.indexOf(id)));
+        require(hiddenAgain == defaults, "hiding an optional action restores its original layout");
+    }
+    // A configuration from before these actions existed must keep its custom positions.
+    auto legacy = defaults;
+    legacy.positions.swapItemsAt(0, 1);
+    for (const auto& action : kOptionalActions)
+        legacy.hidden.removeAll(QString::fromLatin1(action.id));
+    legacy.hidden.removeIf([](const QString& id) {
+        return id.startsWith(QLatin1String("global_shortcuts/"));
+    });
+    require(toolbar_layout::normalizedLayout(legacy,
+                                             storage::ScreenshotToolbarLayoutKind::FloatingTools)
+                    .positions == legacy.positions,
+            "editor normalization preserves legacy custom positions");
+    QJsonArray legacyPositions;
+    for (const auto& position : legacy.positions)
+        legacyPositions.append(QJsonArray::fromStringList(position));
+    auto document = storage::ConfigurationSchema::completeDefaultDocument();
+    document.insert(QStringLiteral("floating_toolbar"),
+                    QJsonObject{{QStringLiteral("layout"),
+                                 QJsonObject{{QStringLiteral("positions"), legacyPositions},
+                                             {QStringLiteral("hidden"),
+                                              QJsonArray::fromStringList(legacy.hidden)}}}});
+    QTemporaryDir legacyDirectory;
+    const QString legacyPath = legacyDirectory.filePath(QStringLiteral("configuration.json"));
+    {
+        QFile file(legacyPath);
+        require(file.open(QIODevice::WriteOnly) && file.write(QJsonDocument(document).toJson()) > 0,
+                "write a configuration predating optional desktop actions");
+    }
+    storage::ConfigurationStore upgraded(legacyPath, true, true);
+    const auto upgradedLayout =
+        upgraded.value(QStringLiteral("floating_toolbar/layout")).toObject();
+    require(upgradedLayout.value(QStringLiteral("positions")) == legacyPositions &&
+                upgradedLayout.value(QStringLiteral("hidden")) ==
+                    QJsonArray::fromStringList(defaults.hidden),
+            "loading an older layout appends new actions to hidden tools without reordering it");
     auto hidden = toolbar_layout::moveItemToHidden(
         defaults, storage::ScreenshotToolbarLayoutKind::FloatingTools, QStringLiteral("screenshot"),
         0);
@@ -159,13 +224,16 @@ void verifySettings() {
     require(catalog.validationErrors().isEmpty(), "settings catalog validates");
     const auto* desktopTools = catalog.page(QStringLiteral("desktop-tools"));
     require(desktopTools != nullptr, "desktop tools settings page exists");
-    require(desktopTools->sections.size() == 2 &&
+    require(desktopTools->sections.size() == 3 &&
                 desktopTools->sections.at(0).id == QStringLiteral("tray") &&
                 desktopTools->sections.at(1).id == QStringLiteral("floating-toolbar") &&
-                desktopTools->sections.at(1).items.size() == 3 &&
+                desktopTools->sections.at(1).items.size() == 4 &&
                 desktopTools->sections.at(1).items.at(0).id ==
-                    QStringLiteral("floating-toolbar.enabled"),
-            "the unified floating toolbar section follows the unified tray section");
+                    QStringLiteral("floating-toolbar.enabled") &&
+                desktopTools->sections.at(1).items.at(1).id ==
+                    QStringLiteral("floating-toolbar.drop-behavior") &&
+                desktopTools->sections.at(2).id == QStringLiteral("wheel-menu"),
+            "the floating toolbar section stays between Tray and Wheel Menu");
 }
 void verifyHoverMovementWithoutEnter() {
     const storage::FloatingToolbarSettings stored;
@@ -307,7 +375,12 @@ void verifyOpacity() {
     expectOpacity(icon, 0.25, "closing the tool group popover restores idle icon opacity");
     expectOpacity(toolbar, 0.25, "closing the tool group popover restores idle toolbar opacity");
     enter(toolbar);
-    controller.setCaptureActive(QStringLiteral("opacity-test"), true);
+    const auto waitForHide = controller.beginCaptureActivity(QStringLiteral("opacity-test"));
+#ifdef Q_OS_WIN
+    require(bool(waitForHide), "a visible desktop toolbar supplies an acquisition fence");
+#endif
+    require(!controller.beginCaptureActivity(QStringLiteral("opacity-test")),
+            "an already hidden toolbar requires no additional wait");
     require(!icon->isVisible() && !toolbar->isVisible(), "capture hides hovered toolbar surfaces");
     expectOpacity(icon, 0.25, "hidden toolbar cannot retain shared hover opacity");
     controller.setCaptureActive(QStringLiteral("opacity-test"), false);
@@ -508,6 +581,106 @@ void verifyContentDrops(const QString& visualDirectory = {}) {
     stored.setHideInFullscreen(true);
 }
 
+void verifyImageDrops() {
+    const storage::FloatingToolbarSettings stored;
+    FloatingToolbarController controller(nullptr, [](QScreen*) { return false; });
+    stored.setEnabled(true);
+    using Action = FloatingToolbarImageAction;
+    int pinCount = 0;
+    int imageCount = 0;
+    Action action = Action::Stitch;
+    ScreenshotClipboardContentSnapshot snapshot;
+    QStringList paths;
+    QObject::connect(&controller, &FloatingToolbarController::contentDropped, &controller,
+                     [&] { ++pinCount; });
+    QObject::connect(&controller, &FloatingToolbarController::imageContentDropped, &controller,
+                     [&](Action selected, ScreenshotClipboardContentSnapshot captured,
+                         QStringList files,
+                         const std::shared_ptr<ImageStitchingImportReservation>& reservation) {
+                         ++imageCount;
+                         action = selected;
+                         snapshot = std::move(captured);
+                         paths = std::move(files);
+                         require(snapshot.isValid() == bool(reservation),
+                                 "inline image dispatch transfers the import reservation");
+                     });
+
+    QMimeData text;
+    text.setText(QStringLiteral("Dropped text"));
+    text.setHtml(QStringLiteral("<b>Dropped text</b>"));
+    QMimeData unsupported;
+    unsupported.setData(QStringLiteral("image/svg+xml"), QByteArrayLiteral("<svg/>"));
+    unsupported.setUrls({QUrl::fromLocalFile(QStringLiteral("/note.txt")),
+                         QUrl(QStringLiteral("https://example.invalid/image.png"))});
+    const auto first = QUrl::fromLocalFile(QStringLiteral("/first.PNG"));
+    const auto second = QUrl::fromLocalFile(QStringLiteral("/second.webp"));
+    QImage pixels(4, 4, QImage::Format_ARGB32_Premultiplied);
+    pixels.fill(Qt::red);
+    QMimeData mixed;
+    mixed.setUrls({first, unsupported.urls().first(), second, unsupported.urls().last()});
+    mixed.setImageData(pixels);
+    QMimeData image;
+    image.setImageData(pixels);
+    image.setHtml(text.html());
+    QMimeData encoded;
+    encoded.setData(QStringLiteral("image/png"), QByteArrayLiteral("corrupt PNG data"));
+    encoded.setText(text.text());
+    const std::pair<const char*, Action> choices[] = {
+        {"image_stitching", Action::Stitch},
+        {"image_splitting", Action::Split},
+        {"image_editing", Action::Edit},
+    };
+
+    QApplication::clipboard()->setText(QStringLiteral("preserved clipboard"));
+    for (const bool toolbarMode : {false, true}) {
+        stored.setToolbarMode(toolbarMode);
+        pump();
+        auto* target = window(toolbarMode ? "floatingToolbarWindow" : "floatingToolbarIconWindow");
+        require(target && target->isVisible(), "image drop surface is visible");
+        const auto enter = [&](const QMimeData& mime, Qt::DropActions actions = Qt::CopyAction) {
+            QDragEnterEvent event(QPointF(10, 10), actions, &mime, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(target, &event);
+            return event.isAccepted();
+        };
+        const auto drop = [&](const QMimeData& mime) {
+            require(enter(mime), "drop is admitted before release");
+            QDropEvent event(QPointF(10, 10), Qt::CopyAction | Qt::MoveAction, &mime,
+                             Qt::LeftButton, Qt::ShiftModifier);
+            QApplication::sendEvent(target, &event);
+            require(event.isAccepted() && event.dropAction() == Qt::CopyAction,
+                    "drop uses copy even if the source proposes move");
+        };
+        require(stored.setDropBehavior(QStringLiteral("pin_to_screen")), "select pin drop mode");
+        const int pinsBefore = pinCount;
+        drop(text);
+        for (const auto& [value, expected] : choices) {
+            require(stored.setDropBehavior(QString::fromLatin1(value)), "select image drop mode");
+            const int imagesBefore = imageCount;
+            require(!enter(text) && !enter(unsupported) && !enter(image, Qt::MoveAction) &&
+                        imageCount == imagesBefore,
+                    "image modes reject formatted text, unsupported inputs and move-only drops");
+            drop(mixed);
+            require(imageCount == imagesBefore + 1 && action == expected && !snapshot.isValid() &&
+                        paths == QStringList{first.toLocalFile(), second.toLocalFile()},
+                    "the selected image action receives only supported local paths in order");
+            drop(image);
+            require(imageCount == imagesBefore + 2 && action == expected && paths.isEmpty() &&
+                        snapshot.detachedImage == pixels && snapshot.html.isEmpty(),
+                    "the selected image action receives inline pixels without HTML");
+        }
+        drop(encoded);
+        require(snapshot.encodedImages.size() == 1 && snapshot.text.isEmpty() &&
+                    !ScreenshotClipboardContentReader::decode(snapshot),
+                "corrupt image bytes cannot fall back to text rendering");
+        require(pinCount == pinsBefore + 1, "image modes never dispatch to the pin action");
+    }
+    require(QApplication::clipboard()->text() == QStringLiteral("preserved clipboard"),
+            "image drops preserve the clipboard");
+    stored.setEnabled(false);
+    stored.setToolbarMode(false);
+    stored.setDropBehavior(QStringLiteral("pin_to_screen"));
+}
+
 void verifyDropIdentity() {
     ScreenshotClipboardContentSnapshot first;
     first.detachedImage = QImage(5, 7, QImage::Format_RGB32);
@@ -534,9 +707,15 @@ void verifyCustomizedActions() {
     stored.setHideInFullscreen(false);
     const auto ids = storage::floatingToolbarItemIds();
     const storage::ScreenshotToolbarLayout allTools{{ids}, {}};
-    require(storage::ScreenshotToolbarSettings().setLayout(
-                storage::ScreenshotToolbarLayoutKind::FloatingTools, allTools),
+    constexpr auto kind = storage::ScreenshotToolbarLayoutKind::FloatingTools;
+    const storage::ScreenshotToolbarSettings toolbarSettings;
+    require(toolbarSettings.setLayout(kind, allTools),
             "all floating tools can be combined into one position");
+#if SNOW_SHOT_ENABLE_EXTENDED_FEATURES && SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+    const storage::ExtendedFeaturesSettings extended;
+    const bool wasTranslationEnabled = extended.translationPageEnabled();
+    require(extended.setTranslationPageEnabled(false), "start with selected text disabled");
+#endif
     FloatingToolbarController controller;
     QString selected;
     QObject::connect(&controller, &FloatingToolbarController::actionRequested, &controller,
@@ -544,17 +723,35 @@ void verifyCustomizedActions() {
     stored.setEnabled(true);
     pump();
     auto* toolbar = window("floatingToolbarWindow");
+#if SNOW_SHOT_ENABLE_EXTENDED_FEATURES && SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+    const auto translationId = QStringLiteral("global_shortcuts/translate_selected_text");
+    require(toolbar, "the toolbar stays visible with translation disabled");
+    auto* disabledPopover = toolbar->findChild<adqt::widgets::AdPopover*>();
+    require(disabledPopover, "the remaining group tools still have a popover");
+    disabledPopover->show();
+    pump();
+    auto* disabledContent = disabledPopover->contentWidget();
+    require(disabledContent &&
+                !disabledContent->findChild<adqt::widgets::AdButton*>(translationId) &&
+                toolbarSettings.layout(kind) == allTools,
+            "omit the disabled translation tool while keeping its saved position");
+    require(extended.setTranslationPageEnabled(true), "enable the selected text tool");
+    pump();
+#endif
     const auto popovers = toolbar->findChildren<adqt::widgets::AdPopover*>();
     require(popovers.size() == 1, "custom group uses one shared hover popover");
     for (const auto& id : ids) {
         popovers.front()->show();
         pump();
         auto* content = popovers.front()->contentWidget();
-        require(content, "group options materialize on open");
+        require(content && content->width() <= toolbar->screen()->availableGeometry().width(),
+                "a group with every available action fits the screen");
         auto* item = content->findChild<adqt::widgets::AdButton*>(id);
-        require(item, "every configured capture tool is reachable in its group");
+        require(item && item->iconRef().isValid() && !item->toolTip().isEmpty() &&
+                    item->accessibleName() == item->toolTip(),
+                "every configured tool has a labeled accessible icon in its group");
         item->click();
-        require(selected == id, "group dispatches its selected capture workflow");
+        require(selected == id, "group dispatches its selected workflow");
         bool repeats = false;
         for (auto* button : toolbar->findChildren<adqt::widgets::AdButton*>())
             repeats |= button->property("floatingToolbarAction").toString() == id;
@@ -576,9 +773,75 @@ void verifyCustomizedActions() {
             "mode and layout survive disk reload and configuration import");
     stored.setEnabled(false);
     pump();
-    storage::ScreenshotToolbarSettings().setLayout(
-        storage::ScreenshotToolbarLayoutKind::FloatingTools,
-        storage::defaultFloatingToolbarLayout());
+#if SNOW_SHOT_ENABLE_EXTENDED_FEATURES && SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+    require(extended.setTranslationPageEnabled(wasTranslationEnabled),
+            "restore the original translation setting");
+#endif
+    toolbarSettings.setLayout(kind, storage::defaultFloatingToolbarLayout());
+}
+void verifyOptionalActions() {
+    constexpr auto kind = storage::ScreenshotToolbarLayoutKind::FloatingTools;
+    const storage::FloatingToolbarSettings stored;
+    stored.setHideInFullscreen(false);
+    storage::ScreenshotToolbarLayout layout = storage::defaultFloatingToolbarLayout();
+    for (const auto& action : kOptionalActions)
+        layout =
+            toolbar_layout::moveItemToPosition(layout, kind, QString::fromLatin1(action.id), 0);
+    require(storage::ScreenshotToolbarSettings().setLayout(kind, layout),
+            "expose optional actions as individual buttons");
+    FloatingToolbarController controller(nullptr, [](QScreen*) { return false; });
+    QStringList requested;
+    QObject::connect(&controller, &FloatingToolbarController::actionRequested, &controller,
+                     [&](const QString& id) { requested.append(id); });
+    stored.setToolbarMode(true);
+    stored.setEnabled(true);
+    pump();
+    const auto verifyButtons = [&] {
+        auto* toolbar = window("floatingToolbarWindow");
+        require(toolbar && toolbar->windowFlags().testFlag(Qt::WindowDoesNotAcceptFocus) &&
+                    toolbar->testAttribute(Qt::WA_ShowWithoutActivating),
+                "desktop action buttons retain a non-activating toolbar surface");
+        for (const auto& action : kOptionalActions) {
+            const QString id = QString::fromLatin1(action.id);
+            const QString label = QCoreApplication::translate("FloatingToolbar", action.label);
+            adqt::widgets::AdButton* button = nullptr;
+            for (auto* candidate : toolbar->findChildren<adqt::widgets::AdButton*>())
+                if (candidate->property("floatingToolbarAction").toString() == id)
+                    button = candidate;
+            require(
+                button && button->iconRef().isValid() && button->toolTip() == label &&
+                    button->accessibleName() == label,
+                "optional buttons have translated tooltips, accessible names and feature icons");
+            requested.clear();
+            button->click();
+            require(requested == QStringList{id}, "an optional button dispatches exactly once");
+        }
+    };
+    verifyButtons();
+#ifdef SNOW_FLOATING_TEST_TRANSLATIONS_DIR
+    for (const auto& language :
+         {QStringLiteral("zh_CN"), QStringLiteral("zh_TW"), QStringLiteral("en_US")}) {
+        QTranslator catalog;
+        require(catalog.load(QDir(QStringLiteral(SNOW_FLOATING_TEST_TRANSLATIONS_DIR))
+                                 .filePath(QStringLiteral("snow_shot_%1.qm").arg(language))),
+                "compiled optional action language catalog loads");
+        QApplication::installTranslator(&catalog);
+        pump();
+        // English identity entries are intentionally removed from the compiled catalog.
+        if (language != QStringLiteral("en_US"))
+            for (const auto& action : kOptionalActions)
+                require(!catalog.translate("FloatingToolbar", action.label).isEmpty(),
+                        "each non-English catalog translates every optional action");
+        verifyButtons();
+        QApplication::removeTranslator(&catalog);
+        pump();
+    }
+#endif
+    stored.setEnabled(false);
+    require(storage::ScreenshotToolbarSettings().setLayout(kind,
+                                                           storage::defaultFloatingToolbarLayout()),
+            "restore hidden optional actions after button checks");
+    pump();
 }
 void nativeProbe() {
     auto* screen = QGuiApplication::primaryScreen();
@@ -769,6 +1032,23 @@ void verifyMenuLifecycle() {
         require(!popup && !action && toolbar->findChildren<QMenu*>().isEmpty(),
                 "overflow dismissal releases actions and popup resources");
     }
+    QStringList requested;
+    QObject::connect(&controller, &FloatingToolbarController::actionRequested, &controller,
+                     [&](const QString& id) { requested.append(id); });
+    for (const auto& action : kOptionalActions) {
+        reveal(controller);
+        overflow->click();
+        auto* popup = overflow->findChild<adqt::widgets::AdContextMenu*>();
+        require(popup && popup->isPopupVisible(), "overflow opens for optional actions");
+        auto* item = popup->findChild<QAction*>(QString::fromLatin1(action.id));
+        require(item && item->text() == QString::fromUtf8(action.label),
+                "optional actions have their labels in the overflow menu");
+        requested.clear();
+        item->trigger();
+        require(requested == QStringList{QString::fromLatin1(action.id)},
+                "overflow dispatches each optional action exactly once");
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    }
     stored.setEnabled(false);
     pump();
 }
@@ -783,71 +1063,95 @@ void verifyHoverPlacement() {
     for (const auto& size : {QStringLiteral("normal"), QStringLiteral("small")}) {
         configuration.setValue(QStringLiteral("screenshot_ui/toolbar_size"), size);
         for (const double x : {0.7, 0.3, 1.0, 0.0}) {
-            stored.setPlacement({{QStringLiteral("x"), x}, {QStringLiteral("y"), 0.5}});
-            FloatingToolbarController controller(nullptr, [](QScreen*) { return false; });
-            stored.setEnabled(true);
-            pump();
-            auto* iconWindow = window("floatingToolbarIconWindow");
-            require(iconWindow, "placement fixture creates an icon window");
-            auto* icon =
-                iconWindow->findChild<QAbstractButton*>(QStringLiteral("floatingToolbarSnowflake"));
-            require(icon, "placement fixture creates an icon");
-            const QPoint anchor = geometry::restore({x, 0.5}, icon->size(), bounds);
-            const QPoint shown = geometry::tucked(anchor, icon->size(), bounds);
-            // The concealed child origin can cross onto a monitor with another DPR.
-            // Keep this placement comparison in the owning window's logical coordinate space.
-            const auto iconPosition = [&] {
-                return iconWindow->pos() + icon->mapTo(iconWindow, QPoint());
-            };
-            require(iconPosition() == shown,
-                    "first icon show respects saved placement and edge clipping");
-            const QRect iconFrame = iconWindow->geometry();
-            for (int iteration = 0; iteration < 4; ++iteration) {
-                if (iteration == 1 || iteration == 2) {
-                    auto layout = storage::defaultFloatingToolbarLayout();
-                    if (iteration == 1)
-                        layout = toolbar_layout::moveItemToHidden(
-                            layout, storage::ScreenshotToolbarLayoutKind::FloatingTools,
-                            QStringLiteral("screenshot"), 0);
-                    storage::ScreenshotToolbarSettings().setLayout(
-                        storage::ScreenshotToolbarLayoutKind::FloatingTools, layout);
+            for (const double y : {0.5, 0.0, 1.0, 0.01, 0.99}) {
+                FloatingToolbarController controller(nullptr, [](QScreen*) { return false; });
+                // Settle the configured scale before restoring saved placement fractions.
+                pump();
+                stored.setPlacement({{QStringLiteral("x"), x}, {QStringLiteral("y"), y}});
+                stored.setEnabled(true);
+                pump();
+                auto* iconWindow = window("floatingToolbarIconWindow");
+                require(iconWindow, "placement fixture creates an icon window");
+                auto* icon = iconWindow->findChild<QAbstractButton*>(
+                    QStringLiteral("floatingToolbarSnowflake"));
+                require(icon, "placement fixture creates an icon");
+                const QPoint anchor = geometry::restore({x, y}, icon->size(), bounds);
+                const QPoint shown = geometry::tucked(anchor, icon->size(), bounds);
+                // The concealed child origin can cross onto a monitor with another DPR.
+                // Keep this placement comparison in the owning window's logical coordinate space.
+                const auto iconPosition = [&] {
+                    return iconWindow->pos() + icon->mapTo(iconWindow, QPoint());
+                };
+                require(iconPosition() == shown,
+                        "first icon show respects saved placement and edge clipping");
+                const QRect iconFrame = iconWindow->geometry();
+                for (int iteration = 0; iteration < 4; ++iteration) {
+                    if (iteration == 1 || iteration == 2) {
+                        auto layout = storage::defaultFloatingToolbarLayout();
+                        if (iteration == 1)
+                            layout = toolbar_layout::moveItemToHidden(
+                                layout, storage::ScreenshotToolbarLayoutKind::FloatingTools,
+                                QStringLiteral("screenshot"), 0);
+                        storage::ScreenshotToolbarSettings().setLayout(
+                            storage::ScreenshotToolbarLayoutKind::FloatingTools, layout);
+                        pump();
+                    }
+                    reveal(controller);
+                    auto* toolbar = window("floatingToolbarWindow");
+                    require(toolbar && toolbar->isVisible(), "hover shows the toolbar");
+                    ScreenshotToolbarMainPanel* panel = nullptr;
+                    for (auto* child : toolbar->findChildren<QWidget*>())
+                        if (auto* candidate = dynamic_cast<ScreenshotToolbarMainPanel*>(child))
+                            panel = candidate;
+                    require(panel, "hover toolbar has a main panel");
+                    const QPoint panelPosition = toolbar->pos() + panel->mapTo(toolbar, QPoint());
+                    require(
+                        panelPosition.y() == shown.y() + (icon->height() - panel->height()) / 2,
+                        "hover toolbar stays vertically centered on the icon near screen edges");
+                    require(panelPosition.x() == (geometry::rightSide(anchor, icon->size(), bounds)
+                                                      ? shown.x() - panel->width() - 4
+                                                      : shown.x() + icon->width() + 4),
+                            "first and repeated reveals align the settled panel beside the icon");
+                    const QRect panelFrame(panelPosition, panel->size());
+                    require(
+                        bounds.contains(panelFrame) && bounds.contains(toolbar->geometry()),
+                        "hover toolbar surface and shadow allocation stay on the owning screen");
+                    require(toolbar->geometry() ==
+                                panelFrame.marginsAdded(ScreenshotToolbarMainPanel::shadowMargins())
+                                    .intersected(bounds),
+                            "only the hover toolbar shadow is clipped at screen edges");
+                    require(iconPosition() == shown && iconWindow->geometry() == iconFrame,
+                            "hover preserves icon position and partial clipping at either edge");
+                    const QRect toolbarFrame = toolbar->geometry();
+                    QPointer<adqt::widgets::AdContextMenu> menu = context(icon);
+                    require(menu && menu->isVisible(), "icon context menu opens");
+                    require(iconPosition() == shown && iconWindow->geometry() == iconFrame &&
+                                toolbar->geometry() == toolbarFrame,
+                            "opening a menu preserves the icon and hover toolbar placement");
+                    menu->close();
+                    if (iteration == 2 && y != 0.5) {
+                        stored.setPlacement(
+                            {{QStringLiteral("x"), 0.5}, {QStringLiteral("y"), 0.5}});
+                        pump();
+                        const QMargins shadow = ScreenshotToolbarMainPanel::shadowMargins();
+                        require(panel->pos() == QPoint(shadow.left(), shadow.top()) &&
+                                    toolbar->size() ==
+                                        panel->size() + QSize(shadow.left() + shadow.right(),
+                                                              shadow.top() + shadow.bottom()),
+                                "moving the hover toolbar inside restores the complete shadow");
+                        stored.setPlacement({{QStringLiteral("x"), x}, {QStringLiteral("y"), y}});
+                        pump();
+                        require(iconPosition() == shown && iconWindow->geometry() == iconFrame &&
+                                    toolbar->geometry() == toolbarFrame,
+                                "returning to the edge restores the aligned hover toolbar");
+                    }
+                    controller.setCaptureActive(QStringLiteral("placement-test"), true);
+                    controller.setCaptureActive(QStringLiteral("placement-test"), false);
                     pump();
                 }
-                reveal(controller);
-                auto* toolbar = window("floatingToolbarWindow");
-                require(toolbar && toolbar->isVisible(), "hover shows the toolbar");
-                ScreenshotToolbarMainPanel* panel = nullptr;
-                for (auto* child : toolbar->findChildren<QWidget*>())
-                    if (auto* candidate = dynamic_cast<ScreenshotToolbarMainPanel*>(child))
-                        panel = candidate;
-                require(panel, "hover toolbar has a main panel");
-                const QPoint desired(geometry::rightSide(anchor, icon->size(), bounds)
-                                         ? shown.x() - panel->x() - panel->width() - 4
-                                         : shown.x() + icon->width() + 4 - panel->x(),
-                                     shown.y() + (icon->height() - panel->height()) / 2 -
-                                         panel->y());
-                if (toolbar->pos() != geometry::constrain(desired, toolbar->size(), bounds))
-                    std::cerr << "Hover placement: actual=" << toolbar->x() << ',' << toolbar->y()
-                              << " desired=" << desired.x() << ',' << desired.y()
-                              << " panel=" << panel->x() << ',' << panel->y() << ','
-                              << panel->width() << ',' << panel->height() << '\n';
-                require(toolbar->pos() == geometry::constrain(desired, toolbar->size(), bounds),
-                        "first and repeated reveals align the settled panel beside the icon");
-                require(iconPosition() == shown && iconWindow->geometry() == iconFrame,
-                        "hover preserves icon position and partial clipping at either edge");
-                const QRect toolbarFrame = toolbar->geometry();
-                QPointer<adqt::widgets::AdContextMenu> menu = context(icon);
-                require(menu && menu->isVisible(), "icon context menu opens");
-                require(iconPosition() == shown && iconWindow->geometry() == iconFrame &&
-                            toolbar->geometry() == toolbarFrame,
-                        "opening a menu preserves the icon and hover toolbar placement");
-                menu->close();
-                controller.setCaptureActive(QStringLiteral("placement-test"), true);
-                controller.setCaptureActive(QStringLiteral("placement-test"), false);
+                stored.setEnabled(false);
                 pump();
             }
-            stored.setEnabled(false);
-            pump();
         }
     }
     configuration.setValue(QStringLiteral("screenshot_ui/toolbar_size"), QStringLiteral("normal"));
@@ -1591,10 +1895,13 @@ int main(int argc, char** argv) {
         nativeProbe();
     } else if (app.arguments().contains(QStringLiteral("--toolbar-edge-placement-only"))) {
         verifyToolbarEdgePlacement();
+    } else if (app.arguments().contains(QStringLiteral("--hover-placement-only"))) {
+        verifyHoverPlacement();
     } else if (app.arguments().contains(QStringLiteral("--content-drops-only"))) {
         verifyDropIdentity();
         const qsizetype visual = app.arguments().indexOf(QStringLiteral("--visual-output"));
         verifyContentDrops(visual >= 0 ? app.arguments().value(visual + 1) : QString());
+        verifyImageDrops();
     } else if (app.arguments().contains(QStringLiteral("--icon-activation-only"))) {
         verifyIconActivation();
     } else if (app.arguments().contains(QStringLiteral("--feedback-ownership-only"))) {
@@ -1607,6 +1914,7 @@ int main(int argc, char** argv) {
         verifyPlacement();
         verifyDropIdentity();
         verifyContentDrops();
+        verifyImageDrops();
         verifyIconActivation();
         verifyToolbarEdgePlacement();
         verifyHoverPlacement();
@@ -1614,6 +1922,7 @@ int main(int argc, char** argv) {
         const qsizetype visual = app.arguments().indexOf(QStringLiteral("--visual-output"));
         verifyWindows(visual >= 0 ? app.arguments().value(visual + 1) : QString());
         verifyCustomizedActions();
+        verifyOptionalActions();
     }
     storage.shutdown();
     return 0;

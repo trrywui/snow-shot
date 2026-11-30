@@ -1,5 +1,6 @@
 use snow_memory::RasterBuffer;
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -8,6 +9,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
+use snow_audio_recorder::timeline::{
+    ActivePcmSpan, PcmTimeline, admit_active_pcm, duration_to_frames_round,
+};
 use snow_audio_recorder::{
     AudioControlHandle, AudioEvent, AudioFormat, AudioPacket, AudioSession, AudioSourceKind,
     AudioSourceStatus, AudioStreamConfig, AudioStreamHandle,
@@ -45,6 +49,7 @@ use crate::mouse_hook::MouseHookObserver;
 #[cfg(feature = "bench-synthetic-input")]
 use crate::mouse_hook::ObservedMouseButton;
 use snow_recording_effects::InputEffectsState;
+use snow_recording_effects::keyboard_filter::{KeyboardFilter, KeyboardFilterConfig};
 
 use snow_recording_effects::mouse_effects::{
     CLICK_ANIMATION_MS, CLICK_QUEUE_DEPTH, RenderClick, draw_clicks, scale_coordinate, scale_point,
@@ -138,6 +143,9 @@ pub struct DirectRecordingConfig {
     /// Whether animated image outputs repeat indefinitely.
     pub loop_animated_images: bool,
     pub region: RecordingRegion,
+    /// Follow the desktop pointer within its monitor, preserving the encoded size.
+    pub follow_mouse: bool,
+    pub follow_mouse_options: snow_media::follow_mouse::FollowMouseOptions,
     /// Preferred recording backend on Windows; other backends remain available as fallbacks.
     pub capture_backend: CaptureBackendKind,
     pub output_path: PathBuf,
@@ -157,6 +165,7 @@ pub struct DirectRecordingConfig {
     pub microphone_gain_db: i32,
     pub show_cursor: bool,
     pub keyboard: Option<KeyboardOverlayConfig>,
+    pub keyboard_filter: KeyboardFilterConfig,
     pub mouse_trail_rgba: [u8; 4],
     pub mouse_trail_duration_ms: u64,
     pub mouse_click_rgba: [u8; 4],
@@ -194,7 +203,6 @@ impl DirectRecordingConfig {
             },
         }
     }
-    #[cfg(any(test, feature = "bench-synthetic-input"))]
     fn needs_cursor_observations(&self) -> bool {
         self.show_cursor || self.mouse_trail_rgba[3] != 0
     }
@@ -412,6 +420,12 @@ impl DirectRecordingConfig {
 
 #[derive(Clone, Debug, Default)]
 pub struct DirectRecordingReport {
+    pub follow_mouse: bool,
+    pub follow_prepare_requests: u64,
+    pub follow_monitor_switches: u64,
+    pub follow_preparation_failures: u64,
+    pub follow_peak_sources: u64,
+    pub follow_prepare_latency_max: Duration,
     #[cfg(feature = "bench-pipeline-timing")]
     pub pixel_counters: snow_capture::pixel_counters::PixelCounters,
     pub gpu_memory_bytes: u64,
@@ -515,6 +529,7 @@ pub struct DirectRecordingSession {
     runtime: Mutex<Option<RuntimeHandles>>,
     audio_control: AudioControlHandle,
     exclusion_generation: AtomicU64,
+    capture_viewport: crate::capture_viewport::CaptureViewportState,
 }
 
 impl DirectRecordingSession {
@@ -594,7 +609,12 @@ impl DirectRecordingSession {
             runtime: Mutex::new(None),
             audio_control,
             exclusion_generation: AtomicU64::new(0),
+            capture_viewport: Default::default(),
         })
+    }
+
+    pub fn capture_viewport(&self) -> Option<crate::CaptureViewport> {
+        self.capture_viewport.snapshot()
     }
 
     pub fn audio_control(&self) -> AudioControlHandle {
@@ -782,6 +802,19 @@ impl DirectRecordingSession {
         })
     }
 
+    /// Drive follow capture in desktop pixels without moving the physical pointer.
+    /// The benchmark override is process-local; benchmark recordings run serially.
+    #[cfg(all(windows, feature = "bench-synthetic-input"))]
+    pub fn bench_observe_desktop_cursor(&self, x: i32, y: i32) -> Result<()> {
+        if !self.config.follow_mouse || !self.bench_synthetic_input {
+            return Err(ScreenRecorderError::InvalidConfig(
+                "desktop bench observations require follow mode and synthetic input".into(),
+            ));
+        }
+        snow_capture::set_bench_follow_mouse_position(Some((x, y)));
+        Ok(())
+    }
+
     /// Feed a synthetic left-button click (region-relative) to the click
     /// overlay without pressing the physical mouse.
     #[cfg(feature = "bench-synthetic-input")]
@@ -851,18 +884,29 @@ impl DirectRecordingSession {
         let include_cursor = !self.bench_skip_cursor || self.config.needs_cursor_observations();
         #[cfg(not(feature = "bench-synthetic-input"))]
         let include_cursor = true;
+        // Following needs only desktop position when neither cursor nor trail
+        // is rendered. Avoid decoding cursor bitmaps in that common case.
+        let include_cursor = if self.config.follow_mouse {
+            self.config.needs_cursor_observations()
+        } else {
+            include_cursor
+        };
         let (click_tx, click_rx) = crossbeam_channel::bounded(CLICK_QUEUE_DEPTH);
         #[cfg(feature = "bench-synthetic-input")]
         let bench_click_tx = self.bench_synthetic_input.then(|| click_tx.clone());
-        let mouse_hook = MouseHookObserver::start(
-            (
-                self.config.region.x,
-                self.config.region.y,
-                self.config.region.width,
-                self.config.region.height,
-            ),
-            click_tx,
-        )
+        let mouse_hook = if self.config.follow_mouse {
+            MouseHookObserver::start_desktop(click_tx)
+        } else {
+            MouseHookObserver::start(
+                (
+                    self.config.region.x,
+                    self.config.region.y,
+                    self.config.region.width,
+                    self.config.region.height,
+                ),
+                click_tx,
+            )
+        }
         .map_err(ScreenRecorderError::Encode)?;
         #[cfg(feature = "bench-synthetic-input")]
         let (keyboard_input, bench_keyboard_tx, bench_keyboard_generation) = match (
@@ -929,6 +973,7 @@ impl DirectRecordingSession {
         let stop_boundary = Arc::clone(&self.stop_boundary);
         let cancel_requested = Arc::clone(&self.cancel_requested);
         let control_clock = Arc::clone(&self.control_clock);
+        let capture_viewport = self.capture_viewport.clone();
         #[cfg(feature = "bench-synthetic-input")]
         let bench_partial = self.bench_partial;
         #[cfg(feature = "bench-synthetic-input")]
@@ -947,6 +992,7 @@ impl DirectRecordingSession {
                 snow_core::qos::apply_current_thread();
                 let result = (|| {
                     let mut compositor = VisualCompositor::new(config.output_dimensions());
+                    compositor.configure_follow_mouse(&config);
                     let render = config.render_config(
                         config.output_dimensions(),
                         snow_recording_model::PlaybackOverlay::None,
@@ -956,7 +1002,9 @@ impl DirectRecordingSession {
                         || render.effects.record_mouse_scrolling)
                         .then(|| render.effects.keyboard.clone())
                         .flatten();
-                    compositor.include_mouse_modifiers = render.effects.show_keyboard;
+                    compositor.include_mouse_modifiers = config
+                        .keyboard_filter
+                        .include_mouse_modifiers(render.effects.show_keyboard);
                     compositor.resize_pool = resize_pool;
                     compositor.restoration_only = restoration_only;
                     #[cfg(feature = "bench-synthetic-input")]
@@ -1112,6 +1160,7 @@ impl DirectRecordingSession {
                     }
                     let _ = ready_tx.send(());
                     run_direct_worker(DirectWorkerInputs {
+                        capture_viewport,
                         stop_boundary,
                         cancel_requested,
                         include_cursor,
@@ -1443,6 +1492,7 @@ fn direct_termination(
 }
 
 struct DirectWorkerInputs {
+    capture_viewport: crate::capture_viewport::CaptureViewportState,
     stop_boundary: Arc<Mutex<Option<Instant>>>,
     cancel_requested: Arc<AtomicBool>,
     include_cursor: bool,
@@ -1471,6 +1521,7 @@ struct DirectWorkerInputs {
 fn run_direct_worker(inputs: DirectWorkerInputs) -> Result<DirectRecordingReport> {
     let mut webcam_capture = crate::webcam::CaptureLease::new(&inputs.config);
     let DirectWorkerInputs {
+        capture_viewport,
         stop_boundary,
         cancel_requested,
         include_cursor,
@@ -1663,6 +1714,7 @@ fn run_direct_worker(inputs: DirectWorkerInputs) -> Result<DirectRecordingReport
         if let (Some(input), Some(style)) = (keyboard_input.as_ref(), config.keyboard.as_ref()) {
             let generation = input.generation.load(Ordering::Acquire);
             if keyboard_generation != generation {
+                compositor.keyboard_filter.reset();
                 compositor.input_effects.pending_keys.clear();
                 if let Some(keyboard) = compositor.input_effects.keyboard.as_mut() {
                     keyboard
@@ -1687,10 +1739,10 @@ fn run_direct_worker(inputs: DirectWorkerInputs) -> Result<DirectRecordingReport
                     );
                     break;
                 }
-                compositor
-                    .input_effects
-                    .pending_keys
-                    .push_back(event.event(clock.active_elapsed_ms(event.at), style));
+                compositor.key_event(
+                    config.keyboard_filter,
+                    event.event(clock.active_elapsed_ms(event.at), style),
+                );
             }
         }
         if !stopping
@@ -1766,7 +1818,11 @@ fn run_direct_worker(inputs: DirectWorkerInputs) -> Result<DirectRecordingReport
                                 .unwrap_or_else(|| frame.instant()),
                         )
                     {
-                        if let Some(cursor) = frame.metadata().cursor().filter(|_| !bench_cursor) {
+                        if let Some(cursor) = frame
+                            .metadata()
+                            .cursor()
+                            .filter(|_| !bench_cursor && !config.follow_mouse)
+                        {
                             cursors.push(
                                 frame.metadata().queued_at().unwrap_or(received),
                                 cursor.clone(),
@@ -1845,6 +1901,14 @@ fn run_direct_worker(inputs: DirectWorkerInputs) -> Result<DirectRecordingReport
                     || previous.metadata().content_generation()
                         != frame.metadata().content_generation()
             });
+            if config.follow_mouse {
+                changed |=
+                    admit_follow_cursor(&config, &mut latest_cursor, frame.metadata().cursor());
+                compositor.update_pointer_viewport(
+                    frame.metadata().capture_transform(),
+                    frame.dimensions(),
+                )?;
+            }
             latest_frame = Some(frame);
         }
         if let Some(webcam) = &config.webcam {
@@ -1970,6 +2034,7 @@ fn run_direct_worker(inputs: DirectWorkerInputs) -> Result<DirectRecordingReport
                     pipeline_timings.synthetic_overlay_frames += 1;
                 }
             }
+            capture_viewport.publish(frame.metadata().capture_transform());
             overlay_was_active = active;
         }
     }
@@ -1985,7 +2050,6 @@ fn run_direct_worker(inputs: DirectWorkerInputs) -> Result<DirectRecordingReport
     let final_at = input_end.unwrap_or_else(Instant::now);
     let endpoint = schedule.endpoint(clock.active_elapsed_duration(final_at));
     clock_controller.mark_pause(final_at);
-    #[cfg(feature = "bench-pipeline-timing")]
     let stream_stats = capture_stream.stats().snapshot();
     // Captures after the accepted stop boundary must not extend the recording.
     #[cfg(windows)]
@@ -2091,6 +2155,12 @@ fn run_direct_worker(inputs: DirectWorkerInputs) -> Result<DirectRecordingReport
         report.pixel_counters = snow_capture::pixel_counters::snapshot().since(pixel_start);
     }
     report.asynchronous = asynchronous;
+    report.follow_mouse = config.follow_mouse;
+    report.follow_prepare_requests = stream_stats.follow_prepare_requests;
+    report.follow_monitor_switches = stream_stats.follow_monitor_switches;
+    report.follow_preparation_failures = stream_stats.follow_preparation_failures;
+    report.follow_peak_sources = stream_stats.follow_peak_sources;
+    report.follow_prepare_latency_max = stream_stats.follow_prepare_latency_max;
     #[cfg(any(test, feature = "bench-synthetic-input"))]
     {
         report.partial_composition = compositor.partial;
@@ -2107,6 +2177,17 @@ fn run_direct_worker(inputs: DirectWorkerInputs) -> Result<DirectRecordingReport
     Ok(report)
 }
 
+fn admit_follow_cursor(
+    config: &DirectRecordingConfig,
+    latest: &mut Option<AttachedCursorSample>,
+    captured: Option<&AttachedCursorSample>,
+) -> bool {
+    let changed =
+        (config.show_cursor || config.mouse_trail_rgba[3] != 0) && latest.as_ref() != captured;
+    *latest = captured.cloned();
+    changed
+}
+
 fn report_from_encoder(
     report: StreamingEncoderReport,
     dropped_capture_frames: u64,
@@ -2116,6 +2197,12 @@ fn report_from_encoder(
     #[cfg(feature = "bench-pipeline-timing")] pipeline: Option<CapturePipelineStats>,
 ) -> DirectRecordingReport {
     DirectRecordingReport {
+        follow_mouse: false,
+        follow_prepare_requests: 0,
+        follow_monitor_switches: 0,
+        follow_preparation_failures: 0,
+        follow_peak_sources: 0,
+        follow_prepare_latency_max: Duration::ZERO,
         #[cfg(feature = "bench-pipeline-timing")]
         pixel_counters: Default::default(),
         gpu_memory_bytes: 0,
@@ -2213,6 +2300,12 @@ struct AudioMixSlot {
     microphone: Option<Vec<i16>>,
 }
 
+#[derive(Default)]
+struct LiveAudioTrack {
+    timeline: PcmTimeline,
+    written_until: u64,
+}
+
 pub(crate) struct LiveAudioMixer {
     enabled_system: bool,
     enabled_microphone: bool,
@@ -2221,9 +2314,10 @@ pub(crate) struct LiveAudioMixer {
     next_slot: u64,
     slots: BTreeMap<u64, AudioMixSlot>,
     dropped_frames: u64,
-    next_system_frame: Option<u64>,
-    next_microphone_frame: Option<u64>,
-    active_spans: Vec<snow_audio_recorder::timeline::ActivePcmSpan>,
+    system: LiveAudioTrack,
+    microphone: LiveAudioTrack,
+    active_spans: Vec<ActivePcmSpan>,
+    corrected_samples: Vec<i16>,
 }
 
 impl LiveAudioMixer {
@@ -2236,22 +2330,27 @@ impl LiveAudioMixer {
             next_slot: 0,
             slots: BTreeMap::new(),
             dropped_frames: 0,
-            next_system_frame: None,
-            next_microphone_frame: None,
+            system: LiveAudioTrack::default(),
+            microphone: LiveAudioTrack::default(),
             active_spans: Vec::new(),
+            corrected_samples: Vec::new(),
         }
     }
 
     pub(crate) fn reset_alignment(&mut self, source: Option<AudioSourceKind>) {
         if source.is_none_or(|source| source == AudioSourceKind::System) {
-            self.next_system_frame = None;
+            self.system.timeline.reset();
         }
         if source.is_none_or(|source| source == AudioSourceKind::Microphone) {
-            self.next_microphone_frame = None;
+            self.microphone.timeline.reset();
         }
     }
 
     fn insert_packet(&mut self, packet: AudioPacket, clock: &RecordingClock) {
+        self.insert_packet_at(packet, clock, Instant::now());
+    }
+
+    fn insert_packet_at(&mut self, packet: AudioPacket, clock: &RecordingClock, now: Instant) {
         if packet.frames == 0
             || packet.format != AudioFormat::new(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS)
             || packet.data.len() != packet.frames as usize * usize::from(AUDIO_CHANNELS)
@@ -2268,75 +2367,82 @@ impl LiveAudioMixer {
         let Some(started_at) = packet.start_capture_time() else {
             return;
         };
-        snow_audio_recorder::timeline::admit_active_pcm(
+        admit_active_pcm(
             clock,
             started_at,
             u64::from(packet.frames),
             AUDIO_SAMPLE_RATE,
             &mut self.active_spans,
         );
-        let uncut = self.active_spans.len() == 1
-            && self.active_spans[0].source_start_frame == 0
-            && self.active_spans[0].frames == u64::from(packet.frames);
-        let next_frame = match packet.source {
-            AudioSourceKind::System => self.next_system_frame,
-            AudioSourceKind::Microphone => self.next_microphone_frame,
-        };
-        let active_elapsed = clock.active_elapsed_duration(Instant::now());
-        let mut end_frame = None;
+        if self.active_spans.is_empty() {
+            self.reset_alignment(Some(packet.source));
+            return;
+        }
+        let writable = self.writable_audio_frames(clock.active_elapsed_duration(now));
+        let mut scratch = std::mem::take(&mut self.corrected_samples);
         for index in 0..self.active_spans.len() {
             let span = self.active_spans[index];
-            // Preserve device-read continuity only for an uncut active packet.
-            // Pause, startup and Stop edges use the shared exact sample admission.
-            let start_frame = if uncut && !packet.metadata.discontinuity {
-                next_frame.unwrap_or(span.timeline_start_frame)
-            } else {
-                span.timeline_start_frame
+            let timeline = match packet.source {
+                AudioSourceKind::System => &mut self.system.timeline,
+                AudioSourceKind::Microphone => &mut self.microphone.timeline,
             };
-            let start = span.source_start_frame as usize * usize::from(AUDIO_CHANNELS);
-            let samples = span.frames as usize * usize::from(AUDIO_CHANNELS);
+            let placement = timeline.place(&packet, span, &writable);
             self.insert_samples(
                 packet.source,
-                start_frame,
-                span.frames as u32,
-                &packet.data[start..start + samples],
-                active_elapsed,
+                placement.start_frame,
+                placement.samples(&packet, &mut scratch),
+                &writable,
             );
-            end_frame = Some(start_frame.saturating_add(span.frames));
         }
-        let alignment = if uncut { end_frame } else { None };
-        match packet.source {
-            AudioSourceKind::System => self.next_system_frame = alignment,
-            AudioSourceKind::Microphone => self.next_microphone_frame = alignment,
-        }
+        self.corrected_samples = scratch;
+    }
+
+    fn writable_audio_frames(&self, active_elapsed: Duration) -> Range<u64> {
+        // The recording worker drains captured audio before emitting it. Overlay rendering
+        // or video encoding can stall that worker, leaving next_slot behind valid queued
+        // packets. Bound future timestamps against the recording clock, not encoder progress.
+        let maximum_slot = (duration_to_frames_round(active_elapsed, AUDIO_SAMPLE_RATE)
+            / self.slot_frames)
+            .saturating_add(self.jitter_frames.div_ceil(self.slot_frames))
+            .saturating_add(2);
+        self.next_slot.saturating_mul(self.slot_frames)
+            ..maximum_slot
+                .saturating_add(1)
+                .saturating_mul(self.slot_frames)
     }
 
     fn insert_samples(
         &mut self,
         source: AudioSourceKind,
         start_frame: u64,
-        frames: u32,
         data: &[i16],
-        active_elapsed: Duration,
+        writable: &Range<u64>,
     ) {
         let channels = usize::from(AUDIO_CHANNELS);
-        // The recording worker drains captured audio before emitting it. Overlay rendering
-        // or video encoding can stall that worker, leaving next_slot behind valid queued
-        // packets. Bound future timestamps against the recording clock, not encoder progress.
-        let maximum_slot = (duration_to_audio_frames(active_elapsed) / self.slot_frames)
-            .saturating_add(self.jitter_frames.div_ceil(self.slot_frames))
-            .saturating_add(2);
-        for source_frame in 0..u64::from(frames) {
-            let timeline_frame = start_frame.saturating_add(source_frame);
-            let slot_index = timeline_frame / self.slot_frames;
-            if slot_index < self.next_slot || slot_index > maximum_slot {
-                self.dropped_frames = self.dropped_frames.saturating_add(1);
-                continue;
-            }
-            let frame_in_slot = (timeline_frame % self.slot_frames) as usize;
+        let frames = (data.len() / channels) as u64;
+        let track = match source {
+            AudioSourceKind::System => &mut self.system,
+            AudioSourceKind::Microphone => &mut self.microphone,
+        };
+        // Re-anchoring can place a packet over queued PCM. Preserve the
+        // previously accepted samples, including slots the encoder hasn't read.
+        let mut frame = start_frame.max(writable.start).max(track.written_until);
+        let end = start_frame.saturating_add(frames).min(writable.end);
+        let accepted = end.saturating_sub(frame);
+        self.dropped_frames = self.dropped_frames.saturating_add(frames - accepted);
+        if accepted == 0 {
+            return;
+        }
+        track.written_until = end;
+
+        while frame < end {
+            let slot_index = frame / self.slot_frames;
+            let frame_in_slot = frame % self.slot_frames;
+            let take = (self.slot_frames - frame_in_slot).min(end - frame);
             let slot_samples = self.slot_frames as usize * channels;
-            let source_offset = source_frame as usize * channels;
-            let destination_offset = frame_in_slot * channels;
+            let source_offset = (frame - start_frame) as usize * channels;
+            let destination_offset = frame_in_slot as usize * channels;
+            let sample_count = take as usize * channels;
             let slot = self.slots.entry(slot_index).or_default();
             let destination = match source {
                 AudioSourceKind::System => slot.system.get_or_insert_with(|| vec![0; slot_samples]),
@@ -2344,8 +2450,9 @@ impl LiveAudioMixer {
                     slot.microphone.get_or_insert_with(|| vec![0; slot_samples])
                 }
             };
-            destination[destination_offset..destination_offset + channels]
-                .copy_from_slice(&data[source_offset..source_offset + channels]);
+            destination[destination_offset..destination_offset + sample_count]
+                .copy_from_slice(&data[source_offset..source_offset + sample_count]);
+            frame += take;
         }
     }
 
@@ -2370,7 +2477,7 @@ impl LiveAudioMixer {
         mixed: bool,
         mut emit: impl FnMut(&str, u64, &[i16]) -> Result<()>,
     ) -> Result<()> {
-        let active_frame = duration_to_audio_frames(active_elapsed);
+        let active_frame = duration_to_frames_round(active_elapsed, AUDIO_SAMPLE_RATE);
         let release_frame = if flush {
             active_frame
         } else {
@@ -2415,11 +2522,6 @@ impl LiveAudioMixer {
         }
         Ok(())
     }
-}
-
-fn duration_to_audio_frames(duration: Duration) -> u64 {
-    ((duration.as_nanos() * u128::from(AUDIO_SAMPLE_RATE) + 500_000_000) / 1_000_000_000)
-        .min(u128::from(u64::MAX)) as u64
 }
 
 fn mix_audio_slot(slot: AudioMixSlot, sample_count: usize) -> Vec<i16> {
@@ -2571,6 +2673,7 @@ fn reset_keyboard(input: Option<&KeyboardInput>, compositor: &mut VisualComposit
     if let Some(input) = input {
         input.reset();
     }
+    compositor.keyboard_filter.reset();
     compositor.input_effects.reset_keyboard(now);
 }
 
@@ -2605,15 +2708,21 @@ fn drain_click_observations(
                 style,
                 compositor.include_mouse_modifiers,
             );
+            if compositor.input_effects.pending_keys.len()
+                == snow_recording_effects::state::MAX_PENDING_KEYS
+            {
+                compositor.keyboard_filter.reset();
+            }
             compositor.input_effects.queue_key(event);
         }
         if !observation.down || !observation.button.has_ring() {
             continue;
         }
+        let (x, y) = compositor.project_mouse_observation((observation.x, observation.y));
         compositor.input_effects.click(RenderClick {
             timestamp_ms: clock.active_elapsed_ms(observation.at),
-            x: observation.x,
-            y: observation.y,
+            x,
+            y,
             button: observation.button,
         });
     }
@@ -2647,6 +2756,7 @@ impl ResizeFrameDomain {
 }
 
 struct VisualCompositor {
+    pointer_viewport: Option<(snow_media::geometry::DesktopRect, (u32, u32))>,
     webcam: snow_recording_effects::webcam::WebcamOverlay,
     output_size: (u32, u32),
     background: RasterBuffer,
@@ -2672,6 +2782,7 @@ struct VisualCompositor {
     cursor_shape: Option<CursorShape>,
     mouse_input_style: Option<KeyboardOverlayConfig>,
     include_mouse_modifiers: bool,
+    keyboard_filter: KeyboardFilter,
     #[cfg(feature = "bench-compositor-timing")]
     timings: StageHistogram,
 }
@@ -2679,6 +2790,7 @@ struct VisualCompositor {
 impl VisualCompositor {
     fn new(output_size: (u32, u32)) -> Self {
         Self {
+            pointer_viewport: None,
             webcam: Default::default(),
             output_size,
             background: RasterBuffer::new(),
@@ -2704,8 +2816,84 @@ impl VisualCompositor {
             cursor_shape: None,
             mouse_input_style: None,
             include_mouse_modifiers: false,
+            keyboard_filter: KeyboardFilter::default(),
             #[cfg(feature = "bench-compositor-timing")]
             timings: StageHistogram::default(),
+        }
+    }
+
+    fn configure_follow_mouse(&mut self, config: &DirectRecordingConfig) {
+        if config.follow_mouse {
+            self.pointer_viewport = Some((
+                snow_media::geometry::DesktopRect {
+                    space: if cfg!(target_os = "macos") {
+                        snow_media::geometry::DesktopSpace::Points
+                    } else {
+                        snow_media::geometry::DesktopSpace::PhysicalPixels
+                    },
+                    x: f64::from(config.region.x),
+                    y: f64::from(config.region.y),
+                    width: f64::from(config.region.width),
+                    height: f64::from(config.region.height),
+                },
+                (config.region.width, config.region.height),
+            ));
+        }
+    }
+
+    fn project_mouse_observation(&self, point: (i32, i32)) -> (i32, i32) {
+        self.pointer_viewport.map_or(point, |(desktop, size)| {
+            (
+                ((f64::from(point.0) - desktop.x) * f64::from(size.0) / desktop.width).round()
+                    as i32,
+                ((f64::from(point.1) - desktop.y) * f64::from(size.1) / desktop.height).round()
+                    as i32,
+            )
+        })
+    }
+
+    fn update_pointer_viewport(
+        &mut self,
+        transform: Option<snow_media::geometry::DesktopTransform>,
+        source_size: (u32, u32),
+    ) -> Result<()> {
+        let (Some((previous, previous_size)), Some(transform)) = (self.pointer_viewport, transform)
+        else {
+            return Ok(());
+        };
+        if (previous, previous_size) == (transform.source, source_size) {
+            return Ok(());
+        }
+        let rect = |size: (u32, u32)| snow_media::geometry::PixelRect {
+            x: 0,
+            y: 0,
+            width: size.0,
+            height: size.1,
+        };
+        let source = snow_recording_model::PointerTransform::between(
+            previous,
+            rect(previous_size),
+            transform.source,
+            rect(source_size),
+        )?;
+        let output = snow_recording_model::PointerTransform::between(
+            previous,
+            rect(self.output_size),
+            transform.source,
+            rect(self.output_size),
+        )?;
+        self.input_effects.reproject_pointer(source, output);
+        self.pointer_viewport = Some((transform.source, source_size));
+        Ok(())
+    }
+
+    fn key_event(
+        &mut self,
+        config: KeyboardFilterConfig,
+        event: snow_recording_effects::keyboard_overlay::KeyEvent,
+    ) {
+        if let Some(event) = self.keyboard_filter.event(config, event) {
+            self.input_effects.queue_key(event);
         }
     }
 
@@ -2726,6 +2914,7 @@ impl VisualCompositor {
         timestamp_ms: u64,
         cursor: Option<&AttachedCursorSample>,
     ) -> Result<RasterBuffer> {
+        self.update_pointer_viewport(frame.metadata().capture_transform(), frame.dimensions())?;
         let fallback;
         let effects = if let Some(effects) = &self.effects {
             effects
@@ -3546,6 +3735,9 @@ mod tests {
 
     fn config() -> DirectRecordingConfig {
         DirectRecordingConfig {
+            follow_mouse: false,
+            follow_mouse_options: Default::default(),
+            keyboard_filter: Default::default(),
             webcam: None,
             audio_mode: Default::default(),
             system_audio_gain_db: 0,
@@ -3578,6 +3770,84 @@ mod tests {
             record_mouse_scrolling: false,
             show_keyboard: true,
         }
+    }
+
+    #[test]
+    fn follow_mouse_live_viewport_reprojects_effects_without_changing_output_or_keys() {
+        let mut config = config();
+        config.follow_mouse = true;
+        config.region = RecordingRegion::new(-200, 10, 100, 100);
+        let mut state = VisualCompositor::new((200, 200));
+        state.configure_follow_mouse(&config);
+        assert_eq!(state.project_mouse_observation((-150, 60)), (50, 50));
+        state.input_effects.click(RenderClick {
+            timestamp_ms: 10,
+            x: 50,
+            y: 50,
+            button: crate::mouse_hook::ObservedMouseButton::Left,
+        });
+        state
+            .input_effects
+            .trail
+            .observe(Some((50, 50)), (100, 100), (200, 200), 10);
+        state.input_effects.pending_keys.push_back(KeyEvent {
+            at_ms: 10,
+            key: 0x41,
+            down: true,
+            label: "A".into(),
+            modifiers: vec![],
+        });
+        let transform = snow_media::geometry::DesktopTransform::new(
+            snow_media::geometry::DesktopRect {
+                space: snow_media::geometry::DesktopSpace::PhysicalPixels,
+                x: -150.0,
+                y: 30.0,
+                width: 50.0,
+                height: 50.0,
+            },
+            snow_media::geometry::PixelSize::new(50, 50).unwrap(),
+        )
+        .unwrap();
+        state
+            .update_pointer_viewport(Some(transform), (50, 50))
+            .unwrap();
+        let click = &state.input_effects.clicks[0];
+        assert_eq!((click.x, click.y, click.timestamp_ms), (0, 30, 10));
+        assert_eq!(state.project_mouse_observation((-150, 60)), (0, 30));
+        assert_eq!(state.output_size, (200, 200));
+        assert_eq!(state.input_effects.pending_keys.len(), 1);
+        // Reusing a frame/viewport must not reproject history a second time.
+        state
+            .update_pointer_viewport(Some(transform), (50, 50))
+            .unwrap();
+        assert_eq!(state.input_effects.clicks[0].y, 30);
+    }
+
+    #[test]
+    fn follow_mouse_cursor_only_updates_wake_static_clamped_capture() {
+        let mut config = config();
+        config.follow_mouse = true;
+        config.show_cursor = true;
+        let mut latest = None;
+        let sample = AttachedCursorSample {
+            x: 10,
+            y: 20,
+            visible: true,
+            shape: CursorShapeState::Unavailable,
+        };
+        assert!(admit_follow_cursor(&config, &mut latest, Some(&sample)));
+        assert!(!admit_follow_cursor(&config, &mut latest, Some(&sample)));
+        let moved = AttachedCursorSample {
+            x: 11,
+            ..sample.clone()
+        };
+        assert!(admit_follow_cursor(&config, &mut latest, Some(&moved)));
+        config.show_cursor = false;
+        config.mouse_trail_rgba = [255, 0, 0, 128];
+        assert!(admit_follow_cursor(&config, &mut latest, Some(&sample)));
+        config.mouse_trail_rgba = [0; 4];
+        assert!(!admit_follow_cursor(&config, &mut latest, None));
+        assert!(latest.is_none());
     }
 
     #[test]
@@ -4795,20 +5065,18 @@ mod tests {
         // Exercise the same routing sink used by the encoder with exact PCM assertions.
         for mixed in [false, true] {
             let mut mixer = LiveAudioMixer::new(true, true);
-            let elapsed = Duration::from_millis(1010);
+            let writable = mixer.writable_audio_frames(Duration::from_millis(1010));
             mixer.insert_samples(
                 AudioSourceKind::System,
                 0,
-                48_480,
                 &vec![1000; 48_480 * 2],
-                elapsed,
+                &writable,
             );
             mixer.insert_samples(
                 AudioSourceKind::Microphone,
                 24_000,
-                24_480,
                 &vec![2000; 24_480 * 2],
-                elapsed,
+                &writable,
             );
             let mut tracks: BTreeMap<String, Vec<i16>> = BTreeMap::new();
             let mut timestamps: BTreeMap<String, Vec<u64>> = BTreeMap::new();
@@ -4876,9 +5144,8 @@ mod tests {
         mixer.insert_samples(
             AudioSourceKind::System,
             0,
-            48_480,
             &vec![1000; 48_480 * 2],
-            Duration::from_millis(1010),
+            &mixer.writable_audio_frames(Duration::from_millis(1010)),
         );
         mixer
             .emit_ready(Duration::from_millis(1001), true, &mut encoder)
@@ -4898,7 +5165,12 @@ mod tests {
         let samples = vec![1000; 960];
         let elapsed = Duration::from_millis(500);
         // A source can initialize after the worker starts, including at final drain.
-        mixer.insert_samples(AudioSourceKind::System, 23_520, 480, &samples, elapsed);
+        mixer.insert_samples(
+            AudioSourceKind::System,
+            23_520,
+            &samples,
+            &mixer.writable_audio_frames(elapsed),
+        );
         assert_eq!(mixer.dropped_frames, 0);
         assert_eq!(
             mix_audio_slot(mixer.slots.remove(&49).unwrap(), 960),
@@ -4906,14 +5178,30 @@ mod tests {
         );
 
         mixer.next_slot = 50;
-        mixer.insert_samples(AudioSourceKind::System, 23_520, 480, &samples, elapsed);
+        let writable = mixer.writable_audio_frames(elapsed);
+        mixer.insert_samples(AudioSourceKind::System, 23_520, &samples, &writable);
         assert!(mixer.slots.is_empty());
         assert_eq!(mixer.dropped_frames, 480);
 
         // A stalled consumer must not allow genuinely future timestamps either.
-        mixer.insert_samples(AudioSourceKind::System, 48_000, 480, &samples, elapsed);
+        mixer.insert_samples(AudioSourceKind::System, 48_000, &samples, &writable);
         assert!(mixer.slots.is_empty());
         assert_eq!(mixer.dropped_frames, 960);
+    }
+
+    #[test]
+    fn live_audio_mixer_trims_only_the_overlapping_prefix() {
+        let mut mixer = LiveAudioMixer::new(true, false);
+        let writable = mixer.writable_audio_frames(Duration::ZERO);
+        mixer.insert_samples(AudioSourceKind::System, 0, &[1; 960], &writable);
+        let samples: Vec<i16> = (2..=961).collect();
+        mixer.insert_samples(AudioSourceKind::System, 240, &samples, &writable);
+
+        assert_eq!(mixer.dropped_frames, 240);
+        assert_eq!(mixer.slots[&0].system.as_deref(), Some([1; 960].as_slice()));
+        let tail = mixer.slots[&1].system.as_deref().unwrap();
+        assert_eq!(&tail[..480], &samples[480..]);
+        assert_eq!(&tail[480..], &[0; 480]);
     }
 
     #[test]
@@ -4947,6 +5235,112 @@ mod tests {
                 "{source:?}: contiguous PCM must survive timestamp jitter"
             );
         }
+    }
+
+    #[test]
+    fn live_audio_mixer_preserves_pcm_across_clock_corrections() {
+        const PACKETS: u64 = 2_000;
+        for drift_per_packet_ns in [-10_000i64, 10_000] {
+            let origin = Instant::now();
+            let clock = RecordingClock::new(origin);
+            let mut mixer = LiveAudioMixer::new(true, false);
+            let mut checked_slots = 0;
+            let mut silent_slots = 0;
+            for seq in 1..=PACKETS {
+                let elapsed = Duration::from_nanos(
+                    10_000_000 + (seq - 1) * (10_000_000i64 + drift_per_packet_ns) as u64,
+                );
+                let now = origin + elapsed;
+                let samples = [1200, -800].repeat(480);
+                mixer.insert_packet_at(
+                    test_audio_packet(AudioSourceKind::System, now, seq, samples),
+                    &clock,
+                    now,
+                );
+                mixer
+                    .emit_ready_with(elapsed, false, false, |id, ms, pcm| {
+                        assert_eq!(id, "system");
+                        if ms >= 100 {
+                            checked_slots += 1;
+                            // A constant stereo fixture makes gaps and channel mixing visible.
+                            if pcm.chunks_exact(2).any(|pair| pair != [1200, -800]) {
+                                silent_slots += 1;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            assert!(checked_slots > 1_970);
+            assert_eq!(
+                silent_slots, 0,
+                "continuous PCM was lost with clock drift of {drift_per_packet_ns} ns/packet"
+            );
+            assert_eq!(mixer.dropped_frames, 0);
+        }
+    }
+
+    #[test]
+    fn live_audio_mixer_preserves_pcm_when_estimated_packets_are_read_together() {
+        for source in [AudioSourceKind::System, AudioSourceKind::Microphone] {
+            let origin = Instant::now();
+            let clock = RecordingClock::new(origin);
+            let mut mixer = LiveAudioMixer::new(true, true);
+            let samples: Vec<i16> = (1..=960).collect();
+            for seq in 1..=18 {
+                let batched = (11..=18).contains(&seq);
+                let elapsed = Duration::from_millis(if batched { 180 } else { seq * 10 });
+                let now = origin + elapsed;
+                let mut packet = test_audio_packet(source, now, seq, samples.clone());
+                packet.metadata.capture_time_estimated = batched;
+                mixer.insert_packet_at(packet, &clock, now);
+            }
+            let mut emitted = 0;
+            mixer
+                .emit_ready_with(Duration::from_millis(180), true, false, |id, _, pcm| {
+                    if (id == "system") == (source == AudioSourceKind::System) {
+                        assert_eq!(pcm, samples);
+                        emitted += 1;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(emitted, 18);
+            assert_eq!(mixer.dropped_frames, 0);
+        }
+    }
+
+    #[test]
+    fn live_audio_mixer_reanchoring_preserves_queued_pcm_and_counts_overlap() {
+        let origin = Instant::now();
+        let clock = RecordingClock::new(origin);
+        let mut mixer = LiveAudioMixer::new(true, false);
+        for sequence in 1..=22 {
+            let estimated = sequence <= 11;
+            let end_ms = if estimated { 110 } else { sequence * 10 };
+            let now = origin + Duration::from_millis(end_ms);
+            let mut packet = test_audio_packet(
+                AudioSourceKind::System,
+                now,
+                sequence,
+                vec![sequence as i16; 960],
+            );
+            packet.metadata.capture_time_estimated = estimated;
+            mixer.insert_packet_at(packet, &clock, now);
+        }
+        mixer
+            .emit_ready_with(Duration::from_millis(220), true, false, |id, ms, pcm| {
+                assert_eq!(id, "system");
+                let expected = match ms {
+                    100..=200 => (ms / 10 - 9) as i16,
+                    210 => 22,
+                    _ => 0,
+                };
+                assert!(pcm.iter().all(|&sample| sample == expected), "slot {ms} ms");
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(mixer.dropped_frames, 10 * 480);
     }
 
     fn test_audio_packet(
@@ -5007,8 +5401,6 @@ mod tests {
             assert_eq!(&actual[..960], &[1000; 960]);
             assert_eq!(&actual[960..], &[2000; 960]);
             assert!(mixer.slots.is_empty());
-            assert!(mixer.next_system_frame.is_none());
-            assert!(mixer.next_microphone_frame.is_none());
         }
     }
 
@@ -5112,26 +5504,15 @@ mod tests {
     #[test]
     fn live_audio_mixer_saturates_sources_and_bounds_future_slots() {
         let mut mixer = LiveAudioMixer::new(true, true);
+        let writable = mixer.writable_audio_frames(Duration::ZERO);
         let samples = vec![24_000i16; 480 * 2];
-        mixer.insert_samples(AudioSourceKind::System, 0, 480, &samples, Duration::ZERO);
-        mixer.insert_samples(
-            AudioSourceKind::Microphone,
-            0,
-            480,
-            &samples,
-            Duration::ZERO,
-        );
+        mixer.insert_samples(AudioSourceKind::System, 0, &samples, &writable);
+        mixer.insert_samples(AudioSourceKind::Microphone, 0, &samples, &writable);
         let slot = mixer.slots.remove(&0).unwrap();
         let mixed = mix_audio_slot(slot, 480 * 2);
         assert!(mixed.iter().all(|sample| *sample == i16::MAX));
 
-        mixer.insert_samples(
-            AudioSourceKind::System,
-            48_000,
-            480,
-            &samples,
-            Duration::ZERO,
-        );
+        mixer.insert_samples(AudioSourceKind::System, 48_000, &samples, &writable);
         assert!(mixer.slots.is_empty());
         assert_eq!(mixer.dropped_frames, 480);
     }

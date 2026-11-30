@@ -33,7 +33,8 @@ class ScreenshotFloatingToolPaletteWindow : public QWidget {
 
   public:
     explicit ScreenshotFloatingToolPaletteWindow(const ScreenshotToolPalette::Options& options,
-                                                 QWidget* parent = nullptr);
+                                                 QWidget* parent = nullptr,
+                                                 bool attachToMacOwner = true);
     ~ScreenshotFloatingToolPaletteWindow() override;
 
     ScreenshotToolPalette* palette() const;
@@ -70,7 +71,7 @@ class ScreenshotFloatingToolPaletteWindow : public QWidget {
     bool stepSelectionOpacity(int direction);
     bool stepSpotlightOpacity(int direction);
     bool stepFilterIntensity(int direction);
-    bool stepPenFilterStrokeWidth(int direction);
+    bool stepBrushFilterStrokeWidth(int direction);
     bool stepWatermarkFontSize(int direction);
     void cancelDrag();
     bool physicalDragActive() const;
@@ -124,8 +125,9 @@ class ScreenshotFloatingToolPaletteWindow : public QWidget {
     bool updatePaletteDragAtPhysicalPosition(const QPoint& globalPosition,
                                              const QPointF& physicalPosition);
     void moveContentDuringDrag(const QPoint& position);
+    void applyContentGeometry(const QPoint& position, const QSize& windowSize);
     void finishPaletteDrag(bool emitFinished);
-    bool handleToolbarWheel(QWheelEvent* event);
+    bool handleToolbarWheel(QWheelEvent* event, const QWidget* receiver);
     void applyWindowAttributes();
     void updateWindowMask();
     void registerMaterializedScope(QWidget* scope);

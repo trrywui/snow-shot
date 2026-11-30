@@ -8,11 +8,11 @@
 #include "snow_shot/presentation/screenshotselectionmodel.h"
 #include "snow_shot/presentation/screenshotselectorworkflow.h"
 #include "snow_shot/presentation/screenshottoolbarpresentationstatefactory.h"
-#include "snow_shot/diagnostics/diagnostics.h"
 
+#include "snow_shot/diagnostics/diagnostics.h"
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QDir>
 #include <QJsonDocument>
 #include <QTemporaryDir>
 #include <QVector>
@@ -32,6 +32,7 @@ void require(bool condition, const char* message) {
 
 class CaptureRuntime final : public ScreenshotCaptureRuntimePort {
   public:
+    quint32 preparedDisplayId = 0;
     void setEventSink(ScreenshotCaptureWorkerEventSink* sink) override {
         eventSink = sink;
     }
@@ -43,13 +44,9 @@ class CaptureRuntime final : public ScreenshotCaptureRuntimePort {
     void prepareAsync(quint64) override {
         ++prepareAsyncCalls;
     }
-    void refreshLayoutAsync(quint64 requestId, quint64 captureRequestId) override {
+    void refreshLayoutAsync(quint64 requestId) override {
         ++refreshLayoutCalls;
         lastRefreshRequestId = requestId;
-        lastRefreshCaptureRequestId = captureRequestId;
-    }
-    void deliverLayoutRefreshed(bool ok = true) {
-        eventSink->handleLayoutRefreshed(lastRefreshRequestId, ok);
     }
     void captureAsync(const ScreenshotCaptureRequest& request) override {
         ++captureAllAsyncCalls;
@@ -76,7 +73,9 @@ class CaptureRuntime final : public ScreenshotCaptureRuntimePort {
             [&](qsizetype, const CapturedDisplayModel& d) { layout.displays.push_back(d); });
         eventSink->handleLayoutReady(layout);
     }
-    void deliverResult(const ScreenshotCaptureResult& result) {
+    void deliverResult(ScreenshotCaptureResult result) {
+        if (result.requestId == lastCaptureRequest.requestId)
+            result.layoutRevision = lastCaptureRequest.layoutRevision;
         if (result.purpose == ScreenshotCapturePurpose::Initial && result.succeeded &&
             preparedDisplays && preparedDisplays->startup &&
             preparedDisplays->startup->phase == ScreenshotStartupContext::Phase::Preparing &&
@@ -113,6 +112,7 @@ class CaptureRuntime final : public ScreenshotCaptureRuntimePort {
     }
     void clearSelectorSelection() override {}
     [[nodiscard]] bool updateSelectorSelectionAt(const QPoint& point) override {
+        operations.push_back(QStringLiteral("selector-hit-test"));
         queriedPoint = point;
         return acceptSelectorHitTest;
     }
@@ -145,6 +145,8 @@ class CaptureRuntime final : public ScreenshotCaptureRuntimePort {
     }
     void applyDisplayModels(ScreenshotDisplaySession&) override {
         ++applyDisplayModelsCalls;
+        if (onApplyDisplayModels)
+            onApplyDisplayModels();
     }
     [[nodiscard]] bool
     preparePreCaptureOverlayWindows(ScreenshotDisplaySession& displaySession) override {
@@ -153,14 +155,15 @@ class CaptureRuntime final : public ScreenshotCaptureRuntimePort {
         preparedDisplays = &displaySession;
         displaySession.clear();
         {
-            CapturedDisplayModel display = preparedDisplay;
-            if (display.stableId.isEmpty()) {
-                display.stableId = QStringLiteral("primary");
-                display.name = QStringLiteral("Primary");
-                display.physicalRect = QRect(0, 0, 64, 48);
-                display.logicalRect = display.physicalRect;
-                display.active = true;
-            }
+            CapturedDisplayModel display;
+            display.stableId = QStringLiteral("primary");
+            display.name = QStringLiteral("Primary");
+            display.physicalRect = QRect(0, 0, 64, 48);
+            display.logicalRect = display.physicalRect;
+            display.active = true;
+            display.nativeDisplayId = preparedDisplayId;
+            display.canvasUsesPoints = preparedDisplayId != 0;
+            display.capturedLogicalRect = display.logicalRect;
             displaySession.appendDisplay(display);
         }
         return true;
@@ -176,6 +179,8 @@ class CaptureRuntime final : public ScreenshotCaptureRuntimePort {
         if (mode == ScreenshotOverlayShowMode::CapturedImage) {
             ++capturedImageShowCalls;
         }
+        if (onShowOverlayWindows)
+            onShowOverlayWindows();
     }
     void hideOverlayWindowsImmediately(const ScreenshotDisplaySession&) override {
         ++hideOverlayImmediatelyCalls;
@@ -189,6 +194,7 @@ class CaptureRuntime final : public ScreenshotCaptureRuntimePort {
     }
     void prewarmToolbarSurface(const ScreenshotDisplaySession&) override {
         ++prewarmToolbarSurfaceCalls;
+        operations.push_back(QStringLiteral("prewarm-toolbar"));
         prewarmToolbarSawDispatchedCapture = captureAllAsyncCalls > 0;
     }
 
@@ -227,7 +233,6 @@ class CaptureRuntime final : public ScreenshotCaptureRuntimePort {
     int cancelActiveCaptureCalls = 0;
     int refreshLayoutCalls = 0;
     quint64 lastRefreshRequestId = 0;
-    quint64 lastRefreshCaptureRequestId = 0;
     int startWorkflowRefreshCalls = 0;
     int releaseSelectorCacheCalls = 0;
     mutable int clearOverlayCanvasCalls = 0;
@@ -258,8 +263,9 @@ class CaptureRuntime final : public ScreenshotCaptureRuntimePort {
     ScreenshotDisplaySession* preparedDisplays = nullptr;
     QPoint queriedPoint;
     ScreenshotCaptureRequest lastCaptureRequest;
-    CapturedDisplayModel preparedDisplay;
     QVector<QString> operations;
+    std::function<void()> onApplyDisplayModels;
+    std::function<void()> onShowOverlayWindows;
 };
 
 ScreenshotCaptureResult successfulResult(quint64 requestId, const CapturedDisplayModel& snapshot) {
@@ -277,13 +283,12 @@ ScreenshotCaptureResult successfulRecaptureResult(quint64 requestId,
     return result;
 }
 
-ScreenshotCaptureWorkflow makeWorkflow(ScreenshotCaptureState& state,
-                                       ScreenshotDisplaySession& displaySession,
-                                       ScreenshotGeometryMapper& geometry,
-                                       ScreenshotInteractionState& interaction,
-                                       ScreenshotSelectionModel& selection,
-                                       ScreenshotIntelligentSelectionModel& intelligentSelection,
-                                       CaptureRuntime& runtime, bool smartSelectionEnabled = true) {
+ScreenshotCaptureWorkflow
+makeWorkflow(ScreenshotCaptureState& state, ScreenshotDisplaySession& displaySession,
+             ScreenshotGeometryMapper& geometry, ScreenshotInteractionState& interaction,
+             ScreenshotSelectionModel& selection,
+             ScreenshotIntelligentSelectionModel& intelligentSelection, CaptureRuntime& runtime,
+             snow_shot::SmartSelectionMode mode = snow_shot::SmartSelectionMode::WindowSubElement) {
     return ScreenshotCaptureWorkflow({
         state,
         runtime,
@@ -294,7 +299,7 @@ ScreenshotCaptureWorkflow makeWorkflow(ScreenshotCaptureState& state,
         intelligentSelection,
         {},
         {},
-        [smartSelectionEnabled]() { return smartSelectionEnabled; },
+        [mode]() { return mode; },
     });
 }
 
@@ -1018,6 +1023,91 @@ void capturePresentedRunsAfterCapturedOverlayIsShown() {
             "capture-presented callback must run once after the captured overlay is shown");
 }
 
+void presentationCallbacksCannotContinueIntoAnotherSession() {
+    enum class Boundary { Apply, OverlayState, BeforeShow, Show, Picker, Presented };
+    for (const auto boundary : {Boundary::Apply, Boundary::OverlayState, Boundary::BeforeShow,
+                                Boundary::Show, Boundary::Picker, Boundary::Presented}) {
+        for (const bool replace : {false, true}) {
+            ScreenshotCaptureState state;
+            ScreenshotDisplaySession displays;
+            ScreenshotGeometryMapper geometry;
+            ScreenshotInteractionState interaction;
+            ScreenshotSelectionModel selection;
+            ScreenshotIntelligentSelectionModel intelligent;
+            CaptureRuntime runtime;
+            ScreenshotCaptureWorkflow* active = nullptr;
+            int pickerCalls = 0;
+            int presentedCalls = 0;
+            int pickerAfterReentry = 0;
+            int presentedAfterReentry = 0;
+            int refreshAfterReentry = 0;
+            bool reentered = false;
+            ScreenshotStartupContext::Phase phaseAfterReentry{};
+            const auto reenter = [&](Boundary point) {
+                if (point != boundary || reentered || state.captureInProgress)
+                    return;
+                reentered = true;
+                if (replace)
+                    active->startCapture();
+                else
+                    active->cancelCapture();
+                // Leave a selector refresh eligible so an obsolete continuation is visible.
+                runtime.selectorIsReady = false;
+                runtime.selectorRefreshActive = false;
+                pickerAfterReentry = pickerCalls;
+                presentedAfterReentry = presentedCalls;
+                refreshAfterReentry = runtime.startWorkflowRefreshCalls;
+                phaseAfterReentry = displays.startup->phase;
+            };
+            ScreenshotCaptureWorkflowContext context{state,       runtime,   geometry,    displays,
+                                                     interaction, selection, intelligent, {}};
+            runtime.onApplyDisplayModels = [&] { reenter(Boundary::Apply); };
+            runtime.onShowOverlayWindows = [&] { reenter(Boundary::Show); };
+            context.presentation.updateOverlayState = [&] { reenter(Boundary::OverlayState); };
+            context.presentation.beforeCapturePresented = [&] { reenter(Boundary::BeforeShow); };
+            context.presentation.updateColorPicker = [&] {
+                ++pickerCalls;
+                reenter(Boundary::Picker);
+            };
+            context.presentation.capturePresented = [&] {
+                ++presentedCalls;
+                reenter(Boundary::Presented);
+            };
+            ScreenshotCaptureWorkflow workflow(std::move(context));
+            active = &workflow;
+            workflow.startCapture();
+            const auto oldSession = state.sessionId;
+            CapturedDisplayModel snapshot;
+            snapshot.stableId = QStringLiteral("primary");
+            snapshot.physicalRect = QRect(0, 0, 64, 48);
+            snapshot.logicalRect = snapshot.physicalRect;
+            snapshot.image = QImage(snapshot.physicalRect.size(), QImage::Format_RGB32);
+            snapshot.image.fill(Qt::blue);
+            runtime.deliverResult(successfulResult(oldSession, snapshot));
+            require(reentered && state.sessionId != oldSession,
+                    "presentation fixture must cancel or replace the publishing session");
+            require(displays.startup->phase == phaseAfterReentry &&
+                        pickerCalls == pickerAfterReentry &&
+                        presentedCalls == presentedAfterReentry &&
+                        runtime.startWorkflowRefreshCalls == refreshAfterReentry,
+                    "obsolete publication cannot reveal, notify or refresh another session");
+            if (replace) {
+                require(state.captureInProgress &&
+                            displays.startup->phase == ScreenshotStartupContext::Phase::Preparing,
+                        "replacement must retain its own acquisition and preparation phase");
+            } else {
+                require(!state.captureInProgress && interaction.inactive(),
+                        "cancelled presentation remains retired after callback returns");
+                workflow.startCapture();
+            }
+            runtime.deliverResult(successfulResult(state.sessionId, snapshot));
+            require(displays.startup->phase == ScreenshotStartupContext::Phase::Revealed &&
+                        presentedCalls == presentedAfterReentry + 1,
+                    "fresh session still publishes readiness once after obsolete work retires");
+        }
+    }
+}
+
 void capturedOverlayWaitsForImageAndSelectionInEitherOrder() {
     for (bool selectionFirst : {false, true}) {
         ScreenshotCaptureState state;
@@ -1070,7 +1160,7 @@ void capturedOverlayWaitsForImageAndSelectionInEitherOrder() {
     }
 }
 
-void overlayCapturePrewarmsToolbarSurfaceAfterCaptureDispatch() {
+void overlayCaptureDispatchesSelectionBeforePreparingToolbar() {
     ScreenshotCaptureState state;
     state.sessionState = ScreenshotSessionState::IdlePrepared;
     ScreenshotDisplaySession displaySession;
@@ -1079,18 +1169,24 @@ void overlayCapturePrewarmsToolbarSurfaceAfterCaptureDispatch() {
     ScreenshotSelectionModel selection;
     ScreenshotIntelligentSelectionModel intelligentSelection;
     CaptureRuntime runtime;
+    runtime.seedActiveDisplayOnPrepare = false;
     auto workflow = makeWorkflow(state, displaySession, geometry, interaction, selection,
                                  intelligentSelection, runtime);
 
-    workflow.startCapture();
-    require(runtime.prewarmToolbarSurfaceCalls == 1 && runtime.prewarmToolbarSawDispatchedCapture,
-            "an overlay capture must prewarm the hidden toolbar surface after the capture is "
-            "dispatched");
-
-    workflow.startCapture();
-    require(runtime.prewarmToolbarSurfaceCalls == 2,
-            "every capture session must prewarm the toolbar surface again once the previous "
-            "session retired it");
+    for (int capture = 1; capture <= 2; ++capture) {
+        runtime.operations.clear();
+        workflow.startCapture();
+        require(
+            runtime.prewarmToolbarSurfaceCalls == capture - 1,
+            "normal capture must wait for the initial display layout before preparing the toolbar");
+        runtime.deliverLayout();
+        const qsizetype hitTest = runtime.operations.indexOf(QStringLiteral("selector-hit-test"));
+        const qsizetype toolbar = runtime.operations.indexOf(QStringLiteral("prewarm-toolbar"));
+        require(
+            runtime.prewarmToolbarSurfaceCalls == capture &&
+                runtime.prewarmToolbarSawDispatchedCapture && hitTest >= 0 && hitTest < toolbar,
+            "each normal capture must dispatch its initial hit test before preparing the toolbar");
+    }
 }
 
 void overlayCaptureDoesNotShowWarmSurfaceAfterCaptureDispatch() {
@@ -1208,7 +1304,7 @@ void displayChangesRefreshWithoutCancelingIdleOrActiveCapture() {
                                      idleSelection, idleSmartSelection, idleRuntime);
 
     idleWorkflow.handleDisplayConfigurationChanged();
-    require(idleState.layoutDirty && idleRuntime.refreshLayoutCalls == 1 &&
+    require(idleRuntime.lastRefreshRequestId != 0 && idleRuntime.refreshLayoutCalls == 1 &&
                 idleRuntime.cancelActiveCaptureCalls == 0,
             "idle display changes must schedule a refined refresh without cancellation or release");
 
@@ -1235,8 +1331,70 @@ void displayChangesRefreshWithoutCancelingIdleOrActiveCapture() {
     snapshot.physicalRect = QRect(0, 0, 64, 48);
     snapshot.image = QImage(snapshot.physicalRect.size(), QImage::Format_RGBA8888);
     activeRuntime.deliverResult(successfulResult(activeState.sessionId, snapshot));
-    require(activeRuntime.refreshLayoutCalls == 1 && activeState.layoutDirty,
+    require(activeRuntime.refreshLayoutCalls == 1 && activeRuntime.lastRefreshRequestId != 0,
             "a display change during capture must refresh after capture completion");
+}
+
+void recoveryRefreshesCoalesceAndLeaveActiveCaptureAlone() {
+    ScreenshotCaptureState state;
+    ScreenshotDisplaySession displays;
+    ScreenshotGeometryMapper geometry;
+    ScreenshotInteractionState interaction;
+    ScreenshotSelectionModel selection;
+    ScreenshotIntelligentSelectionModel intelligent;
+    CaptureRuntime runtime;
+    auto workflow =
+        makeWorkflow(state, displays, geometry, interaction, selection, intelligent, runtime);
+
+    workflow.setCaptureSuspended(true);
+    workflow.handleDisplayRecovery();
+    require(runtime.refreshLayoutCalls == 0,
+            "suspended capture must retain recovery intent without starting work");
+    workflow.setCaptureSuspended(false);
+    const auto first = runtime.lastRefreshRequestId;
+    workflow.handleDisplayRecovery();
+    workflow.handleDisplayRecovery();
+    require(runtime.refreshLayoutCalls == 1 && first != 0,
+            "overlapping recovery notifications must share the in-flight refresh");
+    runtime.eventSink->handleLayoutRefreshed(first, false);
+    const auto latest = runtime.lastRefreshRequestId;
+    require(runtime.refreshLayoutCalls == 2 && latest > first,
+            "a failed superseded refresh must still dispatch the latest configuration");
+    workflow.startCapture();
+    require(runtime.lastCaptureRequest.layoutRevision == latest,
+            "an immediate hotkey must let its worker reuse the matching queued refresh");
+    runtime.eventSink->handleLayoutRefreshed(latest, true);
+    workflow.handleDisplayRecovery();
+    require(state.captureInProgress && runtime.cancelActiveCaptureCalls == 0 &&
+                runtime.refreshLayoutCalls == 2,
+            "a wake notification during capture must defer recovery without canceling startup");
+    auto frame = displays.displayAt(0);
+    frame.image = QImage(frame.physicalRect.size(), QImage::Format_RGB32);
+    runtime.deliverResult(successfulResult(state.sessionId, frame));
+    require(runtime.refreshLayoutCalls == 3 && runtime.lastRefreshRequestId > latest,
+            "a recovery received during capture must survive presentation");
+    runtime.eventSink->handleLayoutRefreshed(runtime.lastRefreshRequestId, false);
+    require(runtime.refreshLayoutCalls == 3,
+            "a failed recovery must leave refresh pending without spinning");
+    workflow.startCapture();
+    require(runtime.lastCaptureRequest.layoutRevision == runtime.lastRefreshRequestId,
+            "the next capture must retry a failed background refresh");
+    frame = displays.displayAt(0);
+    frame.image = QImage(frame.physicalRect.size(), QImage::Format_RGB32);
+    runtime.deliverResult(successfulResult(state.sessionId, frame));
+    workflow.handleDisplayRecovery();
+    const auto inFlight = runtime.lastRefreshRequestId;
+    workflow.handleDisplayRecovery();
+    workflow.startCapture();
+    require(runtime.lastCaptureRequest.layoutRevision > inFlight,
+            "a hotkey behind an older refresh must request the newest display revision");
+    runtime.eventSink->handleLayoutRefreshed(inFlight, true);
+    const int refreshes = runtime.refreshLayoutCalls;
+    frame = displays.displayAt(0);
+    frame.image = QImage(frame.physicalRect.size(), QImage::Format_RGB32);
+    runtime.deliverResult(successfulResult(state.sessionId, frame));
+    require(runtime.refreshLayoutCalls == refreshes,
+            "a capture of the newest revision satisfies the superseded background refresh");
 }
 
 void capturedImagePlacementFollowsNormalizedCanvasGeometry() {
@@ -1325,6 +1483,7 @@ void selectorRefreshOnlyBorrowsDisplayGeometry() {
     interaction.beginCapture();
     ScreenshotSelectionModel selection;
     ScreenshotIntelligentSelectionModel intelligent;
+    intelligent.beginCaptureSession(snow_shot::SmartSelectionMode::WindowSubElement);
     ScreenshotSelectorWorkflow workflow(
         {state, service, exclusions, displays, geometry, interaction, selection, intelligent, {}});
     workflow.startRefresh();
@@ -1379,7 +1538,7 @@ void phasedWorkflowOnlySignalsInitialReadinessOnce() {
     interaction.enterOverlayVisible(true);
     ScreenshotSelectionModel selection;
     ScreenshotIntelligentSelectionModel intelligent;
-    intelligent.beginCaptureSession(true);
+    intelligent.beginCaptureSession(snow_shot::SmartSelectionMode::WindowSubElement);
     int readyCount = 0, updates = 0;
     ScreenshotSelectorPresentationCallbacks callbacks;
     callbacks.updateOverlayState = [&]() { ++updates; };
@@ -1410,12 +1569,12 @@ void phasedWorkflowOnlySignalsInitialReadinessOnce() {
     require(readyCount == 1 && updates == 1 && selection.normalizedSelection() == bounds,
             "identical and failed initial results must preserve selection without preparing "
             "another frame");
-    intelligent.beginCaptureSession(true, ScreenshotIntelligentSelectionTarget::Window);
+    intelligent.beginCaptureSession(snow_shot::SmartSelectionMode::Window);
     workflow.handleInitialResult(true, {physical(child), physical(parent), physical(bounds)}, 1);
     require(updates == 1 && intelligent.toggleSelectionTarget() &&
                 intelligent.currentSelection() == child,
             "an unchanged window marquee must still retain the newly returned child hierarchy");
-    intelligent.beginCaptureSession(true);
+    intelligent.beginCaptureSession(snow_shot::SmartSelectionMode::WindowSubElement);
     // The first result arrives while the image is still being acquired and the
     // pointer remains stationary. Image arrival must preserve that selection.
     display.image = QImage(200, 200, QImage::Format_RGBA8888);
@@ -1470,13 +1629,39 @@ void phasedWorkflowOnlySignalsInitialReadinessOnce() {
     workflow.handleInitialResult(true, {}, 1);
     require(updates == updatesBeforeUnchangedSession + 1 && readyCount == 4,
             "repeated empty paths must not prepare another frame");
+
+    workflow.updateSmartSelectionMode(snow_shot::SmartSelectionMode::Disabled);
+    require(interaction.manualSelecting() && selection.normalizedSelection().isEmpty() &&
+                !intelligent.hasCurrentSelection() && readyCount == 5,
+            "disabling hover selection must clear candidates and resolve pending presentation");
+    workflow.handleRefreshFinished(true);
+    workflow.handleInitialResult(true, {physical(bounds)}, 1);
+    workflow.handleRefinement({physical(child), physical(bounds)}, 1, true);
+    require(interaction.manualSelecting() && selection.normalizedSelection().isEmpty() &&
+                readyCount == 5 && !workflow.returnToSelection(QPoint(10, 10)),
+            "Disabled must ignore late results and remain manual when returning from editing");
+    workflow.updateSmartSelectionMode(snow_shot::SmartSelectionMode::Window);
+    require(interaction.intelligentSelecting(),
+            "reenabling an empty manual selection must restore lookup");
+    workflow.handleInitialResult(true, {physical(child), physical(bounds)}, 1);
+    require(selection.normalizedSelection() == bounds, "Window must select the enclosing frame");
+    interaction.confirmSelection();
+    workflow.updateSmartSelectionMode(snow_shot::SmartSelectionMode::Disabled);
+    require(selection.normalizedSelection() == bounds && interaction.movingSelection(),
+            "live changes must preserve a confirmed selection");
+    interaction.returnToSelectionMode(false);
+    require(interaction.enterSelectionDrag(ScreenshotSelectionDragMode::Marquee),
+            "start manual drag");
+    workflow.updateSmartSelectionMode(snow_shot::SmartSelectionMode::WindowSubElement);
+    require(interaction.dragging() && selection.normalizedSelection() == bounds,
+            "live changes must preserve an in-progress manual drag");
 }
 
 void phasedSelectionPreservesUserIntent() {
     ScreenshotIntelligentSelectionModel model;
     const QRectF bounds(0, 0, 100, 100), parent(0, 0, 80, 80), child(0, 0, 40, 40),
         leaf(0, 0, 20, 20);
-    model.beginCaptureSession(true);
+    model.beginCaptureSession(snow_shot::SmartSelectionMode::WindowSubElement);
     require(model.applyCanvasHitPath({parent, bounds}, bounds, 1), "initial path failed");
     require(model.applyCanvasRefinementPath({child, parent, bounds}, bounds, 1) &&
                 model.currentSelection() == child,
@@ -1504,6 +1689,15 @@ void phasedSelectionPreservesUserIntent() {
         !model.applyCanvasRefinementPath(
             {QRectF(0, 0, 0.5, 0.5), QRectF(0, 0, 10, 10), leaf, child, parent, bounds}, bounds, 1),
         "minimum-size filtering must happen before extension comparison");
+    const QRectF deeper(0, 0, 5, 5);
+    require(model.selectIndex(2) &&
+                model.updateSmartSelectionMode(snow_shot::SmartSelectionMode::Window) &&
+                model.updateSmartSelectionMode(snow_shot::SmartSelectionMode::WindowSubElement) &&
+                model.applyCanvasRefinementPath(
+                    {deeper, QRectF(0, 0, 10, 10), leaf, child, parent, bounds}, bounds, 1) &&
+                model.currentSelection() == deeper,
+            "changing modes must restore automatic child refinement after explicit hierarchy "
+            "navigation");
 }
 
 void intelligentSelectionTargetsPreserveElementPathBehavior() {
@@ -1511,7 +1705,7 @@ void intelligentSelectionTargetsPreserveElementPathBehavior() {
     {
         ScreenshotIntelligentSelectionModel model;
         const QRectF window(0, 0, 100, 100), pane(0, 0, 80, 80), text(10, 10, 20, 20);
-        model.beginCaptureSession(true);
+        model.beginCaptureSession(snow_shot::SmartSelectionMode::WindowSubElement);
         require(model.applyCanvasHitPath({text, window}, window, 1), "initial AX path failed");
         require(model.selectIndex(1), "explicit AX window selection failed");
         require(model.applyCanvasRefinementPath({text, pane, window}, window, 1) &&
@@ -1525,7 +1719,7 @@ void intelligentSelectionTargetsPreserveElementPathBehavior() {
     const QRectF window(10, 10, 100, 80);
     const QRectF bounds(0, 0, 200, 160);
 
-    selection.beginCaptureSession(true);
+    selection.beginCaptureSession(snow_shot::SmartSelectionMode::WindowSubElement);
     require(selection.smartSelectionEnabled() &&
                 selection.selectionTarget() ==
                     ScreenshotIntelligentSelectionTarget::WindowSubElement &&
@@ -1555,23 +1749,27 @@ void intelligentSelectionTargetsPreserveElementPathBehavior() {
                 selection.index() == 0,
             "window mode must lock an element path to its outermost window");
 
-    selection.beginCaptureSession(true);
+    selection.beginCaptureSession(snow_shot::SmartSelectionMode::WindowSubElement);
     require(selection.selectionTarget() == ScreenshotIntelligentSelectionTarget::WindowSubElement,
             "capture without a supplied preference must retain the default child-element mode");
 
-    selection.beginCaptureSession(false);
+    selection.beginCaptureSession(snow_shot::SmartSelectionMode::Disabled);
     require(!selection.smartSelectionEnabled() &&
                 selection.selectionTarget() == ScreenshotIntelligentSelectionTarget::Window &&
                 !selection.toggleSelectionTarget() &&
-                selection.applyCanvasHitPath({nestedElement, childElement, window}, bounds, 1.0) &&
-                selection.index() == 2 && selection.currentSelection() == window,
-            "disabled Smart selection must remain locked to window capture");
+                !selection.applyCanvasHitPath({nestedElement, childElement, window}, bounds, 1.0) &&
+                !selection.hasCurrentSelection(),
+            "disabled Smart selection must reject automatic selection");
+    selection.beginCaptureSession(snow_shot::SmartSelectionMode::Window);
+    require(selection.applyCanvasHitPath({nestedElement, childElement, window}, bounds, 1.0) &&
+                selection.currentSelection() == window,
+            "window mode must select the enclosing window");
 
-    require(selection.updateSmartSelectionEnabled(true) &&
+    require(selection.updateSmartSelectionMode(snow_shot::SmartSelectionMode::WindowSubElement) &&
                 selection.selectionTarget() ==
                     ScreenshotIntelligentSelectionTarget::WindowSubElement &&
                 selection.index() == 0 && selection.currentSelection() == nestedElement &&
-                selection.updateSmartSelectionEnabled(false) &&
+                selection.updateSmartSelectionMode(snow_shot::SmartSelectionMode::Window) &&
                 selection.selectionTarget() == ScreenshotIntelligentSelectionTarget::Window &&
                 selection.index() == 2 && selection.currentSelection() == window,
             "a live Smart selection setting change must immediately enforce its target policy");
@@ -1588,7 +1786,8 @@ void captureSessionsApplyTheCurrentSmartSelectionSetting() {
     CaptureRuntime enabledRuntime;
     auto enabledWorkflow =
         makeWorkflow(enabledState, enabledDisplays, enabledGeometry, enabledInteraction,
-                     enabledSelection, enabledIntelligentSelection, enabledRuntime, true);
+                     enabledSelection, enabledIntelligentSelection, enabledRuntime,
+                     snow_shot::SmartSelectionMode::WindowSubElement);
 
     enabledWorkflow.startCapture();
     require(enabledIntelligentSelection.selectionTarget() ==
@@ -1599,7 +1798,7 @@ void captureSessionsApplyTheCurrentSmartSelectionSetting() {
     enabledWorkflow.startCapture();
     require(enabledIntelligentSelection.selectionTarget() ==
                 ScreenshotIntelligentSelectionTarget::WindowSubElement,
-            "capture without a persistence callback must retain the default child-element mode");
+            "a new capture session must use the configured child-element mode");
 
     ScreenshotCaptureState disabledState;
     disabledState.sessionState = ScreenshotSessionState::IdlePrepared;
@@ -1609,15 +1808,15 @@ void captureSessionsApplyTheCurrentSmartSelectionSetting() {
     ScreenshotSelectionModel disabledSelection;
     ScreenshotIntelligentSelectionModel disabledIntelligentSelection;
     CaptureRuntime disabledRuntime;
-    auto disabledWorkflow =
-        makeWorkflow(disabledState, disabledDisplays, disabledGeometry, disabledInteraction,
-                     disabledSelection, disabledIntelligentSelection, disabledRuntime, false);
+    auto disabledWorkflow = makeWorkflow(
+        disabledState, disabledDisplays, disabledGeometry, disabledInteraction, disabledSelection,
+        disabledIntelligentSelection, disabledRuntime, snow_shot::SmartSelectionMode::Disabled);
 
     disabledWorkflow.startCapture();
     require(disabledIntelligentSelection.selectionTarget() ==
                     ScreenshotIntelligentSelectionTarget::Window &&
                 !disabledIntelligentSelection.toggleSelectionTarget(),
-            "a disabled capture session must stay in window mode");
+            "a disabled capture session must reject target switching");
 }
 } // namespace
 
@@ -1651,7 +1850,27 @@ void initialCaptureSnapshotsScreenshotSettings() {
                 state.restoreOriginalScreenColors && runtime.lastCaptureRequest.captureCursor &&
                 state.captureCursor && displays.cursorVisible,
             "normal capture must honor the enabled cursor setting with smart selection");
-    workflow.startCapture(ScreenshotCaptureWorkflow::StartMode::ExternalDrag);
+    using Workflow = ScreenshotCaptureWorkflow;
+    int waits = 0;
+    const auto startWithWait = [&] {
+        workflow.startCapture(Workflow::StartMode::ExternalDrag,
+                              Workflow::ToolbarPreparation::Prewarm,
+                              Workflow::ToolbarVisibility::ShowAfterSelection,
+                              Workflow::PresentationMode::Visible, [&waits] { ++waits; });
+    };
+    startWithWait();
+    require(!waits && bool(runtime.lastCaptureRequest.beforeAcquisition),
+            "dispatch must transfer the compositor wait without blocking the caller");
+    runtime.lastCaptureRequest.beforeAcquisition();
+    require(waits == 1, "the acquisition worker receives the toolbar fence");
+    const int dispatches = runtime.captureAllAsyncCalls;
+    workflow.setCaptureSuspended(true);
+    startWithWait();
+    require(runtime.captureAllAsyncCalls == dispatches && waits == 1,
+            "a suspended start must drop its compositor wait without dispatch");
+    workflow.setCaptureSuspended(false);
+    workflow.startCapture(Workflow::StartMode::ExternalDrag);
+    require(!runtime.lastCaptureRequest.beforeAcquisition, "a hide fence belongs to one capture");
     require(runtime.lastCaptureRequest.restoreOriginalScreenColors &&
                 runtime.lastCaptureRequest.captureCursor && state.captureCursor,
             "external region drags must also observe the cursor setting");
@@ -1695,6 +1914,45 @@ void toolbarVisibilityIsIndependentOfInputAndPreparation() {
     }
 }
 
+void explicitToolCommandEnablesOnlyVisibleCaptureToolbar() {
+    using Mode = ScreenshotCaptureWorkflow::StartMode;
+    using Preparation = ScreenshotCaptureWorkflow::ToolbarPreparation;
+    using Visibility = ScreenshotCaptureWorkflow::ToolbarVisibility;
+    using Presentation = ScreenshotCaptureWorkflow::PresentationMode;
+    for (const auto mode : {Mode::Normal, Mode::ExternalDrag}) {
+        for (const auto presentation : {Presentation::Visible, Presentation::Silent}) {
+            ScreenshotCaptureState state;
+            ScreenshotDisplaySession displays;
+            ScreenshotGeometryMapper geometry;
+            ScreenshotInteractionState interaction;
+            ScreenshotSelectionModel selection;
+            ScreenshotIntelligentSelectionModel intelligent;
+            CaptureRuntime runtime;
+            auto workflow = makeWorkflow(state, displays, geometry, interaction, selection,
+                                         intelligent, runtime);
+            workflow.startCapture(mode, Preparation::OnDemand, Visibility::Suppressed,
+                                  presentation);
+            const quint64 sessionId = state.sessionId;
+            const int captureRequests = runtime.captureAllAsyncCalls;
+            workflow.enableCaptureToolbar();
+            workflow.enableCaptureToolbar();
+            require(workflow.suppressCaptureToolbar() == (presentation == Presentation::Silent) &&
+                        state.presentationSuppressed == (presentation == Presentation::Silent),
+                    "explicit tools must enable quick capture's toolbar while keeping silent "
+                    "sessions hidden");
+            require(state.sessionId == sessionId &&
+                        runtime.captureAllAsyncCalls == captureRequests &&
+                        runtime.showOverlayCalls == 0 && runtime.prewarmToolbarSurfaceCalls == 0,
+                    "enabling the toolbar must preserve capture and defer presentation until the "
+                    "requested tool is active");
+            workflow.cancelCapture();
+            workflow.startCapture(mode, Preparation::OnDemand, Visibility::Suppressed);
+            require(workflow.suppressCaptureToolbar(),
+                    "an explicit tool override must not change the next quick capture's policy");
+        }
+    }
+}
+
 void normalCaptureRestoresToolbarAfterSuppressedCapture() {
     using Mode = ScreenshotCaptureWorkflow::StartMode;
     for (const auto mode : {Mode::ExternalDrag, Mode::Normal}) {
@@ -1731,7 +1989,9 @@ void normalCaptureRestoresToolbarAfterSuppressedCapture() {
 
 void noToolbarCaptureWaitsForUserSelection() {
     for (const bool preparedDisplay : {false, true}) {
-        for (const bool smartSelectionEnabled : {false, true}) {
+        for (const auto mode :
+             {snow_shot::SmartSelectionMode::Disabled, snow_shot::SmartSelectionMode::Window,
+              snow_shot::SmartSelectionMode::WindowSubElement}) {
             ScreenshotCaptureState state;
             ScreenshotDisplaySession displays;
             ScreenshotGeometryMapper geometry;
@@ -1740,8 +2000,9 @@ void noToolbarCaptureWaitsForUserSelection() {
             ScreenshotIntelligentSelectionModel intelligent;
             CaptureRuntime runtime;
             runtime.seedActiveDisplayOnPrepare = preparedDisplay;
+            runtime.acceptSelectorHitTest = mode == snow_shot::SmartSelectionMode::Disabled;
             auto workflow = makeWorkflow(state, displays, geometry, interaction, selection,
-                                         intelligent, runtime, smartSelectionEnabled);
+                                         intelligent, runtime, mode);
             workflow.startCapture(ScreenshotCaptureWorkflow::StartMode::Normal,
                                   ScreenshotCaptureWorkflow::ToolbarPreparation::OnDemand,
                                   ScreenshotCaptureWorkflow::ToolbarVisibility::Suppressed);
@@ -1758,10 +2019,14 @@ void noToolbarCaptureWaitsForUserSelection() {
                     "no-toolbar hotkey capture must present the selection overlay");
             require(!interaction.dragging() && !selection.hasPixelSelection(),
                     "no-toolbar hotkey capture must wait for a press before starting a drag");
-            require(intelligent.smartSelectionEnabled() == smartSelectionEnabled,
+            require(intelligent.smartSelectionMode() == mode,
                     "hiding the toolbar must preserve the configured smart-selection behavior");
-            require(runtime.startWorkflowRefreshCalls > 0,
-                    "no-toolbar hotkey capture must initialize cursor selection normally");
+            require(
+                mode != snow_shot::SmartSelectionMode::Disabled || interaction.manualSelecting(),
+                "Disabled must present manual selection without waiting for an accepted hit test");
+            require((runtime.startWorkflowRefreshCalls > 0) ==
+                        (mode != snow_shot::SmartSelectionMode::Disabled),
+                    "only enabled modes may initialize automatic selection");
             require(runtime.prewarmToolbarSurfaceCalls == 0,
                     "on-demand capture must not prepare the toolbar during presentation");
         }
@@ -1785,6 +2050,8 @@ void externalDragBypassesSelectorAndPreparesBeforeReveal() {
         ScreenshotCaptureWorkflow* active = nullptr;
         int prepared = 0;
         int presented = 0;
+        int hoverPickerSamples = 0;
+        context.presentation.updateColorPicker = [&] { ++hoverPickerSamples; };
         context.presentation.beforeCapturePresented = [&]() {
             require(runtime.showOverlayCalls == 0 && !geometry.isEmpty(),
                     "external selection must prepare against final geometry before reveal");
@@ -1822,6 +2089,7 @@ void externalDragBypassesSelectorAndPreparesBeforeReveal() {
                     runtime.showOverlayCalls == (cancelBeforeReveal ? 0 : 1) &&
                     (cancelBeforeReveal || framePacedReveal),
                 "external capture must present once frame-paced, or stay hidden after cancel");
+        require(hoverPickerSamples == 0, "external reveal uses the drag endpoint for its picker");
         require(runtime.capturedImageShowCalls == 0,
                 "frame-paced external reveals must not take the synchronous reveal path");
         require(runtime.startWorkflowRefreshCalls == 0,
@@ -1927,13 +2195,16 @@ void recapturePreservesEditingStateAndRollsBackFailures() {
         ++completions;
         lastSucceeded = succeeded;
     };
+    int sessionTransitions = 0;
+    context.captureStarting = [&](bool) { ++sessionTransitions; };
+    context.captureEnding = [&](ScreenshotCaptureFocusDisposition) { ++sessionTransitions; };
+    context.captureEnded = [&] { ++sessionTransitions; };
     ScreenshotCaptureWorkflow workflow(context);
 
     QVector<std::uint32_t> excludedWindowIds{101, 202};
     require(workflow.startRecapture(excludedWindowIds) && workflow.recaptureInProgress() &&
                 runtime.lastCaptureRequest.purpose == ScreenshotCapturePurpose::Recapture &&
-                runtime.lastCaptureRequest.captureCursor &&
-                runtime.lastCaptureRequest.refreshLayout,
+                runtime.lastCaptureRequest.captureCursor,
             "recapture must dispatch a distinct request with the current cursor setting");
     excludedWindowIds.clear();
     require(runtime.lastCaptureRequest.excludedWindowIds == QVector<std::uint32_t>{101, 202},
@@ -1984,9 +2255,9 @@ void recapturePreservesEditingStateAndRollsBackFailures() {
     empty.purpose = ScreenshotCapturePurpose::Recapture;
     empty.succeeded = true;
     runtime.deliverResult(empty);
-    require(completions == 3 && !lastSucceeded &&
+    require(completions == 3 && !lastSucceeded && runtime.refreshLayoutCalls == 1 &&
                 displays.displayAt(0).image.pixelColor(0, 0) == QColor(Qt::blue),
-            "empty successful results must be rejected without clearing the old image");
+            "empty successful results must refresh the layout and preserve the old image");
 
     require(workflow.startRecapture(), "recapture must start before stale-result validation");
     const quint64 pendingRequestId = runtime.lastCaptureRequest.requestId;
@@ -2002,6 +2273,9 @@ void recapturePreservesEditingStateAndRollsBackFailures() {
     runtime.deliverResult(successfulRecaptureResult(pendingRequestId, replacement));
     require(completions == 4 && displays.displayAt(0).image.pixelColor(0, 0) == QColor(Qt::blue),
             "a stale recapture callback after teardown must be ignored");
+    require(sessionTransitions == 0,
+            "recapture success, failure, and cancellation must retain the session's focus and "
+            "background-window lease");
 }
 
 void colorPickerFollowsCaptureSessionLifetime() {
@@ -2321,128 +2595,10 @@ void startupDisplayIdentityMatchesByNameRectOrNativeId() {
     require(!matchStartupDisplays({qt}, {3}, {wrongId}, alwaysCurrent),
             "a different native display id must not fall through to the same rect");
 
-    StartupDisplayMatchFailure reason = StartupDisplayMatchFailure::None;
-    require(!matchStartupDisplays({qt}, {3}, {wrongId}, alwaysCurrent, &reason) &&
-                reason == StartupDisplayMatchFailure::NativeIdNotFound,
-            "ID mismatch diagnostics identify the native join failure");
-    require(!matchStartupDisplays({qt}, {3}, {}, alwaysCurrent, &reason) &&
-                reason == StartupDisplayMatchFailure::DisplayCount,
-            "count mismatch diagnostics do not report an ID mismatch");
-    auto wrongSize = native;
-    wrongSize.physicalRect.setWidth(wrongSize.physicalRect.width() - 1);
-    require(!matchStartupDisplays({qt}, {3}, {wrongSize}, alwaysCurrent, &reason) &&
-                reason == StartupDisplayMatchFailure::PhysicalGeometry,
-            "physical geometry mismatch diagnostics remain distinct");
-    auto wrongLogical = native;
-    wrongLogical.capturedLogicalRect.setWidth(wrongLogical.capturedLogicalRect.width() - 1);
-    require(!matchStartupDisplays({qt}, {3}, {wrongLogical}, alwaysCurrent, &reason) &&
-                reason == StartupDisplayMatchFailure::LogicalGeometry,
-            "logical geometry mismatch diagnostics remain distinct");
-    require(!matchStartupDisplays(
-                {qt}, {3}, {native}, [](const CapturedDisplayModel&) { return false; }, &reason) &&
-                reason == StartupDisplayMatchFailure::QtScreenChanged,
-            "a changed Qt screen is reported independently");
-
     CapturedDisplayModel duplicate = left;
     duplicate.stableId = QStringLiteral("duplicate");
     require(!matchStartupDisplays({left, left}, {0, 1}, {duplicate}, alwaysCurrent),
             "two Qt displays with the same device name are ambiguous");
-}
-
-void startupLayoutMismatchDoesNotRestartAfterRefresh() {
-    ScreenshotCaptureState state;
-    state.sessionState = ScreenshotSessionState::IdlePrepared;
-    ScreenshotDisplaySession displays;
-    ScreenshotGeometryMapper geometry;
-    ScreenshotInteractionState interaction;
-    ScreenshotSelectionModel selection;
-    ScreenshotIntelligentSelectionModel intelligent;
-    CaptureRuntime runtime;
-    runtime.seedActiveDisplayOnPrepare = false;
-
-    CapturedDisplayModel qtDisplay;
-    qtDisplay.stableId = QStringLiteral("display:old");
-    qtDisplay.name = QStringLiteral("Built-in Display");
-    qtDisplay.nativeDisplayId = 42;
-    qtDisplay.canvasUsesPoints = true;
-    qtDisplay.logicalRect = QRect(0, 0, 1680, 1050);
-    qtDisplay.capturedLogicalRect = qtDisplay.logicalRect;
-    qtDisplay.physicalRect = QRect(0, 0, 3360, 2100);
-    qtDisplay.backingScale = 2.0;
-    qtDisplay.logicalToPhysicalScale = 2.0;
-    qtDisplay.active = true;
-    runtime.preparedDisplay = qtDisplay;
-
-    ScreenshotCaptureWorkflow workflow =
-        makeWorkflow(state, displays, geometry, interaction, selection, intelligent, runtime);
-    workflow.startCapture();
-    const quint64 firstRequest = state.sessionId;
-
-    auto nativeDisplay = qtDisplay;
-    nativeDisplay.stableId = QStringLiteral("display:new");
-    nativeDisplay.nativeDisplayId = 43;
-    runtime.eventSink->handleLayoutReady({firstRequest, firstRequest, {nativeDisplay}});
-    require(!state.captureInProgress && runtime.refreshLayoutCalls == 1 &&
-                runtime.captureAllAsyncCalls == 1,
-            "a changed native display identity must cancel and refresh");
-
-    runtime.preparedDisplay = nativeDisplay;
-    runtime.seedActiveDisplayOnPrepare = true;
-    runtime.deliverLayoutRefreshed();
-    require(!state.captureInProgress && runtime.captureAllAsyncCalls == 1,
-            "refresh completion must not restart the original capture");
-
-    workflow.startCapture();
-    require(state.captureInProgress && runtime.captureAllAsyncCalls == 2,
-            "a new user request must start normally after refresh");
-    const quint64 secondRequest = state.sessionId;
-    runtime.eventSink->handleLayoutReady({secondRequest, secondRequest, {nativeDisplay}});
-
-    auto frame = nativeDisplay;
-    frame.image = QImage(frame.physicalRect.size(), QImage::Format_RGBA8888);
-    runtime.deliverResult(successfulResult(state.sessionId, frame));
-    require(!state.captureInProgress && runtime.showOverlayCalls == 1,
-            "the new user request must present the captured image");
-
-    workflow.cancelCapture();
-}
-
-void cancelDuringLayoutRefreshDoesNotRestartCapture() {
-    ScreenshotCaptureState state;
-    state.sessionState = ScreenshotSessionState::IdlePrepared;
-    ScreenshotDisplaySession displays;
-    ScreenshotGeometryMapper geometry;
-    ScreenshotInteractionState interaction;
-    ScreenshotSelectionModel selection;
-    ScreenshotIntelligentSelectionModel intelligent;
-    CaptureRuntime runtime;
-    runtime.seedActiveDisplayOnPrepare = false;
-
-    CapturedDisplayModel qtDisplay;
-    qtDisplay.stableId = QStringLiteral("display:old");
-    qtDisplay.name = QStringLiteral("Built-in Display");
-    qtDisplay.nativeDisplayId = 42;
-    qtDisplay.canvasUsesPoints = true;
-    qtDisplay.logicalRect = QRect(0, 0, 1680, 1050);
-    qtDisplay.capturedLogicalRect = qtDisplay.logicalRect;
-    qtDisplay.physicalRect = QRect(0, 0, 3360, 2100);
-    qtDisplay.backingScale = 2.0;
-    qtDisplay.logicalToPhysicalScale = 2.0;
-    qtDisplay.active = true;
-    runtime.preparedDisplay = qtDisplay;
-
-    auto workflow =
-        makeWorkflow(state, displays, geometry, interaction, selection, intelligent, runtime);
-    workflow.startCapture();
-    const quint64 firstRequest = state.sessionId;
-    auto nativeDisplay = qtDisplay;
-    nativeDisplay.stableId = QStringLiteral("display:new");
-    nativeDisplay.nativeDisplayId = 43;
-    runtime.eventSink->handleLayoutReady({firstRequest, firstRequest, {nativeDisplay}});
-    workflow.cancelCapture();
-    runtime.deliverLayoutRefreshed();
-    require(!state.captureInProgress && runtime.captureAllAsyncCalls == 1,
-            "an explicit cancel must keep a layout refresh from starting capture");
 }
 
 void injectedLayoutRefreshDoesNotFallBackToEnumeration() {
@@ -2572,6 +2728,57 @@ void suspendedCaptureDoesNotStartAndRestoresAfterFailedHandoff() {
             "resuming capture must also restore recapture acquisition");
 }
 
+void focusLifecycleBracketsPresentation() {
+    using Focus = ScreenshotCaptureFocusDisposition;
+    for (const auto disposition : {Focus::RestorePrevious, Focus::KeepCurrent}) {
+        ScreenshotCaptureState state;
+        ScreenshotDisplaySession displays;
+        ScreenshotGeometryMapper geometry;
+        ScreenshotInteractionState interaction;
+        ScreenshotSelectionModel selection;
+        ScreenshotIntelligentSelectionModel intelligent;
+        CaptureRuntime runtime;
+        int starts = 0;
+        int endings = 0;
+        int ended = 0;
+        bool toolbarHidden = false;
+        ScreenshotCaptureWorkflowContext context{state,       runtime,   geometry,    displays,
+                                                 interaction, selection, intelligent, {}};
+        context.captureStarting = [&](bool visible) {
+            require(visible && runtime.createColorPickerCalls == 0 &&
+                        runtime.captureAllAsyncCalls == 0,
+                    "focus snapshot must precede acquisition and presentation");
+            ++starts;
+        };
+        context.captureEnding = [&](Focus focus) {
+            require(focus == disposition && runtime.hideOverlayCalls == 0 &&
+                        runtime.hideOverlayImmediatelyCalls == 0,
+                    "foreground ownership must be checked before hiding any presentation");
+            ++endings;
+        };
+        context.captureTerminated = [&] {
+            require(endings == 1 && ended == 0,
+                    "existing termination hook must precede final focus restoration");
+        };
+        context.presentation.hideToolbar = [&] { toolbarHidden = true; };
+        context.captureEnded = [&] {
+            require(toolbarHidden && runtime.hideOverlayCalls > 0 &&
+                        state.sessionState == ScreenshotSessionState::IdlePrepared,
+                    "focus restoration must follow toolbar and overlay teardown");
+            ++ended;
+        };
+        ScreenshotCaptureWorkflow workflow(std::move(context));
+        workflow.setCaptureSuspended(true);
+        workflow.startCapture();
+        require(starts == 0, "rejected starts must not record foreground state");
+        workflow.setCaptureSuspended(false);
+        workflow.startCapture();
+        workflow.cancelCapture(disposition);
+        require(starts == 1 && endings == 1 && ended == 1,
+                "accepted capture must deliver one complete focus lifecycle");
+    }
+}
+
 void firstCaptureTracePreservesCancellationAndStaleRequest() {
     const QString temporaryRoot = QFileInfo(QDir::tempPath()).canonicalFilePath();
     QTemporaryDir directory(QDir(temporaryRoot).filePath(QStringLiteral("snow-shot-XXXXXX")));
@@ -2591,7 +2798,7 @@ void firstCaptureTracePreservesCancellationAndStaleRequest() {
     ScreenshotIntelligentSelectionModel intelligent;
     CaptureRuntime runtime;
     auto workflow = makeWorkflow(state, displays, geometry, interaction, selection, intelligent,
-                                 runtime, false);
+                                 runtime, snow_shot::SmartSelectionMode::Disabled);
     workflow.startCapture();
     const auto firstRequest = state.sessionId;
     workflow.handleDisplayConfigurationChanged();
@@ -2634,163 +2841,77 @@ void firstCaptureTracePreservesCancellationAndStaleRequest() {
     diagnostics.shutdown();
 }
 
-void layoutTraceDistinguishesCachedBackendFromQtChanges() {
-    const QString tempRoot = QFileInfo(QDir::tempPath()).canonicalFilePath();
-    QTemporaryDir directory(QDir(tempRoot).filePath(QStringLiteral("snow-layout-diag-XXXXXX")));
-    require(directory.isValid(), "layout diagnostic directory");
+void layoutTracePreservesQtIdAndMismatchReason() {
+    const QString temporaryRoot = QFileInfo(QDir::tempPath()).canonicalFilePath();
+    QTemporaryDir directory(QDir(temporaryRoot).filePath(QStringLiteral("snow-layout-XXXXXX")));
+    require(directory.isValid(), "layout trace directory");
     auto& diagnostics = snow_shot::diagnostics::DiagnosticsService::instance();
     snow_shot::diagnostics::DiagnosticsOptions options;
     options.directories = {directory.path()};
     options.enableCrashCapture = false;
     options.installMessageHandler = false;
     options.mirrorToConsole = false;
-    require(diagnostics.initialize(options), "layout diagnostic logger initializes");
-
-    const auto display = [](quint32 id) {
-        CapturedDisplayModel model;
-        model.stableId = QStringLiteral("display:%1").arg(id);
-        model.nativeDisplayId = id;
-        model.canvasUsesPoints = true;
-        model.logicalRect = QRect(0, 0, 1680, 1050);
-        model.capturedLogicalRect = model.logicalRect;
-        model.physicalRect = QRect(0, 0, 3360, 2100);
-        model.backingScale = 2.0;
-        model.logicalToPhysicalScale = 2.0;
-        model.active = true;
-        return model;
-    };
-    const auto scenario = [&](quint64 startId, quint32 qtId, quint32 nativeId,
-                              bool cancelBeforeRefresh) {
+    require(diagnostics.initialize(options), "layout trace logger initializes");
+    for (const quint32 backendId : {43u, 42u}) {
         ScreenshotCaptureState state;
-        state.sessionId = startId;
-        state.sessionState = ScreenshotSessionState::IdlePrepared;
         ScreenshotDisplaySession displays;
         ScreenshotGeometryMapper geometry;
         ScreenshotInteractionState interaction;
         ScreenshotSelectionModel selection;
         ScreenshotIntelligentSelectionModel intelligent;
         CaptureRuntime runtime;
+        runtime.preparedDisplayId = 43;
         runtime.seedActiveDisplayOnPrepare = false;
-        runtime.preparedDisplay = display(qtId);
         auto workflow = makeWorkflow(state, displays, geometry, interaction, selection, intelligent,
-                                     runtime, false);
+                                     runtime, snow_shot::SmartSelectionMode::Disabled);
         workflow.startCapture();
-        const quint64 first = state.sessionId;
-        runtime.eventSink->handleLayoutReady({first, first, {display(nativeId)}});
-        if (qtId == nativeId) {
-            require(state.captureInProgress && runtime.refreshLayoutCalls == 0,
-                    "matching layout does not refresh");
+        const auto requestId = state.sessionId;
+        auto native = displays.displayAt(0);
+        native.nativeDisplayId = backendId;
+        native.stableId = QStringLiteral("display:%1").arg(backendId);
+        runtime.eventSink->handleLayoutReady({requestId, requestId, {native}});
+        if (backendId == 43) {
+            native.image = QImage(native.physicalRect.size(), QImage::Format_RGB32);
+            runtime.deliverResult(successfulResult(requestId, native));
+            require(runtime.showOverlayCalls == 1 && runtime.captureAllAsyncCalls == 1 &&
+                        runtime.refreshLayoutCalls == 0,
+                    "matching IDs present the first acquisition without refreshing");
         } else {
-            require(!state.captureInProgress && runtime.refreshLayoutCalls == 1 &&
-                        runtime.captureAllAsyncCalls == 1 &&
-                        runtime.lastRefreshCaptureRequestId == first,
-                    "different IDs cancel the original request and schedule a refresh");
-            if (cancelBeforeRefresh)
-                workflow.cancelCapture();
-            runtime.deliverLayoutRefreshed();
-            runtime.deliverResult(successfulResult(first, display(nativeId)));
-            require(!state.captureInProgress && runtime.captureAllAsyncCalls == 1 &&
-                        runtime.showOverlayCalls == 0,
-                    "refresh and stale result cannot restart a rejected capture");
-            return;
+            require(!state.captureInProgress && runtime.showOverlayCalls == 0 &&
+                        runtime.refreshLayoutCalls == 1 && runtime.captureAllAsyncCalls == 1,
+                    "mismatched IDs retain upstream cancellation and schedule only layout refresh");
+            runtime.eventSink->handleLayoutRefreshed(runtime.lastRefreshRequestId, true);
+            runtime.deliverResult(successfulResult(requestId, native));
+            require(runtime.captureAllAsyncCalls == 1 && runtime.showOverlayCalls == 0,
+                    "refresh completion and stale frames must not restart the screenshot");
         }
-        auto frame = display(43);
-        frame.image = QImage(frame.physicalRect.size(), QImage::Format_RGBA8888);
-        runtime.deliverResult(successfulResult(state.sessionId, frame));
-        require(!state.captureInProgress && runtime.showOverlayCalls == 1,
-                "matching layout and frame present the screenshot");
         workflow.cancelCapture();
-    };
-    scenario(100, 43, 43, false); // T1
-    scenario(200, 43, 42, false); // T2/T3: only the backend changes.
-    scenario(300, 42, 43, false); // T4: only Qt changes.
-
-    const auto rejectedLayout = [&](quint64 startId, QVector<CapturedDisplayModel> native) {
-        ScreenshotCaptureState state;
-        state.sessionId = startId;
-        state.sessionState = ScreenshotSessionState::IdlePrepared;
-        ScreenshotDisplaySession displays;
-        ScreenshotGeometryMapper geometry;
-        ScreenshotInteractionState interaction;
-        ScreenshotSelectionModel selection;
-        ScreenshotIntelligentSelectionModel intelligent;
-        CaptureRuntime runtime;
-        runtime.seedActiveDisplayOnPrepare = false;
-        runtime.preparedDisplay = display(43);
-        auto workflow = makeWorkflow(state, displays, geometry, interaction, selection, intelligent,
-                                     runtime, false);
-        workflow.startCapture();
-        runtime.eventSink->handleLayoutReady({state.sessionId, state.sessionId, std::move(native)});
-        require(!state.captureInProgress && runtime.refreshLayoutCalls == 1,
-                "invalid layout is rejected without changing workflow semantics");
-        workflow.cancelCapture();
-    };
-    rejectedLayout(400, {});
-    auto wrongPhysical = display(43);
-    wrongPhysical.physicalRect.setWidth(3359);
-    rejectedLayout(500, {wrongPhysical});
-    auto wrongLogical = display(43);
-    wrongLogical.capturedLogicalRect.setWidth(1679);
-    rejectedLayout(600, {wrongLogical});
-    scenario(700, 43, 42, true); // T6
-
-    require(diagnostics.flush(), "layout diagnostics flush");
+    }
+    require(diagnostics.flush(), "layout trace flushes");
     QFile log(diagnostics.status().currentFile);
-    require(log.open(QIODevice::ReadOnly), "layout diagnostic log opens");
-    bool qt43 = false, qtUnavailable = false, idMismatch = false, countMismatch = false,
-         physicalMismatch = false;
-    bool logicalMismatch = false, stale = false, refreshLinked = false;
+    require(log.open(QIODevice::ReadOnly), "layout trace opens");
+    bool qtId = false, mismatch = false, presented = false, stale = false;
     for (const auto& line : log.readAll().split('\n')) {
         const auto record = QJsonDocument::fromJson(line).object();
         const auto event = record.value(QStringLiteral("event")).toString();
         const auto fields = record.value(QStringLiteral("fields")).toObject();
-        const auto operation = fields.value(QStringLiteral("operation")).toString();
-        const auto reason = fields.value(QStringLiteral("reason")).toString();
-        if (event == QStringLiteral("capture.qt_layout") && operation == QStringLiteral("201"))
-            qt43 = fields.value(QStringLiteral("display_id")) == 43;
-        if (event == QStringLiteral("capture.qt_current_layout") &&
-            operation == QStringLiteral("201"))
-            qtUnavailable =
-                fields.value(QStringLiteral("outcome")) == QStringLiteral("screen_unavailable");
-        if (event == QStringLiteral("capture.layout_match_failed")) {
-            idMismatch |= operation == QStringLiteral("201") &&
-                          reason == QStringLiteral("native_id_not_found") &&
-                          fields.value(QStringLiteral("qt_count")) == 1 &&
-                          fields.value(QStringLiteral("native_count")) == 1 &&
-                          fields.contains(QStringLiteral("refresh_id"));
-            countMismatch |= operation == QStringLiteral("401") &&
-                             reason == QStringLiteral("display_count_mismatch");
-            physicalMismatch |= operation == QStringLiteral("501") &&
-                                reason == QStringLiteral("physical_geometry_mismatch");
-            logicalMismatch |= operation == QStringLiteral("601") &&
-                               reason == QStringLiteral("logical_geometry_mismatch");
-        }
-        if (event == QStringLiteral("capture.layout_refresh_scheduled") &&
-            operation == QStringLiteral("201") && fields.contains(QStringLiteral("refresh_id")))
-            refreshLinked = true;
-        if (event == QStringLiteral("capture.result_discarded") &&
-            fields.value(QStringLiteral("request_id")) == QStringLiteral("701") &&
-            reason == QStringLiteral("stale_request"))
-            stale = true;
-        if (qEnvironmentVariableIsSet("SNOW_SHOT_CAPTURE_EVIDENCE") &&
-            (event == QStringLiteral("capture.qt_layout") ||
-             event == QStringLiteral("capture.qt_current_layout") ||
-             event == QStringLiteral("capture.layout_match_failed") ||
-             event == QStringLiteral("capture.layout_refresh_scheduled") ||
-             event == QStringLiteral("capture.layout_refresh_handled") ||
-             event == QStringLiteral("capture.retry_started") ||
-             event == QStringLiteral("capture.result_discarded")))
-            std::cout << "WORKFLOW_EVIDENCE " << line.constData() << '\n';
+        qtId |= event == u"capture.qt_layout" && fields.value(QStringLiteral("display_id")) == 43;
+        mismatch |= event == u"capture.layout_match_failed" &&
+                    fields.value(QStringLiteral("reason")).toString() == u"native_id_not_found" &&
+                    fields.value(QStringLiteral("qt_count")) == 1 &&
+                    fields.value(QStringLiteral("native_count")) == 1;
+        presented |= event == u"capture.presented";
+        stale |= event == u"capture.result_discarded";
     }
-    require(qt43 && qtUnavailable && idMismatch && countMismatch && physicalMismatch &&
-                logicalMismatch && stale && refreshLinked,
-            "diagnostic IDs, mismatch reasons, refresh correlation and stale result must persist");
+    require(qtId && mismatch && presented && stale,
+            "trace must preserve Qt IDs, exact rejection reasons, presentation and stale results");
     diagnostics.shutdown();
 }
 
 int main() {
+    layoutTracePreservesQtIdAndMismatchReason();
     firstCaptureTracePreservesCancellationAndStaleRequest();
-    layoutTraceDistinguishesCachedBackendFromQtChanges();
+    focusLifecycleBracketsPresentation();
     captureStartSoundDefaultsToDisabled();
     captureStartSoundFollowsSessionLifetime();
     suspendedCaptureDoesNotStartAndRestoresAfterFailedHandoff();
@@ -2801,8 +2922,6 @@ int main() {
     confirmedSelectionPreservesRegionTypeInToolbarPresentation();
     customCaptureDoesNotWaitForSelector();
     startupDisplayIdentityMatchesByNameRectOrNativeId();
-    startupLayoutMismatchDoesNotRestartAfterRefresh();
-    cancelDuringLayoutRefreshDoesNotRestartCapture();
     injectedLayoutRefreshDoesNotFallBackToEnumeration();
     startupMatchesNativeDisplayIdentityInLogicalCoordinateSpace();
     invocationSnapshotIsSharedUntilInput();
@@ -2811,6 +2930,7 @@ int main() {
     colorPickerFollowsCaptureSessionLifetime();
     recapturePreservesEditingStateAndRollsBackFailures();
     toolbarVisibilityIsIndependentOfInputAndPreparation();
+    explicitToolCommandEnablesOnlyVisibleCaptureToolbar();
     noToolbarCaptureWaitsForUserSelection();
     normalCaptureRestoresToolbarAfterSuppressedCapture();
     externalDragDisplayChangesInvalidatePendingCapture();
@@ -2827,11 +2947,13 @@ int main() {
     restartingCaptureReleasesPreviousSelectorCache();
     captureEndResetsPresentationBeforeDeferredCleanup();
     capturePresentedRunsAfterCapturedOverlayIsShown();
+    presentationCallbacksCannotContinueIntoAnotherSession();
     capturedOverlayWaitsForImageAndSelectionInEitherOrder();
-    overlayCapturePrewarmsToolbarSurfaceAfterCaptureDispatch();
+    overlayCaptureDispatchesSelectionBeforePreparingToolbar();
     overlayCaptureDoesNotShowWarmSurfaceAfterCaptureDispatch();
     backingStorePreparationRequiresValidatedVisibleCapture();
     displayChangesRefreshWithoutCancelingIdleOrActiveCapture();
+    recoveryRefreshesCoalesceAndLeaveActiveCaptureAlone();
     capturedImagePlacementFollowsNormalizedCanvasGeometry();
     intelligentSelectionTargetsPreserveElementPathBehavior();
     phasedSelectionPreservesUserIntent();

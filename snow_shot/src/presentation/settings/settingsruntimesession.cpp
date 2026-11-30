@@ -1,4 +1,6 @@
 #include "snow_shot/presentation/settings/settingsruntimesession.h"
+#include "snow_shot/storage/cloudsyncconfiguration.h"
+#include "snow_shot/proxyconfiguration.h"
 #if SNOW_SHOT_ENABLE_API_CONFIGURATION
 #include "snow_shot/serverconfiguration.h"
 #endif
@@ -100,6 +102,7 @@ SettingsRuntimeSession::SettingsRuntimeSession(const SettingsRegistry& registry,
     qRegisterMetaType<SettingsCommand>();
     qRegisterMetaType<SettingsCommandKind>();
     qRegisterMetaType<storage::ScreenshotToolbarLayout>();
+    qRegisterMetaType<storage::RadialMenuLayout>();
     qRegisterMetaType<SettingsGlobalMouseCombination>();
     qRegisterMetaType<shortcuts::ShortcutBinding>();
     qRegisterMetaType<shortcuts::ShortcutBindingList>();
@@ -202,6 +205,14 @@ bool SettingsRuntimeSession::submitDraft(const QString& fieldId, const QVariant&
     return submitDraftInternal(fieldId, value, false);
 }
 
+bool SettingsRuntimeSession::submitExplicitDraft(const QString& fieldId, const QVariant& value) {
+    const auto* descriptor = descriptorFor(fieldId);
+    // An explicit assignment can replace an unset or reset cloud operation even when
+    // the accepted value is already displayed locally.
+    return submitDraftInternal(
+        fieldId, value, descriptor && storage::cloudSettingSupported(descriptor->configurationKey));
+}
+
 bool SettingsRuntimeSession::submitDraftInternal(const QString& fieldId, const QVariant& value,
                                                  bool forceWrite) {
     const auto* descriptor = descriptorFor(fieldId);
@@ -295,6 +306,10 @@ bool SettingsRuntimeSession::submitDraftInternal(const QString& fieldId, const Q
         next.error = writeError(*descriptor);
         m_pendingWrites.remove(fieldId);
     } else if (pending) {
+        // An accepted asynchronous retry may clear the previous backend error. The same
+        // error on completion must still count as a new failure of this generation.
+        if (m_backend.fieldError(fieldId).isEmpty())
+            m_pendingWrites[fieldId].fieldError.clear();
         next.acceptedValue = pending ? previousAccepted : current;
         next.dirty = !valuesEqual(*descriptor, next.draftValue, next.acceptedValue);
         next.busy = true;
@@ -373,13 +388,14 @@ bool SettingsRuntimeSession::reset(SettingsSectionReset resetGroup) {
         beforeStates.insert(descriptor.id, state(descriptor.id));
     }
     const storage::StorageStatus beforeStatus = storageStatus();
-    const bool accepted = m_backend.resetSection(resetGroup);
+    const SettingsResetResult result = m_backend.resetSectionWithResults(resetGroup);
     for (int index : indexes) {
         if (index < 0 || index >= m_registry.fields().size()) {
             continue;
         }
         const SettingsFieldDescriptor& descriptor = m_registry.fields().at(index);
-        if (accepted) {
+        const SettingsFieldResetResult fieldResult = result.fieldResult(descriptor.id);
+        if (fieldResult.accepted) {
             SettingsFieldState next = beforeStates.value(descriptor.id);
             if (const auto pending = m_pendingWrites.constFind(descriptor.id);
                 pending != m_pendingWrites.cend()) {
@@ -395,11 +411,14 @@ bool SettingsRuntimeSession::reset(SettingsSectionReset resetGroup) {
             next.acceptedValue = external;
             next.draftValue = external;
             next.dirty = false;
-            // Built-in reset providers only have asynchronous completion for
-            // capture-history policy updates. Do not mistake an older field
-            // write that was just retired for reset work still in flight.
+            // Only track work admitted by this reset, not an older retired field write.
             const bool operationPending =
-                descriptor.reset == SettingsSectionReset::HistoryPolicy && isPending(descriptor);
+                fieldResult.pendingValue.isValid() ||
+                (descriptor.reset == SettingsSectionReset::HistoryPolicy && isPending(descriptor));
+            if (fieldResult.pendingValue.isValid()) {
+                next.draftValue = fieldResult.pendingValue;
+                next.dirty = !valuesEqual(descriptor, next.draftValue, next.acceptedValue);
+            }
             next.busy = operationPending;
             next.conflicted = false;
             next.phase = operationPending ? SettingsWritePhase::Pending : SettingsWritePhase::Clean;
@@ -407,7 +426,7 @@ bool SettingsRuntimeSession::reset(SettingsSectionReset resetGroup) {
             ++next.revision;
             if (operationPending) {
                 PendingWrite operation;
-                operation.target = external;
+                operation.target = next.draftValue;
                 operation.baseline = beforeStates.value(descriptor.id).acceptedValue;
                 operation.revision = next.revision;
                 operation.fieldError = m_backend.fieldError(descriptor.id);
@@ -419,11 +438,8 @@ bool SettingsRuntimeSession::reset(SettingsSectionReset resetGroup) {
             }
             updateState(descriptor.id, next);
         } else {
-            // Reset providers may reject a compound operation after touching
-            // one or more values. Retire every older generation in the group,
-            // retain the user's existing draft/baseline, and expose a
-            // retryable rejected phase instead of silently accepting a partial
-            // reset.
+            // Retire older generations for rejected fields and retain their
+            // draft/baseline. Successful independent fields settle above.
             SettingsFieldState next = beforeStates.value(descriptor.id);
             if (const auto pending = m_pendingWrites.constFind(descriptor.id);
                 pending != m_pendingWrites.cend()) {
@@ -437,14 +453,14 @@ bool SettingsRuntimeSession::reset(SettingsSectionReset resetGroup) {
             }
             next.busy = false;
             next.phase = SettingsWritePhase::Rejected;
-            next.error = writeError(descriptor);
+            next.error = fieldResult.error.isEmpty() ? writeError(descriptor) : fieldResult.error;
             ++next.revision;
             updateState(descriptor.id, next);
         }
         refreshField(descriptor.id);
     }
     refreshCommandStates();
-    return accepted;
+    return result.success();
 }
 
 void SettingsRuntimeSession::refreshField(const QString& fieldId) {
@@ -453,6 +469,8 @@ void SettingsRuntimeSession::refreshField(const QString& fieldId) {
 
 QString SettingsRuntimeSession::backendError(const SettingsFieldDescriptor& descriptor) const {
     const QString fieldFailure = m_backend.fieldError(descriptor.id);
+    if (!m_backend.fieldUsesStorageErrors(descriptor.id))
+        return fieldFailure;
     if (!fieldFailure.isEmpty()) {
         return fieldFailure;
     }
@@ -479,6 +497,8 @@ bool SettingsRuntimeSession::operationErrorChanged(const SettingsFieldDescriptor
     if (!fieldFailure.isEmpty() && fieldFailure != operation.fieldError) {
         return true;
     }
+    if (!m_backend.fieldUsesStorageErrors(descriptor.id))
+        return false;
     const storage::StorageStatus status = storageStatus();
     const bool historyField =
         descriptor.reset == SettingsSectionReset::HistoryPolicy ||
@@ -674,11 +694,10 @@ void SettingsRuntimeSession::refreshField(const QString& fieldId,
         const bool operationPending = backendPending || m_backend.fieldPending(fieldId);
         const bool operationFailed = operationErrorChanged(*descriptor, operation);
         if (operationFailed) {
-            // A reset has no independent draft buffer. If the backend changed
-            // the value before reporting failure, expose that target as a
-            // retryable draft against the pre-reset baseline.
+            // Preserve the reset target as a retryable draft even if the native operation
+            // failed before changing the observed value.
             next.acceptedValue = operation.baseline;
-            next.draftValue = external;
+            next.draftValue = operation.target;
             next.dirty = !valuesEqual(*descriptor, next.draftValue, next.acceptedValue);
             next.busy = false;
             next.conflicted = false;
@@ -687,8 +706,8 @@ void SettingsRuntimeSession::refreshField(const QString& fieldId,
             m_pendingResets.remove(fieldId);
         } else if (operationPending) {
             next.acceptedValue = external;
-            next.draftValue = external;
-            next.dirty = false;
+            next.draftValue = operation.target;
+            next.dirty = !valuesEqual(*descriptor, next.draftValue, next.acceptedValue);
             next.busy = true;
             next.conflicted = false;
             next.phase = SettingsWritePhase::Pending;
@@ -773,6 +792,10 @@ void SettingsRuntimeSession::refreshField(const QString& fieldId,
             next.enabled = next.enabled &&
                            m_backend.switchValue(SettingsSwitchBinding::OriginalImageTranslation);
         }
+        if (descriptor->configurationKey == QStringLiteral("network/http_proxy"))
+            next.enabled =
+                next.enabled && m_backend.selectValue(SettingsSelectBinding::Proxy).toString() ==
+                                    QStringLiteral("manual");
         const bool pinnedField =
             descriptor->reset == SettingsSectionReset::PinnedHistoryPolicy ||
             descriptor->configurationKey.startsWith(QStringLiteral("pinned_history/"));
@@ -984,6 +1007,8 @@ QVariant SettingsRuntimeSession::readValue(const SettingsFieldDescriptor& descri
             } else if constexpr (std::is_same_v<Payload, SettingsLocalShortcutDefinition>) {
                 return shortcutListVariant(
                     m_backend.localShortcuts(payload.scope, payload.shortcutId));
+            } else if constexpr (std::is_same_v<Payload, SettingsMouseOperationDefinition>) {
+                return mouse::encode(m_backend.mouseBindings().get(payload.action));
             } else if constexpr (std::is_same_v<Payload, SettingsGlobalMouseActionDefinition>) {
                 return globalMouseCombinationVariant(
                     m_backend.globalMouseCombination(payload.action));
@@ -995,6 +1020,7 @@ QVariant SettingsRuntimeSession::readValue(const SettingsFieldDescriptor& descri
                 case SettingsCustomRenderer::CloudUploadConfigurations:
                     return QVariant::fromValue(m_backend.cloudUploadSettings());
                 case SettingsCustomRenderer::McpStatus:
+                case SettingsCustomRenderer::CloudSettingsSync:
                 case SettingsCustomRenderer::PermissionScreenRecording:
                 case SettingsCustomRenderer::PermissionAccessibility:
                 case SettingsCustomRenderer::PermissionInputMonitoring:
@@ -1006,6 +1032,8 @@ QVariant SettingsRuntimeSession::readValue(const SettingsFieldDescriptor& descri
                 case SettingsCustomRenderer::FloatingToolbarEditor:
                     return QVariant::fromValue(m_backend.toolbarLayout(
                         storage::ScreenshotToolbarLayoutKind::FloatingTools));
+                case SettingsCustomRenderer::RadialMenuEditor:
+                    return QVariant::fromValue(m_backend.radialMenuLayout());
                 case SettingsCustomRenderer::PinnedToolbarEditor:
                     return QVariant::fromValue(m_backend.toolbarLayout(
                         storage::ScreenshotToolbarLayoutKind::PinnedActionTools));
@@ -1077,6 +1105,9 @@ bool SettingsRuntimeSession::writeValue(const SettingsFieldDescriptor& descripto
             } else if constexpr (std::is_same_v<Payload, SettingsLocalShortcutDefinition>) {
                 return m_backend.applyLocalShortcuts(payload.scope, payload.shortcutId,
                                                      shortcutListValue(value));
+            } else if constexpr (std::is_same_v<Payload, SettingsMouseOperationDefinition>) {
+                const auto binding = mouse::decode(QJsonValue::fromVariant(value));
+                return binding && m_backend.applyMouseOperation(payload.action, *binding);
             } else if constexpr (std::is_same_v<Payload, SettingsGlobalMouseActionDefinition>) {
                 if (!value.canConvert<SettingsGlobalMouseCombination>()) {
                     return false;
@@ -1086,6 +1117,7 @@ bool SettingsRuntimeSession::writeValue(const SettingsFieldDescriptor& descripto
             } else if constexpr (std::is_same_v<Payload, SettingsCustomDefinition>) {
                 switch (payload.renderer) {
                 case SettingsCustomRenderer::McpStatus:
+                case SettingsCustomRenderer::CloudSettingsSync:
                 case SettingsCustomRenderer::PermissionScreenRecording:
                 case SettingsCustomRenderer::PermissionAccessibility:
                 case SettingsCustomRenderer::PermissionInputMonitoring:
@@ -1096,6 +1128,9 @@ bool SettingsRuntimeSession::writeValue(const SettingsFieldDescriptor& descripto
                            m_backend.applyToolbarLayout(
                                storage::ScreenshotToolbarLayoutKind::FloatingTools,
                                value.value<storage::ScreenshotToolbarLayout>());
+                case SettingsCustomRenderer::RadialMenuEditor:
+                    return value.canConvert<storage::RadialMenuLayout>() &&
+                           m_backend.applyRadialMenuLayout(value.value<storage::RadialMenuLayout>());
                 case SettingsCustomRenderer::PinnedToolbarEditor:
                     return value.canConvert<storage::ScreenshotToolbarLayout>() &&
                            m_backend.applyToolbarLayout(
@@ -1166,34 +1201,47 @@ bool SettingsRuntimeSession::isPending(const SettingsFieldDescriptor& descriptor
                 payload.binding == SettingsIntegerBinding::HistoryMaxEntries ||
                 payload.binding == SettingsIntegerBinding::HistoryMaxDiskMiB);
     }
+    if (const auto* select = std::get_if<SettingsSelectDefinition>(&descriptor.definition->payload))
+        return status.historyPolicyUpdating &&
+               select->binding == SettingsSelectBinding::HistoryRetentionMode;
     if (std::holds_alternative<SettingsSwitchDefinition>(descriptor.definition->payload)) {
         const auto binding =
             std::get<SettingsSwitchDefinition>(descriptor.definition->payload).binding;
         return status.historyPolicyUpdating &&
-               (binding == SettingsSwitchBinding::HistoryEnabled ||
-                binding == SettingsSwitchBinding::HistoryKeepPermanently);
+               binding == SettingsSwitchBinding::HistoryKeepPermanently;
     }
     return false;
 }
 
 QString SettingsRuntimeSession::writeError(const SettingsFieldDescriptor& descriptor) const {
+    if (descriptor.configurationKey == QStringLiteral("network/http_proxy") &&
+        !normalizedHttpProxyUrl(state(descriptor.id).draftValue.toString())) {
+        return QCoreApplication::translate(
+            "SettingsBackend",
+            "Enter a valid HTTP proxy address, for example http://127.0.0.1:7890");
+    }
 #if SNOW_SHOT_ENABLE_API_CONFIGURATION
     if (descriptor.configurationKey == QStringLiteral("api_configuration/server_url") &&
         !normalizedServerUrl(state(descriptor.id).draftValue.toString())) {
         return QCoreApplication::translate("SettingsBackend",
                                            "Enter a valid HTTP or HTTPS server address without "
-                                           "credentials, a query, or a fragment.");
+                                           "credentials, a query, or a fragment");
     }
 #endif
     const QString currentError = backendError(descriptor);
     if (!currentError.isEmpty()) {
         return currentError;
     }
-    return QStringLiteral("The setting could not be saved");
+    return QCoreApplication::translate("SettingsBackend", "The setting could not be saved");
 }
 
 bool SettingsRuntimeSession::valuesEqual(const SettingsFieldDescriptor& descriptor,
                                          const QVariant& first, const QVariant& second) const {
+    if (descriptor.configurationKey == QStringLiteral("network/http_proxy")) {
+        const auto a = normalizedHttpProxyUrl(first.toString());
+        const auto b = normalizedHttpProxyUrl(second.toString());
+        return a && b && *a == *b;
+    }
 #if SNOW_SHOT_ENABLE_API_CONFIGURATION
     if (descriptor.configurationKey == QStringLiteral("api_configuration/server_url")) {
         const auto a = normalizedServerUrl(first.toString());
@@ -1222,8 +1270,14 @@ bool SettingsRuntimeSession::valuesEqual(const SettingsFieldDescriptor& descript
         std::holds_alternative<SettingsShortcutActionDefinition>(descriptor.definition->payload)) {
         return shortcutListValue(first) == shortcutListValue(second);
     }
-    if (std::holds_alternative<SettingsMultiSelectDefinition>(descriptor.definition->payload)) {
-        return stringListValue(first) == stringListValue(second);
+    if (const auto* multi =
+            std::get_if<SettingsMultiSelectDefinition>(&descriptor.definition->payload)) {
+        const auto firstValues = stringListValue(first);
+        const auto secondValues = stringListValue(second);
+        if (exportTriggerForBinding(multi->binding))
+            return std::is_permutation(firstValues.cbegin(), firstValues.cend(),
+                                       secondValues.cbegin(), secondValues.cend());
+        return firstValues == secondValues;
     }
     if (std::holds_alternative<SettingsCustomDefinition>(descriptor.definition->payload)) {
         const auto& custom = std::get<SettingsCustomDefinition>(descriptor.definition->payload);
@@ -1252,6 +1306,7 @@ bool SettingsRuntimeSession::isReadOnly(const SettingsFieldDescriptor& descripto
     if (const auto* custom = std::get_if<SettingsCustomDefinition>(&descriptor.definition->payload);
         custom != nullptr &&
         (custom->renderer == SettingsCustomRenderer::StorageStatus ||
+         custom->renderer == SettingsCustomRenderer::CloudSettingsSync ||
          custom->renderer == SettingsCustomRenderer::PermissionScreenRecording ||
          custom->renderer == SettingsCustomRenderer::PermissionAccessibility ||
          custom->renderer == SettingsCustomRenderer::PermissionInputMonitoring ||
@@ -1618,6 +1673,11 @@ bool SettingsRuntimeSession::applyLocalShortcuts(SettingsLocalShortcutScope scop
     return descriptor != nullptr && submitDraft(descriptor->id, shortcutListVariant(shortcuts));
 }
 
+bool SettingsRuntimeSession::applyContextMenuShortcutBatch(
+    const QMap<QString, QJsonValue>& changes) {
+    return m_backend.applyContextMenuShortcutBatch(changes);
+}
+
 quint64 SettingsRuntimeSession::suspendGlobalShortcuts() {
     return m_backend.suspendGlobalShortcuts();
 }
@@ -1644,11 +1704,14 @@ bool SettingsRuntimeSession::applyGlobalMouseCombination(
 
 bool SettingsRuntimeSession::globalMouseCombinationAvailable(
     SettingsGlobalMouseAction action, const SettingsGlobalMouseCombination& combination) const {
-    if (combination.isUnset()) {
-        return true;
-    }
-    if (!globalMouseBinding(action, combination)) {
-        return false;
+    return combination.isUnset() || (globalMouseBinding(action, combination) &&
+                                     !globalMouseCombinationOwner(action, combination));
+}
+
+const SettingsFieldDescriptor* SettingsRuntimeSession::globalMouseCombinationOwner(
+    SettingsGlobalMouseAction action, const SettingsGlobalMouseCombination& combination) const {
+    if (combination.isUnset() || !globalMouseBinding(action, combination)) {
+        return nullptr;
     }
     for (const SettingsFieldDescriptor& descriptor : m_registry.fields()) {
         const auto* definition =
@@ -1658,12 +1721,62 @@ bool SettingsRuntimeSession::globalMouseCombinationAvailable(
         if (definition == nullptr || definition->action == action) {
             continue;
         }
-        if (state(descriptor.id).draftValue.value<SettingsGlobalMouseCombination>() ==
-            combination) {
-            return false;
+        if (m_backend.globalMouseCombination(definition->action) == combination) {
+            return &descriptor;
         }
     }
-    return true;
+    return nullptr;
+}
+
+const SettingsFieldDescriptor*
+SettingsRuntimeSession::shortcutConflictField(const ShortcutConflictOwner& owner) const {
+    if (const auto* action = std::get_if<GlobalShortcutAction>(&owner)) {
+        return descriptorForShortcut(*action);
+    }
+    if (const auto* key = std::get_if<QString>(&owner); key && !key->isEmpty()) {
+        return m_registry.fieldForConfigurationKey(*key);
+    }
+    return nullptr;
+}
+
+bool SettingsRuntimeSession::clearBinding(const QString& fieldId,
+                                          const shortcuts::ShortcutBinding& shortcut) {
+    const auto* descriptor = descriptorFor(fieldId);
+    if (descriptor == nullptr || descriptor->definition == nullptr) {
+        return false;
+    }
+    const auto& payload = descriptor->definition->payload;
+    const bool globalShortcut = std::holds_alternative<SettingsShortcutActionDefinition>(payload);
+    const bool shortcutField =
+        globalShortcut || std::holds_alternative<SettingsLocalShortcutDefinition>(payload);
+    QVariant nextValue;
+    if (shortcutField) {
+        if (shortcut.portableText.isEmpty()) {
+            return false;
+        }
+        auto bindings = shortcutListValue(readValue(*descriptor));
+        const auto policy = globalShortcut ? shortcuts::ShortcutPolicy::Native
+                                           : shortcuts::ShortcutPolicy::Application;
+        if (bindings.removeIf([&](const auto& binding) {
+                return shortcuts::bindingsConflict(binding, shortcut, policy);
+            }) == 0) {
+            return false;
+        }
+        nextValue = shortcutListVariant(bindings);
+    } else if (std::holds_alternative<SettingsGlobalMouseActionDefinition>(payload)) {
+        nextValue = globalMouseCombinationVariant({});
+    } else if (std::holds_alternative<SettingsMouseOperationDefinition>(payload)) {
+        nextValue = mouse::encode({});
+    } else {
+        return false;
+    }
+    // The backend's shortcut list can be newer than the session's accepted value.
+    if (submitDraftInternal(fieldId, nextValue, shortcutField)) {
+        return true;
+    }
+    // The dialog still shows the conflict and offers another attempt.
+    discard(fieldId);
+    return false;
 }
 
 SettingsActionState SettingsRuntimeSession::actionState(SettingsActionBinding binding) const {
@@ -1722,6 +1835,17 @@ void SettingsRuntimeSession::refreshStorageStatus() {
 
 void SettingsRuntimeSession::refreshStorageStatusIfStale() {
     m_backend.refreshStorageStatusIfStale();
+}
+
+const CloudSettingsSyncState& SettingsRuntimeSession::cloudSettingsSyncState() const {
+    return m_cloudSettingsSyncState;
+}
+
+void SettingsRuntimeSession::setCloudSettingsSyncState(CloudSettingsSyncState state) {
+    if (m_cloudSettingsSyncState == state)
+        return;
+    m_cloudSettingsSyncState = std::move(state);
+    emit cloudSettingsSyncStateChanged();
 }
 
 } // namespace snow_shot::presentation::settings

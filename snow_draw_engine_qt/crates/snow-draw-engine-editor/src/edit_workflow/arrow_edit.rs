@@ -1,4 +1,5 @@
 use super::*;
+use crate::snapping::{EndpointSnapKind, LineSnapRay};
 use snow_draw_engine_core::arrow::ArrowEndpointEdge;
 use snow_draw_engine_document::{arrow_text_anchor, arrow_text_path_fraction_at};
 
@@ -15,10 +16,11 @@ impl Editor {
         let canvas_point = view_to_canvas(event.position, &self.camera(), self.surface_size());
         let next_preview =
             self.arrow_edit_preview(document, state, canvas_point, event.modifiers, false);
-        if next_preview.arrow == state.preview_arrow
+        let unchanged = next_preview.arrow == state.preview_arrow
             && next_preview.next_mode.unwrap_or(state.mode) == state.mode
-            && next_preview.suggested_binding == state.suggested_binding
-        {
+            && next_preview.suggested_binding == state.suggested_binding;
+        self.set_endpoint_snap_marker(next_preview.endpoint_snap);
+        if unchanged {
             return;
         }
 
@@ -49,6 +51,7 @@ impl Editor {
         let canvas_point = view_to_canvas(event.position, &self.camera(), self.surface_size());
         let next_preview =
             self.arrow_edit_preview(document, &state, canvas_point, event.modifiers, true);
+        self.set_endpoint_snap_marker(None);
         if next_preview.arrow == state.original_arrow {
             return Ok(());
         }
@@ -91,8 +94,42 @@ impl Editor {
             canvas_point.x + state.drag_offset.x,
             canvas_point.y + state.drag_offset.y,
         );
+        if state.original_arrow.is_bracket() {
+            let indices: &[usize] = match state.mode {
+                ArrowEditMode::BracketGuide => &[0, 2],
+                ArrowEditMode::Endpoint(ArrowEndpointEdge::Start) => &[0],
+                ArrowEditMode::Endpoint(ArrowEndpointEdge::End) => &[2],
+                ArrowEditMode::Point(1) => &[1],
+                ArrowEditMode::Move => &[0, 1, 2],
+                _ => &[],
+            };
+            let delta = if indices.len() == 1 {
+                let target = self.snap_linear_arrow_control_point(drag_target, modifiers);
+                let original = state.original_arrow.global_points()[indices[0]];
+                Point::new(target.x - original.x, target.y - original.y)
+            } else {
+                Point::new(
+                    canvas_point.x - state.start_canvas_position.x,
+                    canvas_point.y - state.start_canvas_position.y,
+                )
+            };
+            return ArrowEditPreview {
+                endpoint_snap: None,
+                arrow: snow_draw_engine_document::bracket_with_moved_points(
+                    &state.original_arrow,
+                    indices,
+                    delta,
+                )
+                .unwrap_or_else(|| state.preview_arrow.clone()),
+                reorder_targets: Vec::new(),
+                next_mode: None,
+                suggested_binding: None,
+            };
+        }
         match state.mode {
+            ArrowEditMode::BracketGuide => unreachable!("only brackets have an endpoint guide"),
             ArrowEditMode::AngleArc => ArrowEditPreview {
+                endpoint_snap: None,
                 arrow: crate::angle::angle_with_dragged_arc(
                     &state.original_arrow,
                     state.start_canvas_position,
@@ -104,6 +141,7 @@ impl Editor {
                 suggested_binding: None,
             },
             ArrowEditMode::Move => ArrowEditPreview {
+                endpoint_snap: None,
                 arrow: translated_arrow_for_move(
                     &state.original_arrow,
                     Point {
@@ -124,6 +162,7 @@ impl Editor {
                 );
                 arrow.text_path_fraction = arrow_text_path_fraction_at(&arrow, target);
                 ArrowEditPreview {
+                    endpoint_snap: None,
                     arrow,
                     reorder_targets: Vec::new(),
                     next_mode: None,
@@ -131,7 +170,9 @@ impl Editor {
                 }
             }
             ArrowEditMode::Endpoint(edge) => {
-                let mut drag_target = self.snap_linear_arrow_control_point(drag_target, modifiers);
+                let is_line = state.original_arrow.is_line();
+                let mut target = self.snap_linear_arrow_control_point(drag_target, modifiers);
+                let mut ray = None;
                 if modifiers.shift
                     && !state.original_arrow.is_elbow()
                     && !state.original_arrow.is_angle()
@@ -142,17 +183,21 @@ impl Editor {
                         ArrowEndpointEdge::End => points.len().saturating_sub(2),
                     };
                     if let Some(reference) = points.get(reference_index).copied() {
-                        drag_target = lock_linear_point_to_discrete_angle(reference, drag_target);
+                        target = lock_linear_point_to_discrete_angle(reference, target);
+                        if is_line {
+                            ray = Some(LineSnapRay::new(reference, target));
+                        }
                     }
                 }
                 if state.original_arrow.is_angle() {
                     let index =
                         crate::arrow_endpoint_index(state.original_arrow.points.len(), edge);
                     return ArrowEditPreview {
+                        endpoint_snap: None,
                         arrow: snow_draw_engine_document::angle_with_moved_point(
                             &state.original_arrow,
                             index,
-                            drag_target,
+                            target,
                             modifiers.shift,
                         )
                         .unwrap_or_else(|| state.preview_arrow.clone()),
@@ -161,23 +206,67 @@ impl Editor {
                         suggested_binding: None,
                     };
                 }
+                let threshold = self.line_confirm_threshold();
+                let opposite = match edge {
+                    ArrowEndpointEdge::Start => state.original_arrow.end(),
+                    ArrowEndpointEdge::End => state.original_arrow.start(),
+                };
+                let on_ray = |point| ray.as_ref().is_none_or(|ray| ray.contains(point));
+                let closes_loop = is_line
+                    && state.original_arrow.points.len() >= 3
+                    && point_distance(target, opposite) <= threshold
+                    && on_ray(opposite);
+                if is_line
+                    && modifiers.ctrl
+                    && !closes_loop
+                    && point_distance(canvas_point, state.start_canvas_position) > 1e-6
+                    && let Some(endpoint) = self.nearby_endpoint(
+                        document,
+                        drag_target,
+                        EndpointSnapKind::Line,
+                        Some(state.arrow_id),
+                        |point| point != opposite && on_ray(point),
+                    )
+                {
+                    // Keep the undragged endpoint fixed, including when it has a shape binding.
+                    let result = compute_arrow_endpoint_drag(
+                        state.arrow_id,
+                        &state.original_arrow,
+                        edge,
+                        endpoint.point,
+                        &[],
+                        self.arrow_engine_context(modifiers),
+                        arrow_endpoint_drag_options(modifiers, finalize),
+                    );
+                    return ArrowEditPreview {
+                        endpoint_snap: Some(endpoint),
+                        arrow: result.arrow,
+                        reorder_targets: result.reorder_targets,
+                        next_mode: None,
+                        suggested_binding: result.suggested_binding,
+                    };
+                }
+
                 let bindables = self.bindable_elements(document, &[]);
                 let context = self.arrow_engine_context(modifiers);
                 let result = compute_arrow_endpoint_drag(
                     state.arrow_id,
                     &state.original_arrow,
                     edge,
-                    drag_target,
+                    target,
                     &bindables,
                     context,
                     arrow_endpoint_drag_options(modifiers, finalize),
                 );
-                let arrow = snap_linear_arrow_loop_endpoint(
-                    &result.arrow,
-                    edge,
-                    LINE_CONFIRM_THRESHOLD_PX / self.camera().zoom.max(0.0001),
-                );
-                let mut arrow = arrow;
+                let loop_endpoint = match edge {
+                    ArrowEndpointEdge::Start => result.arrow.end(),
+                    ArrowEndpointEdge::End => result.arrow.start(),
+                };
+                let mut arrow = if is_line && on_ray(loop_endpoint) {
+                    snap_linear_arrow_loop_endpoint(&result.arrow, edge, threshold)
+                } else {
+                    result.arrow
+                };
                 if finalize {
                     let preview_binding = match edge {
                         ArrowEndpointEdge::Start => state.preview_arrow.start_binding.as_ref(),
@@ -210,6 +299,7 @@ impl Editor {
                     }
                 }
                 ArrowEditPreview {
+                    endpoint_snap: None,
                     arrow,
                     reorder_targets: result.reorder_targets,
                     next_mode: None,
@@ -231,6 +321,7 @@ impl Editor {
                 }
                 if state.original_arrow.is_angle() {
                     return ArrowEditPreview {
+                        endpoint_snap: None,
                         arrow: snow_draw_engine_document::angle_with_moved_point(
                             &state.original_arrow,
                             index,
@@ -255,6 +346,7 @@ impl Editor {
                     arrow
                 };
                 ArrowEditPreview {
+                    endpoint_snap: None,
                     arrow,
                     reorder_targets: Vec::new(),
                     next_mode: None,
@@ -276,6 +368,7 @@ impl Editor {
                     },
                 );
                 ArrowEditPreview {
+                    endpoint_snap: None,
                     arrow: result.arrow,
                     reorder_targets: result.reorder_targets,
                     next_mode: None,
@@ -298,6 +391,7 @@ impl Editor {
                         < drag_threshold
                     {
                         return ArrowEditPreview {
+                            endpoint_snap: None,
                             arrow: state.original_arrow.clone(),
                             reorder_targets: Vec::new(),
                             next_mode: None,
@@ -306,6 +400,7 @@ impl Editor {
                     }
 
                     return ArrowEditPreview {
+                        endpoint_snap: None,
                         arrow: insert_linear_arrow_segment_point(
                             &state.original_arrow,
                             index,
@@ -328,6 +423,7 @@ impl Editor {
                     finalize,
                 );
                 ArrowEditPreview {
+                    endpoint_snap: None,
                     arrow: result.arrow,
                     reorder_targets: Vec::new(),
                     next_mode: Some(ArrowEditMode::Segment(result.next_segment_index)),

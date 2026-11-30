@@ -45,6 +45,7 @@ enum class SnowCanvasTool {
     Angle,
     Magnifier,
     SpeechBubble,
+    Bracket,
 };
 
 enum class SnowCanvasCursorLayer {
@@ -89,6 +90,8 @@ enum class SnowCanvasStyleToolbarSource {
     SelectedMagnifier,
     DefaultSpeechBubble,
     SelectedSpeechBubble,
+    DefaultBracket,
+    SelectedBracket,
 };
 
 enum SnowCanvasTextStyleMixedFlag : quint32 {
@@ -374,6 +377,17 @@ inline bool operator!=(const SnowCanvasCornerRadii& lhs, const SnowCanvasCornerR
     return !(lhs == rhs);
 }
 
+enum class SnowCanvasBracketStyleProperty : quint32 { Stroke = 1, StrokeWidth = 2, All = 3 };
+struct SnowCanvasBracketStyle {
+    QColor stroke = QColor(0xf5, 0x22, 0x2d);
+    double strokeWidth = 2.0;
+};
+inline bool operator==(const SnowCanvasBracketStyle& lhs, const SnowCanvasBracketStyle& rhs) {
+    return lhs.stroke == rhs.stroke && snowCanvasExactDoubleEqual(lhs.strokeWidth, rhs.strokeWidth);
+}
+inline bool operator!=(const SnowCanvasBracketStyle& lhs, const SnowCanvasBracketStyle& rhs) {
+    return !(lhs == rhs);
+}
 enum class SnowCanvasAngleUnit { Degrees, Radians };
 enum class SnowCanvasAngleType { Directed, Interior };
 
@@ -404,7 +418,7 @@ inline bool operator!=(const SnowCanvasAngleStyle& lhs, const SnowCanvasAngleSty
     return !(lhs == rhs);
 }
 
-enum class SnowCanvasDistanceUnit { Px, Cm, M, Km, Mm };
+enum class SnowCanvasDistanceUnit { Px, Cm, M, Km, Mm, Pt, In, Ft, Um };
 
 enum SnowCanvasDistanceStyleProperty : quint32 {
     SnowCanvasDistanceStylePropertyStrokeColor = 1u << 0,
@@ -687,6 +701,39 @@ inline bool operator!=(const SnowCanvasSerialNumberStyle& lhs,
     return !(lhs == rhs);
 }
 
+enum SnowCanvasTextCreationScenario : quint32 {
+    SnowCanvasStandaloneText = 1u,
+    SnowCanvasSerialNumberText = 2u,
+    SnowCanvasSpeechBubbleText = 4u,
+    SnowCanvasShapeText = 8u,
+    SnowCanvasArrowText = 16u,
+};
+enum SnowCanvasArrowCreationScenario : quint32 {
+    SnowCanvasStandaloneArrow = 1u,
+    SnowCanvasSerialNumberArrow = 2u,
+};
+
+struct SnowCanvasBoundStyles {
+    SnowCanvasTextStyle serialNumberText;
+    SnowCanvasTextStyle speechBubbleText;
+    SnowCanvasTextStyle shapeText;
+    SnowCanvasTextStyle arrowText;
+    SnowCanvasShapeStyle serialNumberArrow;
+    bool operator==(const SnowCanvasBoundStyles& rhs) const {
+        return serialNumberText == rhs.serialNumberText &&
+               speechBubbleText == rhs.speechBubbleText && shapeText == rhs.shapeText &&
+               arrowText == rhs.arrowText && serialNumberArrow == rhs.serialNumberArrow;
+    }
+
+    static SnowCanvasBoundStyles fromStandalone(const SnowCanvasTextStyle& text,
+                                                const SnowCanvasShapeStyle& arrow) {
+        auto centered = text;
+        centered.horizontalAlign = SnowCanvasTextHorizontalAlign::Center;
+        centered.verticalAlign = SnowCanvasTextVerticalAlign::Center;
+        return {text, centered, text, centered, arrow};
+    }
+};
+
 struct SnowCanvasStyleDefaults {
     SnowCanvasShapeStyle rectangle;
     SnowCanvasShapeStyle arrow;
@@ -705,6 +752,7 @@ struct SnowCanvasStyleDefaults {
     SnowCanvasCornerRadii spotlightCornerRadii;
     SnowCanvasDistanceStyle distance;
     SnowCanvasAngleStyle angle;
+    SnowCanvasBracketStyle bracket;
     SnowCanvasMagnifierStyle magnifier;
     SnowCanvasShapeStyle speechBubble = [] {
         SnowCanvasShapeStyle style;
@@ -714,6 +762,15 @@ struct SnowCanvasStyleDefaults {
         style.cornerRadii = {6.0, 6.0, 6.0, 6.0};
         return style;
     }();
+    std::optional<SnowCanvasBoundStyles> bound{};
+    SnowCanvasBoundStyles resolvedBoundStyles() const {
+        return bound ? *bound : SnowCanvasBoundStyles::fromStandalone(text, arrow);
+    }
+    SnowCanvasBoundStyles& materializeBoundStyles() {
+        if (!bound)
+            bound = SnowCanvasBoundStyles::fromStandalone(text, arrow);
+        return *bound;
+    }
 };
 
 inline bool operator==(const SnowCanvasStyleDefaults& lhs, const SnowCanvasStyleDefaults& rhs) {
@@ -725,8 +782,10 @@ inline bool operator==(const SnowCanvasStyleDefaults& lhs, const SnowCanvasStyle
            lhs.spotlight == rhs.spotlight && lhs.brushEraser == rhs.brushEraser &&
            lhs.spotlightShape == rhs.spotlightShape &&
            lhs.spotlightCornerRadii == rhs.spotlightCornerRadii && lhs.distance == rhs.distance &&
-           lhs.angle == rhs.angle && lhs.magnifier == rhs.magnifier &&
-           lhs.speechBubble == rhs.speechBubble;
+           lhs.angle == rhs.angle && lhs.bracket == rhs.bracket && lhs.magnifier == rhs.magnifier &&
+           lhs.speechBubble == rhs.speechBubble &&
+           (lhs.bound && rhs.bound ? *lhs.bound == *rhs.bound
+                                   : lhs.resolvedBoundStyles() == rhs.resolvedBoundStyles());
 }
 
 inline bool operator!=(const SnowCanvasStyleDefaults& lhs, const SnowCanvasStyleDefaults& rhs) {
@@ -740,6 +799,7 @@ struct SnowCanvasRuntimeConfig {
     QSet<SnowCanvasTool> automaticSelectionExcludedTools{
         SnowCanvasTool::FreeDraw, SnowCanvasTool::PenFilter, SnowCanvasTool::Text,
         SnowCanvasTool::SpeechBubble};
+    std::optional<QColor> sharedCreationColor{};
 };
 
 struct SnowCanvasStyleToolbarState {
@@ -758,7 +818,9 @@ struct SnowCanvasStyleToolbarState {
     SnowCanvasDistanceStyle distanceStyle;
     quint32 distanceStyleMixed = 0;
     SnowCanvasAngleStyle angleStyle;
+    SnowCanvasBracketStyle bracketStyle;
     quint32 angleStyleMixed = 0;
+    quint32 bracketStyleMixed = 0;
     // Calibrated length before applying the factor; zero without a single valid distance.
     double distanceMeasuredLength = 0.0;
     SnowCanvasMagnifierStyle magnifierStyle;
@@ -777,7 +839,8 @@ inline bool operator==(const SnowCanvasStyleToolbarState& lhs,
            lhs.filterStyleMixed == rhs.filterStyleMixed &&
            lhs.brushEraserStyle == rhs.brushEraserStyle && lhs.distanceStyle == rhs.distanceStyle &&
            lhs.distanceStyleMixed == rhs.distanceStyleMixed && lhs.angleStyle == rhs.angleStyle &&
-           lhs.angleStyleMixed == rhs.angleStyleMixed &&
+           lhs.angleStyleMixed == rhs.angleStyleMixed && lhs.bracketStyle == rhs.bracketStyle &&
+           lhs.bracketStyleMixed == rhs.bracketStyleMixed &&
            lhs.distanceMeasuredLength == rhs.distanceMeasuredLength &&
            lhs.magnifierStyle == rhs.magnifierStyle &&
            lhs.magnifierStyleMixed == rhs.magnifierStyleMixed;

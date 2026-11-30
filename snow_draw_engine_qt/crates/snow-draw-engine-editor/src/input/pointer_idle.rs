@@ -129,6 +129,16 @@ impl Editor {
                     start_view_position: event.position,
                 })
             }
+            ArrowHitTarget::BracketGuide => InteractionState::EditingArrow(EditArrowState {
+                pointer_id: event.pointer_id,
+                arrow_id,
+                preview_arrow: original_arrow.clone(),
+                original_arrow,
+                mode: ArrowEditMode::BracketGuide,
+                start_canvas_position: canvas_point,
+                drag_offset: Point::new(0.0, 0.0),
+                suggested_binding: None,
+            }),
             ArrowHitTarget::AngleArc => InteractionState::EditingArrow(EditArrowState {
                 pointer_id: event.pointer_id,
                 arrow_id,
@@ -305,15 +315,13 @@ impl Editor {
         event: PointerEvent,
         policy: ToolPolicy,
         canvas_point: Point<f64>,
+        snapped_line_start: Option<Point<f64>>,
     ) -> Result<InteractionOutput, ErrorCode> {
-        // A press on blank canvas prioritizes deselecting an existing element
-        // selection; the creation workflow only begins once nothing is
-        // selected, so the same press never both deselects and starts
-        // creating (which would turn a deselect click with slight movement
-        // into an accidental element).
-        if self.empty_canvas_press_deselects_first() {
+        if policy.empty_canvas_action.starts_creation() && !self.state.selection.is_empty() {
             self.clear_selection();
             self.clear_transient_visuals();
+        }
+        if self.empty_canvas_press_deselects_first() {
             return Ok(InteractionOutput {
                 consumed: true,
                 capture: PointerCaptureCommand::NoChange,
@@ -367,14 +375,19 @@ impl Editor {
                 })
             }
             ToolEmptyCanvasAction::CreateArrow => {
-                let start_canvas_position =
-                    self.snap_creation_start_position(canvas_point, event.modifiers);
+                let start_canvas_position = snapped_line_start.unwrap_or_else(|| {
+                    self.snap_creation_start_position(canvas_point, event.modifiers)
+                });
                 self.begin_arrow_creation(
                     document,
                     event.pointer_id,
                     start_canvas_position,
                     event.position,
                 );
+                if let InteractionState::CreatingArrow(state) = &mut self.state.interaction {
+                    state.line_start_snapped = snapped_line_start.is_some();
+                    state.line_last_snap_pointer = snapped_line_start.map(|_| canvas_point);
+                }
                 Ok(InteractionOutput {
                     consumed: true,
                     capture: self.capture_command_for_start(event.pointer_id),
@@ -458,12 +471,17 @@ impl Editor {
                         start_view_position: event.position,
                         text: None,
                         label_measured: false,
+                        mode: if event.modifiers.shift {
+                            SerialNumberDragMode::NewArrow
+                        } else {
+                            SerialNumberDragMode::Text
+                        },
                     });
                 self.set_creation_preview(None, snap_guides);
                 Ok(InteractionOutput {
                     consumed: true,
                     capture: self.capture_command_for_start(event.pointer_id),
-                    cursor: CursorCommand::Set(policy.default_cursor),
+                    cursor: CursorCommand::Set(CursorStyle::Default),
                 })
             }
         }
@@ -528,7 +546,9 @@ impl Editor {
 
         let policy = self.tool_policy();
         let canvas_point = view_to_canvas(event.position, &self.camera(), self.surface_size());
-        if let Some(target) = self.resolve_free_draw_endpoint(document, canvas_point) {
+        if let Some(target) =
+            self.resolve_free_draw_endpoint(document, canvas_point, event.modifiers)
+        {
             self.begin_free_draw_continuation(document, event, target);
             return Ok(InteractionOutput {
                 consumed: true,
@@ -542,6 +562,23 @@ impl Editor {
             return Ok(output);
         }
         match intent {
+            PrimaryPointerIntent::BeginSerialNumberArrow { id } => {
+                self.state.interaction =
+                    InteractionState::CreatingSerialNumber(CreateSerialNumberState {
+                        pointer_id: event.pointer_id,
+                        serial_id: id,
+                        start_view_position: event.position,
+                        text: None,
+                        label_measured: false,
+                        mode: SerialNumberDragMode::ExistingArrow,
+                    });
+                self.clear_transient_visuals();
+                Ok(InteractionOutput {
+                    consumed: true,
+                    capture: self.capture_command_for_start(event.pointer_id),
+                    cursor: CursorCommand::Set(CursorStyle::Crosshair),
+                })
+            }
             PrimaryPointerIntent::BeginMagnifierLens { id } => {
                 let original = *document.magnifier(id)?;
                 if !self.state.selection.contains(id) {
@@ -609,8 +646,16 @@ impl Editor {
                     cursor: CursorCommand::Set(CursorStyle::Text),
                 })
             }
+            PrimaryPointerIntent::BeginSnappedLine { point } => self
+                .handle_empty_canvas_pointer_down(
+                    document,
+                    event,
+                    policy,
+                    canvas_point,
+                    Some(point),
+                ),
             PrimaryPointerIntent::EmptyCanvas => {
-                self.handle_empty_canvas_pointer_down(document, event, policy, canvas_point)
+                self.handle_empty_canvas_pointer_down(document, event, policy, canvas_point, None)
             }
         }
     }
@@ -622,26 +667,25 @@ impl Editor {
     ) -> Result<InteractionOutput, ErrorCode> {
         let policy = self.tool_policy();
         let canvas_point = view_to_canvas(event.position, &self.camera(), self.surface_size());
+        if self
+            .resolve_free_draw_endpoint(document, canvas_point, event.modifiers)
+            .is_some()
+        {
+            self.set_hovered_element(None);
+            self.set_hovered_arrow_handle(None);
+            return Ok(InteractionOutput {
+                cursor: CursorCommand::Set(CursorStyle::Crosshair),
+                ..InteractionOutput::default()
+            });
+        }
         let intent =
             self.resolve_primary_pointer_intent(document, policy, canvas_point, event.modifiers);
-        let (cursor, hovered_element) =
-            self.hover_feedback_for_primary_pointer_intent(document, policy, intent);
-        self.set_hovered_element(hovered_element);
-        if self.state.active_tool == ActiveTool::FreeDraw {
-            self.state.ui.free_draw_hover_position = Some(event.position);
-            self.bump_overlay_state_revision();
-            if self
-                .resolve_free_draw_endpoint(document, canvas_point)
-                .is_some()
-            {
-                self.state.ui.hovered_element = None;
-                return Ok(InteractionOutput {
-                    consumed: false,
-                    capture: PointerCaptureCommand::NoChange,
-                    cursor: CursorCommand::Set(CursorStyle::Crosshair),
-                });
-            }
-        }
+        let cursor = self.update_hover_feedback_for_primary_pointer_intent(
+            document,
+            policy,
+            intent,
+            canvas_point,
+        );
         Ok(InteractionOutput {
             consumed: false,
             capture: PointerCaptureCommand::NoChange,
@@ -748,11 +792,10 @@ mod empty_canvas_selection_tests {
     }
 
     #[test]
-    fn shape_tool_blank_press_deselects_before_creating() {
+    fn blank_press_with_selected_shape_starts_a_new_rectangle() {
         let (document, id) = document_with_rectangle();
         let mut editor = editor_with_tool_and_selection(&document, id, ActiveTool::Shape);
 
-        // The first blank-canvas press spends itself on deselecting.
         let update = editor
             .process_input(
                 &document,
@@ -762,22 +805,6 @@ mod empty_canvas_selection_tests {
         assert!(update.interaction.consumed);
         assert!(update.command.is_none());
         assert!(editor.state.selection.ids.is_empty());
-        assert!(matches!(editor.state.interaction, InteractionState::Idle));
-
-        editor
-            .process_input(
-                &document,
-                pointer(PointerEventType::Up, blank_canvas_view_point()),
-            )
-            .unwrap();
-
-        // With nothing selected, the next press-drag-release creates.
-        editor
-            .process_input(
-                &document,
-                pointer(PointerEventType::Down, blank_canvas_view_point()),
-            )
-            .unwrap();
         assert!(matches!(
             editor.state.interaction,
             InteractionState::CreatingRectangle(_)
@@ -801,7 +828,7 @@ mod empty_canvas_selection_tests {
     }
 
     #[test]
-    fn arrow_tool_blank_press_deselects_before_creating() {
+    fn blank_press_with_selected_arrow_starts_a_new_arrow() {
         let (document, id) = document_with_arrow();
         let mut editor = editor_with_tool_and_selection(&document, id, ActiveTool::Arrow);
 
@@ -814,20 +841,6 @@ mod empty_canvas_selection_tests {
         assert!(update.interaction.consumed);
         assert!(update.command.is_none());
         assert!(editor.state.selection.ids.is_empty());
-        assert!(matches!(editor.state.interaction, InteractionState::Idle));
-
-        editor
-            .process_input(
-                &document,
-                pointer(PointerEventType::Up, blank_canvas_view_point()),
-            )
-            .unwrap();
-        editor
-            .process_input(
-                &document,
-                pointer(PointerEventType::Down, blank_canvas_view_point()),
-            )
-            .unwrap();
         assert!(matches!(
             editor.state.interaction,
             InteractionState::CreatingArrow(_)
@@ -871,23 +884,35 @@ mod empty_canvas_selection_tests {
     }
 
     #[test]
-    fn empty_canvas_press_deselects_first_reports_the_shared_policy() {
-        let (document, id) = document_with_rectangle();
-
-        let mut shape = editor_with_tool_and_selection(&document, id, ActiveTool::Shape);
-        assert!(shape.empty_canvas_press_deselects_first());
-        shape.clear_selection();
-        assert!(!shape.empty_canvas_press_deselects_first());
-
-        // The select tool keeps spending the press on its marquee instead.
-        let mut select = editor_with_tool_and_selection(&document, id, ActiveTool::Select);
-        assert!(!select.empty_canvas_press_deselects_first());
-        select.clear_selection();
-        assert!(!select.empty_canvas_press_deselects_first());
+    fn active_arrow_label_edit_owns_the_blank_press() {
+        let (document, id) = document_with_arrow();
+        let mut editor = editor_with_tool_and_selection(&document, id, ActiveTool::Arrow);
+        assert!(!editor.empty_canvas_press_deselects_first());
+        editor
+            .set_active_text_draft_presentation(
+                &document,
+                ActiveTextDraftPresentation {
+                    target: ActiveTextDraftTarget::NewArrow(id),
+                    revision: 1,
+                    text: TextData::default(),
+                },
+            )
+            .unwrap();
+        assert!(editor.empty_canvas_press_deselects_first());
+        let update = editor
+            .process_input(
+                &document,
+                pointer(PointerEventType::Down, blank_canvas_view_point()),
+            )
+            .unwrap();
+        assert!(update.interaction.consumed);
+        assert!(editor.selected_ids().is_empty());
+        assert!(matches!(editor.state.interaction, InteractionState::Idle));
+        assert!(update.command.is_none());
     }
 
     #[test]
-    fn text_tool_blank_press_deselects_without_requesting_a_draft() {
+    fn text_tool_blank_press_with_selection_requests_one_new_draft() {
         let (document, id) = document_with_rectangle();
         let mut editor = editor_with_tool_and_selection(&document, id, ActiveTool::Text);
 
@@ -899,6 +924,7 @@ mod empty_canvas_selection_tests {
             .unwrap();
         assert!(editor.state.selection.ids.is_empty());
         assert!(matches!(editor.state.interaction, InteractionState::Idle));
+        assert!(editor.take_new_text_draft_request());
         assert!(!editor.take_new_text_draft_request());
     }
 

@@ -6,6 +6,7 @@
 #include "../../presentation/pinned/screenshotpinnednativegeometrycontroller.h"
 #include "../../presentation/pinned/screenshotpinnedgeometrymapping.h"
 #include "../../presentation/pinned/screenshotpinnedhidetotopcontroller.h"
+#include "../../presentation/pinned/screenshotpinnedshakegesture.h"
 #include "snow_shot/presentation/screenshotpinnededitcontroller.h"
 #include "snow_shot/presentation/screenshotrecognitionwindow.h"
 #include <QWindow>
@@ -85,40 +86,6 @@ bool dragHandleForSizingEdge(WPARAM sizingEdge, resize_geometry::DragHandle* han
     }
 }
 
-bool dragHandleForHitTest(LRESULT hitTest, resize_geometry::DragHandle* handle) {
-    if (handle == nullptr) {
-        return false;
-    }
-    switch (hitTest) {
-    case HTTOPLEFT:
-        *handle = resize_geometry::DragHandle::TopLeft;
-        return true;
-    case HTTOP:
-        *handle = resize_geometry::DragHandle::Top;
-        return true;
-    case HTTOPRIGHT:
-        *handle = resize_geometry::DragHandle::TopRight;
-        return true;
-    case HTRIGHT:
-        *handle = resize_geometry::DragHandle::Right;
-        return true;
-    case HTBOTTOMRIGHT:
-        *handle = resize_geometry::DragHandle::BottomRight;
-        return true;
-    case HTBOTTOM:
-        *handle = resize_geometry::DragHandle::Bottom;
-        return true;
-    case HTBOTTOMLEFT:
-        *handle = resize_geometry::DragHandle::BottomLeft;
-        return true;
-    case HTLEFT:
-        *handle = resize_geometry::DragHandle::Left;
-        return true;
-    default:
-        return false;
-    }
-}
-
 QRect qRectFromNativeRect(const RECT& rect) {
     return QRect(rect.left, rect.top, std::max(1, static_cast<int>(rect.right - rect.left)),
                  std::max(1, static_cast<int>(rect.bottom - rect.top)));
@@ -148,6 +115,10 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
             modifiers |= Qt::ControlModifier;
         if (GetAsyncKeyState(VK_MENU) & 0x8000)
             modifiers |= Qt::AltModifier;
+        if ((GetKeyState(VK_SHIFT) & 0x8000) != 0)
+            modifiers |= Qt::ShiftModifier;
+        if (((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) != 0)
+            modifiers |= Qt::MetaModifier;
     }
     return handle(window, eventType, message, result, modifiers);
 }
@@ -164,6 +135,11 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
         if (pinnedHwnd == nullptr) {
             return false;
         }
+
+        // The system move keyboard hook forwards this before USER32 consumes Escape.
+        if ((nativeMessage->message == WM_KEYDOWN || nativeMessage->message == WM_SYSKEYDOWN) &&
+            nativeMessage->wParam == VK_ESCAPE)
+            window.endWindowShake(true);
 
         if (nativeMessage->message == WM_GETDPISCALEDSIZE &&
             window.m_nativeGeometryController != nullptr) {
@@ -229,16 +205,6 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
             }
         }
 
-        if ((nativeMessage->message == WM_NCLBUTTONDOWN ||
-             nativeMessage->message == WM_NCLBUTTONDBLCLK) &&
-            window.m_selectionController && window.m_selectionController->selectedCount() > 0 &&
-            !window.m_selectionController->isSelectable(&window) &&
-            (GetKeyState(VK_CONTROL) & 0x8000) == 0) {
-            // Excluded modes keep their native caption/resize behavior. Their
-            // plain press still clears the selection before USER32 starts it.
-            window.m_selectionController->clearSelection();
-        }
-
         if (window.m_lockedMode) {
             if (nativeMessage->message == WM_NCHITTEST) {
                 window.clearWindowDragCursor();
@@ -270,9 +236,8 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
             }
         }
 
-        // The draggable image and resize frame are non-client regions, so Qt's
-        // widget Enter/Leave events alone do not cover them. Arm non-client
-        // leave tracking after Qt dispatch, which may replace the registration.
+        // A system move can still deliver non-client pointer messages. Re-arm its leave
+        // tracking after Qt dispatch, which may replace the registration.
         const UINT pointerMessage = nativeMessage->message;
         if (pointerMessage == WM_NCMOUSEMOVE) {
             window.m_nonClientPointerInside = true;
@@ -308,9 +273,11 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
             window.m_hideToTop->refreshPointer();
         }
 
-        const bool automaticButtonRelease = nativeMessage->message == WM_CAPTURECHANGED &&
-                                            nativeMessage->lParam == 0 &&
-                                            (GetKeyState(VK_LBUTTON) & 0x8000) == 0;
+        const bool automaticButtonRelease =
+            nativeMessage->message == WM_CAPTURECHANGED && nativeMessage->lParam == 0 &&
+            ((GetKeyState(VK_LBUTTON) | GetKeyState(VK_RBUTTON) | GetKeyState(VK_MBUTTON) |
+              GetKeyState(VK_XBUTTON1) | GetKeyState(VK_XBUTTON2)) &
+             0x8000) == 0;
         // Qt and USER32 release capture while handing off a held-button drag.
         // A plain click can instead end USER32's pre-move tracking without
         // WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE or a button-up reaching this window.
@@ -319,8 +286,10 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
             nativeMessage->message == WM_CAPTURECHANGED && nativeMessage->lParam == 0 &&
             !automaticButtonRelease && !window.m_auxiliaryWindowInteractionActive &&
             window.m_nativeGeometryController != nullptr &&
-            window.m_nativeGeometryController->phase() ==
-                ScreenshotPinnedNativeGeometryController::Phase::MovePending;
+            (window.m_nativeGeometryController->phase() ==
+                 ScreenshotPinnedNativeGeometryController::Phase::MovePending ||
+             window.m_nativeGeometryController->phase() ==
+                 ScreenshotPinnedNativeGeometryController::Phase::Moving);
         const bool moveCancelled = window.m_windowDragActive && !pendingSystemMoveHandoff &&
                                    (nativeMessage->message == WM_CANCELMODE ||
                                     (nativeMessage->message == WM_CAPTURECHANGED &&
@@ -330,6 +299,8 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
         const bool captureLost = nativeMessage->message == WM_CANCELMODE ||
                                  (nativeMessage->message == WM_CAPTURECHANGED &&
                                   reinterpret_cast<HWND>(nativeMessage->lParam) != pinnedHwnd);
+        if (captureLost && !automaticButtonRelease && !window.m_startingMouseDrag)
+            window.cancelMouseOperation();
         // Qt releases its automatic capture before dispatching the button-up
         // event. Keep a pending click alive for that release; explicit shared
         // geometry owns capture until its transaction has ended instead.
@@ -337,18 +308,19 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
             window.m_recognitionContent->lineBoxSelectionActive()) {
             window.m_recognitionContent->cancelLineBoxSelection();
         }
-        if (captureLost && (!automaticButtonRelease || window.m_selectionGeometryActive) &&
+        if (captureLost && !automaticButtonRelease && !window.m_startingMouseDrag &&
             window.m_selectionController &&
             window.m_selectionController->cancelPointerInteraction(&window)) {
             return false;
         }
-        if (window.m_interactionPlacement && captureLost) {
+        if (window.m_interactionPlacement && captureLost && !automaticButtonRelease &&
+            !window.m_startingMouseDrag) {
             window.endControlledInteraction(true);
-        } else if (moveCancelled || resizeCancelled) {
+        } else if (!window.m_interactionPlacement && (moveCancelled || resizeCancelled)) {
             static_cast<void>(window.finishNativeGeometryInteraction());
             window.m_systemSizingActive = false;
             if (window.m_windowDragActive) {
-                window.finishWindowMove();
+                window.finishWindowMove(!automaticButtonRelease);
             }
             if (window.m_editController != nullptr) {
                 window.m_editController->endTemporaryResizeWindowTool();
@@ -408,6 +380,15 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
             const unsigned int dpi = LOWORD(nativeMessage->wParam);
             if (dpi > 0)
                 window.m_windowsNativeDpi = dpi;
+            // Discard partial legs immediately, before Qt updates the window's QScreen.
+            // A recognized shake remains latched across the display transition.
+            if (window.m_shakeGesture && window.m_shakeGesture->active &&
+                !window.m_shakeGesture->detector.triggered()) {
+                if (const auto cursor = window.physicalCursorPosition())
+                    window.beginWindowShake(QPointF(*cursor), true);
+                else
+                    window.endWindowShake(true);
+            }
             auto* suggestedRect = pointerFromLParam<RECT>(nativeMessage->lParam);
             if (window.m_platform->isMinimized()) {
                 // An iconic suggestion must not become content geometry. Qt still
@@ -448,9 +429,16 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
             const QSize baseline = window.orientedInitialWindowSize();
             auto* limits = pointerFromLParam<MINMAXINFO>(nativeMessage->lParam);
             if (limits != nullptr && baseline.isValid() && !baseline.isEmpty()) {
-                const QSize minimumSize = physicalSizeAtScale(baseline, kMinimumScalePercent);
+                const QSize minimumSize =
+                    window.m_cropRect ? snow_shot::presentation::pinnedOuterSize(QSize(1, 1))
+                                      : physicalSizeAtScale(baseline, kMinimumScalePercent);
                 const QSize maximumSize =
-                    physicalSizeAtScale(baseline, kMaximumScalePercent).expandedTo(minimumSize);
+                    physicalSizeAtScale(window.m_cropRect
+                                            ? window.m_initialWindowSize.expandedTo(
+                                                  window.m_initialWindowSize.transposed())
+                                            : baseline,
+                                        kMaximumScalePercent)
+                        .expandedTo(minimumSize);
                 const auto trackLimits = resize_geometry::trackSizeLimits(
                     minimumSize, maximumSize,
                     window.m_nativeGeometryController->committedGeometry().size(),
@@ -466,7 +454,8 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
             }
         }
 
-        if (window.m_interactionResizeHandle && nativeMessage->message == WM_NCHITTEST) {
+        if ((window.m_interactionResizeHandle || window.m_cropSelectionOrigin) &&
+            nativeMessage->message == WM_NCHITTEST) {
             if (result)
                 *result = HTCLIENT;
             return true;
@@ -492,140 +481,16 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
         }
 
         if (nativeMessage->message == WM_NCHITTEST) {
-            if (window.m_recognitionContent != nullptr &&
-                window.m_recognitionContent->lineBoxSelectionActive()) {
-                window.clearWindowDragCursor();
-                if (result)
-                    *result = HTCLIENT;
-                return true;
-            }
-            int hitTest = HTCLIENT;
-            const Qt::KeyboardModifiers pointerModifiers = modifiers;
-            const QRect nativeGeometry =
-                native::currentClientGeometry(reinterpret_cast<WId>(pinnedHwnd));
-            const QPoint screenPosition(GET_X_LPARAM(nativeMessage->lParam),
-                                        GET_Y_LPARAM(nativeMessage->lParam));
-            const ScreenshotPinnedGeometryMapping mapping(nativeGeometry, window.size(),
-                                                          window.devicePixelRatioF());
-            const QPoint selectionPosition = mapping.localPosition(screenPosition).toPoint();
-            if (window.m_selectionController && window.m_selectionController->routesPointerToClient(
-                                                    window, selectionPosition, pointerModifiers)) {
-                // A click may clear/toggle selection. Keep the initial press in
-                // Qt until its drag threshold has chosen a geometry/export gesture.
-                if (!window.m_selectionGeometryActive)
-                    window.updateWindowDragCursor(selectionPosition, pointerModifiers);
-                if (result)
-                    *result = HTCLIENT;
-                return true;
-            }
-            if (window.interactiveResizingEnabled() && nativeGeometry.isValid() &&
-                !nativeGeometry.isEmpty()) {
-                if (const auto handle =
-                        window.resizeHandleAt(mapping.localPosition(screenPosition))) {
-                    constexpr int hits[] = {HTTOPLEFT,     HTTOP,    HTTOPRIGHT,   HTRIGHT,
-                                            HTBOTTOMRIGHT, HTBOTTOM, HTBOTTOMLEFT, HTLEFT};
-                    hitTest = hits[*handle];
-                }
-
-                if (hitTest == HTCLIENT) {
-                    const QPoint clientPosition = mapping.localPosition(screenPosition).toPoint();
-                    if (window.windowMoveEnabledForPointer(clientPosition, pointerModifiers) &&
-                        !window.m_geometryAnimating) {
-                        hitTest = HTCAPTION;
-                    }
-                }
-            } else if (window.windowDragEnabled()) {
-                if (nativeGeometry.isValid() && !nativeGeometry.isEmpty()) {
-                    const QPoint clientPosition = mapping.localPosition(screenPosition).toPoint();
-                    if (window.windowMoveEnabledForPointer(clientPosition, pointerModifiers)) {
-                        hitTest = HTCAPTION;
-                    }
-                }
-            }
-            // Cursor ownership follows the interaction area. Ctrl only changes
-            // native input routing so Qt can start an export drag; clearing the
-            // host cursor for that client route would make every following Qt
-            // mouse move restore it, alternating the cursor on each movement.
-            if (hitTest == HTCAPTION) {
-                window.setWindowDragCursor(window.m_windowDragActive ? Qt::ClosedHandCursor
-                                                                     : Qt::OpenHandCursor);
-            } else if (!window.m_windowDragActive) {
-                window.clearWindowDragCursor();
-            }
-            if (hitTest == HTCAPTION && pointerModifiers.testFlag(Qt::ControlModifier) &&
-                window.exportDragEnabledAt(mapping.localPosition(screenPosition).toPoint(),
-                                           pointerModifiers)) {
-                hitTest = HTCLIENT;
-            }
-            if (result != nullptr) {
-                *result = hitTest;
-            }
-            return true;
-        }
-
-        if (nativeMessage->message == WM_NCLBUTTONDBLCLK && nativeMessage->wParam == HTCAPTION) {
+            // A synthetic caption starts USER32 movement before Qt can distinguish a
+            // click from a drag. The window owns that decision for every button.
             const QPoint nativePosition(GET_X_LPARAM(nativeMessage->lParam),
                                         GET_Y_LPARAM(nativeMessage->lParam));
-            const QRect nativeGeometry = window.currentNativeGeometry();
-            if (nativeGeometry.isValid() && !nativeGeometry.isEmpty()) {
-                const ScreenshotPinnedGeometryMapping mapping(nativeGeometry, window.size(),
-                                                              window.devicePixelRatioF());
-                const QPoint position = mapping.localPosition(nativePosition).toPoint();
-                if ((GetKeyState(VK_MENU) & 0x8000) &&
-                    window.windowDragEnabledAt(position, Qt::AltModifier)) {
-                    static_cast<void>(window.startWindowMove());
-                } else {
-                    static_cast<void>(window.handleDoubleClick(position));
-                }
-            }
-            // The image is a synthetic caption. Never let USER32 maximize it,
-            // including when the configured action is None or dragging is disabled.
-            if (result != nullptr) {
-                *result = 0;
-            }
-            return true;
-        }
-
-        if ((nativeMessage->message == WM_NCMBUTTONDOWN ||
-             nativeMessage->message == WM_NCMBUTTONDBLCLK) &&
-            nativeMessage->wParam == HTCAPTION) {
-            const QPoint nativePosition(GET_X_LPARAM(nativeMessage->lParam),
-                                        GET_Y_LPARAM(nativeMessage->lParam));
-            const QRect nativeGeometry = window.currentNativeGeometry();
-            if (nativeGeometry.isValid() && !nativeGeometry.isEmpty()) {
-                const ScreenshotPinnedGeometryMapping mapping(nativeGeometry, window.size(),
-                                                              window.devicePixelRatioF());
-                const QPoint position = mapping.localPosition(nativePosition).toPoint();
-                static_cast<void>(window.handleMiddleClick(position));
-            }
-            // Consume the synthetic caption press so Qt cannot dispatch it again.
-            if (result != nullptr) {
-                *result = 0;
-            }
-            return true;
-        }
-
-        if (nativeMessage->message == WM_NCRBUTTONDOWN && nativeMessage->wParam == HTCAPTION) {
-            // The image surface is a synthetic native caption. Suppress the
-            // default half of the non-client context interaction.
-            if (result != nullptr) {
-                *result = 0;
-            }
-            return true;
-        }
-
-        if (nativeMessage->message == WM_NCRBUTTONUP) {
-            // Ordinary pinned content is exposed as HTCAPTION so Windows can
-            // provide native dragging. That turns right-clicks into
-            // non-client messages, bypassing Qt's QContextMenuEvent path. The
-            // message point is in native pixels, while QMenu expects Qt global
-            // coordinates.
-            const QPoint nativePosition(GET_X_LPARAM(nativeMessage->lParam),
-                                        GET_Y_LPARAM(nativeMessage->lParam));
-            window.showContextMenu(window.globalPositionForNativePosition(nativePosition));
-            if (result != nullptr) {
-                *result = 0;
-            }
+            const ScreenshotPinnedGeometryMapping mapping(
+                window.currentNativeGeometry(), window.size(), window.devicePixelRatioF());
+            if (!window.m_windowDragActive && !window.m_systemSizingActive)
+                window.updateWindowDragCursor(mapping.localPosition(nativePosition), modifiers);
+            if (result)
+                *result = HTCLIENT;
             return true;
         }
 
@@ -641,31 +506,6 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
             window.endAuxiliaryWindowInteraction();
         }
 
-        if (nativeMessage->message == WM_NCLBUTTONDOWN) {
-            QWindow* handle = window.windowHandle();
-            const Qt::Edges edges =
-                resizeEdgesForNativeHitTest(static_cast<LRESULT>(nativeMessage->wParam));
-            bool started = false;
-            if (handle != nullptr && edges != Qt::Edges() && window.interactiveResizingEnabled()) {
-                resize_geometry::DragHandle dragHandle = resize_geometry::DragHandle::BottomRight;
-                if (dragHandleForHitTest(static_cast<LRESULT>(nativeMessage->wParam),
-                                         &dragHandle)) {
-                    started = window.beginControlledInteraction(QCursor::pos(), int(dragHandle));
-                }
-            } else if (handle != nullptr && nativeMessage->wParam == HTCAPTION &&
-                       window.windowDragEnabled()) {
-                started = window.startWindowMove();
-            }
-            if (!started && window.m_nativeGeometryController != nullptr)
-                window.m_nativeGeometryController->cancelPendingInteraction();
-            if (started) {
-                if (result != nullptr) {
-                    *result = 0;
-                }
-                return true;
-            }
-        }
-
         if (nativeMessage->message == WM_ENTERSIZEMOVE) {
             window.stopAttentionShake();
             window.beginAuxiliaryWindowInteraction();
@@ -677,19 +517,28 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
                     window.m_systemSizingActive = true;
                 }
             }
+            // startSystemMove posts a request; USER32 can enter its move loop much later.
+            // Measure gesture legs from actual drag ownership, retaining the press-time opt-in.
+            if (window.m_shakeGesture && window.m_shakeGesture->active) {
+                if (const auto cursor = window.physicalCursorPosition())
+                    window.beginWindowShake(QPointF(*cursor), true);
+                else
+                    window.endWindowShake(true);
+            }
         }
 
         if (nativeMessage->message == WM_MOVING && window.m_nativeGeometryController != nullptr) {
             auto* proposedNativeRect = pointerFromLParam<RECT>(nativeMessage->lParam);
-            POINT cursor{};
-            if (proposedNativeRect != nullptr && GetCursorPos(&cursor) != FALSE) {
+            const auto cursor = window.physicalCursorPosition();
+            if (proposedNativeRect != nullptr && cursor) {
                 const QRect target = window.m_nativeGeometryController->updateMove(
-                    qRectFromNativeRect(*proposedNativeRect), QPoint(cursor.x, cursor.y));
+                    qRectFromNativeRect(*proposedNativeRect), *cursor);
                 if (target.isValid() && !target.isEmpty()) {
                     if (target != window.m_nativeGeometryController->committedGeometry()) {
                         window.exitHideToTop();
                     }
                     writeNativeRect(target, proposedNativeRect);
+                    window.sampleWindowShake(QPointF(*cursor));
                     if (result != nullptr) {
                         *result = TRUE;
                     }
@@ -741,6 +590,12 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
             window.endAuxiliaryWindowInteraction();
         }
 
+        if (nativeMessage->message == WM_WINDOWPOSCHANGED && window.m_platform &&
+            window.m_platform->stackingChanged) {
+            const auto* position = pointerFromLParam<WINDOWPOS>(nativeMessage->lParam);
+            if (position && !(position->flags & SWP_NOZORDER))
+                window.m_platform->stackingChanged();
+        }
         if (nativeMessage->message == WM_WINDOWPOSCHANGED &&
             window.m_nativeGeometryController != nullptr && window.m_presented) {
             window.handleNativeGeometryObservation();

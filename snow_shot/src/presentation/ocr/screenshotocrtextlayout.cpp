@@ -6,23 +6,36 @@
 #include <QRawFont>
 #include <QTextBoundaryFinder>
 #include <QTextOption>
+#include <QStringView>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <tuple>
+#include <utility>
 
 namespace {
 constexpr qreal kOcrTextInkSafetyMargin = 1.0;
 constexpr int kOcrTextLayoutMinPixelSize = 32;
-constexpr qreal kOcrTextCrossAxisScale = 0.9;
 constexpr qreal kOcrSourceRowMinimumScale = 0.65;
-constexpr qreal kOcrSourceRowMinimumWidthFill = 0.75;
-constexpr qreal kOcrSourceRowMaximumSpacingEm = 0.5;
+constexpr qreal kQtTextSpacingStep = 1.0 / 64.0;
+constexpr int kSmartMergeShapingPixelSize = 128;
+constexpr qreal kCompactGapEm = 0.2;
+// QTextLine uses QFIXED_MAX for its maximum line width.
+constexpr qreal kQtTextWidthLimit = std::numeric_limits<int>::max() / 256;
 qreal edgeLength(const QPointF& first, const QPointF& second) {
     return std::hypot(second.x() - first.x(), second.y() - first.y());
 }
 
-QPolygonF mappedQuad(const QPolygonF& quad, const QTransform& transform) {
-    return transform.map(quad);
+QSizeF quadSize(const QPolygonF& quad) {
+    if (quad.size() != 4)
+        return {};
+    return {(edgeLength(quad[0], quad[1]) + edgeLength(quad[3], quad[2])) / 2,
+            (edgeLength(quad[0], quad[3]) + edgeLength(quad[1], quad[2])) / 2};
+}
+
+qreal crossAxis(const QSizeF& size, ScreenshotOcrTextDirection direction) {
+    return direction == ScreenshotOcrTextDirection::Vertical ? size.width() : size.height();
 }
 
 QRectF unitedValidBounds(const QRectF& current, const QRectF& candidate, bool* hasBounds) {
@@ -36,7 +49,7 @@ QRectF unitedValidBounds(const QRectF& current, const QRectF& candidate, bool* h
     return current.united(candidate);
 }
 
-QRectF glyphRunInkBounds(const QGlyphRun& run) {
+QRectF glyphRunInkBounds(const QGlyphRun& run, qreal* tallestGlyph = nullptr) {
     // Logical run bounds include font metrics padding. Raw glyph bounds are
     // the painted ink authority, including bearings and variable-font shapes.
     const QRawFont rawFont = run.rawFont();
@@ -49,9 +62,12 @@ QRectF glyphRunInkBounds(const QGlyphRun& run) {
         for (qsizetype index = 0; index < count; ++index) {
             const QRectF glyphBounds =
                 rawFont.boundingRect(glyphIndexes.at(index)).translated(positions.at(index));
+            if (tallestGlyph && glyphBounds.isValid() && !glyphBounds.isEmpty())
+                *tallestGlyph = std::max(*tallestGlyph, glyphBounds.height());
             bounds = unitedValidBounds(bounds, glyphBounds, &hasBounds);
         }
-        if (hasBounds) {
+        // A shaped run of spaces has advance but no ink, including between fallback fonts.
+        if (count > 0) {
             return bounds;
         }
     }
@@ -60,7 +76,7 @@ QRectF glyphRunInkBounds(const QGlyphRun& run) {
     return runBounds.isValid() && !runBounds.isEmpty() ? runBounds : QRectF();
 }
 
-QRectF textLayoutInkBounds(const QTextLayout& layout) {
+template <typename Layout> QRectF textLayoutInkBounds(const Layout& layout) {
     QRectF bounds;
     bool hasBounds = false;
     for (const QGlyphRun& run : layout.glyphRuns()) {
@@ -96,49 +112,68 @@ QVector<int> graphemeBoundaries(const QString& text) {
     return boundaries;
 }
 
-QVector<QRectF> normalizedOcrSourceRows(const ScreenshotOcrLine& line) {
+QVector<QRectF> normalizedOcrSourceRows(const ScreenshotOcrLine& line, QVector<QColor>* rowColors) {
     if (!line.paragraph || line.direction != ScreenshotOcrTextDirection::Horizontal ||
         line.sourceLineQuads.size() < 2 || line.quad.size() != 4) {
         return {};
     }
-    const QRectF block = line.quad.boundingRect();
-    if (!block.isValid() || !std::isfinite(block.width()) || !std::isfinite(block.height())) {
+    const QPolygonF normalizedQuad({QPointF(0, 0), QPointF(1, 0), QPointF(1, 1), QPointF(0, 1)});
+    QTransform toNormalized;
+    if (!QTransform::quadToQuad(line.quad, normalizedQuad, toNormalized)) {
         return {};
     }
-    QVector<QRectF> boxes;
-    for (const auto& quad : line.sourceLineQuads) {
+    const QRectF block(0, 0, 1, 1);
+    struct SourceBox {
+        QRectF bounds;
+        QColor color;
+    };
+    QVector<SourceBox> boxes;
+    const bool hasColors = line.sourceLineTextColors.size() == line.sourceLineQuads.size();
+    for (qsizetype i = 0; i < line.sourceLineQuads.size(); ++i) {
+        const auto& quad = line.sourceLineQuads[i];
         if (quad.size() != 4 || std::any_of(quad.begin(), quad.end(), [](const QPointF& point) {
                 return !std::isfinite(point.x()) || !std::isfinite(point.y());
             })) {
             return {};
         }
-        const QRectF bounds = quad.boundingRect();
-        if (!bounds.isValid() || !block.contains(bounds) ||
-            std::abs(quad[0].y() - quad[1].y()) > bounds.height() * 0.1) {
+        const auto localQuad = toNormalized.map(quad);
+        const QRectF bounds = localQuad.boundingRect();
+        if (!bounds.isValid() || !std::isfinite(bounds.width()) ||
+            !std::isfinite(bounds.height()) ||
+            !block.adjusted(-0.000001, -0.000001, 0.000001, 0.000001).contains(bounds) ||
+            std::abs(localQuad[0].y() - localQuad[1].y()) > bounds.height() * 0.1) {
             return {};
         }
-        boxes.push_back(bounds);
+        boxes.push_back(
+            {bounds.intersected(block), hasColors ? line.sourceLineTextColors[i] : QColor()});
     }
-    std::stable_sort(boxes.begin(), boxes.end(), [](const QRectF& a, const QRectF& b) {
-        return a.center().y() < b.center().y();
+    std::stable_sort(boxes.begin(), boxes.end(), [](const SourceBox& a, const SourceBox& b) {
+        return a.bounds.center().y() < b.bounds.center().y();
     });
     QVector<QRectF> rows;
-    for (const auto& box : boxes) {
+    QVector<QColor> colors;
+    qreal colorArea = 0;
+    for (const auto& entry : boxes) {
+        const auto& box = entry.bounds;
+        const qreal area = box.width() * box.height();
         // OCR may split one visual row into several word boxes. Count the row only once.
         if (!rows.isEmpty() && std::abs(rows.back().center().y() - box.center().y()) <=
                                    std::min(rows.back().height(), box.height()) * 0.4) {
             rows.back() = rows.back().united(box);
+            if (entry.color.isValid() && area > colorArea) {
+                colors.back() = entry.color;
+                colorArea = area;
+            }
         } else {
             if (!rows.isEmpty() && box.top() < rows.back().bottom()) {
                 return {};
             }
             rows.push_back(box);
+            colors.push_back(entry.color);
+            colorArea = entry.color.isValid() ? area : 0;
         }
     }
-    for (auto& row : rows) {
-        row = QRectF((row.x() - block.x()) / block.width(), (row.y() - block.y()) / block.height(),
-                     row.width() / block.width(), row.height() / block.height());
-    }
+    *rowColors = std::move(colors);
     return rows;
 }
 
@@ -162,6 +197,277 @@ std::unique_ptr<QTextLayout> createSingleLineLayout(const QString& text, const Q
     return layout;
 }
 
+std::unique_ptr<QTextLayout> createWrappedLayout(const QString& text, const QFont& font,
+                                                 qreal width, qreal firstLineIndent = 0,
+                                                 qreal lineAdvance = 0) {
+    auto layout = std::make_unique<QTextLayout>(text, font);
+    QTextOption option;
+    option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+    option.setUseDesignMetrics(true);
+    layout->setTextOption(option);
+    layout->beginLayout();
+    qreal y = 0;
+    while (true) {
+        auto line = layout->createLine();
+        if (!line.isValid())
+            break;
+        const qreal indent = line.lineNumber() == 0 ? firstLineIndent : 0;
+        line.setLineWidth(std::max<qreal>(1, width - indent));
+        line.setPosition(QPointF(indent, y));
+        y += std::max(line.height(), lineAdvance);
+    }
+    layout->endLayout();
+    return layout;
+}
+
+bool isHardLineBreak(QChar character) {
+    return character == u'\n' || character == u'\r' || character == QChar::LineSeparator ||
+           character == QChar::ParagraphSeparator;
+}
+
+QString translationDisplayText(const QString& text) {
+    QString display = text;
+    for (qsizetype index = 0; index < text.size(); ++index) {
+        if (!isHardLineBreak(text[index]) || text[index] == QChar::LineSeparator)
+            continue;
+        // QTextLayout recognizes U+2028. Keep UTF-16 offsets for selection, including CRLF.
+        const bool crlf =
+            text[index] == u'\r' && index + 1 < text.size() && text[index + 1] == u'\n';
+        display[index] = crlf ? QChar(0x2060) : QChar(QChar::LineSeparator);
+    }
+    return display;
+}
+
+bool hasVisibleCharacters(QStringView text) {
+    return std::ranges::any_of(text, [](QChar character) {
+        return !character.isSpace() && character.category() != QChar::Other_Format;
+    });
+}
+
+QString smartMergeDisplayText(const QString& text) {
+    QString display = translationDisplayText(text);
+    const QChar separator(QChar::LineSeparator);
+    const QChar invisible(0x2060);
+    qsizetype start = 0;
+    while (start < display.size()) {
+        const qsizetype separatorIndex = display.indexOf(separator, start);
+        const qsizetype end = separatorIndex < 0 ? display.size() : separatorIndex;
+        // Keep a whitespace-only source row to one blank row even if it contains long tabs.
+        if (!hasVisibleCharacters(QStringView(display).sliced(start, end - start)))
+            std::fill(display.begin() + start, display.begin() + end, invisible);
+        start = end + 1;
+    }
+    if (display.endsWith(separator))
+        display.append(invisible); // Materialize the blank row after a trailing break.
+    return display;
+}
+
+struct ReflowRow {
+    QRectF ink;
+    qreal height;
+    int length;
+};
+
+qreal median(QVector<qreal> samples) {
+    if (samples.isEmpty())
+        return 0;
+    std::sort(samples.begin(), samples.end());
+    return (samples[(samples.size() - 1) / 2] + samples[samples.size() / 2]) / 2;
+}
+
+struct TrackInk {
+    qreal offset; // Leading ink edge relative to the shared typographic center.
+    qreal extent;
+};
+
+struct WeightedMetric {
+    qreal value;
+    qreal extent;
+};
+
+qreal medianByExtent(QVector<WeightedMetric>& samples) {
+    if (samples.isEmpty())
+        return 0;
+    std::ranges::sort(samples, {}, &WeightedMetric::value);
+    qreal total = 0;
+    for (const auto& sample : samples)
+        total += sample.extent;
+    qreal cumulative = 0;
+    for (qsizetype i = 0; i + 1 < samples.size(); ++i) {
+        cumulative += samples[i].extent;
+        if (cumulative == total / 2)
+            return (samples[i].value + samples[i + 1].value) / 2;
+        if (cumulative > total / 2)
+            return samples[i].value;
+    }
+    return samples.last().value;
+}
+
+// Work along the paragraph's cross axis, in shaping coordinates. Recover the actual OCR
+// centers while the text fits the original rows/columns and its typical advance after overflow.
+QVector<qreal> positionTracks(const QVector<TrackInk>& tracks,
+                              const ScreenshotOcrTextLayout::SmartMergeLayout& geometry,
+                              qreal scale, qreal available, qreal naturalAdvance, qreal gap,
+                              qsizetype firstCenter = 0) {
+    const bool anchored = tracks.size() <= geometry.sourceCenters.size();
+    const qreal advance =
+        geometry.sourceAdvance > 0 ? geometry.sourceAdvance / scale : naturalAdvance;
+    const auto desiredStart = [&](qsizetype i) {
+        if (!anchored)
+            return qreal(i) * advance + tracks[i].offset;
+        return std::clamp(geometry.sourceCenters[firstCenter + i] / scale + tracks[i].offset, 0.0,
+                          std::max<qreal>(0, available - tracks[i].extent));
+    };
+    QVector<qreal> starts(tracks.size(), 0);
+    qreal compact = tracks.first().extent;
+    qreal extra = 0;
+    for (qsizetype i = 1; i < tracks.size(); ++i) {
+        const qreal minimum = tracks[i - 1].extent + gap;
+        starts[i] = std::max<qreal>(0, desiredStart(i) - desiredStart(i - 1) - minimum);
+        compact += tracks[i].extent + gap;
+        extra += starts[i];
+    }
+    const qreal spare = std::max<qreal>(0, available - compact);
+    const qreal fraction = extra > spare ? spare / extra : 1;
+    const qreal margin = std::max<qreal>(0, spare - fraction * extra);
+    starts[0] = anchored ? std::clamp(desiredStart(0), 0.0, margin) : margin / 2;
+    for (qsizetype i = 1; i < tracks.size(); ++i)
+        starts[i] = starts[i - 1] + tracks[i - 1].extent + gap + fraction * starts[i];
+    return starts;
+}
+
+qreal compactTrackGap(const ScreenshotOcrTextLayout::SmartMergeLayout& geometry, qreal em,
+                      qreal scale) {
+    const qreal gap = kCompactGapEm * em;
+    return geometry.sourceAdvance > 0
+               ? std::clamp((geometry.sourceAdvance - geometry.sourceInkThickness) / scale, 0.0,
+                            gap)
+               : gap;
+}
+
+bool wrapSmartMergeText(QTextLayout& layout, int widthSteps,
+                        const QVector<ReflowRow>* expected = nullptr) {
+    bool matches = true;
+    layout.beginLayout();
+    for (auto line = layout.createLine(); line.isValid(); line = layout.createLine()) {
+        line.setLineWidth(widthSteps * kQtTextSpacingStep);
+        const int index = line.lineNumber();
+        if (expected &&
+            (index >= expected->size() || line.textLength() != expected->at(index).length)) {
+            matches = false;
+            break;
+        }
+    }
+    layout.endLayout();
+    return matches && (!expected || layout.lineCount() == expected->size());
+}
+
+QVector<ReflowRow> measureReflowRows(const QTextLayout& layout) {
+    QVector<ReflowRow> rows;
+    const QString text = layout.text();
+    const qreal blankHeight = QFontMetricsF(layout.font()).height();
+    for (int i = 0; i < layout.lineCount(); ++i) {
+        const auto line = layout.lineAt(i);
+        const auto characters = QStringView(text).mid(line.textStart(), line.textLength());
+        const auto ink = hasVisibleCharacters(characters) ? textLayoutInkBounds(line) : QRectF();
+        rows.push_back({ink, ink.isValid() ? ink.height() : blankHeight, line.textLength()});
+    }
+    return rows;
+}
+
+qreal fitHorizontalReflow(QTextLayout& layout,
+                          const ScreenshotOcrTextLayout::SmartMergeLayout& geometry,
+                          QVector<QRectF>& rowBounds) {
+    const QSizeF box = geometry.box;
+    const qreal em = layout.font().pixelSize();
+    constexpr int maxSteps = static_cast<int>(kQtTextWidthLimit / kQtTextSpacingStep);
+    const auto widthStepsAt = [&](qreal scale) {
+        return static_cast<int>(std::clamp(box.width() / scale / kQtTextSpacingStep, 1.0,
+                                           static_cast<qreal>(maxSteps)));
+    };
+    qreal upperScale;
+    if (geometry.sourceFontSize) {
+        // Equal font sizes can have different ink heights across scripts.
+        upperScale = *geometry.sourceFontSize / em;
+    } else {
+        wrapSmartMergeText(layout, maxSteps);
+        qreal tallestGlyph = 0;
+        for (const auto& run : layout.glyphRuns())
+            glyphRunInkBounds(run, &tallestGlyph);
+        upperScale = tallestGlyph > 0 ? geometry.sourceInkThickness / tallestGlyph
+                                      : box.height() / QFontMetricsF(layout.font()).height();
+    }
+    const qreal gap = compactTrackGap(geometry, em, upperScale);
+
+    int widthSteps = widthStepsAt(upperScale);
+    for (;;) {
+        wrapSmartMergeText(layout, widthSteps);
+        const auto rows = measureReflowRows(layout);
+        if (rows.isEmpty())
+            return 0;
+        qreal height = gap * (layout.lineCount() - 1);
+        qreal widest = 0;
+        qreal tallest = 0;
+        for (const auto& row : rows) {
+            height += row.height;
+            widest = std::max(widest, row.ink.width());
+            tallest = std::max(tallest, row.ink.height());
+        }
+        qreal scale =
+            std::min({upperScale, box.height() / height,
+                      widthSteps == maxSteps ? upperScale
+                                             : box.width() / (widthSteps * kQtTextSpacingStep)});
+        if (widest > 0)
+            scale = std::min(scale, box.width() / widest);
+        if (!geometry.sourceFontSize && tallest > 0)
+            scale = std::min(scale, geometry.sourceInkThickness / tallest);
+
+        const int targetSteps = widthStepsAt(scale);
+        if (targetSteps > widthSteps && !wrapSmartMergeText(layout, targetSteps, &rows)) {
+            // A changed wrap can fit at a larger size than the current row heights allow.
+            // Visit the first changed wrap before reducing to the current fit.
+            int low = widthSteps;
+            int high = targetSteps;
+            while (high - low > 1) {
+                const int mid = low + (high - low) / 2;
+                if (wrapSmartMergeText(layout, mid, &rows))
+                    low = mid;
+                else
+                    high = mid;
+            }
+            widthSteps = high;
+            continue;
+        }
+
+        const qreal width = box.width() / scale;
+        // Center the shared baseline envelope on each source row. Short glyphs such as
+        // punctuation then keep their natural position relative to the other lines.
+        QRectF envelope;
+        for (int i = 0; i < rows.size(); ++i)
+            envelope = envelope.united(rows[i].ink.translated(0, -layout.lineAt(i).ascent()));
+        QVector<TrackInk> tracks;
+        for (int i = 0; i < rows.size(); ++i) {
+            const auto& row = rows[i];
+            const qreal offset = row.ink.isValid() ? row.ink.top() - layout.lineAt(i).ascent() -
+                                                         envelope.center().y()
+                                                   : -row.height / 2;
+            tracks.push_back({offset, row.height});
+        }
+        const auto tops = positionTracks(tracks, geometry, scale, box.height() / scale,
+                                         QFontMetricsF(layout.font()).lineSpacing(), gap);
+        for (int i = 0; i < layout.lineCount(); ++i) {
+            const auto& row = rows[i];
+            const qreal spare = width - row.ink.width();
+            const qreal left = geometry.horizontalAlignment == Qt::AlignRight     ? spare
+                               : geometry.horizontalAlignment == Qt::AlignHCenter ? spare / 2
+                                                                                  : 0;
+            layout.lineAt(i).setPosition({left - row.ink.left(), tops[i] - row.ink.top()});
+            rowBounds.push_back({0, tops[i], width, row.height});
+        }
+        return scale;
+    }
+}
+
 struct MeasuredSingleLineLayout {
     std::unique_ptr<QTextLayout> layout;
     QTextLine line;
@@ -173,7 +479,8 @@ MeasuredSingleLineLayout createMeasuredSingleLineLayout(const QString& text, con
     measured.layout = createSingleLineLayout(text, font, &measured.line);
     measured.visualBounds = textLayoutInkBounds(*measured.layout);
     if (!measured.visualBounds.isValid() || measured.visualBounds.isEmpty()) {
-        measured.visualBounds = measured.layout->boundingRect();
+        measured.visualBounds =
+            measured.line.isValid() ? measured.line.naturalTextRect() : QRectF();
     }
     if (!measured.visualBounds.isValid() || measured.visualBounds.isEmpty()) {
         measured.visualBounds = QRectF(0.0, 0.0, 1.0, 1.0);
@@ -183,81 +490,44 @@ MeasuredSingleLineLayout createMeasuredSingleLineLayout(const QString& text, con
     return measured;
 }
 
-MeasuredSingleLineLayout
-createWidthExpandedSingleLineLayout(const QString& text, const QFont& font, qreal targetAspectRatio,
-                                    qreal maximumSpacing = std::numeric_limits<qreal>::max()) {
-    MeasuredSingleLineLayout baseline = createMeasuredSingleLineLayout(text, font);
-    const qreal baselineWidth = baseline.visualBounds.width();
-    const qreal baselineHeight = baseline.visualBounds.height();
-    const QVector<int> boundaries = graphemeBoundaries(text);
-    const int graphemeCount = std::max(0, static_cast<int>(boundaries.size()) - 1);
-    if (graphemeCount < 2 || targetAspectRatio <= 0.0 || baselineHeight <= 0.0 ||
-        baselineWidth / baselineHeight >= targetAspectRatio) {
-        return baseline;
+void expandSourceLine(MeasuredSingleLineLayout& measured, qreal targetWidth) {
+    const qreal naturalWidth = measured.visualBounds.width();
+    if (!(targetWidth > naturalWidth && targetWidth < kQtTextWidthLimit))
+        return;
+
+    const QString text = measured.layout->text();
+    const auto interGraphemeGaps = graphemeBoundaries(text.trimmed()).size() - 2;
+    if (interGraphemeGaps <= 0)
+        return;
+
+    QFont font = measured.layout->font();
+    qreal spacing = (targetWidth - naturalWidth) / static_cast<qreal>(interGraphemeGaps);
+    qreal previousSpacing = 0;
+    qreal previousWidth = naturalWidth;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        spacing = std::floor(spacing / kQtTextSpacingStep) * kQtTextSpacingStep;
+        if (!(spacing >= kQtTextSpacingStep && spacing < kQtTextWidthLimit) ||
+            spacing == previousSpacing)
+            return;
+
+        font.setLetterSpacing(QFont::AbsoluteSpacing, spacing);
+        auto candidate = createMeasuredSingleLineLayout(text, font);
+        const qreal width = candidate.visualBounds.width();
+        if (width > measured.visualBounds.width() && width <= targetWidth &&
+            candidate.visualBounds.top() == measured.visualBounds.top() &&
+            candidate.visualBounds.bottom() == measured.visualBounds.bottom()) {
+            measured = std::move(candidate);
+        }
+
+        // Measure Qt's actual spacing response. Shaping may merge or split graphemes into glyphs.
+        const qreal widthPerSpacing = (width - previousWidth) / (spacing - previousSpacing);
+        if (widthPerSpacing <= 0 ||
+            targetWidth - measured.visualBounds.width() <= widthPerSpacing * kQtTextSpacingStep)
+            return;
+        previousSpacing = spacing;
+        previousWidth = width;
+        spacing += (targetWidth - width) / widthPerSpacing;
     }
-
-    const qreal targetWidth = targetAspectRatio * baselineHeight;
-    const qreal targetExtraWidth = targetWidth - baselineWidth;
-    qreal letterSpacing = targetExtraWidth / static_cast<qreal>(graphemeCount - 1);
-    qreal bestError = targetExtraWidth;
-    MeasuredSingleLineLayout best = std::move(baseline);
-
-    // Absolute letter spacing is nearly linear in Qt's text shaper, but the
-    // number of positioned glyphs can differ from the grapheme count. A small
-    // correction loop handles ligatures and combining sequences without
-    // stretching the glyph outlines themselves.
-    for (int attempt = 0; attempt < 3 && std::isfinite(letterSpacing) && letterSpacing > 0.0;
-         ++attempt) {
-        letterSpacing = std::min(letterSpacing, maximumSpacing);
-        QFont spacedFont = font;
-        spacedFont.setLetterSpacing(QFont::AbsoluteSpacing, letterSpacing);
-        MeasuredSingleLineLayout candidate = createMeasuredSingleLineLayout(text, spacedFont);
-        const qreal candidateWidth = candidate.visualBounds.width();
-        const qreal candidateHeight = candidate.visualBounds.height();
-        const qreal error = std::abs(candidateWidth - targetAspectRatio * candidateHeight);
-        if (error < bestError) {
-            bestError = error;
-            best = std::move(candidate);
-        }
-
-        const qreal measuredExtraWidth = candidateWidth - baselineWidth;
-        if (measuredExtraWidth <= 0.0) {
-            letterSpacing *= 2.0;
-            continue;
-        }
-        const qreal correctedSpacing = letterSpacing * targetExtraWidth / measuredExtraWidth;
-        if (qFuzzyCompare(1.0 + correctedSpacing, 1.0 + letterSpacing)) {
-            break;
-        }
-        letterSpacing = correctedSpacing;
-    }
-    return best;
-}
-
-MeasuredSingleLineLayout createFittedParagraphRow(const QString& text, const QFont& font,
-                                                  qreal targetAspectRatio) {
-    auto measured = createMeasuredSingleLineLayout(text, font);
-    const auto spaces =
-        std::count_if(text.begin(), text.end(), [](QChar c) { return c.isSpace(); });
-    const qreal maximumSpacing = font.pixelSize() * kOcrSourceRowMaximumSpacingEm;
-    if (spaces > 0) {
-        const qreal extra =
-            targetAspectRatio * measured.visualBounds.height() - measured.visualBounds.width();
-        if (extra > 0) {
-            QFont spacedFont = font;
-            spacedFont.setWordSpacing(std::min(maximumSpacing, extra / static_cast<qreal>(spaces)));
-            auto candidate = createMeasuredSingleLineLayout(text, spacedFont);
-            if (candidate.visualBounds.width() > measured.visualBounds.width() &&
-                candidate.visualBounds.width() <=
-                    targetAspectRatio * candidate.visualBounds.height()) {
-                measured = std::move(candidate);
-            }
-        }
-    }
-    // Prefer word spacing where possible, then distribute the remaining difference between
-    // graphemes. Both are bounded; glyph outlines always retain their original proportions.
-    return createWidthExpandedSingleLineLayout(text, measured.layout->font(), targetAspectRatio,
-                                               maximumSpacing);
 }
 
 char32_t verticalPresentationForm(char32_t character) {
@@ -384,38 +654,92 @@ bool quadTransform(const QPolygonF& destination, qreal width, qreal height,
     return QTransform::quadToQuad(source, destination, *outTransform);
 }
 
-QPointF interpolatePoint(const QPointF& first, const QPointF& second, qreal amount) {
-    return first + (second - first) * amount;
-}
-
-QPolygonF ocrTextFitQuad(const QPolygonF& quad, ScreenshotOcrTextDirection direction) {
-    if (quad.size() != 4) {
-        return quad;
+ScreenshotOcrTextLayout::SmartMergeLayout smartMergeGeometry(const ScreenshotOcrLine& line,
+                                                             const QSizeF& box,
+                                                             const QTransform& canvasToBox) {
+    const bool vertical = line.direction == ScreenshotOcrTextDirection::Vertical;
+    const auto center = [vertical](const QRectF& rect) {
+        return vertical ? rect.center().x() : rect.center().y();
+    };
+    const auto thickness = [vertical](const QRectF& rect) {
+        return vertical ? rect.width() : rect.height();
+    };
+    QVector<QRectF> boxes;
+    const QRectF paragraph(QPointF(), box);
+    for (const auto& quad : line.sourceLineQuads) {
+        if (quad.size() != 4)
+            continue;
+        const auto bounds = canvasToBox.map(quad).boundingRect();
+        if (!std::isfinite(bounds.x()) || !std::isfinite(bounds.y()) ||
+            !std::isfinite(bounds.width()) || !std::isfinite(bounds.height()))
+            continue;
+        const auto clipped = bounds.intersected(paragraph);
+        if (clipped.isValid())
+            boxes.push_back(clipped);
     }
-
-    // Keep the text centered while reserving 10% of its cross-axis region as
-    // visual breathing room. The source quad remains unchanged for OCR fills
-    // and hit testing.
-    const qreal inset = (1.0 - kOcrTextCrossAxisScale) / 2.0;
-    if (direction == ScreenshotOcrTextDirection::Vertical) {
-        return QPolygonF({
-            interpolatePoint(quad.at(0), quad.at(1), inset),
-            interpolatePoint(quad.at(1), quad.at(0), inset),
-            interpolatePoint(quad.at(2), quad.at(3), inset),
-            interpolatePoint(quad.at(3), quad.at(2), inset),
-        });
+    std::stable_sort(boxes.begin(), boxes.end(),
+                     [&](const QRectF& a, const QRectF& b) { return center(a) < center(b); });
+    QVector<QRectF> rows;
+    for (const auto& bounds : boxes) {
+        if (!rows.isEmpty() && std::abs(center(rows.back()) - center(bounds)) <=
+                                   0.4 * std::min(thickness(rows.back()), thickness(bounds)))
+            rows.back() = rows.back().united(bounds);
+        else
+            rows.push_back(bounds);
     }
-
-    return QPolygonF({
-        interpolatePoint(quad.at(0), quad.at(3), inset),
-        interpolatePoint(quad.at(1), quad.at(2), inset),
-        interpolatePoint(quad.at(2), quad.at(1), inset),
-        interpolatePoint(quad.at(3), quad.at(0), inset),
-    });
+    qreal total = 0;
+    for (const auto& row : rows)
+        total += thickness(row);
+    const qreal cap = rows.isEmpty() ? thickness(paragraph) : total / qreal(rows.size());
+    auto alignment = Qt::AlignLeft;
+    if (!vertical && rows.size() > 1) {
+        const qreal tolerance = cap * 0.15;
+        std::array<qreal, 3> distances{};
+        int evidence = 0;
+        for (const auto& row : rows) {
+            if (box.width() - row.width() <= 2 * tolerance)
+                continue;
+            distances[0] += row.left();
+            distances[1] += std::abs(row.center().x() - box.width() / 2);
+            distances[2] += box.width() - row.right();
+            ++evidence;
+        }
+        const qreal tied = tolerance * evidence;
+        // A single inset first row can also be the indent of a left-aligned paragraph.
+        if (evidence && distances[1] <= tied && distances[1] + tied < distances[0] &&
+            distances[1] + tied < distances[2])
+            alignment = Qt::AlignHCenter;
+        if (evidence && distances[2] <= tied && distances[2] + tied < distances[0] &&
+            distances[2] + tied < distances[1] &&
+            !(evidence == 1 && box.width() - rows.first().width() > 2 * tolerance))
+            alignment = Qt::AlignRight;
+    }
+    std::optional<qreal> sourceFontSize;
+    qreal sourceInkThickness = cap;
+    if (line.fontSizeCapRatio) {
+        sourceFontSize = *line.fontSizeCapRatio * thickness(paragraph);
+        if (line.sourceTextMetrics && line.sourceTextMetrics->inkThicknessEm > 0)
+            sourceInkThickness =
+                std::min(cap, *sourceFontSize * line.sourceTextMetrics->inkThicknessEm);
+    }
+    QVector<qreal> centers;
+    QVector<qreal> advances;
+    for (const auto& row : rows) {
+        if (!centers.isEmpty())
+            advances.push_back(center(row) - centers.last());
+        centers.push_back(center(row));
+    }
+    return {box,
+            sourceInkThickness,
+            sourceFontSize,
+            std::move(centers),
+            median(std::move(advances)),
+            alignment};
 }
 
 bool aspectFitQuadTransform(const QPolygonF& destination, qreal sourceWidth, qreal sourceHeight,
-                            QTransform* outTransform) {
+                            QTransform* outTransform, qreal maximumScale, qreal* fittedScale,
+                            Qt::Alignment alignment) {
     if (destination.size() != 4 || sourceWidth <= 0.0 || sourceHeight <= 0.0 ||
         outTransform == nullptr) {
         return false;
@@ -431,11 +755,14 @@ bool aspectFitQuadTransform(const QPolygonF& destination, qreal sourceWidth, qre
         return false;
     }
 
-    const qreal scale = std::min(destinationWidth / sourceWidth, destinationHeight / sourceHeight);
+    const qreal scale =
+        std::min({destinationWidth / sourceWidth, destinationHeight / sourceHeight, maximumScale});
     const qreal fittedWidth = sourceWidth * scale;
     const qreal fittedHeight = sourceHeight * scale;
-    const QRectF fittedRect((destinationWidth - fittedWidth) / 2.0,
-                            (destinationHeight - fittedHeight) / 2.0, fittedWidth, fittedHeight);
+    const QRectF fittedRect(
+        alignment.testFlag(Qt::AlignLeft) ? 0 : (destinationWidth - fittedWidth) / 2,
+        alignment.testFlag(Qt::AlignTop) ? 0 : (destinationHeight - fittedHeight) / 2, fittedWidth,
+        fittedHeight);
 
     QTransform destinationProjection;
     if (!quadTransform(destination, destinationWidth, destinationHeight, &destinationProjection)) {
@@ -447,10 +774,122 @@ bool aspectFitQuadTransform(const QPolygonF& destination, qreal sourceWidth, qre
         fittedRect.bottomRight(),
         fittedRect.bottomLeft(),
     }));
-    return quadTransform(fittedQuad, sourceWidth, sourceHeight, outTransform);
+    if (!quadTransform(fittedQuad, sourceWidth, sourceHeight, outTransform))
+        return false;
+    *fittedScale = scale;
+    return true;
 }
 
 } // namespace
+
+void ScreenshotOcrTextLayout::fitSmartMerge(const SmartMergeLayout& geometry) {
+    m_layoutOrigin = {};
+    m_bounds = {};
+    if (m_direction == ScreenshotOcrTextDirection::Horizontal) {
+        m_layout = std::make_unique<QTextLayout>(smartMergeDisplayText(m_text), m_font);
+        QTextOption option;
+        option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+        option.setUseDesignMetrics(true);
+        option.setAlignment(Qt::AlignLeft | Qt::AlignAbsolute);
+        m_layout->setTextOption(option);
+        m_layout->setCacheEnabled(true);
+        m_smartMergeScale = fitHorizontalReflow(*m_layout, geometry, m_reflowRows);
+        if (!m_reflowRows.isEmpty())
+            m_bounds = m_reflowRows.first().united(m_reflowRows.last());
+        return;
+    }
+
+    const auto boundaries = graphemeBoundaries(m_text);
+    const qreal pixelSize = m_font.pixelSize();
+    m_verticalCellAdvance = QFontMetricsF(m_font).height();
+    qreal columnWidth = 0;
+    m_verticalGlyphs.reserve(static_cast<std::size_t>(boundaries.size() - 1));
+    for (qsizetype index = 1; index < boundaries.size(); ++index) {
+        const int start = boundaries[index - 1];
+        const int end = boundaries[index];
+        const QString grapheme = m_text.mid(start, end - start);
+        if (grapheme.trimmed().isEmpty()) {
+            if (!m_verticalGlyphs.empty() && !m_verticalGlyphs.back().layout)
+                m_verticalGlyphs.back().textLength = end - m_verticalGlyphs.back().textStart;
+            else
+                m_verticalGlyphs.push_back({start, end - start, false, nullptr, {}});
+            continue;
+        }
+        bool rotated = false;
+        const QString display = verticalDisplayText(grapheme, &rotated);
+        auto layout = createSingleLineLayout(display, m_font);
+        const QRectF ink = textLayoutInkBounds(*layout);
+        columnWidth = std::max(columnWidth, rotated ? ink.height() : ink.width());
+        m_verticalCellAdvance =
+            std::max(m_verticalCellAdvance, rotated ? ink.width() : ink.height());
+        m_verticalGlyphs.push_back({start, end - start, rotated, std::move(layout), ink});
+    }
+    const auto count = static_cast<int>(m_verticalGlyphs.size());
+    if (!count)
+        return;
+    if (columnWidth <= 0)
+        columnWidth = pixelSize;
+    const auto columnsAt = [&](qreal scale) {
+        const qreal capacity = geometry.box.height() / (m_verticalCellAdvance * scale);
+        const auto cells = static_cast<int>(std::clamp(capacity, 1.0, qreal(count)));
+        return 1 + (count - 1) / cells;
+    };
+    const qreal targetScale = geometry.sourceFontSize ? *geometry.sourceFontSize / pixelSize
+                                                      : geometry.sourceInkThickness / columnWidth;
+    qreal high = std::min({targetScale, geometry.box.width() / columnWidth,
+                           geometry.box.height() / m_verticalCellAdvance});
+    const qreal gap = compactTrackGap(geometry, pixelSize, high);
+    qreal low = std::min(high, geometry.box.height() / (m_verticalCellAdvance * count));
+    const auto fits = [&](qreal scale) {
+        const int columns = columnsAt(scale);
+        return (columns * columnWidth + (columns - 1) * gap) * scale <= geometry.box.width();
+    };
+    if (fits(high)) {
+        low = high;
+    } else {
+        for (int step = 0; step < 28; ++step) {
+            const qreal mid = (low + high) / 2;
+            if (fits(mid))
+                low = mid;
+            else
+                high = mid;
+        }
+    }
+    m_smartMergeScale = low;
+    const int columns = columnsAt(low);
+    // Vertical reading begins at the rightmost source column, including for short translations.
+    const auto firstCenter = std::max<qsizetype>(0, geometry.sourceCenters.size() - columns);
+    const auto lefts = positionTracks(QVector<TrackInk>(columns, {-columnWidth / 2, columnWidth}),
+                                      geometry, low, geometry.box.width() / low,
+                                      QFontMetricsF(m_font).lineSpacing(), gap, firstCenter);
+    positionVerticalColumns(lefts, columnWidth);
+}
+
+void ScreenshotOcrTextLayout::positionVerticalColumns(const QVector<qreal>& lefts,
+                                                      qreal columnWidth) {
+    const auto count = static_cast<int>(m_verticalGlyphs.size());
+    const auto columns = static_cast<int>(lefts.size());
+    const int longColumns = count % columns;
+    int start = 0;
+    for (int column = 0; column < columns; ++column) {
+        const int length = count / columns + (column < longColumns ? 1 : 0);
+        const qreal left = lefts[columns - 1 - column];
+        m_verticalColumns.push_back({start, length});
+        for (int cell = 0; cell < length; ++cell)
+            m_verticalGlyphs[static_cast<std::size_t>(start + cell)].cell =
+                QRectF(left, cell * m_verticalCellAdvance, columnWidth, m_verticalCellAdvance);
+        start += length;
+    }
+    m_bounds = QRectF(lefts.first(), 0, lefts.last() + columnWidth - lefts.first(),
+                      m_verticalColumns.first().length * m_verticalCellAdvance);
+}
+
+QRectF ScreenshotOcrTextLayout::verticalCell(std::size_t index) const {
+    if (!m_verticalColumns.isEmpty())
+        return m_verticalGlyphs[index].cell;
+    return {0, static_cast<qreal>(index) * m_verticalCellAdvance, m_bounds.width(),
+            m_verticalCellAdvance};
+}
 
 bool ScreenshotOcrTextLayout::fitSourceRows(qreal aspectRatio) {
     if (m_sourceRows.size() < 2 || m_text.trimmed().isEmpty()) {
@@ -502,13 +941,15 @@ bool ScreenshotOcrTextLayout::fitSourceRows(qreal aspectRatio) {
         }
         auto row = createMeasuredSingleLineLayout(text, m_font);
         const QRectF& slot = m_sourceRows[index];
-        const qreal heightScale =
-            slot.height() * kOcrTextCrossAxisScale / row.visualBounds.height();
+        const qreal heightScale = slot.height() / row.visualBounds.height();
         idealScale = std::min(idealScale, heightScale);
         scale =
             std::min({scale, heightScale, slot.width() * aspectRatio / row.visualBounds.width()});
         measured.push_back(std::move(row));
     }
+    // Cap glyphs inside each slot without shrinking the slots or their line gaps.
+    if (m_fontSizeCapRatio)
+        scale = std::min(scale, *m_fontSizeCapRatio / m_font.pixelSize());
     // A substantially longer translation should reflow instead of becoming tiny in fixed rows.
     if (scale < idealScale * kOcrSourceRowMinimumScale) {
         return false;
@@ -520,14 +961,7 @@ bool ScreenshotOcrTextLayout::fitSourceRows(qreal aspectRatio) {
         const QRectF slot(source.x() * aspectRatio, source.y(), source.width() * aspectRatio,
                           source.height());
         auto& row = measured[static_cast<std::size_t>(index)];
-        row = createFittedParagraphRow(row.layout->text(), m_font,
-                                       slot.width() / (scale * row.visualBounds.height()));
-        // Sparse/very short translations cannot reproduce the source shape with reasonable
-        // spacing. Let the ordinary paragraph fitter choose a readable number of rows instead.
-        if (row.visualBounds.width() * scale < slot.width() * kOcrSourceRowMinimumWidthFill ||
-            row.visualBounds.width() * scale > slot.width() * 1.01) {
-            return false;
-        }
+        expandSourceLine(row, slot.width() / scale);
         int start = line.textStart();
         while (start < line.textStart() + line.textLength() && m_text[start].isSpace()) {
             ++start;
@@ -540,17 +974,18 @@ bool ScreenshotOcrTextLayout::fitSourceRows(qreal aspectRatio) {
                           transform, slot});
     }
     m_fittedRows = std::move(fitted);
+    m_sourceRowScale = scale;
     m_layoutOrigin = {};
     m_bounds = QRectF(0, 0, aspectRatio, 1);
     return true;
 }
 
-void ScreenshotOcrTextLayout::configure(const QString& text, const QFont& font,
-                                        const QColor& textColor,
-                                        const ScreenshotOcrTextRange& selection,
-                                        ScreenshotOcrTextDirection direction,
-                                        qreal targetAspectRatio, bool paragraph,
-                                        const QVector<QRectF>& sourceRows) {
+void ScreenshotOcrTextLayout::configure(
+    const QString& text, const QFont& font, const QColor& textColor,
+    const ScreenshotOcrTextRange& selection, ScreenshotOcrTextDirection direction,
+    qreal targetAspectRatio, bool paragraph, const QVector<QRectF>& sourceRows,
+    std::optional<qreal> fontSizeCapRatio, std::optional<TranslationLayout> translation,
+    const QVector<QColor>& sourceRowColors, std::optional<SmartMergeLayout> smartMerge) {
     targetAspectRatio = std::max<qreal>(0.0, targetAspectRatio);
     const bool hasLayout = direction == ScreenshotOcrTextDirection::Vertical
                                ? !m_verticalGlyphs.empty() || text.isEmpty()
@@ -558,8 +993,11 @@ void ScreenshotOcrTextLayout::configure(const QString& text, const QFont& font,
     const bool aspectRatioMatches =
         qFuzzyCompare(1.0 + m_targetAspectRatio, 1.0 + targetAspectRatio);
     if (hasLayout && m_text == text && m_font == font && m_direction == direction &&
-        aspectRatioMatches && m_paragraph == paragraph && m_sourceRows == sourceRows) {
+        aspectRatioMatches && m_paragraph == paragraph && m_sourceRows == sourceRows &&
+        m_fontSizeCapRatio == fontSizeCapRatio && m_translation == translation &&
+        m_smartMerge == smartMerge) {
         m_textColor = textColor;
+        m_sourceRowColors = sourceRowColors;
         m_selection = selection;
         return;
     }
@@ -567,17 +1005,124 @@ void ScreenshotOcrTextLayout::configure(const QString& text, const QFont& font,
     m_text = text;
     m_font = font;
     m_textColor = textColor;
+    m_sourceRowColors = sourceRowColors;
     m_selection = selection;
     m_direction = direction;
     m_targetAspectRatio = targetAspectRatio;
     m_paragraph = paragraph;
     m_sourceRows = sourceRows;
+    m_fontSizeCapRatio = fontSizeCapRatio;
+    m_translation = translation;
+    m_smartMerge = smartMerge;
+    m_smartMergeScale = 0;
+    m_sourceRowScale = 1.0;
     m_layout.reset();
     m_line = QTextLine();
     m_verticalGlyphs.clear();
     m_fittedRows.clear();
+    m_reflowRows.clear();
+    m_verticalColumns.clear();
     m_graphemeBoundaries.clear();
     m_verticalCellAdvance = 0.0;
+
+    if (smartMerge) {
+        fitSmartMerge(*smartMerge);
+        updateGlyphRasterCacheability();
+        return;
+    }
+
+    if (translation && direction == ScreenshotOcrTextDirection::Horizontal) {
+        const QString display = translationDisplayText(text);
+        bool wrap = paragraph || display.contains(QChar::LineSeparator);
+        const auto measure = [&](qreal scale, qreal lineAdvance) {
+            auto layout =
+                wrap ? createWrappedLayout(display, font, translation->width / scale,
+                                           translation->firstLineIndent / scale, lineAdvance)
+                     : createSingleLineLayout(display, font);
+            QRectF bounds = textLayoutInkBounds(*layout);
+            if (translation->source && bounds.isValid()) {
+                const auto first = layout->lineAt(0);
+                const auto last = layout->lineAt(layout->lineCount() - 1);
+                const qreal sourceTop =
+                    first.ascent() - translation->source->inkAscentEm * font.pixelSize();
+                const qreal sourceBottom =
+                    last.y() + last.ascent() + translation->source->inkDescentEm * font.pixelSize();
+                // Preserve explicit empty rows even when their glyphs have no ink.
+                if (layout->lineCount() > 1) {
+                    if (!hasVisibleCharacters(QStringView(display).first(first.textLength())))
+                        bounds.setTop(std::min(bounds.top(), sourceTop));
+                    if (!hasVisibleCharacters(QStringView(display).sliced(last.textStart())))
+                        bounds.setBottom(std::max(bounds.bottom(), sourceBottom));
+                }
+                // Align the baseline using spare space. Accents or a change of script can
+                // need that space even when the translated ink fits at full size.
+                const qreal spare = std::max<qreal>(
+                    0, translation->height / scale - bounds.height() - 2 * kOcrTextInkSafetyMargin);
+                const qreal above = std::clamp(bounds.top() - sourceTop, 0.0, spare);
+                const qreal below = std::clamp(sourceBottom - bounds.bottom(), 0.0, spare - above);
+                bounds.adjust(0, -above, 0, below);
+            } else {
+                for (int i = 0; i < layout->lineCount(); ++i)
+                    bounds = bounds.united(layout->lineAt(i).naturalTextRect());
+            }
+            bounds.adjust(-kOcrTextInkSafetyMargin, -kOcrTextInkSafetyMargin,
+                          kOcrTextInkSafetyMargin, kOcrTextInkSafetyMargin);
+            // Keep the paragraph's first-row indent even when the translation needs one row.
+            if (paragraph)
+                bounds.setLeft(std::min(bounds.left(), -kOcrTextInkSafetyMargin));
+            return std::pair(std::move(layout), bounds);
+        };
+        auto [layout, bounds] = measure(1, translation->lineAdvance);
+        std::unique_ptr<QTextLayout> singleLine;
+        const QRectF singleBounds = bounds;
+        if (!wrap && bounds.width() > translation->width) {
+            // A single OCR box may have room for several translated rows at a larger size.
+            singleLine = std::move(layout);
+            wrap = true;
+            std::tie(layout, bounds) = measure(1, 0);
+        }
+        const auto fits = [&](const QRectF& candidate, qreal scale) {
+            return candidate.width() * scale <= translation->width &&
+                   candidate.height() * scale <= translation->height;
+        };
+        if (wrap && !fits(bounds, 1)) {
+            // Keep the source row rhythm when it fits. Otherwise use natural line height
+            // before reducing the font, so sparse source rows leave room for additional text.
+            if (translation->lineAdvance > QFontMetricsF(font).height())
+                std::tie(layout, bounds) = measure(1, 0);
+            if (!fits(bounds, 1)) {
+                qreal low = 0;
+                qreal high = 1;
+                for (int iteration = 0; iteration < 16; ++iteration) {
+                    const qreal scale = (low + high) / 2;
+                    auto [candidate, candidateBounds] = measure(scale, 0);
+                    if (fits(candidateBounds, scale)) {
+                        low = scale;
+                        layout = std::move(candidate);
+                        bounds = candidateBounds;
+                    } else {
+                        high = scale;
+                    }
+                }
+            }
+        }
+        if (singleLine) {
+            const auto fittedScale = [&](const QRectF& ink) {
+                return std::min(
+                    {1.0, translation->width / ink.width(), translation->height / ink.height()});
+            };
+            if (fittedScale(singleBounds) >= fittedScale(bounds)) {
+                layout = std::move(singleLine);
+                bounds = singleBounds;
+            }
+        }
+        m_layoutOrigin = -bounds.topLeft();
+        m_bounds = QRectF(QPointF(), bounds.size());
+        m_line = layout->lineAt(0);
+        m_layout = std::move(layout);
+        updateGlyphRasterCacheability();
+        return;
+    }
 
     if (direction == ScreenshotOcrTextDirection::Vertical) {
         m_graphemeBoundaries = graphemeBoundaries(text);
@@ -592,16 +1137,8 @@ void ScreenshotOcrTextLayout::configure(const QString& text, const QFont& font,
             const int end = m_graphemeBoundaries.at(index + 1);
             bool rotated = false;
             const QString displayText = verticalDisplayText(text.mid(start, end - start), &rotated);
-            auto glyphLayout = createSingleLineLayout(displayText, font);
-            QRectF inkBounds = textLayoutInkBounds(*glyphLayout);
-            if (!inkBounds.isValid() || inkBounds.isEmpty()) {
-                inkBounds = glyphLayout->boundingRect();
-            }
-            if (!inkBounds.isValid() || inkBounds.isEmpty()) {
-                inkBounds = QRectF(0.0, 0.0, 1.0, 1.0);
-            }
-            inkBounds.adjust(-kOcrTextInkSafetyMargin, -kOcrTextInkSafetyMargin,
-                             kOcrTextInkSafetyMargin, kOcrTextInkSafetyMargin);
+            auto glyph = createMeasuredSingleLineLayout(displayText, font);
+            const QRectF inkBounds = glyph.visualBounds;
             const qreal orientedWidth = rotated ? inkBounds.height() : inkBounds.width();
             const qreal orientedHeight = rotated ? inkBounds.width() : inkBounds.height();
             columnWidth = std::max(columnWidth, orientedWidth);
@@ -610,47 +1147,48 @@ void ScreenshotOcrTextLayout::configure(const QString& text, const QFont& font,
                 start,
                 end - start,
                 rotated,
-                std::move(glyphLayout),
+                std::move(glyph.layout),
                 inkBounds,
             });
-        }
-
-        if (graphemeCount > 1 && targetAspectRatio > 0.0) {
-            const qreal targetColumnHeight = columnWidth / targetAspectRatio;
-            m_verticalCellAdvance = std::max(
-                m_verticalCellAdvance, targetColumnHeight / static_cast<qreal>(graphemeCount));
         }
 
         m_layoutOrigin = {};
         m_bounds = QRectF(0.0, 0.0, std::max<qreal>(1.0, columnWidth),
                           std::max<qreal>(1.0, m_verticalCellAdvance * graphemeCount));
+        if (translation && fontSizeCapRatio && m_bounds.height() > translation->height) {
+            // Keep the fewest columns that attain the largest size inside this OCR box.
+            qreal bestScale =
+                std::min(translation->height / m_bounds.height(), translation->width / columnWidth);
+            int bestColumns = 1;
+            for (int columns = 2; columns <= graphemeCount; ++columns) {
+                const qreal widthScale = translation->width / (columnWidth * columns);
+                if (widthScale <= bestScale)
+                    break;
+                const int rows = 1 + (graphemeCount - 1) / columns;
+                const qreal scale = std::min(
+                    {1.0, widthScale, translation->height / (m_verticalCellAdvance * rows)});
+                if (scale > bestScale) {
+                    bestColumns = columns;
+                    bestScale = scale;
+                }
+                if (bestScale == 1)
+                    break;
+            }
+            if (bestColumns > 1) {
+                QVector<qreal> lefts(bestColumns);
+                for (int i = 0; i < bestColumns; ++i)
+                    lefts[i] = i * columnWidth;
+                positionVerticalColumns(lefts, columnWidth);
+            }
+        }
     } else if (paragraph && targetAspectRatio > 0) {
-        // Source rows use the full quad and inset each row to preserve OCR line gaps.
-        if (fitSourceRows(targetAspectRatio * kOcrTextCrossAxisScale)) {
+        // Fit each source row independently of the erase margin, preserving its line gap.
+        if (fitSourceRows(targetAspectRatio)) {
             updateGlyphRasterCacheability();
             return;
         }
         // Font ascent/descent and unused wrap width are not painted bounds. Use glyph ink for
         // both choosing the wrap and centering it in the same quad as the paragraph background.
-        const auto createLayout = [&](qreal width) {
-            auto layout = std::make_unique<QTextLayout>(text, font);
-            QTextOption option;
-            option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
-            option.setUseDesignMetrics(true);
-            layout->setTextOption(option);
-            layout->beginLayout();
-            qreal y = 0;
-            while (true) {
-                auto line = layout->createLine();
-                if (!line.isValid())
-                    break;
-                line.setLineWidth(width);
-                line.setPosition(QPointF(0, y));
-                y += line.height();
-            }
-            layout->endLayout();
-            return layout;
-        };
         const auto visualBounds = [](const QTextLayout& layout) {
             QRectF bounds = textLayoutInkBounds(layout);
             if (!bounds.isValid() || bounds.isEmpty())
@@ -667,7 +1205,7 @@ void ScreenshotOcrTextLayout::configure(const QString& text, const QFont& font,
         QRectF bestBounds;
         for (int iteration = 0; iteration < 20; ++iteration) {
             const qreal width = (low + high) / 2;
-            auto layout = createLayout(width);
+            auto layout = createWrappedLayout(text, font, width);
             const QRectF bounds = visualBounds(*layout);
             const qreal scale = std::min(targetAspectRatio / bounds.width(), 1.0 / bounds.height());
             if (scale > bestScale) {
@@ -684,8 +1222,8 @@ void ScreenshotOcrTextLayout::configure(const QString& text, const QFont& font,
         m_bounds = QRectF(QPointF(), bestBounds.size());
         m_line = m_layout->lineCount() > 0 ? m_layout->lineAt(0) : QTextLine();
     } else {
-        MeasuredSingleLineLayout measured =
-            createWidthExpandedSingleLineLayout(text, font, targetAspectRatio);
+        MeasuredSingleLineLayout measured = createMeasuredSingleLineLayout(text, font);
+        expandSourceLine(measured, targetAspectRatio * measured.visualBounds.height());
         m_layoutOrigin = -measured.visualBounds.topLeft();
         m_bounds = QRectF(0.0, 0.0, std::max<qreal>(1.0, measured.visualBounds.width()),
                           std::max<qreal>(1.0, measured.visualBounds.height()));
@@ -726,10 +1264,12 @@ void ScreenshotOcrTextLayout::updateGlyphRasterCacheability() {
     }
     for (std::size_t index = 0; index < m_verticalGlyphs.size(); ++index) {
         const auto& glyph = m_verticalGlyphs[index];
+        if (!glyph.layout)
+            continue;
         m_glyphRasterCacheable = m_glyphRasterCacheable && !glyphsUseCffOutlines(*glyph.layout);
         QTransform transform;
-        transform.translate(m_bounds.width() / 2.0,
-                            (static_cast<qreal>(index) + 0.5) * m_verticalCellAdvance);
+        const QPointF center = verticalCell(index).center();
+        transform.translate(center.x(), center.y());
         if (glyph.rotated) {
             transform.rotate(90.0);
         }
@@ -760,6 +1300,19 @@ int ScreenshotOcrTextLayout::cursorPositionAt(const QPointF& itemPosition) const
                                         position.x(), QTextLine::CursorBetweenCharacters);
     }
     if (m_direction == ScreenshotOcrTextDirection::Vertical) {
+        if (!m_verticalColumns.isEmpty()) {
+            const auto distance = [&](const VerticalColumn& column) {
+                const auto rect = verticalCell(static_cast<std::size_t>(column.start));
+                return std::abs(rect.center().x() - itemPosition.x());
+            };
+            const auto closest = std::ranges::min_element(m_verticalColumns, {}, distance);
+            const auto row =
+                static_cast<int>(std::clamp(std::round(itemPosition.y() / m_verticalCellAdvance),
+                                            0.0, static_cast<qreal>(closest->length)));
+            const auto& glyph = m_verticalGlyphs[static_cast<std::size_t>(
+                closest->start + std::min(row, closest->length - 1))];
+            return row == closest->length ? glyph.textStart + glyph.textLength : glyph.textStart;
+        }
         if (m_graphemeBoundaries.isEmpty() || m_verticalCellAdvance <= 0.0) {
             return 0;
         }
@@ -767,11 +1320,21 @@ int ScreenshotOcrTextLayout::cursorPositionAt(const QPointF& itemPosition) const
                                          static_cast<int>(m_graphemeBoundaries.size()) - 1);
         return m_graphemeBoundaries.at(boundaryIndex);
     }
+    if (!m_reflowRows.isEmpty()) {
+        const auto distance = [&](const QRectF& row) {
+            const qreal y = itemPosition.y();
+            return std::abs(std::clamp(y, row.top(), row.bottom()) - y);
+        };
+        const auto row = std::ranges::min_element(m_reflowRows, {}, distance);
+        const auto line = m_layout->lineAt(static_cast<int>(row - m_reflowRows.begin()));
+        return qBound(0, line.xToCursor(itemPosition.x(), QTextLine::CursorBetweenCharacters),
+                      static_cast<int>(m_text.size()));
+    }
     if (!m_line.isValid()) {
         return 0;
     }
     const qreal layoutX = itemPosition.x() - m_layoutOrigin.x();
-    if (m_paragraph && m_layout != nullptr) {
+    if (m_layout != nullptr && m_layout->lineCount() > 1) {
         const qreal y = itemPosition.y() - m_layoutOrigin.y();
         for (int i = 0; i < m_layout->lineCount(); ++i) {
             const auto line = m_layout->lineAt(i);
@@ -786,6 +1349,171 @@ int ScreenshotOcrTextLayout::cursorPositionAt(const QPointF& itemPosition) const
 
 QRectF ScreenshotOcrTextLayout::boundingRect() const {
     return m_bounds;
+}
+
+QVector<ScreenshotTextAnnotationFragment>
+screenshotTextLayoutAnnotationFragments(const QTextLayout& layout, int start, int end,
+                                        int textOffset) {
+    return screenshotTextLayoutAnnotationFragments(layout, layout.text(), start, end, textOffset);
+}
+
+QVector<ScreenshotTextAnnotationFragment>
+screenshotTextLayoutAnnotationFragments(const QTextLayout& layout, const QString& text, int start,
+                                        int end, int textOffset) {
+    QVector<ScreenshotTextAnnotationFragment> result;
+    start = qBound(0, start, static_cast<int>(text.size()));
+    end = qBound(start, end, static_cast<int>(text.size()));
+    if (end <= start)
+        return result;
+    // QTextLayout already owns Unicode cursor attributes for this shaped line. Reuse them
+    // across styled runs instead of segmenting the full source string for every interval.
+    if (!layout.isValidCursorPosition(start))
+        start = layout.previousCursorPosition(start);
+    if (!layout.isValidCursorPosition(end))
+        end = layout.nextCursorPosition(end);
+    const auto firstLine = layout.lineForTextPosition(start);
+    const auto lastLine = layout.lineForTextPosition(end - 1);
+    if (!firstLine.isValid() || !lastLine.isValid())
+        return result;
+    for (int index = firstLine.lineNumber(); index <= lastLine.lineNumber(); ++index) {
+        const QTextLine line = layout.lineAt(index);
+        const int rowStart = std::max(start, line.textStart());
+        const int rowEnd = std::min(end, line.textStart() + line.textLength());
+        if (!line.isValid() || rowEnd <= rowStart)
+            continue;
+        QVector<QRectF> cells;
+        // A bidi boundary has two cursor locations. Glyph-run bounds use Qt's native
+        // selection geometry and retain the correct edge of each selected script run.
+        // At least one retrieval array is required: Qt filters glyph runs that report
+        // isEmpty(), even when their native selection bounding rectangle is populated.
+        for (const auto& run :
+             line.glyphRuns(rowStart, rowEnd - rowStart, QTextLayout::RetrieveGlyphIndexes)) {
+            const QRectF bounds = run.boundingRect();
+            if (std::isfinite(bounds.left()) && std::isfinite(bounds.width()) &&
+                bounds.width() > 0.0001)
+                cells.push_back(QRectF(bounds.left(), line.y(), bounds.width(), line.height()));
+        }
+        // Tabs have no glyph run. Retain their text advance while excluding inline objects
+        // and structural separators, which are deliberately absent from annotation ink.
+        const auto rowText = QStringView(text).sliced(rowStart, rowEnd - rowStart);
+        for (qsizetype tab = rowText.indexOf(QLatin1Char('\t')); tab >= 0;
+             tab = rowText.indexOf(QLatin1Char('\t'), tab + 1)) {
+            const int position = rowStart + static_cast<int>(tab);
+            const qreal first = line.cursorToX(position);
+            const qreal last = line.cursorToX(position + 1);
+            if (std::isfinite(first) && std::isfinite(last) && std::abs(last - first) > 0.0001)
+                cells.push_back(
+                    QRectF(std::min(first, last), line.y(), std::abs(last - first), line.height()));
+        }
+        std::sort(cells.begin(), cells.end(), [](const QRectF& left, const QRectF& right) {
+            return left.left() < right.left();
+        });
+        for (const QRectF& cell : cells) {
+            if (!result.isEmpty() && result.back().range.start == textOffset + rowStart &&
+                result.back().range.end == textOffset + rowEnd &&
+                std::abs(result.back().rect.top() - cell.top()) < 0.0001 &&
+                cell.left() <= result.back().rect.right() + 0.01) {
+                result.back().rect = result.back().rect.united(cell);
+            } else {
+                result.push_back({{0, textOffset + rowStart, textOffset + rowEnd},
+                                  cell,
+                                  {},
+                                  line.y() + line.ascent()});
+            }
+        }
+    }
+    return result;
+}
+
+QVector<ScreenshotTextAnnotationFragment>
+ScreenshotOcrTextLayout::rangeFragments(const ScreenshotOcrTextRange& range) const {
+    QVector<ScreenshotTextAnnotationFragment> result;
+    const int start = qBound(0, range.start, static_cast<int>(m_text.size()));
+    const int end = static_cast<int>(
+        qBound(qint64(start), qint64(range.start) + range.length, qint64(m_text.size())));
+    if (end <= start)
+        return result;
+    if (m_direction == ScreenshotOcrTextDirection::Vertical) {
+        if (!m_verticalColumns.isEmpty()) {
+            for (const auto& column : m_verticalColumns) {
+                QRectF selected;
+                int from = end;
+                int to = start;
+                for (int cell = column.start; cell < column.start + column.length; ++cell) {
+                    const auto& glyph = m_verticalGlyphs[static_cast<std::size_t>(cell)];
+                    if (start < glyph.textStart + glyph.textLength && end > glyph.textStart) {
+                        selected = selected.united(glyph.cell);
+                        from = std::min(from, std::max(start, glyph.textStart));
+                        to = std::max(to, std::min(end, glyph.textStart + glyph.textLength));
+                    }
+                }
+                if (!selected.isValid())
+                    continue;
+                QTransform orientedToLayout;
+                orientedToLayout.translate(selected.right(), 0.0);
+                orientedToLayout.rotate(90.0);
+                result.push_back({{0, from, to},
+                                  QRectF(selected.top(), 0, selected.height(), selected.width()),
+                                  orientedToLayout,
+                                  selected.width() * 0.8});
+            }
+            return result;
+        }
+        int first = -1;
+        int last = -1;
+        for (int index = 0; index < static_cast<int>(m_verticalGlyphs.size()); ++index) {
+            const auto& glyph = m_verticalGlyphs.at(static_cast<std::size_t>(index));
+            if (start < glyph.textStart + glyph.textLength && end > glyph.textStart) {
+                if (first < 0)
+                    first = index;
+                last = index;
+            }
+        }
+        if (first >= 0) {
+            // Rotation puts text advance on local x while keeping the beneath side on +y.
+            QTransform orientedToLayout;
+            orientedToLayout.translate(m_bounds.width(), 0.0);
+            orientedToLayout.rotate(90.0);
+            result.push_back({{0, start, end},
+                              QRectF(first * m_verticalCellAdvance, 0.0,
+                                     (last - first + 1) * m_verticalCellAdvance, m_bounds.width()),
+                              orientedToLayout,
+                              m_bounds.width() * 0.8});
+        }
+        return result;
+    }
+    if (usesSourceRows()) {
+        for (const auto& row : m_fittedRows) {
+            auto fragments = screenshotTextLayoutAnnotationFragments(
+                *row.layout, std::max(0, start - row.textStart),
+                std::min(row.textLength, end - row.textStart), row.textStart);
+            for (auto& fragment : fragments) {
+                fragment.rect =
+                    fragment.rect.intersected(row.transform.inverted().mapRect(row.bounds));
+                if (fragment.rect.isEmpty())
+                    continue;
+                fragment.localToSource *= row.transform;
+                result.push_back(std::move(fragment));
+            }
+        }
+        return result;
+    }
+    if (!m_layout)
+        return result;
+    result = screenshotTextLayoutAnnotationFragments(*m_layout, start, end);
+    const auto layoutToText = QTransform::fromTranslate(m_layoutOrigin.x(), m_layoutOrigin.y());
+    for (auto& fragment : result) {
+        if (!m_reflowRows.isEmpty()) {
+            const auto line = m_layout->lineForTextPosition(fragment.range.start);
+            const auto& row = m_reflowRows[line.lineNumber()];
+            fragment.rect.setTop(row.top());
+            fragment.rect.setBottom(row.bottom());
+        }
+        fragment.rect = fragment.rect.intersected(m_bounds.translated(-m_layoutOrigin));
+        fragment.localToSource *= layoutToText;
+    }
+    result.removeIf([](const auto& fragment) { return fragment.rect.isEmpty(); });
+    return result;
 }
 
 void ScreenshotOcrTextLayout::paint(QPainter* painter, const QColor& selectionBackground,
@@ -816,9 +1544,7 @@ void ScreenshotOcrTextLayout::paint(QPainter* painter, const QColor& selectionBa
             const int glyphEnd = glyph.textStart + glyph.textLength;
             const bool selected = selectionStart < glyphEnd && selectionEnd > glyph.textStart;
             if (selected && selectionBackgroundVisible) {
-                painter->fillRect(QRectF(0.0, static_cast<qreal>(index) * m_verticalCellAdvance,
-                                         m_bounds.width(), m_verticalCellAdvance),
-                                  selectionBackground);
+                painter->fillRect(verticalCell(index), selectionBackground);
             }
         }
 
@@ -842,8 +1568,8 @@ void ScreenshotOcrTextLayout::paint(QPainter* painter, const QColor& selectionBa
             formats.push_back(textFormat);
 
             painter->save();
-            painter->translate(m_bounds.width() / 2.0,
-                               (static_cast<qreal>(index) + 0.5) * m_verticalCellAdvance);
+            const QPointF center = verticalCell(index).center();
+            painter->translate(center.x(), center.y());
             if (glyph.rotated) {
                 painter->rotate(90.0);
             }
@@ -855,6 +1581,7 @@ void ScreenshotOcrTextLayout::paint(QPainter* painter, const QColor& selectionBa
     }
 
     if (usesSourceRows()) {
+        qsizetype rowIndex = 0;
         for (const auto& row : m_fittedRows) {
             QVector<QTextLayout::FormatRange> formats;
             const int start = std::max(row.textStart, m_selection.start);
@@ -871,10 +1598,14 @@ void ScreenshotOcrTextLayout::paint(QPainter* painter, const QColor& selectionBa
                 formats.push_back(selected);
             }
             painter->save();
+            if (!selectionOnly && rowIndex < m_sourceRowColors.size() &&
+                m_sourceRowColors[rowIndex].isValid())
+                painter->setPen(m_sourceRowColors[rowIndex]);
             painter->setClipRect(row.bounds, Qt::IntersectClip);
             painter->setTransform(row.transform, true);
             row.layout->draw(painter, {}, formats);
             painter->restore();
+            ++rowIndex;
         }
         painter->restore();
         return;
@@ -885,6 +1616,14 @@ void ScreenshotOcrTextLayout::paint(QPainter* painter, const QColor& selectionBa
         return;
     }
 
+    if (m_smartMerge && selectionBackgroundVisible && !m_selection.empty()) {
+        for (const auto& fragment : rangeFragments(m_selection))
+            painter->fillRect(fragment.localToSource.mapRect(fragment.rect), selectionBackground);
+        if (selectionOnly) {
+            painter->restore();
+            return;
+        }
+    }
     QVector<QTextLayout::FormatRange> formats;
     // The painter pen supplies ordinary text. Overlapping whole-line foreground selections
     // make QTextLayout skip the later selected foreground or draw glyphs twice at AA edges.
@@ -892,8 +1631,9 @@ void ScreenshotOcrTextLayout::paint(QPainter* painter, const QColor& selectionBa
         QTextLayout::FormatRange range;
         range.start = qBound(0, m_selection.start, static_cast<int>(m_text.size()));
         range.length = qBound(0, m_selection.length, static_cast<int>(m_text.size()) - range.start);
-        range.format.setBackground(
-            QBrush(selectionBackgroundVisible ? selectionBackground : QColor(Qt::transparent)));
+        range.format.setBackground(QBrush(selectionBackgroundVisible && !m_smartMerge
+                                              ? selectionBackground
+                                              : QColor(Qt::transparent)));
         range.format.setForeground(selectionOnly ? QBrush(Qt::NoBrush) : QBrush(selectedTextColor));
         formats.push_back(range);
     }
@@ -907,52 +1647,242 @@ bool configureScreenshotOcrTextLayout(ScreenshotOcrTextLayout& layout,
                                       const QTransform& canvasToOutput, QFont font,
                                       const QColor& defaultTextColor,
                                       const ScreenshotOcrTextRange& selection,
-                                      QTransform* textToOutput) {
+                                      QTransform* textToOutput, qreal* fittedFontPixelSize) {
+    if (fittedFontPixelSize)
+        *fittedFontPixelSize = 0;
+    if (line.fontSizeCapRatio &&
+        (!std::isfinite(*line.fontSizeCapRatio) || *line.fontSizeCapRatio <= 0))
+        return false;
     for (const QPointF& point : line.quad) {
         if (!std::isfinite(point.x()) || !std::isfinite(point.y()))
             return false;
     }
     const QString& text = line.text;
-    const QPolygonF viewQuad = mappedQuad(line.quad, canvasToOutput);
-    if (text.isEmpty() || viewQuad.size() != 4 || textToOutput == nullptr) {
+    if (text.isEmpty() || line.quad.size() != 4 || textToOutput == nullptr) {
         return false;
     }
-    const qreal lineWidth = std::max(1.0, (edgeLength(viewQuad.at(0), viewQuad.at(1)) +
-                                           edgeLength(viewQuad.at(3), viewQuad.at(2))) /
-                                              2.0);
-    const qreal lineHeight = std::max(1.0, (edgeLength(viewQuad.at(0), viewQuad.at(3)) +
-                                            edgeLength(viewQuad.at(1), viewQuad.at(2))) /
-                                               2.0);
-    const qreal crossAxisSize =
-        line.direction == ScreenshotOcrTextDirection::Vertical ? lineWidth : lineHeight;
-    font.setPixelSize(std::max(kOcrTextLayoutMinPixelSize, qCeil(crossAxisSize * 2.0)));
+    // Fit once in the source canvas. Zoom, output resolution and other view transforms
+    // scale both the reference OCR and its translation after shaping and line breaking.
+    const QSizeF box = quadSize(line.quad);
+    const QSizeF outputBox =
+        canvasToOutput.isIdentity() ? box : quadSize(canvasToOutput.map(line.quad));
+    if (box.isEmpty() || !std::isfinite(box.width()) || !std::isfinite(box.height()) ||
+        outputBox.isEmpty() || !std::isfinite(outputBox.width()) ||
+        !std::isfinite(outputBox.height()) || !canvasToOutput.isInvertible())
+        return false;
+    const qreal crossAxisSize = crossAxis(box, line.direction);
+    const qreal outputScale = crossAxis(outputBox, line.direction) / crossAxisSize;
+    const bool translated = line.fontSizeCapRatio.has_value() || line.translationStreaming;
+    font.setPixelSize(line.smartMergeTranslation
+                          ? kSmartMergeShapingPixelSize
+                          : std::max(kOcrTextLayoutMinPixelSize, qCeil(crossAxisSize * 2.0)));
     font.setHintingPreference(QFont::PreferNoHinting);
     // Transformed OCR glyphs are also painted into transparent device rasters. LCD coverage
     // depends on the opaque destination and cannot be reused across selection backgrounds.
     // Keep direct widget painting and cached glyphs on the same grayscale coverage path.
     font.setStyleStrategy(QFont::StyleStrategy(font.styleStrategy() | QFont::NoSubpixelAntialias));
-    const QPolygonF textFitQuad = ocrTextFitQuad(viewQuad, line.direction);
-    const qreal targetWidth = (edgeLength(textFitQuad.at(0), textFitQuad.at(1)) +
-                               edgeLength(textFitQuad.at(3), textFitQuad.at(2))) /
-                              2.0;
-    const qreal targetHeight = (edgeLength(textFitQuad.at(0), textFitQuad.at(3)) +
-                                edgeLength(textFitQuad.at(1), textFitQuad.at(2))) /
-                               2.0;
-    const qreal targetAspectRatio = targetHeight > 0.0 ? targetWidth / targetHeight : 0.0;
-    const QColor textColor = line.backgroundFillColor.isValid()
+    // Start from natural spacing. Only horizontal source rows fit spacing to the detected width.
+    font.setLetterSpacing(QFont::AbsoluteSpacing, 0);
+    font.setWordSpacing(0);
+    const QColor textColor = line.sourceTextColor.isValid() ? line.sourceTextColor
+                             : line.backgroundFillColor.isValid()
                                  ? screenshotOcrContrastingTextColor(line.backgroundFillColor)
                                  : defaultTextColor;
+    if (line.smartMergeTranslation) {
+        QTransform boxToCanvas;
+        if (!quadTransform(line.quad, box.width(), box.height(), &boxToCanvas))
+            return false;
+        bool invertible = false;
+        const QTransform canvasToBox = boxToCanvas.inverted(&invertible);
+        if (!invertible)
+            return false;
+        const auto geometry = smartMergeGeometry(line, box, canvasToBox);
+        layout.configure(text, font, textColor, selection, line.direction, 0, line.paragraph, {},
+                         {}, {}, {}, geometry);
+        const qreal scale = layout.smartMergeScale();
+        if (!(scale > 0))
+            return false;
+        *textToOutput = QTransform::fromScale(scale, scale) * boxToCanvas * canvasToOutput;
+        if (fittedFontPixelSize)
+            *fittedFontPixelSize = layout.fontPixelSize() * scale * outputScale;
+        return true;
+    }
+    QVector<QColor> sourceRowColors;
+    const auto sourceRows = normalizedOcrSourceRows(line, &sourceRowColors);
+    // Detector quads are estimates of source ink. Use their full height for text; the larger
+    // source-pixel erase margin belongs only to screenshotocrvisuals and cannot inflate fonts.
+    QPolygonF textFitQuad = line.quad;
+    if (translated && !sourceRows.isEmpty()) {
+        // Reserve the original first baseline and row margins in the quad's own coordinates.
+        // First-line indentation is applied by the layout; later rows use the full block width.
+        const auto& first = sourceRows.first();
+        QTransform projection;
+        if (!quadTransform(line.quad, 1, 1, &projection))
+            return false;
+        const qreal top = first.top();
+        const auto& last = sourceRows.last();
+        const qreal bottom = last.bottom();
+        textFitQuad = projection.map(QPolygonF({{0, top}, {1, top}, {1, bottom}, {0, bottom}}));
+    }
+    const QSizeF target = quadSize(textFitQuad);
+    const qreal targetWidth = target.width();
+    const qreal targetHeight = target.height();
+    const qreal targetAspectRatio = targetHeight > 0.0 ? targetWidth / targetHeight : 0.0;
+    qreal maximumScale = line.fontSizeCapRatio
+                             ? *line.fontSizeCapRatio * crossAxisSize / font.pixelSize()
+                             : std::numeric_limits<qreal>::max();
+    std::optional<ScreenshotOcrTextLayout::TranslationLayout> translation;
+    Qt::Alignment alignment = line.direction == ScreenshotOcrTextDirection::Vertical
+                                  ? Qt::AlignTop | Qt::AlignHCenter
+                                  : Qt::AlignLeft | Qt::AlignVCenter;
+    if (translated) {
+        if (line.direction == ScreenshotOcrTextDirection::Vertical) {
+            alignment = Qt::AlignTop | Qt::AlignHCenter;
+        } else {
+            alignment = Qt::AlignLeft | (line.paragraph ? Qt::AlignTop : Qt::AlignVCenter);
+            if (!line.sourceTextMetrics || !line.fontSizeCapRatio) {
+                const qreal rowHeight = sourceRows.isEmpty()
+                                            ? targetHeight
+                                            : box.height() * sourceRows.first().height();
+                maximumScale = std::min(maximumScale, rowHeight / (QFontMetricsF(font).height() +
+                                                                   2 * kOcrTextInkSafetyMargin));
+            }
+        }
+        qreal firstLineIndent = 0;
+        qreal lineAdvance = 0;
+        if (!sourceRows.isEmpty()) {
+            firstLineIndent = sourceRows.first().left() * box.width() / maximumScale;
+        }
+        if (sourceRows.size() > 1) {
+            QVector<qreal> advances;
+            for (int index = 1; index < sourceRows.size(); ++index)
+                advances.push_back(sourceRows[index].top() - sourceRows[index - 1].top());
+            std::sort(advances.begin(), advances.end());
+            lineAdvance = advances[advances.size() / 2] * box.height() / maximumScale;
+        }
+        translation = ScreenshotOcrTextLayout::TranslationLayout{
+            targetWidth / maximumScale, targetHeight / maximumScale, firstLineIndent, lineAdvance,
+            line.sourceTextMetrics};
+    }
     layout.configure(text, font, textColor, selection, line.direction, targetAspectRatio,
-                     line.paragraph, normalizedOcrSourceRows(line));
+                     line.paragraph, sourceRows, line.fontSizeCapRatio, translation,
+                     translated ? QVector<QColor>() : sourceRowColors);
 
     const QRectF sourceBounds = layout.boundingRect();
     QTransform transform;
-    // Fit in the quad's local rectangle with one uniform scale, then project
-    // that centered rectangle back into the rotated or perspective quad.
-    if (!aspectFitQuadTransform(layout.usesSourceRows() ? viewQuad : textFitQuad,
-                                sourceBounds.width(), sourceBounds.height(), &transform)) {
+    qreal fittedScale = 0;
+    // Source-row glyphs are capped inside their slots, preserving the original row positions.
+    if (layout.usesSourceRows())
+        maximumScale = std::numeric_limits<qreal>::max();
+    if (!aspectFitQuadTransform(layout.usesSourceRows() ? line.quad : textFitQuad,
+                                sourceBounds.width(), sourceBounds.height(), &transform,
+                                maximumScale, &fittedScale, alignment)) {
         return false;
     }
-    *textToOutput = transform;
+    *textToOutput = transform * canvasToOutput;
+    if (fittedFontPixelSize)
+        *fittedFontPixelSize = layout.fontPixelSize() * fittedScale * outputScale;
     return true;
+}
+
+ScreenshotOcrSourceTextMetrics ScreenshotOcrTextLayout::sourceTextMetrics() const {
+    if (m_direction == ScreenshotOcrTextDirection::Vertical) {
+        qreal width = 0;
+        for (const auto& glyph : m_verticalGlyphs) {
+            if (hasVisibleCharacters(QStringView(m_text).mid(glyph.textStart, glyph.textLength)))
+                width = std::max(width, glyph.rotated ? glyph.inkBounds.height()
+                                                      : glyph.inkBounds.width());
+        }
+        // Source vertical cells include the safety margin on both sides of each glyph.
+        return {m_verticalCellAdvance / m_font.pixelSize(), 0, 0,
+                std::max<qreal>(0, width - 2 * kOcrTextInkSafetyMargin) / m_font.pixelSize()};
+    }
+    const auto* layout = usesSourceRows() ? m_fittedRows.front().layout.get() : m_layout.get();
+    if (!layout || layout->lineCount() == 0)
+        return {};
+    const auto first = layout->lineAt(0);
+    const QRectF ink = textLayoutInkBounds(first);
+    const QFont font = layout->font();
+    const qreal em = font.pixelSize();
+    QVector<qreal> heights;
+    if (ink.isValid())
+        heights.push_back(ink.height());
+    if (usesSourceRows()) {
+        for (std::size_t i = 1; i < m_fittedRows.size(); ++i)
+            heights.push_back(textLayoutInkBounds(*m_fittedRows[i].layout).height());
+    } else {
+        for (int i = 1; i < layout->lineCount(); ++i)
+            heights.push_back(textLayoutInkBounds(layout->lineAt(i)).height());
+    }
+    return {font.letterSpacingType() == QFont::AbsoluteSpacing ? font.letterSpacing() / em : 0,
+            (first.ascent() - ink.top()) / em, (ink.bottom() - first.ascent()) / em,
+            median(std::move(heights)) / em};
+}
+
+void prepareScreenshotOcrTranslationLayout(QVector<ScreenshotOcrLine>& translation,
+                                           const QVector<ScreenshotOcrLine>& source,
+                                           const QVector<QVector<int>>& sourceIndices,
+                                           const QFont& font, bool smartMerge) {
+    for (auto& line : translation)
+        line.smartMergeTranslation = smartMerge;
+    const auto measured = [&](const ScreenshotOcrLine& line) {
+        return line.fontSizeCapRatio && line.sourceTextMetrics &&
+               line.sourceTextMetrics->measuredFont == font;
+    };
+    if (translation.size() != sourceIndices.size() || std::ranges::all_of(translation, measured))
+        return;
+    QVector<qreal> fontSizes(source.size(), 0);
+    QVector<ScreenshotOcrSourceTextMetrics> metrics(source.size());
+    ScreenshotOcrTextLayout layout;
+    for (int index = 0; index < source.size(); ++index) {
+        auto original = source[index];
+        if (!hasVisibleCharacters(original.text))
+            continue;
+        original.fontSizeCapRatio.reset();
+        original.translationStreaming = false;
+        original.smartMergeTranslation = false;
+        QTransform transform;
+        if (configureScreenshotOcrTextLayout(layout, original, {}, font, Qt::black, {}, &transform,
+                                             &fontSizes[index]))
+            metrics[index] = layout.sourceTextMetrics();
+    }
+    for (int index = 0; index < translation.size(); ++index) {
+        auto& line = translation[index];
+        if (measured(line))
+            continue;
+        const qreal thickness = crossAxis(quadSize(line.quad), line.direction);
+        if (!std::isfinite(thickness) || thickness <= 0)
+            continue;
+        QVector<WeightedMetric> sizes;
+        QVector<WeightedMetric> spacings;
+        QVector<WeightedMetric> inkThicknesses;
+        ScreenshotOcrSourceTextMetrics firstRow;
+        for (const int sourceIndex : sourceIndices[index]) {
+            if (sourceIndex >= 0 && sourceIndex < fontSizes.size() &&
+                std::isfinite(fontSizes[sourceIndex]) && fontSizes[sourceIndex] > 0) {
+                if (sizes.isEmpty())
+                    firstRow = metrics[sourceIndex];
+                // A footnote or punctuation split into many OCR boxes should carry only
+                // its share of the line's occupied width (height for a vertical column).
+                const auto& row = source[sourceIndex];
+                const QSizeF box = quadSize(row.quad);
+                const qreal extent = row.direction == ScreenshotOcrTextDirection::Vertical
+                                         ? box.height()
+                                         : box.width();
+                sizes.push_back({fontSizes[sourceIndex], extent});
+                spacings.push_back({metrics[sourceIndex].spacingEm, extent});
+                if (metrics[sourceIndex].inkThicknessEm > 0)
+                    inkThicknesses.push_back(
+                        {fontSizes[sourceIndex] * metrics[sourceIndex].inkThicknessEm, extent});
+            }
+        }
+        if (sizes.isEmpty())
+            continue;
+        const qreal fontSize = medianByExtent(sizes);
+        line.fontSizeCapRatio = fontSize / thickness;
+        firstRow.spacingEm = medianByExtent(spacings);
+        firstRow.inkThicknessEm = medianByExtent(inkThicknesses) / fontSize;
+        firstRow.measuredFont = font;
+        line.sourceTextMetrics = firstRow;
+    }
 }

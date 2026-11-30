@@ -1,4 +1,5 @@
 #include "snow_shot/presentation/screenshotexportnaming.h"
+#include "snow_shot/presentation/screenshotlivewindowrequest.h"
 #include "snow_shot/platform/windows/monitorgeometry.h"
 #include "snow_shot/presentation/historypinplacement.h"
 #include "snow_shot/presentation/screenshotdisplaysession.h"
@@ -38,6 +39,15 @@ void require(bool condition, const char* message) {
 }
 
 void exportWindowLookupUsesSelectionCenter() {
+    const QList<QRect> bounds{{-700, 120, 500, 400}, {0, 0, 800, 600}};
+    require(screenshotScreenNameForRegion(QRect(-230, 200, 30, 20), bounds) ==
+                    QStringLiteral("Display-1") &&
+                screenshotScreenNameForRegion(QRect(0, 200, 30, 20), bounds) ==
+                    QStringLiteral("Display-2") &&
+                screenshotScreenNameForRegion(QRect(-201, 200, 202, 20), bounds) ==
+                    QStringLiteral("Multi") &&
+                screenshotScreenNameForRegion(QRect(-200, 200, 200, 20), bounds).isEmpty(),
+            "screen names respect negative origins, exact edges, gaps and spanning selections");
     ScreenshotDisplaySession displays;
     CapturedDisplayModel display;
     display.active = true;
@@ -52,8 +62,8 @@ void exportWindowLookupUsesSelectionCenter() {
     int windowNameReads = 0;
     QPointF hit;
     snow_shot::storage::ScreenshotWindowNameFields requestedFields;
-    const snow_shot::storage::ScreenshotWindowNames expected{QStringLiteral("App"),
-                                                             QStringLiteral("Title")};
+    const snow_shot::storage::ScreenshotExportContext expected{QStringLiteral("App"),
+                                                               QStringLiteral("Title")};
     const auto lookup = [&](const QPointF& point, std::span<const std::uintptr_t> ids,
                             snow_shot::storage::ScreenshotWindowNameFields fields) {
         ++calls;
@@ -73,11 +83,11 @@ void exportWindowLookupUsesSelectionCenter() {
             });
     };
     const QRect selection(200, 100, 400, 200);
-    require(screenshotWindowNamesForExport({}, QStringLiteral("{YYYY}"), selection, displays,
-                                           geometry, excluded,
-                                           lookup) == snow_shot::storage::ScreenshotWindowNames{} &&
+    require(screenshotWindowNamesForExport({}, QStringLiteral("{HOME}/{SCREEN}-{YYYY}"), selection,
+                                           displays, geometry, excluded, lookup) ==
+                    snow_shot::storage::ScreenshotExportContext{} &&
                 calls == 0 && applicationNameReads == 0 && windowNameReads == 0,
-            "ordinary date-only exports must perform no window lookup");
+            "templates without window variables must perform no window lookup");
     const auto names =
         screenshotWindowNamesForExport(QStringLiteral("/{AN}"), QStringLiteral("{WN}-{AN}"),
                                        selection, displays, geometry, excluded, lookup);
@@ -88,7 +98,7 @@ void exportWindowLookupUsesSelectionCenter() {
     displays.displayAt(0).canvasUsesPoints = true;
     require(screenshotWindowNamesForExport({}, QStringLiteral("{WN}"), selection, displays,
                                            geometry, excluded, lookup) ==
-                    snow_shot::storage::ScreenshotWindowNames{{}, expected.windowName} &&
+                    snow_shot::storage::ScreenshotExportContext{{}, expected.windowName} &&
                 hit == QPointF(-600, -500) &&
                 requestedFields == snow_shot::storage::ScreenshotWindowNameFields{false, true} &&
                 applicationNameReads == 1 && windowNameReads == 2,
@@ -96,34 +106,137 @@ void exportWindowLookupUsesSelectionCenter() {
     require(
         screenshotWindowNamesForExport(QStringLiteral("/{AN}/{AN}"), {}, selection, displays,
                                        geometry, excluded, lookup) ==
-                snow_shot::storage::ScreenshotWindowNames{expected.applicationName, {}} &&
+                snow_shot::storage::ScreenshotExportContext{expected.applicationName, {}} &&
             requestedFields == snow_shot::storage::ScreenshotWindowNameFields{true, false} &&
             applicationNameReads == 2 && windowNameReads == 2,
         "application-only directories must read the application once without reading the title");
     require(screenshotWindowNamesForExport(QStringLiteral("/{WN}"), QStringLiteral("{WN}-{WN}"),
                                            selection, displays, geometry, excluded, lookup) ==
-                    snow_shot::storage::ScreenshotWindowNames{{}, expected.windowName} &&
+                    snow_shot::storage::ScreenshotExportContext{{}, expected.windowName} &&
                 applicationNameReads == 2 && windowNameReads == 3,
             "repeated title variables across both templates must share one title read");
     const int before = calls;
     require(screenshotWindowNamesForExport({}, QStringLiteral("{an}-{wn}-{YYYY}"), selection,
-                                           displays, geometry, excluded,
-                                           lookup) == snow_shot::storage::ScreenshotWindowNames{} &&
+                                           displays, geometry, excluded, lookup) ==
+                    snow_shot::storage::ScreenshotExportContext{} &&
                 calls == before,
             "lowercase lookalikes must not request native metadata");
     require(screenshotWindowNamesForExport({}, QStringLiteral("{AN}"), QRect(2000, 0, 20, 20),
-                                           displays, geometry, excluded,
-                                           lookup) == snow_shot::storage::ScreenshotWindowNames{} &&
+                                           displays, geometry, excluded, lookup) ==
+                    snow_shot::storage::ScreenshotExportContext{} &&
                 calls == before,
             "a selection center outside displays must not select a nearby window");
     displays.setImageSources({display});
     require(screenshotWindowNamesForExport({}, QStringLiteral("{AN}"), selection, displays,
-                                           geometry, excluded,
-                                           lookup) == snow_shot::storage::ScreenshotWindowNames{} &&
+                                           geometry, excluded, lookup) ==
+                    snow_shot::storage::ScreenshotExportContext{} &&
                 calls == before,
             "restored history must never query the current desktop");
     displays.clear();
     require(names == expected, "export metadata must survive capture teardown");
+}
+
+void liveWindowTargetingUsesCenterThenClockwiseCorners() {
+    using snow_shot::presentation::LiveWindowTarget;
+    ScreenshotDisplaySession displays;
+    CapturedDisplayModel display;
+    display.active = true;
+    display.geometryResolved = true;
+    display.physicalRect = QRect(-1600, -100, 1600, 1000);
+    display.logicalRect = QRect(-1280, -80, 1280, 800);
+    display.logicalToPhysicalScale = 1.25;
+    displays.appendDisplay(display);
+    ScreenshotGeometryMapper geometry;
+    geometry.rebuild(displays);
+    const QVector<quintptr> excluded{12, 34, 56};
+    const QRect selection(10, 20, 70, 50);
+    const QVector<QPoint> expected{QPoint(-1555, -55), QPoint(-1590, -80), QPoint(-1521, -80),
+                                   QPoint(-1521, -31), QPoint(-1590, -31)};
+    for (int hitIndex = 0; hitIndex < expected.size(); ++hitIndex) {
+        QVector<QPoint> probes;
+        const auto request = screenshotLiveWindowRequest(
+            selection, displays, geometry, excluded,
+            [&](const QPoint& point,
+                const QVector<quintptr>& ids) -> std::optional<LiveWindowTarget> {
+                require(ids == excluded, "every native probe receives the exact helper exclusions");
+                probes.push_back(point);
+                if (probes.size() - 1 != hitIndex)
+                    return std::nullopt;
+                return LiveWindowTarget{quintptr(100 + hitIndex), 1, {}, point};
+            });
+        require(request && request->target.nativeId == quintptr(100 + hitIndex) &&
+                    request->nativeSelection == QRect(-1590, -80, 70, 50) &&
+                    probes == expected.mid(0, hitIndex + 1),
+                "center has priority; only failed points advance through clockwise corners");
+    }
+    int failed = 0;
+    require(!screenshotLiveWindowRequest(selection, displays, geometry, excluded,
+                                         [&](const QPoint&, const QVector<quintptr>&) {
+                                             ++failed;
+                                             return std::optional(LiveWindowTarget{});
+                                         }) &&
+                failed == 5,
+            "zero native identities are invalid and every failed probe leaves no request");
+    ScreenshotSelectionModel model;
+    model.setSelectionRegion(
+        ScreenshotRegionGeometry(QRegion(QRect(10, 20, 10, 10)).united(QRect(70, 60, 10, 10))));
+    const auto originalRegion = model.selectionRegion();
+    const auto request =
+        screenshotLiveWindowRequest(model.pixelSelection(), displays, geometry, excluded,
+                                    [](const QPoint& point, const QVector<quintptr>&) {
+                                        return std::optional(LiveWindowTarget{100, 1, {}, point});
+                                    });
+    require(request && request->nativeSelection == QRect(-1590, -80, 70, 50) &&
+                request->target.hitPoint == expected.first() &&
+                model.selectionRegion() == originalRegion,
+            "nonrectangular selections target their entire bounding rectangle without editing it");
+    displays.setImageSources({display});
+    require(!screenshotLiveWindowRequest(
+                selection, displays, geometry, excluded,
+                [](const QPoint&, const QVector<quintptr>&) {
+                    require(false, "restored screenshot sources must not query current windows");
+                    return std::optional<LiveWindowTarget>();
+                }),
+            "history image sources cannot accidentally pin current desktop content");
+}
+
+void liveWindowTargetingPreservesDesktopPointsAndDisplayGaps() {
+    using snow_shot::presentation::LiveWindowTarget;
+    ScreenshotDisplaySession displays;
+    CapturedDisplayModel left;
+    left.active = true;
+    left.geometryResolved = true;
+    left.canvasUsesPoints = true;
+    left.physicalRect = QRect(-1200, -200, 2400, 1600);
+    left.logicalRect = QRect(-1200, -200, 1200, 800);
+    left.backingScale = 2;
+    displays.appendDisplay(left);
+    CapturedDisplayModel right = left;
+    right.physicalRect = QRect(300, 100, 1000, 800);
+    right.logicalRect = right.physicalRect;
+    right.backingScale = 1;
+    displays.appendDisplay(right);
+    ScreenshotGeometryMapper geometry;
+    geometry.rebuild(displays);
+    QVector<QPoint> probes;
+    const auto lookup = [&](const QPoint& point, const QVector<quintptr>&) {
+        probes.push_back(point);
+        return std::optional(LiveWindowTarget{100, 1, {}, point});
+    };
+    const auto request =
+        screenshotLiveWindowRequest(QRect(100, 100, 200, 100), displays, geometry, {}, lookup);
+    require(request && request->target.hitPoint == QPoint(-1000, -50) &&
+                request->nativeSelection == QRect(-1100, -100, 200, 100) && probes.size() == 1,
+            "Retina backing pixels must not alter native desktop-point selections or hit points");
+    probes.clear();
+    const auto gap =
+        screenshotLiveWindowRequest(QRect(1250, 350, 100, 100), displays, geometry, {}, lookup);
+    require(!gap && probes.isEmpty(), "display gaps must never probe a nearest display");
+    const auto spanning =
+        screenshotLiveWindowRequest(QRect(1150, 350, 400, 100), displays, geometry, {}, lookup);
+    require(spanning && probes.size() == 1 && probes.first() == QPoint(-50, 150) &&
+                spanning->nativeSelection == QRect(-50, 150, 400, 100),
+            "a gap center falls back to a real corner while preserving the entire selection");
 }
 
 void requireAspectRatio(const QRectF& selection, const char* message) {
@@ -1109,6 +1222,29 @@ void globalMouseDesktopPointsMapAcrossMixedScaleDisplays() {
         "cross-display global drags must preserve capture pixel endpoints and negative origins");
     require(geometry.physicalPositionForLogicalPoint(displays, QPoint(0, 50)) == QPoint(0, 50),
             "the logical shared edge belongs to the adjacent display without double scaling");
+    require(
+        geometry.canvasPositionForLogicalPoint(displays, QPointF(-1100.25, -100.25)) ==
+                QPointF(199.5, 199.5) &&
+            geometry.canvasPositionForLogicalPoint(displays, QPointF(300.25, 200.25)) ==
+                QPointF(2700.25, 600.25),
+        "recognition drags must map fractional global positions directly across display scales");
+    require(geometry.canvasPositionForLogicalPoint(displays, QPointF(0, 50)) == QPointF(2400, 450),
+            "recognition drags must use the adjacent display at a shared logical edge");
+    require(geometry.canvasPositionForLogicalPoint(displays, QPointF(-1300.25, -200)) ==
+                QPointF(-200.5, 0),
+            "out-of-display drags must retain their delta until the selection applies its bounds");
+    ScreenshotDisplaySession fractional;
+    left.logicalToPhysicalScale = 1.5;
+    fractional.appendDisplay(left);
+    require(
+        geometry.canvasPositionForLogicalPoint(fractional, QPointF(-1100.25, -100.25)) ==
+            QPointF(149.625, 149.625),
+        "recognition drags must use the captured device scale rather than rounded window sizes");
+    const QPointF canvasPoint(149.625, 149.625);
+    require(geometry.canvasPositionForLogicalPoint(
+                fractional, geometry.logicalPositionForCanvasPoint(left, canvasPoint)) ==
+                canvasPoint,
+            "global drag mapping must invert display presentation without quantizing the pointer");
     snow_shot::capture_detail::ScrollingSelectionMovement movement;
     require(movement.begin(ScreenshotScrollingRecognitionMode::Horizontal,
                            ScreenshotScrollingRecognitionMode::Horizontal,
@@ -1119,6 +1255,9 @@ void globalMouseDesktopPointsMapAcrossMixedScaleDisplays() {
     ScreenshotDisplaySession empty;
     require(geometry.physicalPositionForLogicalPoint(empty, QPoint(-10, 20)) == QPoint(-10, 20),
             "coordinate conversion must have a stable fallback before display capture is ready");
+    require(geometry.canvasPositionForLogicalPoint(empty, QPointF(-10.25, 20.5)) ==
+                QPointF(-10.25, 20.5),
+            "logical canvas mapping must preserve fractions before display capture is ready");
 }
 
 void physicalPointMappingUsesHalfOpenMonitorBounds() {
@@ -1305,6 +1444,50 @@ void shadowWidthPreservesSelectionAndToolbarPlacement() {
         }
     }
 }
+void toolbarAtDisplaySeamStaysOutsideTheSelection() {
+    for (const QPoint origin : {QPoint(0, 0), QPoint(1600, 120), QPoint(-1600, -120)}) {
+        for (const qreal backingScale : {1.0, 2.0}) {
+            ScreenshotDisplaySession displays;
+            for (const QRect bounds : {QRect(origin - QPoint(1600, 0), QSize(1600, 900)),
+                                       QRect(origin, QSize(1600, 900))}) {
+                CapturedDisplayModel display;
+                display.active = true;
+                display.canvasUsesPoints = true;
+                display.capturedLogicalRect = bounds;
+                display.physicalRect = bounds;
+                display.backingScale = backingScale;
+                displays.appendDisplay(std::move(display));
+            }
+            ScreenshotGeometryMapper geometry;
+            geometry.rebuild(displays);
+            const auto& display = displays.displayAt(1);
+            ScreenshotToolbarPlacementSnapshot toolbar;
+            toolbar.bottom = {QRect(100, 0, 700, 40), QRect(200, 44, 600, 44),
+                              QRect(100, 0, 700, 88)};
+            toolbar.top = {QRect(100, 48, 700, 40), QRect(200, 0, 600, 44), QRect(100, 0, 700, 88)};
+            for (const int top : {200, 760}) {
+                const QRect selection(origin + QPoint(0, top), QSize(200, 120));
+                ScreenshotToolbarPresentationState state;
+                state.selectionPixels = selection.translated(-geometry.canvasOrigin());
+                state.selectionCanvas = state.selectionPixels;
+                require(geometry.displayForCanvasRect(displays, state.selectionCanvas) == &display,
+                        "a selection flush with the seam must belong to the right-hand display");
+                const auto placement = snow_shot::presentation::screenshotToolbarPlacement(
+                    state, geometry, &display, toolbar, display.logicalRect, 4);
+                require(placement.usesTopRightPlacement == (top == 760),
+                        "seam adjustment must choose the side with enough vertical space");
+                const auto& layout = placement.usesTopRightPlacement ? toolbar.top : toolbar.bottom;
+                const QRect occupied =
+                    layout.occupiedContentRect.translated(placement.contentPosition);
+                require(display.logicalRect.contains(occupied) &&
+                            occupied.left() == selection.left() && !occupied.intersects(selection),
+                        "a seam-clamped toolbar must stay on the selected display and outside the "
+                        "capture region regardless of backing scale");
+            }
+        }
+    }
+}
+
 void logicalPinSelectionUsesDesktopBounds() {
     ScreenshotDisplaySession displays;
     for (const auto& entry :
@@ -1851,6 +2034,8 @@ void displayOwnerPreservesProbePriority() {
 
 int main() {
     exportWindowLookupUsesSelectionCenter();
+    liveWindowTargetingUsesCenterThenClockwiseCorners();
+    liveWindowTargetingPreservesDesktopPointsAndDisplayGaps();
     selectionRevisionTracksGeometryEffectsAndNoOpRestoration();
     selectionRevisionTracksRegionsAndIgnoresPresentationCaches();
     selectionRevisionAssignmentsRemainOwnedByTheDestination();
@@ -1864,6 +2049,7 @@ int main() {
     historyPinMatchesScreenshotSelectionPlacement();
     logicalPinSelectionUsesDesktopBounds();
     shadowWidthPreservesSelectionAndToolbarPlacement();
+    toolbarAtDisplaySeamStaysOutsideTheSelection();
     lockedAspectRatioAppliesToEveryResizeHandle();
     lockedResizeStaysInsideBoundsWithoutDistorting();
     lockedResizeAllowsFlippingAcrossOppositeEdges();

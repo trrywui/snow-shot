@@ -38,9 +38,10 @@ GlobalMouseGesture::beginButtonDrag(settings::SettingsGlobalMouseAction action,
     if (pending() || m_consumedButtons != Qt::NoButton) {
         return {};
     }
-    const GlobalMouseConfiguration direct{{{action, {}, Qt::LeftButton}}, true};
+    const GlobalMouseConfiguration direct{{{action, {}, Qt::LeftButton}}, true, true};
     auto result = handle({GlobalMouseInput::Kind::Press, position, Qt::LeftButton}, direct);
     if (result.event) {
+        result.event->fromSettingsButton = true;
         // Qt already received the button press, so its release must also reach Qt.
         m_consumedButtons &= ~Qt::MouseButtons(Qt::LeftButton);
         result.consumed = false;
@@ -103,7 +104,7 @@ GlobalMouseInputResult GlobalMouseGesture::handle(const GlobalMouseInput& input,
     }
     if (input.kind != GlobalMouseInput::Kind::Press || pending() ||
         (input.heldButtons & ~Qt::MouseButtons(input.button)) != Qt::NoButton ||
-        m_consumedButtons != Qt::NoButton || !configuration.captureAvailable) {
+        m_consumedButtons != Qt::NoButton) {
         return result;
     }
     const GlobalMouseBinding* match = nullptr;
@@ -115,7 +116,7 @@ GlobalMouseInputResult GlobalMouseGesture::handle(const GlobalMouseInput& input,
             match = &binding;
         }
     }
-    if (match == nullptr) {
+    if (match == nullptr || !configuration.allows(match->action)) {
         return result;
     }
     m_activeId = ++m_nextId;

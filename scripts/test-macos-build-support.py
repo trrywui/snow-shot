@@ -36,7 +36,7 @@ def bash_executable():
 def write_qt_kit(prefix, static=True, architectures=('arm64', 'x64')):
     translations = prefix / 'translations'
     translations.mkdir(parents=True, exist_ok=True)
-    for language in ('zh_CN', 'zh_TW'):
+    for language in ('zh_CN', 'zh_TW', 'ru'):
         (translations / f'qtbase_{language}.qm').touch()
     for module in ('Qt6', 'Qt6Core'):
         directory = prefix / 'lib/cmake' / module
@@ -176,7 +176,7 @@ class QtKitValidation(unittest.TestCase):
     def test_stock_dialog_catalogs_are_required_without_an_english_catalog(self):
         self.assertFalse((self.prefix / 'translations/qtbase_en_US.qm').exists())
         self.run_validator('--kit-only')
-        for language in ('zh_CN', 'zh_TW'):
+        for language in ('zh_CN', 'zh_TW', 'ru'):
             path = self.prefix / 'translations' / f'qtbase_{language}.qm'
             path.unlink()
             result = self.run_validator('--kit-only', success=False)
@@ -470,7 +470,7 @@ class MacOSBundleMetadata(unittest.TestCase):
                 # and deployment APIs need neither a compiler nor native tools.
                 mocks = ''.join(f'function({command})\nendfunction()\n' for command in
                                 ('target_sources', 'target_link_options',
-                                 'add_custom_target', 'add_dependencies'))
+                                 'add_custom_target', 'add_dependencies', 'snow_embed_sparkle'))
                 qt_target = '' if static else f'''
 add_library(Qt6::QOffscreenIntegrationPlugin MODULE IMPORTED)
 set_target_properties(Qt6::QOffscreenIntegrationPlugin PROPERTIES
@@ -577,6 +577,7 @@ include([==[{(ROOT / 'cmake/SnowShotMiniMacOS.cmake').as_posix()}]==])
                 self.assertTrue(all(line and 'Snow Shot' in line for line in lines))
         self.assertIn('应用程序', ''.join(groups['zh-Hans'].itertext()))
         self.assertIn('應用程式', ''.join(groups['zh-Hant'].itertext()))
+        self.assertIn('Программы', ''.join(groups['ru'].itertext()))
 
     def test_product_metadata_and_native_translations(self):
         resources = ROOT / 'snow_shot/packaging/macos'
@@ -644,7 +645,7 @@ include([==[{(ROOT / 'cmake/SnowShotMiniMacOS.cmake').as_posix()}]==])
             files.extend([assets / 'ocr/asset-manifest.json',
                           bundle / 'Contents/Resources/snow-shot.icns'])
             files.extend(bundle / ('Contents/Resources/' + language + '.lproj/InfoPlist.strings')
-                         for language in ('en', 'zh-Hans', 'zh-Hant'))
+                         for language in ('en', 'zh-Hans', 'zh-Hant', 'ru'))
             files.extend(bundle / ('Contents/Resources/snow-shot-mini/licenses/' + relative)
                          for relative in ('LICENSE', 'components/snow_rust_ffi/COPYRIGHT',
                                           'third-party/qt/LICENSES/Qt-GPL-exception-1.0.txt',
@@ -719,7 +720,7 @@ include([==[{(ROOT / 'cmake/SnowShotMiniMacOS.cmake').as_posix()}]==])
 
     def test_native_languages_match_the_application_catalogs(self):
         plist = plistlib.loads((ROOT / 'snow_shot/packaging/macos/Info.plist.in').read_bytes())
-        native_languages = {'en_US': 'en', 'zh_CN': 'zh-Hans', 'zh_TW': 'zh-Hant'}
+        native_languages = {'en_US': 'en', 'zh_CN': 'zh-Hans', 'zh_TW': 'zh-Hant', 'ru': 'ru'}
         catalog_languages = {ET.parse(path).getroot().attrib['language']
                              for path in (ROOT / 'snow_shot/i18n').rglob('*.ts')}
         self.assertEqual(set(plist['CFBundleLocalizations']),
@@ -1039,9 +1040,15 @@ class MacOSBuildScripts(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         shutil.copytree(ROOT / "scripts", self.root / "scripts")
+        (self.root / 'CMakeLists.txt').write_text('set(SNOW_SHOT_VERSION "1.2.3")\n')
+        (self.root / 'scripts/snow-shot-macos-signing.py').write_text(
+            "import os, sys\n"
+            "if os.environ.get('SNOW_TEST_RELEASE_IDENTITY_MISSING'): sys.exit(1)\n"
+            "print('A' * 40)\n")
         ocr_pin = self.root / 'snow-crates/crates/simd-paddle-ocr-rs/rust-toolchain.toml'
         ocr_pin.parent.mkdir(parents=True)
-        shutil.copyfile(ROOT / 'snow-crates/crates/simd-paddle-ocr-rs/rust-toolchain.toml', ocr_pin)
+        # Match the mocked rustup toolchain list, including in CI checkouts without submodules.
+        ocr_pin.write_text('[toolchain]\nchannel = "nightly-2026-09-08"\n')
         self.bin = self.root / ".tools/macos-dev/bin"
         self.bin.mkdir(parents=True)
         self.log = self.root / "commands.jsonl"
@@ -1056,6 +1063,11 @@ if name == 'sysctl': print(os.environ.get('SNOW_TEST_PHYSICAL_ARM64', '1' if os.
 if name == 'arch' and os.environ.get('FAIL_ROSETTA'): sys.exit(9)
 if name == 'configure': sys.exit(17)
 if name == 'xcode-select': print('/mock Xcode')
+if name in ('cc', 'c++', 'clang++'):
+    if os.environ.get('FAIL_COMPILER_VERSION'): sys.exit(17)
+    language = {'cc': 'C', 'c++': 'CXX', 'clang++': 'OBJCXX'}[name]
+    build = os.environ.get('SNOW_TEST_' + language + '_CLANG_BUILD', '2100.3.34.2')
+    print(f'Apple clang version 21.0.0 (clang-{build})')
 if name == 'git' and 'rev-parse' in sys.argv: print('4497409a47f19db373a410a0efb84eca4747adbf')
 if name == 'cmake' and '--version' in sys.argv: print('cmake version 4.4.3')
 if name in ('rustc', 'rustup'):
@@ -1094,6 +1106,8 @@ if name == 'cmake' and '--preset' in sys.argv and '--build' not in sys.argv:
         f'VCPKG_INSTALLED_DIR:PATH={installed}',
         f'CMAKE_HOME_DIRECTORY:INTERNAL={root}', 'CMAKE_GENERATOR:INTERNAL=Ninja',
     ]
+    for language, compiler in (('C', 'cc'), ('CXX', 'c++'), ('OBJCXX', 'clang++')):
+        entries.append(f'CMAKE_{language}_COMPILER:FILEPATH={root / ".tools/macos-dev/bin" / compiler}')
     mini = 'ON' if arch == 'arm64' else 'OFF'
     for argument in sys.argv:
         if argument.startswith('-DSNOW_APPS_BUILD_SNOW_SHOT_MINI='):
@@ -1104,9 +1118,16 @@ if name == 'cmake' and '--preset' in sys.argv and '--build' not in sys.argv:
                     'SNOW_APPS_BUILD_BENCHMARKS:BOOL=OFF', 'SNOW_APPS_RELEASE_STATIC:BOOL=ON',
                     'SNOW_APPS_QT_STATIC:BOOL=ON', 'SNOW_APPS_PACKAGE_SNOW_SHOT:BOOL=ON',
                     'SNOW_SHOT_IMAGE_CODEC_BACKEND_STATIC:INTERNAL=ON',
-                    'QT_FEATURE_static:INTERNAL=ON']
+                    'QT_FEATURE_static:INTERNAL=ON', 'SNOW_MACOS_CODESIGN_IDENTITY:STRING=PROJECT']
     (build / 'CMakeCache.txt').write_text('\\n'.join(entries) + '\\n')
+    (build / 'build.ninja').touch()
 if name == 'cmake' and '--build' in sys.argv:
+    if 'clean' in sys.argv:
+        if os.environ.get('FAIL_CLEAN'): sys.exit(17)
+        build = pathlib.Path(sys.argv[sys.argv.index('--build') + 1])
+        for pattern in ('*.pch', '*.o'):
+            for output in build.rglob(pattern): output.unlink()
+        sys.exit(0)
     preset = sys.argv[sys.argv.index('--preset') + 1].removeprefix('build-')
     for target in ('snow_shot', 'snow_shot_mini'):
         if target in sys.argv:
@@ -1138,9 +1159,10 @@ if name == 'openssl':
         if option in sys.argv:
             pathlib.Path(sys.argv[sys.argv.index(option) + 1]).touch()
 """
+        (self.root / 'scripts/snow-shot-sparkle.py').write_text(mock)
         tools = ("cmake", "cpack", "ninja", "cargo", "rustc", "rustup", "pkg-config", "uname",
                  "open", "ps", "xcode-select", "xcrun", "git", "lsregister", "security",
-                 "openssl", "arch", "sysctl")
+                 "openssl", "arch", "sysctl", "cc", "c++", "clang++")
         for name in tools:
             path = self.bin / name
             path.write_text(mock)
@@ -1211,6 +1233,71 @@ if name == 'openssl':
                          and '--build' not in call)
         self.assertEqual(configure[1], '--fresh')
         self.assertIn('configuring from a fresh cache', self.last_result.stdout)
+
+    def test_build_reuses_outputs_when_compiler_builds_match(self):
+        self.run_script('build.sh', '--skip-bootstrap')
+        build = self.root / 'build/snow-shot-macos-arm64-debug'
+        pch = build / 'cached.pch'
+        pch.touch()
+        self.log.unlink()
+        calls = self.run_script('build.sh', '--skip-bootstrap')
+        self.assertTrue(pch.exists())
+        self.assertFalse(any('--fresh' in call or 'clean' in call for call in calls))
+        self.assertIn('Reusing the existing CMake cache', self.last_result.stdout)
+
+    def test_compiler_build_change_refreshes_cache_and_cleans_before_building(self):
+        self.run_script('build.sh', '--skip-bootstrap')
+        build = self.root / 'build/snow-shot-macos-arm64-debug'
+        for language in ('C', 'CXX', 'OBJCXX'):
+            with self.subTest(language=language):
+                pch, obj = build / 'cached.pch', build / 'cached.o'
+                pch.touch()
+                obj.touch()
+                self.env[f'SNOW_TEST_{language}_CLANG_BUILD'] = '2100.4.1.1'
+                self.log.unlink()
+                calls = self.run_script('build.sh', '--skip-bootstrap')
+                configure = next(call for call in calls if call[0] == 'cmake'
+                                 and '--preset' in call and '--build' not in call)
+                self.assertIn('--fresh', configure)
+                clean = ['cmake', '--build', str(build), '--target', 'clean']
+                self.assertIn(clean, calls)
+                compile_index = next(i for i, call in enumerate(calls)
+                                     if '--build' in call and 'clean' not in call)
+                self.assertLess(calls.index(clean), compile_index)
+                self.assertFalse(pch.exists())
+                self.assertFalse(obj.exists())
+
+    def test_launch_recovers_existing_build_without_compiler_stamp(self):
+        self.run_script('build.sh', '--skip-bootstrap')
+        build = self.root / 'build/snow-shot-macos-arm64-debug'
+        (build / '.snow-compiler-signature').unlink(missing_ok=True)
+        pch = build / 'cached.pch'
+        pch.touch()
+        self.log.unlink()
+        calls = self.run_script('run-snow-shot.sh')
+        self.assertIn(['cmake', '--build', str(build), '--target', 'clean'], calls)
+        self.assertFalse(pch.exists())
+        self.assertEqual(calls[-1][0], 'open')
+
+    def test_failed_compiler_cleanup_stops_before_build_and_is_retried(self):
+        self.run_script('build.sh', '--skip-bootstrap')
+        build = self.root / 'build/snow-shot-macos-arm64-debug'
+        self.env['SNOW_TEST_CXX_CLANG_BUILD'] = '2100.4.1.1'
+        self.env['FAIL_CLEAN'] = '1'
+        self.log.unlink()
+        calls = self.run_script('build.sh', '--skip-bootstrap', success=False)
+        self.assertFalse(any('--build' in call and 'clean' not in call for call in calls))
+        del self.env['FAIL_CLEAN']
+        self.log.unlink()
+        calls = self.run_script('build.sh', '--skip-bootstrap')
+        self.assertIn(['cmake', '--build', str(build), '--target', 'clean'], calls)
+
+    def test_compiler_probe_failure_stops_before_reusing_outputs(self):
+        self.run_script('build.sh', '--skip-bootstrap')
+        self.env['FAIL_COMPILER_VERSION'] = '1'
+        self.log.unlink()
+        calls = self.run_script('build.sh', '--skip-bootstrap', success=False)
+        self.assertFalse(any('--build' in call for call in calls))
 
     def test_configure_failure_stops_build(self):
         self.env['FAIL_CONFIGURE'] = '1'
@@ -1412,9 +1499,15 @@ if name == 'openssl':
         self.assertLess(build, symbols)
         self.assertLess(symbols, pack)
         self.assertEqual(calls[pack], ['cpack', '--preset', 'package-snow-shot-macos-arm64-release'])
-        self.assertTrue(any(call[0] == 'cpack' and
-                            any(arg.endswith('CPackSnowShotMiniConfig.cmake') for arg in call)
-                            for call in calls))
+        mini_pack = next(i for i, call in enumerate(calls) if call[0] == 'cpack' and
+                         any(arg.endswith('CPackSnowShotMiniConfig.cmake') for arg in call))
+        self.assertLess(calls.index(['snow-shot-sparkle.py', 'check-key']), build)
+        for product, package in (('snow-shot', pack), ('snow-shot-mini', mini_pack)):
+            dmg = stale.parent / f'{product}-1.2.3-macos-arm64.dmg'
+            prepare = ['snow-shot-sparkle.py', 'prepare-release', '--dmg', str(dmg),
+                       '--product', product, '--version', '1.2.3', '--architecture', 'arm64',
+                       '--output', str(dmg.with_suffix('.sparkle.json'))]
+            self.assertLess(package, calls.index(prepare))
         self.assertFalse(stale.exists())
 
     def test_arm_release_rejects_disabled_mini_before_packaging(self):
@@ -1447,6 +1540,23 @@ if name == 'openssl':
         self.assertIn('macos-arm64-deployment-target.patch', x265)
         self.assertIn('-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}', x265_patch)
 
+    def test_package_rejects_missing_project_key_before_clean_or_build(self):
+        self.env['SNOW_TEST_RELEASE_IDENTITY_MISSING'] = '1'
+        stale = self.root / 'build/snow-shot-macos-arm64-release/keep'
+        stale.parent.mkdir(parents=True)
+        stale.touch()
+        calls = self.run_script('package-snow-shot.sh', success=False)
+        self.assertTrue(stale.exists())
+        self.assertFalse(any('--build' in call or call[0] == 'cpack' for call in calls))
+
+    def test_skip_build_rejects_old_adhoc_release_cache(self):
+        self.run_script('package-snow-shot.sh')
+        cache = self.root / 'build/snow-shot-macos-arm64-release/CMakeCache.txt'
+        cache.write_text(cache.read_text().replace('IDENTITY:STRING=PROJECT', 'IDENTITY:STRING=-'))
+        self.log.unlink()
+        calls = self.run_script('package-snow-shot.sh', '--skip-build', success=False)
+        self.assertFalse(any(call[0] == 'cpack' for call in calls))
+
     def test_package_rejects_nonrelease(self):
         calls = self.run_script("package-snow-shot.sh", "snow-shot-macos-arm64-debug", success=False)
         self.assertFalse(any(c[0] in ('cmake', 'cpack') for c in calls))
@@ -1464,6 +1574,7 @@ if name == 'openssl':
         for arch in ('arm64', 'x64'):
             release = by_name[f'snow-shot-macos-{arch}-release']
             fast = by_name[f'snow-shot-macos-{arch}-fast']
+            self.assertEqual(release['cacheVariables']['SNOW_MACOS_CODESIGN_IDENTITY'], 'PROJECT')
             self.assertEqual(release['inherits'], 'macos-release-base')
             self.assertEqual(fast['inherits'], 'macos-release-base')
             self.assertEqual(release['cacheVariables']['VCPKG_TARGET_TRIPLET'],
@@ -1659,6 +1770,12 @@ if name == 'openssl':
         calls = self.run_script('run-snow-shot.sh', '--clean')
         self.assertIn(['cmake', '--build', '--preset', 'build-snow-shot-macos-arm64-debug',
                        '--target', 'snow_shot', '--parallel'], calls)
+
+    def test_release_launch_uses_project_identity_without_creating_development_key(self):
+        calls = self.run_script('run-snow-shot.sh', 'snow-shot-macos-arm64-release')
+        configure = next(c for c in calls if '--preset' in c and '--build' not in c)
+        self.assertIn('-DSNOW_MACOS_CODESIGN_IDENTITY=PROJECT', configure)
+        self.assertFalse(any(c[0] == 'security' for c in calls))
 
     def test_launch_can_cache_a_persistent_codesign_identity(self):
         app = self.root / 'build/snow-shot-macos-arm64-debug/snow_shot/snow_shot.app'
@@ -1865,6 +1982,14 @@ class MacOSSigningDeployment(unittest.TestCase):
         self.assertEqual(sum(call[0] == 'strip' for call in calls), 1)
         self.assertFalse(any(call[0] == 'codesign' or 'finalize' in call for call in calls))
 
+    def test_static_deployment_audits_both_slices_of_universal_binaries(self):
+        _, result = self.deploy('-', static=True, universal_dependency='/usr/lib/libSystem.B.dylib')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        _, result = self.deploy('-', static=True, universal_dependency='@rpath/libUnbundled.dylib')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Static package contains a non-system dependency', result.stderr)
+        self.assertIn('@rpath/libUnbundled.dylib', result.stderr)
+
     def test_repeated_release_deployment_reseals_each_worker(self):
         calls, result = self.deploy('-', static=True, config='Release', repeat=2)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1905,7 +2030,7 @@ class MacOSSigningDeployment(unittest.TestCase):
 
     def deploy(self, identity, fail=False, static=False, config='Debug', release_static=None,
                mini=False, strip_fail=False, repeat=1, arch='arm64', ocr=True, verify_fail=False,
-               maintained=False, identity_fail=False, policy_fail=False):
+               maintained=False, identity_fail=False, policy_fail=False, universal_dependency=None):
         with tempfile.TemporaryDirectory(prefix='snow signing tests ') as temp:
             root = Path(temp)
             log = root / 'calls.jsonl'
@@ -1925,7 +2050,13 @@ if name == 'macdeployqt' and os.environ.get('SNOW_TEST_FAIL_SIGN'): sys.exit(1)
 if name == 'file':
     print('ASCII text' if sys.argv[-1].endswith('.txt') else 'Mach-O 64-bit executable arm64')
 if name == 'otool':
-    print(sys.argv[-1] + ':\\n\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)')
+    binary = sys.argv[-1]
+    dependency = os.environ.get('SNOW_TEST_UNIVERSAL_DEPENDENCY')
+    if dependency:
+        print(binary + ' (architecture arm64):\\n\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)')
+        print(binary + ' (architecture x86_64):\\n\\t' + dependency + ' (compatibility version 1.0.0)')
+    else:
+        print(binary + ':\\n\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)')
 if name == 'strip' and os.environ.get('SNOW_TEST_FAIL_STRIP'): sys.exit(37)
 if name == 'codesign' and '--verify' in sys.argv and os.environ.get('SNOW_TEST_FAIL_VERIFY'):
     sys.exit(38)
@@ -1985,6 +2116,8 @@ if name == 'ocr' and 'verify' in sys.argv and '--app' in sys.argv:
                 env['SNOW_TEST_FAIL_STRIP'] = '1'
             if verify_fail:
                 env['SNOW_TEST_FAIL_VERIFY'] = '1'
+            if universal_dependency is not None:
+                env['SNOW_TEST_UNIVERSAL_DEPENDENCY'] = universal_dependency
             for _ in range(repeat):
                 result = subprocess.run([cmake, '-DCMAKE_INSTALL_PREFIX=' + str(root),
                                          '-DCMAKE_INSTALL_CONFIG_NAME=' + config, '-P', str(path)],
@@ -2175,6 +2308,8 @@ class MacOSBundle(unittest.TestCase):
             self.assertEqual(len(list(out.glob("*.dmg"))), 1)
             self.assertEqual(len(list(out.glob("*.dmg.sha256"))), 1)
             dmg = next(out.glob("*.dmg"))
+            image_info = plistlib.loads(run("hdiutil", "imageinfo", "-plist", str(dmg)).encode())
+            self.assertEqual(image_info["Format"], "ULMO")
             run("codesign", "--verify", "--strict", str(dmg))
             mount = Path(temp) / "mounted"
             mount.mkdir()

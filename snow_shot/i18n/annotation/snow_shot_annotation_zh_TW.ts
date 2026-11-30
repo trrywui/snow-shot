@@ -2,6 +2,29 @@
 <!DOCTYPE TS>
 <TS version="2.1" language="zh_TW" sourcelanguage="en_US">
     <context>
+        <name>ScreenshotQuickTextAnnotationToolbar</name>
+        <message>
+            <source>Copy text</source>
+            <translation>複製文字</translation>
+        </message>
+        <message>
+            <source>Highlight</source>
+            <translation>醒目提示</translation>
+        </message>
+        <message>
+            <source>Strikethrough</source>
+            <translation>刪除線</translation>
+        </message>
+        <message>
+            <source>Underline</source>
+            <translation>底線</translation>
+        </message>
+        <message>
+            <source>Wavy underline</source>
+            <translation>波浪底線</translation>
+        </message>
+    </context>
+    <context>
         <name>ScreenshotToolPalette</name>
         <message>
             <source>%1 (unavailable)</source>
@@ -34,10 +57,6 @@
         <message>
             <source>Add</source>
             <translation>新增</translation>
-        </message>
-        <message>
-            <source>Add Template</source>
-            <translation>新增範本</translation>
         </message>
         <message>
             <source>Add screenshot region</source>
@@ -112,11 +131,15 @@
             <translation>角度單位</translation>
         </message>
         <message>
+            <source>Animate the recording area as it follows the cursor.</source>
+            <translation>錄製區域跟隨滑鼠游標時平滑移動。</translation>
+        </message>
+        <message>
             <source>Animated recording formats do not contain audio</source>
             <translation>動畫錄製格式不包含音訊</translation>
         </message>
         <message>
-            <source>Annotation Template</source>
+            <source>Annotation template</source>
             <translation>標註範本</translation>
         </message>
         <message>
@@ -153,7 +176,7 @@
         </message>
         <message>
             <source>Arrow outline width %1px</source>
-            <translation>箭頭描邊寬度 %1px</translation>
+            <translation>箭頭描邊寬度 %1 像素</translation>
         </message>
         <message>
             <source>Arrow shaft type</source>
@@ -172,7 +195,7 @@
             <translation>藝術家</translation>
         </message>
         <message>
-            <source>Auto Filter</source>
+            <source>Auto filter</source>
             <translation>自動濾鏡</translation>
         </message>
         <message>
@@ -182,10 +205,6 @@
         <message>
             <source>Auto-scroll interval (scroll to adjust; click to reset to 200 ms)</source>
             <translation>自動捲動間隔（滾輪調整；按一下重設為 200 ms）</translation>
-        </message>
-        <message>
-            <source>Available for multi-region selections</source>
-            <translation>僅適用於多區域選取範圍</translation>
         </message>
         <message>
             <source>Avatar</source>
@@ -204,6 +223,22 @@
             <translation>粗體</translation>
         </message>
         <message>
+            <source>Bracket annotation</source>
+            <translation>括號標註</translation>
+        </message>
+        <message>
+            <source>Bracket stroke color</source>
+            <translation>括號描邊顏色</translation>
+        </message>
+        <message>
+            <source>Bracket stroke color %1</source>
+            <translation>括號描邊顏色 %1</translation>
+        </message>
+        <message>
+            <source>Bracket stroke width %1</source>
+            <translation>括號描邊寬度 %1</translation>
+        </message>
+        <message>
             <source>Brightness</source>
             <translation>亮度</translation>
         </message>
@@ -216,12 +251,40 @@
             <translation>移至最上層</translation>
         </message>
         <message>
-            <source>Brush Eraser</source>
+            <source>Brush</source>
+            <translation>畫筆</translation>
+        </message>
+        <message>
+            <source>Brush eraser</source>
             <translation>畫筆橡皮擦</translation>
         </message>
         <message>
             <source>Brush eraser width %1 (%2px)</source>
             <translation>畫筆橡皮擦寬度 %1（%2 像素）</translation>
+        </message>
+        <message>
+            <source>Brush filter</source>
+            <translation>畫筆濾鏡</translation>
+        </message>
+        <message>
+            <source>Brush filter width %1 (%2px)</source>
+            <translation>畫筆濾鏡寬度 %1（%2 像素）</translation>
+        </message>
+        <message>
+            <source>Brush highlight</source>
+            <translation>畫筆醒目提示</translation>
+        </message>
+        <message>
+            <source>Brush highlight color</source>
+            <translation>畫筆醒目提示顏色</translation>
+        </message>
+        <message>
+            <source>Brush highlight color %1</source>
+            <translation>畫筆醒目提示顏色 %1</translation>
+        </message>
+        <message>
+            <source>Brush highlight width %1 (%2px)</source>
+            <translation>畫筆醒目提示寬度 %1（%2 像素）</translation>
         </message>
         <message>
             <source>Cancel</source>
@@ -232,7 +295,7 @@
             <translation>取消截圖</translation>
         </message>
         <message>
-            <source>Capture interface during scrolling screenshot</source>
+            <source>Capture UI during scrolling screenshots</source>
             <translation>捲動截圖時擷取介面</translation>
         </message>
         <message>
@@ -276,6 +339,10 @@
             <translation>連接類型</translation>
         </message>
         <message>
+            <source>Control keys</source>
+            <translation>控制鍵</translation>
+        </message>
+        <message>
             <source>Convert to HTML</source>
             <translation>轉換為 HTML</translation>
         </message>
@@ -313,7 +380,7 @@
         </message>
         <message>
             <source>Crosshatched fill</source>
-            <translation>交叉線填充</translation>
+            <translation>交叉線填滿</translation>
         </message>
         <message>
             <source>Crosshatched sequence number background</source>
@@ -332,8 +399,20 @@
             <translation>目前箭頭寬度</translation>
         </message>
         <message>
+            <source>Current bracket stroke width</source>
+            <translation>目前括號描邊寬度</translation>
+        </message>
+        <message>
             <source>Current brush eraser width</source>
             <translation>目前畫筆橡皮擦寬度</translation>
+        </message>
+        <message>
+            <source>Current brush filter width</source>
+            <translation>目前畫筆濾鏡寬度</translation>
+        </message>
+        <message>
+            <source>Current brush highlight width</source>
+            <translation>目前畫筆醒目提示寬度</translation>
         </message>
         <message>
             <source>Current distance stroke width</source>
@@ -342,14 +421,6 @@
         <message>
             <source>Current magnifier stroke width</source>
             <translation>目前放大鏡描邊寬度</translation>
-        </message>
-        <message>
-            <source>Current pen filter width</source>
-            <translation>目前畫筆濾鏡寬度</translation>
-        </message>
-        <message>
-            <source>Current pen highlight width</source>
-            <translation>目前畫筆醒目提示寬度</translation>
         </message>
         <message>
             <source>Current sequence number font size</source>
@@ -368,8 +439,8 @@
             <translation>目前浮水印字型大小</translation>
         </message>
         <message>
-            <source>Cursor data is unavailable for this screenshot.</source>
-            <translation>此螢幕擷取沒有可用的游標資料。</translation>
+            <source>Cursor data is unavailable for this screenshot</source>
+            <translation>此截圖沒有可用的游標資料</translation>
         </message>
         <message>
             <source>Curve region</source>
@@ -396,7 +467,11 @@
             <translation>小數位數</translation>
         </message>
         <message>
-            <source>Dedicated Model</source>
+            <source>Dedicated Models</source>
+            <translation>專用模型</translation>
+        </message>
+        <message>
+            <source>Dedicated model</source>
             <translation>專用模型</translation>
         </message>
         <message>
@@ -416,12 +491,12 @@
             <translation>刪除</translation>
         </message>
         <message>
-            <source>Delete Annotation Template</source>
+            <source>Delete annotation template</source>
             <translation>刪除標註範本</translation>
         </message>
         <message>
-            <source>Delete annotation template "%1"? This action cannot be undone.</source>
-            <translation>刪除標註範本「%1」？此操作無法復原。</translation>
+            <source>Delete annotation template "%1"? This action cannot be undone</source>
+            <translation>刪除標註範本「%1」？此操作無法復原</translation>
         </message>
         <message>
             <source>Delete selected elements</source>
@@ -461,11 +536,19 @@
         </message>
         <message>
             <source>Distribute horizontally</source>
-            <translation>水平分布</translation>
+            <translation>水平分佈</translation>
         </message>
         <message>
             <source>Distribute vertically</source>
             <translation>垂直分佈</translation>
+        </message>
+        <message>
+            <source>Document Recognition Model</source>
+            <translation>文件辨識模型</translation>
+        </message>
+        <message>
+            <source>Document recognition</source>
+            <translation>文件辨識</translation>
         </message>
         <message>
             <source>Dotted arrow line</source>
@@ -488,7 +571,7 @@
             <translation>編輯選取範圍</translation>
         </message>
         <message>
-            <source>Effect Settings</source>
+            <source>Effect settings</source>
             <translation>效果設定</translation>
         </message>
         <message>
@@ -496,7 +579,7 @@
             <translation>折線箭頭</translation>
         </message>
         <message>
-            <source>Element Eraser</source>
+            <source>Element eraser</source>
             <translation>元素橡皮擦</translation>
         </message>
         <message>
@@ -584,24 +667,24 @@
             <translation>結束</translation>
         </message>
         <message>
-            <source>Export Settings</source>
+            <source>Export settings</source>
             <translation>匯出設定</translation>
         </message>
         <message>
             <source>Fill color</source>
-            <translation>填滿色彩</translation>
+            <translation>填滿顏色</translation>
         </message>
         <message>
             <source>Fill color %1</source>
-            <translation>填滿色彩 %1</translation>
+            <translation>填滿顏色 %1</translation>
         </message>
         <message>
             <source>Fill color transparent</source>
-            <translation>填滿色彩透明</translation>
+            <translation>填滿顏色透明</translation>
         </message>
         <message>
             <source>Fill regions</source>
-            <translation>填充區域</translation>
+            <translation>填滿區域</translation>
         </message>
         <message>
             <source>Filter</source>
@@ -614,6 +697,10 @@
         <message>
             <source>Filter type</source>
             <translation>濾鏡類型</translation>
+        </message>
+        <message>
+            <source>Follow mouse</source>
+            <translation>跟隨滑鼠</translation>
         </message>
         <message>
             <source>Font family</source>
@@ -645,7 +732,7 @@
         </message>
         <message>
             <source>Hatched fill</source>
-            <translation>線條填充</translation>
+            <translation>線條填滿</translation>
         </message>
         <message>
             <source>Hatched sequence number background</source>
@@ -665,11 +752,11 @@
         </message>
         <message>
             <source>Highlight color</source>
-            <translation>醒目提示色彩</translation>
+            <translation>醒目提示顏色</translation>
         </message>
         <message>
             <source>Highlight color %1</source>
-            <translation>醒目提示色彩 %1</translation>
+            <translation>醒目提示顏色 %1</translation>
         </message>
         <message>
             <source>Highlight outline color %1</source>
@@ -684,7 +771,7 @@
             <translation>醒目提示描邊寬度 %1 像素</translation>
         </message>
         <message>
-            <source>Horizontal Crop</source>
+            <source>Horizontal crop</source>
             <translation>水平裁切</translation>
         </message>
         <message>
@@ -700,12 +787,12 @@
             <translation>影像</translation>
         </message>
         <message>
-            <source>Image Editing</source>
-            <translation>圖片編輯</translation>
+            <source>Image editing</source>
+            <translation>影像編輯</translation>
         </message>
         <message>
-            <source>Image Splitting</source>
-            <translation>圖片分割</translation>
+            <source>Image splitting</source>
+            <translation>影像分割</translation>
         </message>
         <message>
             <source>Integers</source>
@@ -720,27 +807,27 @@
             <translation>斜體</translation>
         </message>
         <message>
-            <source>Jump to Translation Page</source>
+            <source>Jump to translation page</source>
             <translation>跳轉至翻譯頁面</translation>
         </message>
         <message>
-            <source>Keyboard Background Color</source>
+            <source>Keyboard background color</source>
             <translation>鍵盤背景顏色</translation>
         </message>
         <message>
-            <source>Keyboard Foreground Color</source>
+            <source>Keyboard foreground color</source>
             <translation>鍵盤前景顏色</translation>
         </message>
         <message>
-            <source>Keyboard Size</source>
+            <source>Keyboard size</source>
             <translation>鍵盤大小</translation>
         </message>
         <message>
-            <source>LaTeX Formula Recognition</source>
+            <source>LaTeX formula recognition</source>
             <translation>LaTeX 公式辨識</translation>
         </message>
         <message>
-            <source>LaTeX-Specific Model</source>
+            <source>LaTeX-specific model</source>
             <translation>LaTeX 專用模型</translation>
         </message>
         <message>
@@ -768,11 +855,15 @@
             <translation>引導線箭頭樣式</translation>
         </message>
         <message>
+            <source>Letters and symbols</source>
+            <translation>字母與符號</translation>
+        </message>
+        <message>
             <source>Line</source>
             <translation>直線</translation>
         </message>
         <message>
-            <source>Logical Pixel Selection</source>
+            <source>Logical pixel selection</source>
             <translation>邏輯像素選取範圍</translation>
         </message>
         <message>
@@ -793,11 +884,11 @@
         </message>
         <message>
             <source>Magnifier stroke color</source>
-            <translation>放大鏡描邊色彩</translation>
+            <translation>放大鏡描邊顏色</translation>
         </message>
         <message>
             <source>Magnifier stroke color %1</source>
-            <translation>放大鏡描邊色彩 %1</translation>
+            <translation>放大鏡描邊顏色 %1</translation>
         </message>
         <message>
             <source>Magnifier stroke width %1</source>
@@ -824,12 +915,12 @@
             <translation>混合</translation>
         </message>
         <message>
-            <source>Mosaic</source>
-            <translation>馬賽克</translation>
+            <source>More distance units</source>
+            <translation>更多距離單位</translation>
         </message>
         <message>
-            <source>Mouse Trail Duration</source>
-            <translation>滑鼠軌跡持續時間</translation>
+            <source>Mosaic</source>
+            <translation>馬賽克</translation>
         </message>
         <message>
             <source>Mouse click color</source>
@@ -849,7 +940,7 @@
         </message>
         <message>
             <source>Mouse highlight color</source>
-            <translation>滑鼠醒目提示色彩</translation>
+            <translation>滑鼠醒目提示顏色</translation>
         </message>
         <message>
             <source>Mouse highlight preview</source>
@@ -857,7 +948,7 @@
         </message>
         <message>
             <source>Mouse highlight radius</source>
-            <translation>滑鼠高亮半徑</translation>
+            <translation>滑鼠醒目提示半徑</translation>
         </message>
         <message>
             <source>Mouse trail color</source>
@@ -870,6 +961,10 @@
         <message>
             <source>Mouse trail color transparent</source>
             <translation>滑鼠軌跡顏色 透明</translation>
+        </message>
+        <message>
+            <source>Mouse trail duration</source>
+            <translation>滑鼠軌跡持續時間</translation>
         </message>
         <message>
             <source>Move selection horizontally (press and hold to drag)</source>
@@ -896,8 +991,20 @@
             <translation>無</translation>
         </message>
         <message>
+            <source>Number keys</source>
+            <translation>數字鍵</translation>
+        </message>
+        <message>
+            <source>Only available for multi-region selections</source>
+            <translation>僅適用於多區域選取範圍</translation>
+        </message>
+        <message>
             <source>Opacity</source>
             <translation>不透明度</translation>
+        </message>
+        <message>
+            <source>Open document file</source>
+            <translation>開啟文件檔案</translation>
         </message>
         <message>
             <source>Open recording folder</source>
@@ -924,44 +1031,20 @@
             <translation>暫停錄製</translation>
         </message>
         <message>
-            <source>Pen</source>
-            <translation>畫筆</translation>
-        </message>
-        <message>
-            <source>Pen filter</source>
-            <translation>畫筆濾鏡</translation>
-        </message>
-        <message>
-            <source>Pen filter width %1 (%2px)</source>
-            <translation>畫筆濾鏡寬度 %1（%2 像素）</translation>
-        </message>
-        <message>
-            <source>Pen highlight</source>
-            <translation>畫筆醒目提示</translation>
-        </message>
-        <message>
-            <source>Pen highlight color</source>
-            <translation>畫筆醒目提示色彩</translation>
-        </message>
-        <message>
-            <source>Pen highlight color %1</source>
-            <translation>畫筆醒目提示色彩 %1</translation>
-        </message>
-        <message>
-            <source>Pen highlight width %1 (%2px)</source>
-            <translation>畫筆醒目提示寬度 %1（%2 像素）</translation>
-        </message>
-        <message>
-            <source>Physical Pixel Selection</source>
+            <source>Physical pixel selection</source>
             <translation>實體像素選取範圍</translation>
         </message>
         <message>
             <source>Pick color from canvas</source>
-            <translation>從畫布擷取色彩</translation>
+            <translation>從畫布擷取顏色</translation>
         </message>
         <message>
             <source>Pin to screen</source>
             <translation>固定到螢幕</translation>
+        </message>
+        <message>
+            <source>Pin window to screen</source>
+            <translation>固定視窗到螢幕</translation>
         </message>
         <message>
             <source>Plain shaft</source>
@@ -984,15 +1067,19 @@
             <translation>後製效果</translation>
         </message>
         <message>
+            <source>Preserve keyboard shortcuts</source>
+            <translation>保留鍵盤快速鍵</translation>
+        </message>
+        <message>
             <source>Pressure-sensitive brush</source>
-            <translation>壓感筆刷</translation>
+            <translation>壓感畫筆</translation>
         </message>
         <message>
             <source>Print</source>
             <translation>列印</translation>
         </message>
         <message>
-            <source>Progress Bar Color</source>
+            <source>Progress bar color</source>
             <translation>進度條顏色</translation>
         </message>
         <message>
@@ -1009,7 +1096,7 @@
         </message>
         <message>
             <source>Recapture</source>
-            <translation>重新擷取</translation>
+            <translation>重新截圖</translation>
         </message>
         <message>
             <source>Recognition model</source>
@@ -1032,8 +1119,8 @@
             <translation>錄製螢幕</translation>
         </message>
         <message>
-            <source>Record speakers</source>
-            <translation>錄製系統音效</translation>
+            <source>Record system audio</source>
+            <translation>錄製系統音訊</translation>
         </message>
         <message>
             <source>Record webcam</source>
@@ -1048,15 +1135,11 @@
             <translation>錄製格式</translation>
         </message>
         <message>
-            <source>Recording settings</source>
-            <translation>錄影設定</translation>
-        </message>
-        <message>
             <source>Rectangle</source>
             <translation>矩形</translation>
         </message>
         <message>
-            <source>Rectangle Eraser</source>
+            <source>Rectangle eraser</source>
             <translation>矩形橡皮擦</translation>
         </message>
         <message>
@@ -1080,8 +1163,12 @@
             <translation>重做</translation>
         </message>
         <message>
+            <source>Reduce jitter</source>
+            <translation>減少抖動</translation>
+        </message>
+        <message>
             <source>Regular brush</source>
-            <translation>一般筆刷</translation>
+            <translation>一般畫筆</translation>
         </message>
         <message>
             <source>Reset</source>
@@ -1101,11 +1188,15 @@
         </message>
         <message>
             <source>Save as file</source>
-            <translation>另存為檔案</translation>
+            <translation>儲存為檔案</translation>
         </message>
         <message>
-            <source>Save to File</source>
+            <source>Save to file</source>
             <translation>儲存至檔案</translation>
+        </message>
+        <message>
+            <source>Screen recording settings</source>
+            <translation>螢幕錄製設定</translation>
         </message>
         <message>
             <source>Scrolling screenshot</source>
@@ -1140,6 +1231,10 @@
             <translation>移至最下層</translation>
         </message>
         <message>
+            <source>Sequence number</source>
+            <translation>序號</translation>
+        </message>
+        <message>
             <source>Sequence number (scroll to adjust)</source>
             <translation>序號（捲動調整）</translation>
         </message>
@@ -1157,11 +1252,11 @@
         </message>
         <message>
             <source>Sequence number color</source>
-            <translation>序號色彩</translation>
+            <translation>序號顏色</translation>
         </message>
         <message>
             <source>Sequence number color %1</source>
-            <translation>序號色彩 %1</translation>
+            <translation>序號顏色 %1</translation>
         </message>
         <message>
             <source>Sequence number font family</source>
@@ -1169,7 +1264,7 @@
         </message>
         <message>
             <source>Sequence number font size %1px</source>
-            <translation>序號文字大小 %1 像素</translation>
+            <translation>序號字型大小 %1 像素</translation>
         </message>
         <message>
             <source>Sequence number numeric type</source>
@@ -1180,10 +1275,6 @@
             <translation>序號類型</translation>
         </message>
         <message>
-            <source>Serial number</source>
-            <translation>序號</translation>
-        </message>
-        <message>
             <source>Settings</source>
             <translation>設定</translation>
         </message>
@@ -1192,20 +1283,12 @@
             <translation>圖形</translation>
         </message>
         <message>
-            <source>Show Cursor</source>
+            <source>Show QR code</source>
+            <translation>顯示 QR 碼</translation>
+        </message>
+        <message>
+            <source>Show cursor</source>
             <translation>顯示游標</translation>
-        </message>
-        <message>
-            <source>Show Playback Time</source>
-            <translation>顯示播放時間</translation>
-        </message>
-        <message>
-            <source>Show Progress Bar</source>
-            <translation>顯示進度條</translation>
-        </message>
-        <message>
-            <source>Show QR Code</source>
-            <translation>顯示二維碼</translation>
         </message>
         <message>
             <source>Show cursor in recording</source>
@@ -1220,8 +1303,20 @@
             <translation>顯示原圖</translation>
         </message>
         <message>
-            <source>Smart Erase</source>
+            <source>Show playback time</source>
+            <translation>顯示播放時間</translation>
+        </message>
+        <message>
+            <source>Show progress bar</source>
+            <translation>顯示進度條</translation>
+        </message>
+        <message>
+            <source>Smart erase</source>
             <translation>智慧擦除</translation>
+        </message>
+        <message>
+            <source>Smooth movement</source>
+            <translation>平滑移動</translation>
         </message>
         <message>
             <source>Snow Shot visual understanding</source>
@@ -1237,7 +1332,7 @@
         </message>
         <message>
             <source>Solid fill</source>
-            <translation>純色填充</translation>
+            <translation>純色填滿</translation>
         </message>
         <message>
             <source>Solid sequence number background</source>
@@ -1260,7 +1355,7 @@
             <translation>來源區域輪廓</translation>
         </message>
         <message>
-            <source>Speech Bubble</source>
+            <source>Speech bubble</source>
             <translation>對話氣泡</translation>
         </message>
         <message>
@@ -1336,6 +1431,10 @@
             <translation>起始箭頭 空心三角形</translation>
         </message>
         <message>
+            <source>Start moving the recording area when the cursor enters the outer twelfth of its width or height.</source>
+            <translation>滑鼠游標進入距邊緣十二分之一寬度或高度的範圍時，開始移動錄製區域。</translation>
+        </message>
+        <message>
             <source>Start recording</source>
             <translation>開始錄製</translation>
         </message>
@@ -1353,15 +1452,15 @@
         </message>
         <message>
             <source>Stroke color</source>
-            <translation>筆畫色彩</translation>
+            <translation>描邊顏色</translation>
         </message>
         <message>
             <source>Stroke color %1</source>
-            <translation>筆畫色彩 %1</translation>
+            <translation>描邊顏色 %1</translation>
         </message>
         <message>
             <source>Stroke width %1</source>
-            <translation>筆畫寬度 %1</translation>
+            <translation>描邊寬度 %1</translation>
         </message>
         <message>
             <source>Subtract screenshot region</source>
@@ -1372,7 +1471,7 @@
             <translation>表格辨識</translation>
         </message>
         <message>
-            <source>Table-Specific Model</source>
+            <source>Table-specific model</source>
             <translation>表格專用模型</translation>
         </message>
         <message>
@@ -1380,11 +1479,11 @@
             <translation>漸寬箭桿</translation>
         </message>
         <message>
-            <source>Tapered shafts support standard, triangle, triangle outline, and indented triangle arrowheads.</source>
-            <translation>漸寬箭桿支援標準、三角形、空心三角形和內凹三角形箭頭。</translation>
+            <source>Tapered shafts support standard, triangle, triangle outline, and indented triangle arrowheads</source>
+            <translation>漸寬箭桿支援標準、三角形、空心三角形和內凹三角形箭頭</translation>
         </message>
         <message>
-            <source>Target Language</source>
+            <source>Target language</source>
             <translation>目標語言</translation>
         </message>
         <message>
@@ -1396,11 +1495,11 @@
             <translation>範本 %1</translation>
         </message>
         <message>
-            <source>Template Name</source>
+            <source>Template name</source>
             <translation>範本名稱</translation>
         </message>
         <message>
-            <source>Template Value</source>
+            <source>Template value</source>
             <translation>範本值</translation>
         </message>
         <message>
@@ -1433,11 +1532,11 @@
         </message>
         <message>
             <source>Text color</source>
-            <translation>文字色彩</translation>
+            <translation>文字顏色</translation>
         </message>
         <message>
             <source>Text color %1</source>
-            <translation>文字色彩 %1</translation>
+            <translation>文字顏色 %1</translation>
         </message>
         <message>
             <source>Text font family</source>
@@ -1445,7 +1544,7 @@
         </message>
         <message>
             <source>Text font size %1 (%2px)</source>
-            <translation>文字大小 %1（%2 像素）</translation>
+            <translation>文字字型大小 %1（%2 像素）</translation>
         </message>
         <message>
             <source>Text in box</source>
@@ -1476,8 +1575,12 @@
             <translation>文字翻譯</translation>
         </message>
         <message>
-            <source>Thought Bubble</source>
+            <source>Thought bubble</source>
             <translation>思考氣泡</translation>
+        </message>
+        <message>
+            <source>Translation service</source>
+            <translation>翻譯服務</translation>
         </message>
         <message>
             <source>Translation settings</source>
@@ -1488,7 +1591,7 @@
             <translation>透明</translation>
         </message>
         <message>
-            <source>Trim Video</source>
+            <source>Trim video</source>
             <translation>裁剪影片</translation>
         </message>
         <message>
@@ -1500,7 +1603,7 @@
             <translation>復原</translation>
         </message>
         <message>
-            <source>Upload to Cloud</source>
+            <source>Upload to cloud</source>
             <translation>上傳至雲端</translation>
         </message>
         <message>
@@ -1508,7 +1611,7 @@
             <translation>大寫字母</translation>
         </message>
         <message>
-            <source>Vertical Crop</source>
+            <source>Vertical crop</source>
             <translation>垂直裁切</translation>
         </message>
         <message>
@@ -1516,7 +1619,7 @@
             <translation>垂直捲動</translation>
         </message>
         <message>
-            <source>Vision Model</source>
+            <source>Vision model</source>
             <translation>視覺模型</translation>
         </message>
         <message>
@@ -1529,11 +1632,11 @@
         </message>
         <message>
             <source>Watermark color</source>
-            <translation>浮水印色彩</translation>
+            <translation>浮水印顏色</translation>
         </message>
         <message>
             <source>Watermark color %1</source>
-            <translation>浮水印色彩 %1</translation>
+            <translation>浮水印顏色 %1</translation>
         </message>
         <message>
             <source>Watermark font family</source>
@@ -1541,7 +1644,7 @@
         </message>
         <message>
             <source>Watermark font size %1 (%2px)</source>
-            <translation>浮水印字型大小 %1 (%2px)</translation>
+            <translation>浮水印字型大小 %1（%2 像素）</translation>
         </message>
         <message>
             <source>Watermark gap</source>
@@ -1552,11 +1655,11 @@
             <translation>浮水印文字</translation>
         </message>
         <message>
-            <source>Webcam Shape</source>
+            <source>Webcam shape</source>
             <translation>攝影機形狀</translation>
         </message>
         <message>
-            <source>Webcam Size</source>
+            <source>Webcam size</source>
             <translation>攝影機大小</translation>
         </message>
         <message>
@@ -1566,6 +1669,14 @@
         <message>
             <source>cm</source>
             <translation>cm</translation>
+        </message>
+        <message>
+            <source>ft</source>
+            <translation>ft</translation>
+        </message>
+        <message>
+            <source>in</source>
+            <translation>in</translation>
         </message>
         <message>
             <source>km</source>
@@ -1589,6 +1700,10 @@
             <translation>ms</translation>
         </message>
         <message>
+            <source>pt</source>
+            <translation>pt</translation>
+        </message>
+        <message>
             <source>px</source>
             <translation>px</translation>
         </message>
@@ -1596,20 +1711,24 @@
             <source>{text} represents the current watermark text; timestamp formats such as {YYYY-MM-DD_HH-mm-ss} are supported</source>
             <translation>{text} 代表目前的浮水印文字；支援 {YYYY-MM-DD_HH-mm-ss} 等時間戳記格式</translation>
         </message>
+        <message>
+            <source>μm</source>
+            <translation>μm</translation>
+        </message>
     </context>
     <context>
         <name>snow_shot::presentation::GlobalCanvasController</name>
         <message>
-            <source>Could not change canvas click-through.</source>
-            <translation>無法切換畫布的滑鼠穿透狀態。</translation>
+            <source>Could not change canvas click-through</source>
+            <translation>無法切換畫布的滑鼠穿透狀態</translation>
         </message>
         <message>
             <source>Could not show the laser pointer: %1</source>
             <translation>無法顯示雷射筆：%1</translation>
         </message>
         <message>
-            <source>The laser pointer is unavailable.</source>
-            <translation>雷射筆無法使用。</translation>
+            <source>The laser pointer is unavailable</source>
+            <translation>雷射筆無法使用</translation>
         </message>
     </context>
 </TS>

@@ -47,33 +47,39 @@ enum class Item {
     Shape,
     Arrow,
     Line,
-    FreeDraw,
+    Brush,
     Highlighter,
     Spotlight,
     Magnifier,
     Text,
-    SerialNumber,
+    SequenceNumber,
     Filter,
     Eraser,
     Watermark,
     Distance,
     Angle,
     SpeechBubble,
+    Bracket,
 };
 
 enum class Icon {
     Screenshot,
     ScreenshotDelay,
+    ScreenshotHistory,
+    FullScreenCanvas,
+    ImageStitching,
+    ImageSplitting,
+    ImageEditing,
     Select,
     Shape,
     Arrow,
     Line,
-    FreeDraw,
+    Brush,
     Highlight,
     Spotlight,
     Magnifier,
     Text,
-    SerialNumber,
+    SequenceNumber,
     Filter,
     Eraser,
     Watermark,
@@ -82,8 +88,10 @@ enum class Icon {
     Separator,
     BarcodeRecognition,
     TableRecognition,
+    DocumentRecognition,
     RecordScreen,
     PinToScreen,
+    PinWindowToScreen,
     TextRecognition,
     TextTranslation,
     ScrollingScreenshot,
@@ -108,6 +116,7 @@ enum class Icon {
     Distance,
     Angle,
     SpeechBubble,
+    Bracket,
 };
 
 struct Descriptor {
@@ -122,6 +131,7 @@ struct EditorDescriptor {
     const char* translationContext = nullptr;
     const char* label = nullptr;
     Icon icon = Icon::Shape;
+    adqt::icons::IconRef iconOverride = {};
 };
 
 [[nodiscard]] inline const QVector<Descriptor>& descriptors() {
@@ -131,7 +141,7 @@ struct EditorDescriptor {
         {Item::Shape, "shape", QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Shape"),
          Icon::Shape},
         {Item::SpeechBubble, "speech-bubble",
-         QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Speech Bubble"),
+         QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Speech bubble"),
          Icon::SpeechBubble},
         {Item::Arrow, "arrow", QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Arrow"),
          Icon::Arrow},
@@ -140,10 +150,13 @@ struct EditorDescriptor {
          Icon::Distance},
         {Item::Angle, "angle",
          QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Angle annotation"), Icon::Angle},
+        {Item::Bracket, "bracket",
+         QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Bracket annotation"),
+         Icon::Bracket},
         {Item::Line, "line", QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Line"),
          Icon::Line},
-        {Item::FreeDraw, "free-draw",
-         QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Pen"), Icon::FreeDraw},
+        {Item::Brush, "free-draw", QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Brush"),
+         Icon::Brush},
         {Item::Highlighter, "highlighter",
          QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Highlight"), Icon::Highlight},
         {Item::Spotlight, "spotlight",
@@ -152,9 +165,9 @@ struct EditorDescriptor {
          QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Magnifier"), Icon::Magnifier},
         {Item::Text, "text", QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Text"),
          Icon::Text},
-        {Item::SerialNumber, "serial-number",
-         QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Serial number"),
-         Icon::SerialNumber},
+        {Item::SequenceNumber, "serial-number",
+         QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Sequence number"),
+         Icon::SequenceNumber},
         {Item::Filter, "filter", QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Filter"),
          Icon::Filter},
         {Item::Eraser, "eraser", QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Eraser"),
@@ -200,6 +213,9 @@ struct EditorDescriptor {
             {"barcode-recognition", "ScreenshotToolbarEditorSettingsWidget",
              QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget", "Barcode recognition"),
              Icon::BarcodeRecognition},
+            {"document-recognition", "ScreenshotToolbarEditorSettingsWidget",
+             QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget", "Document recognition"),
+             Icon::DocumentRecognition},
             {"table-recognition", "ScreenshotToolbarEditorSettingsWidget",
              QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget", "Table recognition"),
              Icon::TableRecognition},
@@ -208,7 +224,7 @@ struct EditorDescriptor {
              Icon::Markdown},
             {"latex-recognition", "ScreenshotToolbarEditorSettingsWidget",
              QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget",
-                               "LaTeX Formula Recognition"),
+                               "LaTeX formula recognition"),
              Icon::Latex},
             {"convert-to-html", "ScreenshotToolbarEditorSettingsWidget",
              QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget", "Convert to HTML"),
@@ -219,6 +235,9 @@ struct EditorDescriptor {
             {"pin-to-screen", "ScreenshotToolbarEditorSettingsWidget",
              QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget", "Pin to screen"),
              Icon::PinToScreen},
+            {"pin-window-to-screen", "ScreenshotToolbarEditorSettingsWidget",
+             QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget", "Pin window to screen"),
+             Icon::PinWindowToScreen},
             {"text-recognition", "ScreenshotToolbarEditorSettingsWidget",
              QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget", "Text recognition"),
              Icon::TextRecognition},
@@ -236,7 +255,7 @@ struct EditorDescriptor {
              QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget", "Quick save"),
              Icon::QuickSave},
             {"upload-to-cloud", "ScreenshotToolbarEditorSettingsWidget",
-             QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget", "Upload to Cloud"),
+             QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget", "Upload to cloud"),
              Icon::UploadToCloud},
             {"save-as-file", "ScreenshotToolbarEditorSettingsWidget",
              QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget", "Save as file"),
@@ -268,13 +287,13 @@ struct EditorDescriptor {
             if (descriptor.item == Item::Select) {
                 result.push_back(
                     {"select-separator", "DrawingToolbarEditorSettingsWidget",
-                     QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Separator Component"),
+                     QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Separator component"),
                      Icon::Separator});
             }
         }
         result.push_back(
             {"separator", "DrawingToolbarEditorSettingsWidget",
-             QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Separator Component"),
+             QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Separator component"),
              Icon::Separator});
         result.push_back({"undo", "DrawingToolbarEditorSettingsWidget",
                           QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Undo"),
@@ -305,7 +324,7 @@ struct EditorDescriptor {
          QT_TRANSLATE_NOOP("RecordingToolbarEditorSettingsWidget", "System audio"),
          Icon::RecordingSystemAudio},
         {"separator", "RecordingToolbarEditorSettingsWidget",
-         QT_TRANSLATE_NOOP("RecordingToolbarEditorSettingsWidget", "Separator Component"),
+         QT_TRANSLATE_NOOP("RecordingToolbarEditorSettingsWidget", "Separator component"),
          Icon::Separator},
         {"open-folder", "RecordingToolbarEditorSettingsWidget",
          QT_TRANSLATE_NOOP("RecordingToolbarEditorSettingsWidget", "Open recording folder"),
@@ -320,8 +339,7 @@ struct EditorDescriptor {
          QT_TRANSLATE_NOOP("RecordingToolbarEditorSettingsWidget", "Save recording"),
          Icon::SaveAsFile},
         {"copy", "RecordingToolbarEditorSettingsWidget",
-         QT_TRANSLATE_NOOP("RecordingToolbarEditorSettingsWidget", "Copy recording content"),
-         Icon::Copy},
+         QT_TRANSLATE_NOOP("RecordingToolbarEditorSettingsWidget", "Copy recording"), Icon::Copy},
     };
     return value;
 }
@@ -340,37 +358,13 @@ editorDescriptors(storage::ScreenshotToolbarLayoutKind kind) {
     if (kind == storage::ScreenshotToolbarLayoutKind::RecordingActionTools) {
         return recordingDescriptors();
     }
-    if (kind == storage::ScreenshotToolbarLayoutKind::FloatingTools) {
-        auto result = actionDescriptors();
-        const auto ids = storage::floatingToolbarItemIds();
-        result.removeIf([&ids](const EditorDescriptor& item) {
-            return !ids.contains(QString::fromLatin1(item.id));
-        });
-        for (auto& item : result) {
-            if (QLatin1String(item.id) == QLatin1String("barcode-recognition")) {
-                item.translationContext = "FloatingToolbar";
-                item.label = QT_TRANSLATE_NOOP("FloatingToolbar", "QR code recognition");
-            } else if (QLatin1String(item.id) == QLatin1String("latex-recognition")) {
-                item.translationContext = "FloatingToolbar";
-                item.label = QT_TRANSLATE_NOOP("FloatingToolbar", "Formula recognition");
-            } else if (QLatin1String(item.id) == QLatin1String("record-screen")) {
-                item.translationContext = "FloatingToolbar";
-                item.label = QT_TRANSLATE_NOOP("FloatingToolbar", "Screen recording");
-            }
-        }
-        result.prepend({"screenshot-delay", "FloatingToolbar",
-                        QT_TRANSLATE_NOOP("FloatingToolbar", "Delay %1 seconds to execute"),
-                        Icon::ScreenshotDelay});
-        result.prepend({"screenshot", "FloatingToolbar",
-                        QT_TRANSLATE_NOOP("FloatingToolbar", "Screenshot"), Icon::Screenshot});
-        return result;
-    }
     if (kind == storage::ScreenshotToolbarLayoutKind::PinnedActionTools) {
         QVector<EditorDescriptor> result;
         for (const auto& descriptor : actionDescriptors()) {
             const QString id = QString::fromLatin1(descriptor.id);
             if (id == QStringLiteral("barcode-recognition") ||
                 id == QStringLiteral("table-recognition") ||
+                id == QStringLiteral("document-recognition") ||
                 id == QStringLiteral("latex-recognition") ||
                 id == QStringLiteral("convert-to-markdown") ||
                 id == QStringLiteral("convert-to-html") ||
@@ -384,11 +378,11 @@ editorDescriptors(storage::ScreenshotToolbarLayoutKind kind) {
         }
         result.push_back(
             {"confirm-separator", "DrawingToolbarEditorSettingsWidget",
-             QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Separator Component"),
+             QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Separator component"),
              Icon::Separator});
         result.push_back(
             {"separator", "DrawingToolbarEditorSettingsWidget",
-             QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Separator Component"),
+             QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Separator component"),
              Icon::Separator});
         return result;
     }
@@ -399,7 +393,7 @@ editorDescriptors(storage::ScreenshotToolbarLayoutKind kind) {
         });
         result.push_back(
             {"separator", "DrawingToolbarEditorSettingsWidget",
-             QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Separator Component"),
+             QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Separator component"),
              Icon::Separator});
         return result;
     }
@@ -420,8 +414,8 @@ editorDescriptors(storage::ScreenshotToolbarLayoutKind kind) {
         {QStringLiteral("select")},
         {QStringLiteral("select-separator")},
         {QStringLiteral("shape")},
-        {QStringLiteral("angle"), QStringLiteral("distance"), QStringLiteral("line"),
-         QStringLiteral("arrow")},
+        {QStringLiteral("bracket"), QStringLiteral("angle"), QStringLiteral("distance"),
+         QStringLiteral("line"), QStringLiteral("arrow")},
         {QStringLiteral("free-draw")},
         {QStringLiteral("magnifier"), QStringLiteral("spotlight"), QStringLiteral("highlighter")},
         {QStringLiteral("text")},
@@ -450,9 +444,9 @@ editorDescriptors(storage::ScreenshotToolbarLayoutKind kind) {
     return editionActionPositions({
         {QStringLiteral("convert-to-html"), QStringLiteral("convert-to-markdown"),
          QStringLiteral("latex-recognition"), QStringLiteral("barcode-recognition"),
-         QStringLiteral("table-recognition")},
+         QStringLiteral("document-recognition"), QStringLiteral("table-recognition")},
         {QStringLiteral("record-screen")},
-        {QStringLiteral("pin-to-screen")},
+        {QStringLiteral("pin-window-to-screen"), QStringLiteral("pin-to-screen")},
         {QStringLiteral("text-recognition")},
         {QStringLiteral("text-translation")},
         {QStringLiteral("scrolling-screenshot")},
@@ -480,7 +474,7 @@ defaultPositions(storage::ScreenshotToolbarLayoutKind kind) {
         return editionActionPositions({
             {QStringLiteral("convert-to-html"), QStringLiteral("convert-to-markdown"),
              QStringLiteral("latex-recognition"), QStringLiteral("barcode-recognition"),
-             QStringLiteral("table-recognition")},
+             QStringLiteral("document-recognition"), QStringLiteral("table-recognition")},
             {QStringLiteral("text-recognition")},
             {QStringLiteral("text-translation")},
             {QStringLiteral("separator")},
@@ -496,6 +490,8 @@ defaultPositions(storage::ScreenshotToolbarLayoutKind kind) {
 }
 
 [[nodiscard]] inline QStringList defaultOrder(storage::ScreenshotToolbarLayoutKind kind) {
+    if (kind == storage::ScreenshotToolbarLayoutKind::FloatingTools)
+        return storage::floatingToolbarItemIds();
     QStringList result;
     const QVector<EditorDescriptor> definitions = editorDescriptors(kind);
     result.reserve(definitions.size());
@@ -613,6 +609,23 @@ normalizedLayout(const storage::ScreenshotToolbarLayout& input, const QStringLis
             hidden.insert(QStringLiteral("print"));
         }
     }
+    if (known.contains(QStringLiteral("pin-window-to-screen")) &&
+        !positioned.contains(QStringLiteral("pin-window-to-screen")) &&
+        !hidden.contains(QStringLiteral("pin-window-to-screen"))) {
+        for (QStringList& position : result.positions) {
+            const qsizetype pin = position.indexOf(QStringLiteral("pin-to-screen"));
+            if (pin >= 0) {
+                position.insert(pin, QStringLiteral("pin-window-to-screen"));
+                positioned.insert(QStringLiteral("pin-window-to-screen"));
+                break;
+            }
+        }
+        if (!positioned.contains(QStringLiteral("pin-window-to-screen")) &&
+            hidden.contains(QStringLiteral("pin-to-screen"))) {
+            result.hidden.push_back(QStringLiteral("pin-window-to-screen"));
+            hidden.insert(QStringLiteral("pin-window-to-screen"));
+        }
+    }
     if (known.contains(QStringLiteral("airdrop")) &&
         !positioned.contains(QStringLiteral("airdrop")) &&
         !hidden.contains(QStringLiteral("airdrop"))) {
@@ -719,10 +732,27 @@ normalizedLayout(const storage::ScreenshotToolbarLayout& input, const QStringLis
             hidden.insert(QStringLiteral("latex-recognition"));
         }
     }
+    if (known.contains(QStringLiteral("document-recognition")) &&
+        !positioned.contains(QStringLiteral("document-recognition")) &&
+        !hidden.contains(QStringLiteral("document-recognition"))) {
+        for (QStringList& position : result.positions) {
+            const auto table = position.indexOf(QStringLiteral("table-recognition"));
+            if (table >= 0) {
+                position.insert(table, QStringLiteral("document-recognition"));
+                positioned.insert(QStringLiteral("document-recognition"));
+                break;
+            }
+        }
+        if (!positioned.contains(QStringLiteral("document-recognition")) &&
+            hidden.contains(QStringLiteral("table-recognition"))) {
+            result.hidden.push_back(QStringLiteral("document-recognition"));
+            hidden.insert(QStringLiteral("document-recognition"));
+        }
+    }
     auto previousDrawingDefaults = defaultLayout;
     QStringList missingAnnotations;
-    for (const QString& id :
-         {QStringLiteral("angle"), QStringLiteral("distance"), QStringLiteral("magnifier")}) {
+    for (const QString& id : {QStringLiteral("bracket"), QStringLiteral("angle"),
+                              QStringLiteral("distance"), QStringLiteral("magnifier")}) {
         if (known.contains(id) && !positioned.contains(id) && !hidden.contains(id)) {
             missingAnnotations.push_back(id);
             for (auto& position : previousDrawingDefaults)
@@ -960,6 +990,16 @@ moveItemToHidden(const storage::ScreenshotToolbarLayout& input,
         return snow_shot::presentation::icons::custom::twotone::ScreenshotFeature();
     case Icon::ScreenshotDelay:
         return custom::ScreenshotDelay();
+    case Icon::ScreenshotHistory:
+        return adqt::icons::antd::outlined::History();
+    case Icon::FullScreenCanvas:
+        return custom::FullScreenCanvas();
+    case Icon::ImageStitching:
+        return custom::ImageStitching();
+    case Icon::ImageSplitting:
+        return custom::ImageSplitting();
+    case Icon::ImageEditing:
+        return custom::ImageEditing();
     case Icon::Select:
         return custom::ToolSelect();
     case Icon::Shape:
@@ -972,9 +1012,11 @@ moveItemToHidden(const storage::ScreenshotToolbarLayout& input,
         return custom::DistanceAnnotation();
     case Icon::Angle:
         return custom::AngleAnnotation();
+    case Icon::Bracket:
+        return custom::BracketAnnotation();
     case Icon::Line:
         return custom::ToolLine();
-    case Icon::FreeDraw:
+    case Icon::Brush:
         return custom::ToolFreeDraw();
     case Icon::Highlight:
         return custom::ToolHighlight();
@@ -984,7 +1026,7 @@ moveItemToHidden(const storage::ScreenshotToolbarLayout& input,
         return custom::ToolMagnifier();
     case Icon::Text:
         return custom::ToolText();
-    case Icon::SerialNumber:
+    case Icon::SequenceNumber:
         return custom::ToolSerialNumber();
     case Icon::Filter:
         return custom::ToolFilter();
@@ -1000,6 +1042,8 @@ moveItemToHidden(const storage::ScreenshotToolbarLayout& input,
         return {};
     case Icon::BarcodeRecognition:
         return custom::ScanQrcode();
+    case Icon::DocumentRecognition:
+        return custom::DocumentRecognition();
     case Icon::TableRecognition:
         return custom::TableRecognition();
     case Icon::Latex:
@@ -1012,6 +1056,8 @@ moveItemToHidden(const storage::ScreenshotToolbarLayout& input,
         return custom::RecordScreen();
     case Icon::PinToScreen:
         return custom::PinToScreen();
+    case Icon::PinWindowToScreen:
+        return custom::PinWindowToScreen();
     case Icon::TextRecognition:
         return custom::TextRecognition();
     case Icon::TextTranslation:

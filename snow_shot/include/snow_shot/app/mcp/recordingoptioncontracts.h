@@ -109,10 +109,25 @@ inline const QJsonObject& recordingAutomationOptionContracts() {
         {QStringLiteral("capture_toolbar"),
          QJsonObject{
              {QStringLiteral("type"), QStringLiteral("boolean")}}},
+        {QStringLiteral("follow_mouse"),
+         QJsonObject{
+             {QStringLiteral("type"), QStringLiteral("boolean")}}},
         {QStringLiteral("show_cursor"),
          QJsonObject{
              {QStringLiteral("type"), QStringLiteral("boolean")}}},
         {QStringLiteral("show_keyboard"),
+         QJsonObject{
+             {QStringLiteral("type"), QStringLiteral("boolean")}}},
+        {QStringLiteral("record_number_keys"),
+         QJsonObject{
+             {QStringLiteral("type"), QStringLiteral("boolean")}}},
+        {QStringLiteral("record_letters_and_symbols"),
+         QJsonObject{
+             {QStringLiteral("type"), QStringLiteral("boolean")}}},
+        {QStringLiteral("record_control_keys"),
+         QJsonObject{
+             {QStringLiteral("type"), QStringLiteral("boolean")}}},
+        {QStringLiteral("preserve_keyboard_shortcuts"),
          QJsonObject{
              {QStringLiteral("type"), QStringLiteral("boolean")}}},
         {QStringLiteral("webcam"),

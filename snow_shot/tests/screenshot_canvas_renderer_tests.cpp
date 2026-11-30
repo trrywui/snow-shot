@@ -424,6 +424,7 @@ void directCaptureHistoryUsesTheEditorCoordinateSystem() {
             captured.image = captured.displays[1].image.copy(
                 captured.physicalBounds.translated(-physicalRects[1].topLeft()));
             DirectCaptureRequest request;
+            request.historyMode = snow_shot::storage::CaptureHistoryMode::Full;
             request.target = target;
             request.requestedAt = QDateTime::currentDateTimeUtc();
             auto draft = directCaptureHistoryDraft(request, captured);
@@ -459,6 +460,20 @@ void directCaptureHistoryUsesTheEditorCoordinateSystem() {
                                               intelligent,
                                               [&]() { presenter.applyDisplayModels(displays); }},
                                              *repository);
+            if (storedFormat == 2) {
+                require(!history.navigateToRecord(published.record.id),
+                        "legacy target-only sessions cannot be restored");
+                const auto result = repository->loadResultImagePreservingRecord(published.record);
+                require(result && result->size() == captured.image.size(),
+                        "legacy history retains its final image");
+                for (int y = 0; y < result->height(); ++y) {
+                    for (int x = 0; x < result->width(); ++x) {
+                        require(result->pixelColor(x, y) == captured.image.pixelColor(x, y),
+                                "legacy history retains the composited pixels");
+                    }
+                }
+                continue;
+            }
             require(history.navigateToRecord(published.record.id),
                     "history rendering navigation failed");
             QElapsedTimer timer;
@@ -477,12 +492,8 @@ void directCaptureHistoryUsesTheEditorCoordinateSystem() {
                 overlays[i]->setScreenshotMaskVisible(false);
                 const QImage rendered = renderCanvas(*overlays[i]->canvas());
                 const QColor actual = rendered.pixelColor(30, 30);
-                if (storedFormat != 2) {
-                    pixelsMatch &= rendered.convertToFormat(QImage::Format_RGB32) ==
-                                   captured.displays[i].image;
-                } else if (i == 1) {
-                    pixelsMatch &= actual == colors[i];
-                }
+                pixelsMatch &=
+                    rendered.convertToFormat(QImage::Format_RGB32) == captured.displays[i].image;
                 std::cout << "history display " << i << " pixel=" << actual.name().toStdString()
                           << " expected=" << colors[i].name().toStdString() << '\n';
             }
@@ -997,9 +1008,9 @@ void magnifierSourcesTrackOriginalImageLayersAndCaptureModes() {
         {{original, bounds, coverage},
          {cursor, QRectF(25, 25, 10, 10), QRectF(25, 25, 10, 10), false}}));
     sources = renderer.baseImageSources();
-    require(sources.size() == 2 && sources[0].coverage == coverage &&
-                sources[1].image.cacheKey() == cursor.cacheKey(),
-            "magnifier sources must retain layer coverage and captured cursor paint order");
+    require(sources.size() == 2 && sources[0].coverage == coverage && sources[0].smartEraseSource &&
+                sources[1].image.cacheKey() == cursor.cacheKey() && !sources[1].smartEraseSource,
+            "sampling sources retain coverage, cursor paint order and donor eligibility");
     renderer.setRenderMode(ScreenshotCanvasRenderer::RenderMode::ScrollingCapture);
     require(renderer.baseImageSources().isEmpty(),
             "scrolling mode must not sample the previous screenshot without a preview");
@@ -2031,6 +2042,7 @@ void screenshotUiPreferencesNormalizeAndApplyPickerVisibilityPolicies() {
     preferences.shortcutHintOpacity = 1.5;
     preferences.cursorGuideLineColor = QColor();
     preferences.selectionCenterGuideLineColor = QColor();
+    preferences.selectionGridGuideLineColor = QColor();
     preferences.monitorCenterGuideLineColor = QColor();
     preferences.colorPickerCenterGuideLineColor = QColor();
     const ScreenshotUiPreferences normalized = preferences.normalized();
@@ -2043,6 +2055,7 @@ void screenshotUiPreferencesNormalizeAndApplyPickerVisibilityPolicies() {
             "shortcut hint opacity must normalize to its maximum");
     require(!normalized.showGuidesByDefault && normalized.cursorGuideLineColor == QColor(0, 0, 0) &&
                 normalized.selectionCenterGuideLineColor == QColor(0x40, 0x96, 0xff) &&
+                normalized.selectionGridGuideLineColor == QColor(0x40, 0x96, 0xff, 0) &&
                 normalized.monitorCenterGuideLineColor == QColor(255, 0, 0) &&
                 normalized.colorPickerCenterGuideLineColor == QColor(0, 0, 0, 0),
             "invalid screenshot guide colors must normalize to their configured defaults");
@@ -2128,7 +2141,7 @@ void shortcutHintStagesUseTheExactRequiredLines() {
     };
     const QStringList commonLines{
         QStringLiteral("Copy color: C"),
-        keyLine(QStringLiteral("Toggle Global/Relative Coordinates"), {QStringLiteral("Shift+P")}),
+        keyLine(QStringLiteral("Toggle global/relative coordinates"), {QStringLiteral("Shift+P")}),
         keyLine(QStringLiteral("Toggle cursor visibility"), {QStringLiteral("`")}),
         QStringLiteral("Switch color format: %1")
             .arg(snow_shot::shortcuts::ShortcutDisplayService::instance().modifierText(
@@ -2141,14 +2154,14 @@ void shortcutHintStagesUseTheExactRequiredLines() {
         keyLine(QStringLiteral("Move entire selection"), {QStringLiteral("Space")}),
         keyLine(QStringLiteral("Keep selection width and height consistent"),
                 {QStringLiteral("Shift")}),
-        QStringLiteral("Selection Aspect Ratio Snap: Q"),
+        QStringLiteral("Selection aspect ratio snap: Q"),
     });
     selectionLines.append(commonLines);
     QStringList smartLines = cursorLines;
     smartLines.append({
-        QStringLiteral("Switch element level: mouse wheel"),
+        QStringLiteral("Switch element level: Mouse wheel"),
         keyLine(QStringLiteral("Select window/window sub-element"), {QStringLiteral("Tab")}),
-        QStringLiteral("Selection Aspect Ratio Snap: Q"),
+        QStringLiteral("Selection aspect ratio snap: Q"),
     });
     smartLines.append(commonLines);
 
@@ -2619,6 +2632,120 @@ void incrementalGuideMovementMatchesFreshCompositedFrames() {
             }
         }
     }
+}
+
+void selectionGridGuideDrawsClippedPhysicalPixels() {
+    const QRectF viewport(4.0, 8.0, 88.0, 60.0);
+    const QRegion exposedRegion = QRegion(viewport.toRect()).subtracted(QRect(32, 11, 12, 19));
+    const QColor color(255, 0, 255, 127);
+    for (qreal dpr : {1.0, 1.25, 1.5, 1.75, 2.0}) {
+        for (const QRectF& selection :
+             {QRectF(18.25, 24.5, 28.5, 21.25), QRectF(-9.0, 24.5, 101.0, 21.25)}) {
+            const auto render = [&](const QRegion* exposure, bool viewportAlreadyClipped) {
+                QImage image(QSize(qCeil(100 * dpr), qCeil(76 * dpr)),
+                             QImage::Format_ARGB32_Premultiplied);
+                image.setDevicePixelRatio(dpr);
+                image.fill(Qt::transparent);
+                {
+                    QPainter painter(&image);
+                    if (exposure != nullptr) {
+                        painter.setClipRegion(*exposure);
+                    }
+                    paintScreenshotSelectionGridGuide(painter, viewport, selection, color, exposure,
+                                                      viewportAlreadyClipped);
+                }
+                return image;
+            };
+            require(render(&exposedRegion, true) == render(&exposedRegion, false),
+                    "an existing viewport clip must render the same grid pixels");
+
+            const QImage image = render(nullptr, false);
+            for (int y = 0; y < image.height(); ++y) {
+                for (int x = 0; x < image.width(); ++x) {
+                    const bool inside = x >= viewport.left() * dpr && x < viewport.right() * dpr &&
+                                        y >= viewport.top() * dpr && y < viewport.bottom() * dpr;
+                    const bool vertical =
+                        x == qFloor(selection.left() * dpr) || x == qFloor(selection.right() * dpr);
+                    const bool horizontal =
+                        y == qFloor(selection.top() * dpr) || y == qFloor(selection.bottom() * dpr);
+                    const QColor pixel = image.pixelColor(x, y);
+                    if (!inside || (!vertical && !horizontal)) {
+                        require(pixel.alpha() == 0, "grid strokes must be one pixel and clipped");
+                    } else if (vertical && horizontal) {
+                        require(pixel.alpha() > color.alpha() && pixel.alpha() < 255,
+                                "translucent grid strokes must blend at crossings");
+                    } else {
+                        require(pixel == color, "each solid grid stroke must reach both edges");
+                    }
+                }
+            }
+        }
+    }
+}
+
+void selectionGridGuideDamageMatchesFreshFrames() {
+    SnowCanvasWidget canvas;
+    canvas.resize(128, 104);
+    canvas.setClearBackgroundEnabled(false);
+    require(canvas.setViewportCamera(0.0, 0.0, 1.0), "grid damage needs a stable camera");
+    ScreenshotCanvasRenderer renderer(canvas);
+    canvas.setCustomRenderer(&renderer);
+    canvas.show();
+    QApplication::processEvents();
+    CanvasPaintRegionObserver observer;
+    canvas.installEventFilter(&observer);
+
+    const QRect viewport = canvas.rect();
+    const QTransform transform = canvas.canvasToViewTransform();
+    const QColor color(255, 0, 255, 127);
+    const QRectF selection(-20.25, -19.0, 38.5, 34.5);
+    for (qreal dpr : {1.0, 1.25, 1.5, 1.75, 2.0}) {
+        const auto paint = [&](QImage& image, const QRegion& exposure) {
+            QPainter painter(&image);
+            painter.translate(3.25, 4.125);
+            painter.setClipRegion(exposure);
+            painter.setCompositionMode(QPainter::CompositionMode_Source);
+            painter.fillRect(viewport, Qt::transparent);
+            painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+            renderer.renderAfterCanvas(painter, {viewport, exposure, transform, dpr});
+        };
+        const auto fresh = [&]() {
+            QImage image(QSize(qCeil(144 * dpr), qCeil(120 * dpr)),
+                         QImage::Format_ARGB32_Premultiplied);
+            image.setDevicePixelRatio(dpr);
+            image.fill(Qt::transparent);
+            paint(image, QRegion(viewport));
+            return image;
+        };
+
+        renderer.setSelectionGridGuide(selection, color);
+        QApplication::processEvents();
+        QImage incremental = fresh();
+        const auto changeGrid = [&](const QRectF& bounds, const QColor& nextColor) {
+            observer.begin();
+            renderer.setSelectionGridGuide(bounds, nextColor);
+            QApplication::processEvents();
+            const QRegion damage = observer.region();
+            require(damage != QRegion(viewport), "changing the grid must use a partial repaint");
+            paint(incremental, damage);
+            require(incremental == fresh(),
+                    "grid damage must restore the old strokes and redraw translucent crossings");
+            return damage;
+        };
+        require(changeGrid(selection, color).isEmpty(), "an unchanged grid must not repaint");
+        const QRectF moved = selection.translated(3.0, 0.0);
+        const QRegion moveDamage = changeGrid(moved, color);
+        require(moveDamage.contains(QPoint(43, 5)) && moveDamage.contains(QPoint(46, 5)) &&
+                    !moveDamage.contains(QPoint(5, 33)),
+                "horizontal grid motion must invalidate just the moved vertical strips");
+        const QRectF resized = moved.adjusted(0.25, -0.5, 5.5, 8.25);
+        changeGrid(resized, color);
+        changeGrid(resized, QColor(0, 255, 0, 204));
+        changeGrid(resized, Qt::transparent);
+        require(!renderer.guideLinesVisible(), "a zero-alpha grid must leave guides idle");
+    }
+    canvas.removeEventFilter(&observer);
+    canvas.setCustomRenderer(nullptr);
 }
 
 void selectionCenterGuideTracksSelectionAndRemainsOverlayOnly() {
@@ -5298,6 +5425,12 @@ void ocrGlyphDeviceCachesMatchDirectPaintingAndInvalidate() {
         require(layer.glyphRasterBuildCount() == previewBuilds,
                 "entering and leaving a box preview must reuse cached committed glyph pixels");
 
+        // A whole-line highlight can cover the same quad after text replacement.
+        // Select a prefix so its changed width is visible in SelectionOnly as well.
+        presentation->beginTextSelection(ScreenshotOcrTextPosition{0, 0});
+        presentation->updateTextSelection(ScreenshotOcrTextPosition{1, 5});
+        presentation->finishTextSelection();
+        layer.updateSelection();
         const QImage beforeTextReplacement = renderOcrSelectionLayer(layer, 1.5);
         const auto textBuilds = layer.glyphRasterBuildCount();
         const auto textGeometry = layer.geometrySynchronizationCount();
@@ -5311,8 +5444,31 @@ void ocrGlyphDeviceCachesMatchDirectPaintingAndInvalidate() {
                 "pixels before painting");
         compareWithDirect(1.5);
         require(renderOcrSelectionLayer(layer, 1.5) != beforeTextReplacement,
-                "a streaming replacement must display changed glyph pixels even when its new "
-                "geometry requires direct painting");
+                "streaming replacement must update visible glyphs and partial selection geometry");
+        presentation->selectAll();
+        layer.updateSelection();
+        presentation->setLineText(
+            0, QStringLiteral("A long original OCR line constrained by the source box width"));
+        const auto sourceLines = presentation->lines;
+        QVector<QVector<int>> sourceIndices;
+        for (int index = 0; index < sourceLines.size(); ++index)
+            sourceIndices.push_back({index});
+        prepareScreenshotOcrTranslationLayout(presentation->lines, sourceLines, sourceIndices,
+                                              QApplication::font());
+        presentation->setLineText(0, QStringLiteral("M"));
+        layer.updateLineText(0);
+        compareWithDirect(1.5);
+        const auto fontCap = presentation->lines[0].fontSizeCapRatio;
+        require(fontCap.has_value(), "live translation must retain its source font cap");
+        const auto cappedRaster = renderOcrSelectionLayer(layer, 1.5);
+        presentation->lines[0].fontSizeCapRatio.reset();
+        layer.updateLineText(0);
+        require(renderOcrSelectionLayer(layer, 1.5) != cappedRaster,
+                "removing the cap must reveal the short-text enlargement regression");
+        presentation->lines[0].fontSizeCapRatio = fontCap;
+        layer.updateLineText(0);
+        require(renderOcrSelectionLayer(layer, 1.5) == cappedRaster,
+                "cap-only changes must invalidate both shaping and device glyph caches");
         const auto fontBuilds = layer.glyphRasterBuildCount();
         QFont boldFont = originalFont;
         boldFont.setBold(!originalFont.bold());
@@ -5331,23 +5487,28 @@ void ocrGlyphDeviceCachesMatchDirectPaintingAndInvalidate() {
         presentation->updateLineBoxSelection(QRectF(10.0, 10.0, 260.0, 100.0));
         layer.updateSelection();
         const QImage beforeEviction = renderOcrSelectionLayer(layer, 1.5);
-        layer.setRasterCacheBudgetForTesting(128 * 1024);
+        // Natural tracking can make all visible entries fit below a fixed budget. Evict them
+        // explicitly before checking that a bounded cache rebuilds exactly the same pixels.
+        constexpr qsizetype evictionBudget = 128 * 1024;
+        layer.setRasterCacheBudgetForTesting(0);
         require(layer.glyphRasterBytes() + layer.previewRasterBytes() +
-                        layer.backgroundRasterBytes() <=
-                    128 * 1024,
-                "reducing the shared budget must immediately evict older raster entries");
+                        layer.backgroundRasterBytes() ==
+                    0,
+                "a zero shared budget must immediately evict every raster entry");
+        layer.setRasterCacheBudgetForTesting(evictionBudget);
         const auto buildsBeforeEviction = layer.glyphRasterBuildCount() +
                                           layer.previewRasterBuildCount() +
                                           layer.backgroundRasterBuildCount();
-        require(
-            renderOcrSelectionLayer(layer, 1.5) == beforeEviction &&
-                layer.glyphRasterBuildCount() + layer.previewRasterBuildCount() +
+        require(renderOcrSelectionLayer(layer, 1.5) == beforeEviction,
+                "evicted glyph and preview rasters must rebuild identical pixels");
+        require(layer.glyphRasterBuildCount() + layer.previewRasterBuildCount() +
                         layer.backgroundRasterBuildCount() >
-                    buildsBeforeEviction &&
-                layer.glyphRasterBytes() + layer.previewRasterBytes() +
+                    buildsBeforeEviction,
+                "eviction must force a visible glyph or preview raster to rebuild");
+        require(layer.glyphRasterBytes() + layer.previewRasterBytes() +
                         layer.backgroundRasterBytes() <=
-                    128 * 1024,
-            "evicted glyph and preview rasters must rebuild identical pixels within the budget");
+                    evictionBudget,
+                "rebuilt glyph and preview rasters must respect the reduced budget");
         layer.clearPresentation();
         require(layer.glyphRasterBytes() == 0 && layer.previewRasterBytes() == 0 &&
                     layer.backgroundRasterBytes() == 0,
@@ -6048,8 +6209,8 @@ void ocrPresentationRendersWhileCanvasContentIsHidden() {
                 renderer.ocrGeometrySynchronizationCountForTesting() ==
                     initialGeometrySynchronizationCount,
             "a stable OCR frame should reuse text geometry without resynchronizing it");
-    require(output.pixelColor(21, 31) == QColor(0, 80, 240),
-            "OCR fill must not alter selection pixels outside recognized lines");
+    require(output.pixelColor(20, 31) == QColor(0, 80, 240),
+            "OCR fill must preserve pixels beyond the expanded erase margin");
     require(output.pixelColor(10, 10) == QColor(0, 80, 240),
             "OCR fill should preserve screenshot pixels outside the selected region");
     bool foundRegionFilter = false;
@@ -6068,19 +6229,20 @@ void ocrPresentationRendersWhileCanvasContentIsHidden() {
     const QRect paintedTextBounds = paintedInkBounds(output, QRect(24, 32, 32, 16), 80);
     require(!paintedTextBounds.isEmpty(),
             "OCR graphics items should render text over the region fill");
-    require(paintedTextBounds.width() >= 30 && paintedTextBounds.height() >= 10,
-            "OCR character spacing should expand short text across the recognized line");
-    require(std::abs(paintedTextBounds.center().x() - 39.5) <= 1.0,
-            "character-spaced OCR text should remain horizontally centered");
+    require(paintedTextBounds.width() >= 30 && paintedTextBounds.height() >= 13,
+            "source OCR text must fill the detected width at its fitted height");
+    require(std::abs(paintedTextBounds.left() - 24) <= 1,
+            "fitted source OCR text must remain left-aligned");
     auto* textLayer = canvas.findChild<QGraphicsView*>(QStringLiteral("snowShotOcrTextLayer"));
     require(textLayer != nullptr && textLayer->isVisible(),
             "OCR text widgets should live in a visible layer above the canvas");
     require(!textLayer->scene()->items().isEmpty() &&
                 textLayer->scene()->items().constFirst()->sceneBoundingRect().width() >= 31.0,
-            "the OCR text layout should use the recognized region's available width");
+            "fitted source glyphs must preserve the original recognition region for hit testing");
 
     const ScreenshotOcrTextPosition lineStart = renderer.ocrTextPositionAt(QPointF(-15.5, 0.0));
-    const ScreenshotOcrTextPosition lineMiddle = renderer.ocrTextPositionAt(QPointF(0.0, 0.0));
+    const ScreenshotOcrTextPosition lineMiddle =
+        renderer.ocrTextPositionAt(QPointF(paintedTextBounds.center().x() - 40.0, 0.0));
     require(lineStart.lineIndex == 0 && lineStart.characterIndex == 0 &&
                 lineMiddle.lineIndex == 0 && lineMiddle.characterIndex > 0 &&
                 lineMiddle.characterIndex < line.text.size(),
@@ -6498,12 +6660,14 @@ void mergedParagraphUsesSourceRows() {
         for (const QRect& row :
              {QRect(30, 30, 300, 24), QRect(30, 66, 300, 24), QRect(30, 102, 180, 24)}) {
             const QRect ink = paintedInkBounds(output, row, 80);
-            if (ink.width() < row.width() * 0.9 || ink.height() < row.height() * 0.65) {
+            if (ink.isEmpty() || ink.height() < row.height() * 0.65) {
                 std::cerr << "Source row " << row.y() << " for " << sample.toStdString()
                           << " painted " << ink.width() << 'x' << ink.height() << '\n';
             }
-            require(ink.width() >= row.width() * 0.9 && ink.height() >= row.height() * 0.65,
-                    "merged OCR must fill each source row, including the shorter final row");
+            require(!ink.isEmpty() && ink.width() <= row.width() &&
+                        ink.height() >= row.height() * 0.65 &&
+                        std::abs(ink.left() - row.left()) <= 2,
+                    "merged OCR must retain readable, naturally spaced, left-aligned source rows");
             const auto position =
                 renderer.ocrTextPositionAt(QPointF(ink.left() + 1 - 180, ink.center().y() - 80));
             require(position.valid() && position.characterIndex > previousPosition,
@@ -6553,8 +6717,9 @@ void mergedParagraphUsesSourceRows() {
 
     require(canvas.setViewportCamera(0, 0, 0.75), "zoom source row test");
     const auto zoomed = renderCanvas(canvas);
-    require(paintedInkBounds(zoomed, QRect(68, 43, 224, 17), 80).width() >= 210,
-            "source row fitting must retain width occupancy at fractional zoom");
+    const auto zoomedInk = paintedInkBounds(zoomed, QRect(68, 43, 224, 17), 80);
+    require(!zoomedInk.isEmpty() && zoomedInk.height() >= 11 && zoomedInk.left() <= 70,
+            "source rows must retain readable size and left alignment at fractional zoom");
     const auto last = renderer.ocrTextPositionAt(QPointF(29, 34));
     require(last.valid() && last.characterIndex == line.text.size(),
             "zoomed final row hit testing must reach the end of the text");
@@ -6566,7 +6731,7 @@ void mergedParagraphUsesSourceRows() {
     renderer.setOcrPresentation(presentation);
     const auto shifted = renderCanvas(canvas);
     require(paintedInkBounds(shifted, QRect(30, 66, 28, 24), 80).isEmpty() &&
-                paintedInkBounds(shifted, QRect(60, 66, 270, 24), 80).width() >= 250,
+                !paintedInkBounds(shifted, QRect(60, 66, 270, 24), 80).isEmpty(),
             "updated source geometry must preserve a row's indentation");
 
     presentation->lines[0].sourceLineQuads.clear();
@@ -6619,10 +6784,9 @@ void mergedParagraphWrapsAndFillsAnalyzedRegion() {
         renderer.setOcrPresentation(presentation);
         const auto sampleImage = renderCanvas(canvas);
         const auto sampleInk = paintedInkBounds(sampleImage, QRect(20, 20, 200, 120), 80);
-        require(
-            !sampleInk.isEmpty() && std::abs(sampleInk.center().y() - 79.5) <= 2.0 &&
-                std::abs(sampleInk.center().x() - 119.5) <= 2.0,
-            "paragraph alignment must use painted glyph bounds across scripts and font metrics");
+        require(!sampleInk.isEmpty() && std::abs(sampleInk.center().y() - 79.5) <= 2.0 &&
+                    std::abs(sampleInk.left() - 20) <= 2.0,
+                "paragraph ink must stay left-aligned and vertically centered across scripts");
     }
     presentation->setLineText(0, line.text);
     renderer.setOcrPresentation(presentation);
@@ -7183,7 +7347,7 @@ void scrollingResultPreviewRestoresTransparencyAndReadout() {
         QString translate(const char* context, const char* source, const char*,
                           int) const override {
             if (QByteArray(context) == "CanvasStatusReadout" &&
-                QByteArray(source) == "Result Preview in Progress") {
+                QByteArray(source) == "Result preview in progress") {
                 return QStringLiteral("Result preview translated");
             }
             return {};
@@ -7214,7 +7378,7 @@ void scrollingResultPreviewRestoresTransparencyAndReadout() {
     require(readout && readout->message() == CanvasStatusReadout::Message::ResultPreview &&
                 !readout->dismissalTimer()->isActive(),
             "scrolling result status must use the shared persistent hint component");
-    require(label->toolTip() == QStringLiteral("Result Preview in Progress") &&
+    require(label->toolTip() == QStringLiteral("Result preview in progress") &&
                 label->accessibleName() == label->toolTip(),
             "result preview status must retain complete accessible text");
     const QRect logicalAnchor = selection.translated(canvas->pos());
@@ -7595,8 +7759,11 @@ void regionEventsRemainOwnedByOverlay() {
             ++doubles;
             return true;
         }
-        void handleUnhandledLeftDoubleClick() override {
+        std::optional<snow_shot::mouse::Action> lastAction;
+        void handleMouseCompletion(snow_shot::mouse::Action action, ScreenshotOverlayWindow*,
+                                   const QPointF&) override {
             ++completions;
+            lastAction = action;
         }
     } sink;
     auto* canvas = new SnowCanvasWidget;
@@ -7614,6 +7781,34 @@ void regionEventsRemainOwnedByOverlay() {
     }
     require(sink.presses == 1 && sink.releases == 2 && sink.doubles == 1 && sink.completions == 0,
             "Qt double-click sequence must reach region handling without invoking completion");
+    {
+        namespace mouse = snow_shot::mouse;
+        auto& config = snow_shot::storage::ApplicationStorage::instance().configuration();
+        const auto key = mouse::definition(mouse::Action::ShotPin).key();
+        const auto previous = config.value(key);
+        const auto restore = qScopeGuard([&] { config.setValue(key, previous); });
+        require(config.setValue(key, mouse::encode({mouse::Kind::Click, Qt::BackButton})),
+                "rebind Pin to side button 1");
+        const auto send = [&](QEvent::Type type, Qt::MouseButton button, Qt::MouseButtons held,
+                              QPointF local, Qt::KeyboardModifiers keys = {}) {
+            QMouseEvent event(type, local, canvas->mapToGlobal(local), button, held, keys);
+            QApplication::sendEvent(canvas, &event);
+        };
+        for (auto button : {Qt::MiddleButton, Qt::BackButton}) {
+            send(QEvent::MouseButtonPress, button, button, point);
+            require(sink.completions == 0, "no action is dispatched on press");
+            send(QEvent::MouseButtonRelease, button, {}, point);
+        }
+        require(sink.completions == 1 && sink.lastAction == mouse::Action::ShotPin,
+                "only the rebound side button completes Pin");
+        send(QEvent::MouseButtonPress, Qt::BackButton, Qt::BackButton, point);
+        send(QEvent::MouseMove, Qt::NoButton, Qt::BackButton, point + QPointF(40, 0));
+        send(QEvent::MouseButtonRelease, Qt::BackButton, {}, point);
+        send(QEvent::MouseButtonPress, Qt::BackButton, Qt::BackButton, point, Qt::ShiftModifier);
+        send(QEvent::MouseButtonRelease, Qt::BackButton, {}, point, Qt::ShiftModifier);
+        require(sink.completions == 1,
+                "crossing the drag threshold and extra modifiers suppress completion");
+    }
     overlay.setRegionTypeControlVisible(true, ScreenshotRegionType::Polyline);
     QApplication::processEvents();
     auto* control = overlay.findChild<QWidget*>(QStringLiteral("screenshotRegionTypeControl"));
@@ -8561,17 +8756,51 @@ void overlayRightQuickSelection() {
     selection.setSelectionRect(QRectF(0, 0, 400, 300));
     interaction.confirmSelection();
     int fallbacks = 0;
+    int cancellations = 0;
+    int toolActivations = 0;
+    bool enterSelectionOnFallback = false;
+    QPoint lastFallbackPoint;
+    SnowCanvasWidget* activeCanvas = nullptr;
     ScreenshotOverlayInputActions actions;
-    actions.returnToIntelligentSelection = [&](const QPoint&) {
+    actions.returnToIntelligentSelection = [&](const QPoint& point) {
         ++fallbacks;
+        lastFallbackPoint = point;
+        if (enterSelectionOnFallback) {
+            selection.clearSelection();
+            interaction.returnToSelectionMode(true);
+        }
         return true;
     };
+    actions.activateTool = [&](ScreenshotActiveTool tool, ScreenshotToolActivationReason reason) {
+        require(reason == ScreenshotToolActivationReason::Reselection,
+                "outside right clicks must request reselection tool activation");
+        ++toolActivations;
+        if (tool == ScreenshotActiveTool::Move) {
+            interaction.setMoveTool(selection.hasPixelSelection(), false);
+            activeCanvas->setInteractionEnabled(false);
+        } else {
+            interaction.setCanvasTool(tool);
+        }
+        return true;
+    };
+    actions.cancelCapture = [&] { ++cancellations; };
     ScreenshotOverlayInputHandler handler(
         {capture, interaction, selection, intelligent, geometry, displays, actions});
-    NoopOverlayEventSink sink;
-    sink.rightClick = [&](ScreenshotOverlayWindow* window, const QPointF& point) {
-        return handler.handleRightClick(window, point);
-    };
+    class Sink final : public NoopOverlayEventSink {
+      public:
+        explicit Sink(ScreenshotOverlayInputHandler& handler) : m_handler(handler) {
+            rightClick = [&](ScreenshotOverlayWindow* window, const QPointF& point) {
+                return m_handler.handleRightClick(window, point);
+            };
+        }
+        bool backTakesPriority(ScreenshotOverlayWindow* window,
+                               const QPointF& point) const override {
+            return m_handler.backTakesPriority(window, point);
+        }
+
+      private:
+        ScreenshotOverlayInputHandler& m_handler;
+    } sink(handler);
     SnowCanvasRuntime runtime;
     require(runtime.setQuickSelectionDisabledTools({SnowCanvasTool::FreeDraw}),
             "disable left stroke selection in overlay");
@@ -8583,6 +8812,7 @@ void overlayRightQuickSelection() {
     overlay.show();
     QApplication::processEvents();
     auto* canvas = overlay.canvas();
+    activeCanvas = canvas;
     canvas->setInteractionEnabled(true);
     canvas_quick_selection_test::drawStroke(*canvas);
     canvas_quick_selection_test::selectAndDragStroke(*canvas);
@@ -8596,6 +8826,89 @@ void overlayRightQuickSelection() {
     require(handler.handleRightClick(&overlay, {120, 135}) ==
                 ScreenshotOverlayRightClickResult::Handled,
             "color sampling cancellation keeps priority over element selection");
+
+    CapturedDisplayModel display;
+    display.active = true;
+    display.logicalRect = QRect(-400, 150, 400, 300);
+    display.canvasRect = QRect(-800, 300, 800, 600);
+    display.physicalRect = QRect(-1600, 600, 800, 600);
+    display.logicalToPhysicalScale = 2.0;
+    displays.appendDisplay(display, &overlay);
+    selection.setSelectionRect(QRectF(-600, 420, 280, 280));
+    interaction.setCanvasTool(ScreenshotActiveTool::Brush);
+    enterSelectionOnFallback = true;
+
+    require(canvas_quick_selection_test::mouse(*canvas, QEvent::MouseButtonPress, {120, 135},
+                                               Qt::RightButton, Qt::RightButton),
+            "an annotation inside the capture remains available for right quick selection");
+    canvas_quick_selection_test::mouse(*canvas, QEvent::MouseButtonRelease, {120, 135},
+                                       Qt::RightButton, Qt::NoButton);
+    require(fallbacks == 1 && toolActivations == 0 &&
+                interaction.activeTool() == ScreenshotActiveTool::Brush &&
+                canvas->canvasStyleToolbarState().source ==
+                    SnowCanvasStyleToolbarSource::SelectedFreeDraw,
+            "inside annotation selection preserves the annotation tool and capture region");
+
+    canvas_quick_selection_test::mouse(*canvas, QEvent::MouseButtonPress, {130, 80},
+                                       Qt::RightButton, Qt::RightButton);
+    canvas_quick_selection_test::mouse(*canvas, QEvent::MouseButtonRelease, {130, 80},
+                                       Qt::RightButton, Qt::NoButton);
+    require(fallbacks == 1 && toolActivations == 0 &&
+                interaction.activeTool() == ScreenshotActiveTool::Brush,
+            "empty space inside the capture must not reselect while an annotation tool is active");
+    for (const QPointF point : {QPointF(100, 60), QPointF(240, 200)}) {
+        require(handler.handleRightClick(&overlay, point) ==
+                        ScreenshotOverlayRightClickResult::Ignored &&
+                    fallbacks == 1 && toolActivations == 0,
+                "mapped capture boundaries count as inside for annotation-tool right clicks");
+    }
+
+    require(canvas->resetEditingState() && canvas->setCanvasTool(SnowCanvasTool::FreeDraw),
+            "clear annotation selection before beginning the pointer ownership fixture");
+    canvas_quick_selection_test::mouse(*canvas, QEvent::MouseButtonPress, {280, 220},
+                                       Qt::LeftButton, Qt::LeftButton);
+    canvas_quick_selection_test::mouse(*canvas, QEvent::MouseMove, {300, 220}, Qt::NoButton,
+                                       Qt::LeftButton);
+    require(QWidget::mouseGrabber() == canvas,
+            "the active drawing gesture must own the canvas mouse grab");
+    require(handler.handleRightClick(&overlay, {300, 220}) ==
+                    ScreenshotOverlayRightClickResult::Ignored &&
+                QWidget::mouseGrabber() == canvas && fallbacks == 1 && toolActivations == 0 &&
+                interaction.activeTool() == ScreenshotActiveTool::Brush,
+            "an outside right-click must preserve an active drawing gesture and its tool");
+    canvas_quick_selection_test::mouse(*canvas, QEvent::MouseButtonRelease, {320, 220},
+                                       Qt::LeftButton, Qt::NoButton);
+    require(QWidget::mouseGrabber() != canvas,
+            "releasing the drawing button must release canvas pointer ownership");
+
+    require(canvas->hasQuickSelectionTargetAt({80, 135}, Qt::RightButton),
+            "the outside capture fixture must overlap an existing annotation");
+    canvas_quick_selection_test::mouse(*canvas, QEvent::MouseButtonPress, {80, 135},
+                                       Qt::RightButton, Qt::RightButton);
+    canvas_quick_selection_test::mouse(*canvas, QEvent::MouseButtonRelease, {80, 135},
+                                       Qt::RightButton, Qt::NoButton);
+    require(fallbacks == 2 && toolActivations == 1 && interaction.intelligentSelecting() &&
+                interaction.moveToolActive() && lastFallbackPoint == QPoint(-1440, 870),
+            "an outside annotation hit reselects using the mapped physical pointer position");
+
+    sink.cancel = [&] {
+        handler.completeRightClickCancellation();
+        overlay.hide();
+    };
+    canvas_quick_selection_test::mouse(*canvas, QEvent::MouseButtonPress, {25, 40}, Qt::RightButton,
+                                       Qt::RightButton);
+    QApplication::processEvents();
+    require(cancellations == 0 && overlay.isVisible(),
+            "right press during reselection must leave the screenshot open until release");
+    QMouseEvent release(QEvent::MouseButtonRelease, QPointF(25, 40),
+                        overlay.mapToGlobal(QPointF(25, 40)), Qt::RightButton, Qt::NoButton,
+                        Qt::NoModifier);
+    QApplication::sendEvent(&overlay, &release);
+    require(cancellations == 0 && overlay.isVisible(),
+            "reselection cancellation must wait until release dispatch finishes");
+    QApplication::processEvents();
+    require(cancellations == 1 && !overlay.isVisible(),
+            "a second right-click cancels the reselecting screenshot after release");
 }
 
 void overlayMagnifierWheelPreservesCreationStyle() {
@@ -8770,6 +9083,44 @@ void overlayMagnifierWheelPreservesCreationStyle() {
             "selected overlay wheel edits must update the future magnifier factor");
 }
 
+void overlayBracketWheel() {
+    ScreenshotCaptureState capture;
+    ScreenshotInteractionState interaction;
+    ScreenshotSelectionModel selection;
+    ScreenshotIntelligentSelectionModel intelligent;
+    ScreenshotGeometryMapper geometry;
+    ScreenshotDisplaySession displays;
+    interaction.enterOverlayVisible(true);
+    selection.setSelectionRect(QRectF(0, 0, 400, 300));
+    interaction.confirmSelection();
+    interaction.setCanvasTool(ScreenshotActiveTool::Bracket);
+    QList<int> widthSteps;
+    ScreenshotOverlayInputActions actions;
+    actions.stepStrokeWidth = [&](int direction) {
+        widthSteps.append(direction);
+        return true;
+    };
+    ScreenshotOverlayInputHandler handler(
+        {capture, interaction, selection, intelligent, geometry, displays, actions});
+    const auto wheel = [&](QPoint pixels, QPoint angle) {
+        QWheelEvent event({200, 150}, {200, 150}, pixels, angle, Qt::NoButton, Qt::NoModifier,
+                          Qt::ScrollUpdate, false);
+        return handler.handleWheel(nullptr, event);
+    };
+    require(wheel({}, {0, 120}) && widthSteps == QList<int>{1},
+            "screenshot overlay routes bracket wheel to stroke width");
+    require(wheel({0, -1}, {0, 120}) && widthSteps == QList<int>{1, -1},
+            "screenshot bracket wheel uses the precise delta direction");
+    require(!wheel({}, {}) && widthSteps.size() == 2,
+            "zero bracket wheel input does not dispatch a style change");
+    interaction.setCanvasTool(ScreenshotActiveTool::Shape);
+    require(wheel({}, {0, 120}) && widthSteps == QList<int>{1, -1, 1},
+            "shared stroke-width routing preserves existing drawing tools");
+    interaction.setCanvasTool(ScreenshotActiveTool::Text);
+    require(!wheel({}, {0, 120}) && widthSteps.size() == 3,
+            "font wheels remain owned by the canvas text handler");
+}
+
 void overlayAngleWheel() {
     ScreenshotCaptureState capture;
     ScreenshotInteractionState interaction;
@@ -8863,14 +9214,25 @@ void overlayRightClickClosesOnRelease(bool native = false) {
     Q_UNUSED(native)
 #endif
     auto* canvas = overlay.canvas();
-    QMouseEvent press(QEvent::MouseButtonPress, QPointF(50, 50), QPointF(200, 200), Qt::RightButton,
-                      Qt::RightButton, Qt::NoModifier);
-    QApplication::sendEvent(canvas, &press);
+    const QPointF start(1, 50);
+    const auto press = [&] {
+        QMouseEvent event(QEvent::MouseButtonPress, start, canvas->mapToGlobal(start),
+                          Qt::RightButton, Qt::RightButton, Qt::NoModifier);
+        QApplication::sendEvent(canvas, &event);
+        QApplication::processEvents();
+        require(overlay.isVisible(), "right press must leave screenshot overlay visible");
+    };
+    const auto release = [&](const QPointF& position) {
+        QMouseEvent event(QEvent::MouseButtonRelease, position, overlay.mapToGlobal(position),
+                          Qt::RightButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(&overlay, &event);
+    };
+    press();
+    release(start + QPointF(50, 50));
     QApplication::processEvents();
-    require(overlay.isVisible(), "right press must leave screenshot overlay visible");
-    QMouseEvent release(QEvent::MouseButtonRelease, QPointF(-10, -10), QPointF(140, 140),
-                        Qt::RightButton, Qt::NoButton, Qt::NoModifier);
-    QApplication::sendEvent(&overlay, &release);
+    require(overlay.isVisible(), "right drag must leave screenshot overlay visible");
+    press();
+    release(QPointF(-1, start.y()));
     require(overlay.isVisible(), "close must wait until release dispatch finishes");
     QApplication::processEvents();
     require(!overlay.isVisible(), "right release must close screenshot overlay");
@@ -8884,6 +9246,8 @@ void runGuideRenderingTests() {
     incrementalGuideMovementMatchesFreshCompositedFrames();
     selectionCenterGuideTracksSelectionAndRemainsOverlayOnly();
     selectionCenterGuideDamageTracksOnlyVisualChanges();
+    selectionGridGuideDrawsClippedPhysicalPixels();
+    selectionGridGuideDamageMatchesFreshFrames();
     cursorGuideFollowsCanvasPointerDuringDrawingInput();
     cursorGuideLineMovementInvalidatesOnlyChangedAxes();
     hiddenAndSamePixelCursorMovementDoesNotRepaintGuideLines();
@@ -10208,6 +10572,10 @@ int main(int argc, char** argv) {
     }
     if (application.arguments().contains(QStringLiteral("--angle-wheel-only"))) {
         overlayAngleWheel();
+        return 0;
+    }
+    if (application.arguments().contains(QStringLiteral("--bracket-wheel-only"))) {
+        overlayBracketWheel();
         return 0;
     }
     if (application.arguments().contains(QStringLiteral("--region-input-only"))) {

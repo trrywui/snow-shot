@@ -268,6 +268,8 @@ class AdModal final : public QObject {
   bool closeOnEscape() const;
   void setCloseOnEscape(bool value);
 
+  // Plain modals show the close button by default; message/confirmation presets hide it.
+  // An explicit choice is retained across preset changes.
   bool closeButtonVisible() const;
   void setCloseButtonVisible(bool value);
 
@@ -469,7 +471,7 @@ class AdModal final : public QObject {
   void updateAccessibility();
   bool focusNextPrevChildInModal(bool next);
   QWidget* firstFocusableWidget(bool reverse = false) const;
-  QWidget* nextFocusableFrom(QWidget* start, bool next) const;
+  QWidget* nextFocusableFrom(QWidget* start, bool next, QWidget* excluded = nullptr) const;
   QWidget* resolveInitialFocusTarget() const;
   VisualStyle resolveVisualStyle() const;
   void attachContentWidget(QWidget* widget);
@@ -499,7 +501,7 @@ class AdModal final : public QObject {
   bool maskVisible_ = true;
   bool closeOnMaskClick_ = true;
   bool closeOnEscape_ = true;
-  bool closeButtonVisible_ = true;
+  std::optional<bool> closeButtonVisible_;
   bool footerVisible_ = true;
   StandardButtons standardButtons_ = StandardButtons(StandardButton::Ok) | StandardButton::Cancel;
   bool acceptButtonBusy_ = false;
@@ -603,7 +605,12 @@ class AdModalService final {
     std::optional<AdButton::ButtonStyle> acceptButtonStyle;
     ActionHandler onAccept;
     ActionHandler onReject;
+    std::optional<Qt::WindowModality> windowModality;
   };
+
+  // Prepare a caller-owned modal without presenting it. Lifetime and window ownership
+  // are independent, so callers can finish wiring content and signals before open().
+  static AdModal* create(const Request& request, QObject* lifetimeOwner, QWidget* ownerWindow);
 
   static AdModal* showInfo(const Request& request = {}, QWidget* ownerWindow = nullptr);
   static AdModal* showSuccess(const Request& request = {}, QWidget* ownerWindow = nullptr);

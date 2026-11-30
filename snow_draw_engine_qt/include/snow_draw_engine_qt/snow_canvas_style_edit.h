@@ -32,10 +32,12 @@ struct SnowCanvasShapeEdit {
     SnowCanvasShapeStyle style;
     quint32 properties = 0;
     SnowCanvasShapeKind kind = SnowCanvasShapeKind::Rectangle;
+    quint32 scenarios = SnowCanvasStandaloneArrow;
 };
 struct SnowCanvasTextEdit {
     SnowCanvasTextStyle style;
     quint32 properties = 0;
+    quint32 scenarios = SnowCanvasStandaloneText;
 };
 struct SnowCanvasSerialNumberEdit {
     SnowCanvasSerialNumberStyle style;
@@ -66,6 +68,11 @@ struct SnowCanvasDistanceEdit {
 // Routing is independent of remembering preferences: every successful user edit
 // merges its explicit properties into the corresponding creation style.
 enum class SnowCanvasStyleEditTarget { Creation, Selection };
+struct SnowCanvasBracketStyleEdit {
+    SnowCanvasBracketStyle style;
+    quint32 properties = 0;
+    SnowCanvasStyleEditTarget target = SnowCanvasStyleEditTarget::Creation;
+};
 struct SnowCanvasAngleStyleEdit {
     SnowCanvasAngleStyle style;
     quint32 properties = 0;
@@ -80,7 +87,7 @@ using SnowCanvasStyleEdit =
     std::variant<SnowCanvasShapeEdit, SnowCanvasTextEdit, SnowCanvasSerialNumberEdit,
                  SnowCanvasFilterEdit, SnowCanvasWatermarkEdit, SnowCanvasSpotlightEdit,
                  SnowCanvasBrushEraserEdit, SnowCanvasDistanceEdit, SnowCanvasAngleStyleEdit,
-                 SnowCanvasMagnifierEdit>;
+                 SnowCanvasBracketStyleEdit, SnowCanvasMagnifierEdit>;
 
 inline quint32 snowCanvasCreationStyleProperties(const SnowCanvasStyleEdit& edit) {
     return std::visit(
@@ -88,12 +95,90 @@ inline quint32 snowCanvasCreationStyleProperties(const SnowCanvasStyleEdit& edit
             using T = std::decay_t<decltype(patch)>;
             if constexpr (std::is_same_v<T, SnowCanvasSerialNumberEdit>)
                 return patch.properties & ~SnowCanvasSerialNumberStyleMixedNumber;
+            else if constexpr (std::is_same_v<T, SnowCanvasTextEdit>)
+                return patch.scenarios ? patch.properties : 0;
+            else if constexpr (std::is_same_v<T, SnowCanvasShapeEdit>)
+                return patch.kind == SnowCanvasShapeKind::Arrow && !patch.scenarios
+                           ? 0
+                           : patch.properties;
             else
                 return patch.properties;
         },
         edit);
 }
 
+// Shared creation color deliberately excludes decorative arrow outlines and document effects.
+inline void snowCanvasSetCreationColor(SnowCanvasStyleDefaults& defaults, const QColor& color) {
+    for (auto* style : {&defaults.rectangle, &defaults.speechBubble, &defaults.line,
+                        &defaults.freeDraw, &defaults.rectangleHighlight, &defaults.penHighlight}) {
+        style->stroke = color;
+        style->fill = color;
+    }
+    auto& bound = defaults.materializeBoundStyles();
+    defaults.arrow.stroke = bound.serialNumberArrow.stroke = color;
+    for (auto* text : {&defaults.text, &bound.serialNumberText, &bound.speechBubbleText,
+                       &bound.shapeText, &bound.arrowText}) {
+        text->color = text->stroke = text->fill = color;
+    }
+    defaults.distance.stroke = color;
+    defaults.angle.stroke = color;
+    defaults.bracket.stroke = color;
+    defaults.magnifier.stroke = color;
+    defaults.serialNumber.color = color;
+    defaults.serialNumber.fill = color;
+}
+
+// Only explicit color properties may change the shared preference. If a compound edit
+// supplies several colors, use its primary stroke/foreground, then its fill.
+inline std::optional<QColor> snowCanvasCreationColorEdit(const SnowCanvasStyleEdit& edit) {
+    return std::visit(
+        [](const auto& patch) -> std::optional<QColor> {
+            using T = std::decay_t<decltype(patch)>;
+            if constexpr (std::is_same_v<T, SnowCanvasShapeEdit>) {
+                if (patch.kind == SnowCanvasShapeKind::Spotlight)
+                    return std::nullopt;
+                if (patch.properties & SnowCanvasShapeStylePropertyStrokeColor)
+                    return patch.style.stroke;
+                if (patch.kind != SnowCanvasShapeKind::Arrow &&
+                    (patch.properties & SnowCanvasShapeStylePropertyFillColor))
+                    return patch.style.fill;
+            } else if constexpr (std::is_same_v<T, SnowCanvasTextEdit>) {
+                if (patch.properties & SnowCanvasTextStyleMixedColor)
+                    return patch.style.color;
+                if (patch.properties & SnowCanvasTextStyleMixedStroke)
+                    return patch.style.stroke;
+                if (patch.properties & SnowCanvasTextStyleMixedFill)
+                    return patch.style.fill;
+            } else if constexpr (std::is_same_v<T, SnowCanvasSerialNumberEdit>) {
+                if (patch.properties & SnowCanvasSerialNumberStyleMixedColor)
+                    return patch.style.color;
+                if (patch.properties & SnowCanvasSerialNumberStyleMixedFill)
+                    return patch.style.fill;
+            } else if constexpr (std::is_same_v<T, SnowCanvasDistanceEdit>) {
+                if (patch.properties & SnowCanvasDistanceStylePropertyStrokeColor)
+                    return patch.style.stroke;
+            } else if constexpr (std::is_same_v<T, SnowCanvasAngleStyleEdit>) {
+                if (patch.properties & static_cast<quint32>(SnowCanvasAngleStyleProperty::Stroke))
+                    return patch.style.stroke;
+            } else if constexpr (std::is_same_v<T, SnowCanvasBracketStyleEdit>) {
+                if (patch.properties & static_cast<quint32>(SnowCanvasBracketStyleProperty::Stroke))
+                    return patch.style.stroke;
+            } else if constexpr (std::is_same_v<T, SnowCanvasMagnifierEdit>) {
+                if (patch.properties & SnowCanvasMagnifierStylePropertyStrokeColor)
+                    return patch.style.stroke;
+            }
+            return std::nullopt;
+        },
+        edit);
+}
+
+inline void snowCanvasMergeStyle(SnowCanvasBracketStyle& target,
+                                 const SnowCanvasBracketStyle& value, quint32 properties) {
+    if (properties & 1u)
+        target.stroke = value.stroke;
+    if (properties & 2u)
+        target.strokeWidth = value.strokeWidth;
+}
 inline void snowCanvasMergeStyle(SnowCanvasAngleStyle& target, const SnowCanvasAngleStyle& value,
                                  quint32 properties) {
     if (properties & static_cast<quint32>(SnowCanvasAngleStyleProperty::Stroke))
@@ -306,9 +391,15 @@ inline void snowCanvasMergeStyleEdit(SnowCanvasStyleDefaults& defaults,
                 case SnowCanvasShapeKind::SpeechBubble:
                     target = &defaults.speechBubble;
                     break;
-                case SnowCanvasShapeKind::Arrow:
-                    target = &defaults.arrow;
+                case SnowCanvasShapeKind::Arrow: {
+                    auto& bound = defaults.materializeBoundStyles();
+                    if (patch.scenarios & SnowCanvasSerialNumberArrow)
+                        snowCanvasMergeStyle(bound.serialNumberArrow, patch.style,
+                                             patch.properties);
+                    if (patch.scenarios & SnowCanvasStandaloneArrow)
+                        target = &defaults.arrow;
                     break;
+                }
                 case SnowCanvasShapeKind::Line:
                     target = &defaults.line;
                     break;
@@ -334,10 +425,21 @@ inline void snowCanvasMergeStyleEdit(SnowCanvasStyleDefaults& defaults,
                 snowCanvasMergeStyle(defaults.distance, patch.style, patch.properties);
             } else if constexpr (std::is_same_v<T, SnowCanvasAngleStyleEdit>) {
                 snowCanvasMergeStyle(defaults.angle, patch.style, patch.properties);
+            } else if constexpr (std::is_same_v<T, SnowCanvasBracketStyleEdit>) {
+                snowCanvasMergeStyle(defaults.bracket, patch.style, patch.properties);
             } else if constexpr (std::is_same_v<T, SnowCanvasMagnifierEdit>) {
                 snowCanvasMergeStyle(defaults.magnifier, patch.style, patch.properties);
             } else if constexpr (std::is_same_v<T, SnowCanvasTextEdit>) {
-                snowCanvasMergeStyle(defaults.text, patch.style, patch.properties);
+                auto& bound = defaults.materializeBoundStyles();
+                const auto merge = [&](quint32 scenario, SnowCanvasTextStyle& style) {
+                    if (patch.scenarios & scenario)
+                        snowCanvasMergeStyle(style, patch.style, patch.properties);
+                };
+                merge(SnowCanvasStandaloneText, defaults.text);
+                merge(SnowCanvasSerialNumberText, bound.serialNumberText);
+                merge(SnowCanvasSpeechBubbleText, bound.speechBubbleText);
+                merge(SnowCanvasShapeText, bound.shapeText);
+                merge(SnowCanvasArrowText, bound.arrowText);
             } else if constexpr (std::is_same_v<T, SnowCanvasSerialNumberEdit>) {
                 // The next number is owned by the document session, not a style preference.
                 snowCanvasMergeStyle(defaults.serialNumber, patch.style,

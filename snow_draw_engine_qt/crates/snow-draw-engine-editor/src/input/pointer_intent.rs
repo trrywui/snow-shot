@@ -1,4 +1,5 @@
 use super::*;
+use crate::snapping::EndpointSnapKind;
 
 impl Editor {
     pub(crate) fn resolve_primary_pointer_intent(
@@ -8,11 +9,56 @@ impl Editor {
         canvas_point: Point<f64>,
         modifiers: Modifiers,
     ) -> PrimaryPointerIntent {
+        if modifiers.shift && self.state.active_tool == ActiveTool::SerialNumber {
+            // Transform handles keep their Shift modifiers; only the badge body starts an arrow.
+            if let CanvasHit::SelectionHandle(target) =
+                self.resolve_canvas_hit(document, policy, canvas_point, true)
+                && target != SelectionHitTarget::Move
+            {
+                return PrimaryPointerIntent::BeginSelectionInteraction { target };
+            }
+            if let CanvasHit::EligibleElement(id, ElementKind::SerialNumber) =
+                self.resolve_canvas_hit(document, policy, canvas_point, false)
+                && document
+                    .element(id)
+                    .is_ok_and(|element| !element.meta.locked)
+            {
+                return PrimaryPointerIntent::BeginSerialNumberArrow { id };
+            }
+        }
         if modifiers.shift
             && let CanvasHit::SelectionHandle(target @ SelectionHitTarget::CornerRadius(_)) =
                 self.resolve_canvas_hit(document, policy, canvas_point, true)
         {
             return PrimaryPointerIntent::BeginSelectionInteraction { target };
+        }
+        let hit = self.resolve_canvas_hit(document, policy, canvas_point, true);
+        if modifiers.ctrl {
+            if let CanvasHit::ArrowHandle(target @ ArrowHitTarget::Endpoint(_)) = hit
+                && self
+                    .selected_single_arrow_snapshot(document)
+                    .is_some_and(|(_, arrow)| arrow.is_line())
+            {
+                return PrimaryPointerIntent::BeginSelectedArrowInteraction { target };
+            }
+            if self.state.active_tool == ActiveTool::Line
+                && !modifiers.alt
+                && matches!(
+                    hit,
+                    CanvasHit::Empty | CanvasHit::EligibleElement(_, ElementKind::Line)
+                )
+                && let Some(target) = self.nearby_endpoint(
+                    document,
+                    canvas_point,
+                    EndpointSnapKind::Line,
+                    None,
+                    |_| true,
+                )
+            {
+                return PrimaryPointerIntent::BeginSnappedLine {
+                    point: target.point,
+                };
+            }
         }
         if modifiers.shift
             && policy.allow_shift_toggle
@@ -22,7 +68,6 @@ impl Editor {
             return PrimaryPointerIntent::ToggleSelection { id };
         }
 
-        let hit = self.resolve_canvas_hit(document, policy, canvas_point, true);
         if self.state.active_distance_value_owner.is_none()
             && !modifiers.shift
             && !modifiers.alt
@@ -48,7 +93,11 @@ impl Editor {
         }
         if matches!(
             self.state.active_tool,
-            ActiveTool::Arrow | ActiveTool::Line | ActiveTool::Distance | ActiveTool::Angle
+            ActiveTool::Arrow
+                | ActiveTool::Line
+                | ActiveTool::Distance
+                | ActiveTool::Angle
+                | ActiveTool::Bracket
         ) {
             return match hit {
                 CanvasHit::SelectionHandle(target) => {
@@ -60,9 +109,10 @@ impl Editor {
                 CanvasHit::EligibleElement(id, ElementKind::Arrow) => {
                     PrimaryPointerIntent::BeginArrowElementInteraction { id }
                 }
-                CanvasHit::EligibleElement(id, ElementKind::Distance | ElementKind::Angle) => {
-                    PrimaryPointerIntent::BeginArrowElementInteraction { id }
-                }
+                CanvasHit::EligibleElement(
+                    id,
+                    ElementKind::Distance | ElementKind::Angle | ElementKind::Bracket,
+                ) => PrimaryPointerIntent::BeginArrowElementInteraction { id },
                 CanvasHit::EligibleElement(id, ElementKind::Line) => {
                     PrimaryPointerIntent::BeginArrowElementInteraction { id }
                 }
@@ -107,6 +157,7 @@ impl Editor {
                         | ElementKind::Line
                         | ElementKind::Distance
                         | ElementKind::Angle
+                        | ElementKind::Bracket
                 ) {
                     return PrimaryPointerIntent::BeginArrowElementInteraction { id };
                 }
@@ -117,6 +168,34 @@ impl Editor {
         }
     }
 
+    pub(crate) fn update_hover_feedback_for_primary_pointer_intent(
+        &mut self,
+        document: &DocumentModel,
+        policy: ToolPolicy,
+        intent: PrimaryPointerIntent,
+        canvas_point: Point<f64>,
+    ) -> CursorStyle {
+        let (cursor, hovered_element) =
+            self.hover_feedback_for_primary_pointer_intent(document, policy, intent);
+        self.set_hovered_element(hovered_element);
+        let hovered_handle = match intent {
+            PrimaryPointerIntent::BeginSelectedArrowInteraction {
+                target: ArrowHitTarget::AngleArc,
+            } => self
+                .selected_single_arrow_snapshot(document)
+                .and_then(|(_, arrow)| snow_draw_engine_document::angle_arc_control_point(&arrow))
+                .filter(|center| {
+                    point_distance(*center, canvas_point)
+                        <= selection_handle_hit_size(self.camera().zoom) / 2.0 * 1.11
+                })
+                .map(|_| ArrowHitTarget::AngleArc),
+            PrimaryPointerIntent::BeginSelectedArrowInteraction { target } => Some(target),
+            _ => None,
+        };
+        self.set_hovered_arrow_handle(hovered_handle);
+        cursor
+    }
+
     pub(crate) fn hover_feedback_for_primary_pointer_intent(
         &self,
         document: &DocumentModel,
@@ -124,6 +203,10 @@ impl Editor {
         intent: PrimaryPointerIntent,
     ) -> (CursorStyle, Option<ElementId>) {
         match intent {
+            PrimaryPointerIntent::BeginSerialNumberArrow { id } => (
+                CursorStyle::Crosshair,
+                (!self.state.selection.contains(id)).then_some(id),
+            ),
             PrimaryPointerIntent::BeginMagnifierLens { id } => (
                 CursorStyle::Move,
                 (!self.state.selection.contains(id)).then_some(id),
@@ -149,7 +232,9 @@ impl Editor {
                 CursorStyle::Text,
                 (!self.state.selection.contains(id)).then_some(id),
             ),
-            PrimaryPointerIntent::EmptyCanvas => (policy.default_cursor, None),
+            PrimaryPointerIntent::EmptyCanvas | PrimaryPointerIntent::BeginSnappedLine { .. } => {
+                (policy.default_cursor, None)
+            }
         }
     }
 }

@@ -5,6 +5,7 @@
 #include "snowimageqtcodec.h"
 #include "boundednetworkresponse.h"
 
+#include <QColor>
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <QElapsedTimer>
@@ -29,6 +30,9 @@
 #include <QUuid>
 
 #include <memory>
+#include <atomic>
+#include <optional>
+#include <utility>
 
 #include <cstring>
 #include <cstdlib>
@@ -68,6 +72,17 @@ void require(bool condition, const char* message) {
         std::cerr << message << '\n';
         std::_Exit(1);
     }
+}
+
+QString visionImageUrl(const QJsonObject& body) {
+    const auto messages = body.value(QStringLiteral("messages")).toArray();
+    const auto content = messages.at(1).toObject().value(QStringLiteral("content")).toArray();
+    return content.at(1)
+        .toObject()
+        .value(QStringLiteral("image_url"))
+        .toObject()
+        .value(QStringLiteral("url"))
+        .toString();
 }
 
 QByteArray waitForHttpRequest(QTcpServer& server, const QByteArray& response,
@@ -208,6 +223,73 @@ void jsonResponsesAreBoundedDuringTransfer() {
             require(activity.snapshot().activeCount == baseline,
                     "bounded JSON response cleanup releases its memory activity");
         }
+    }
+}
+
+void officialHttpErrorsDescribeTheFailure() {
+    enum class Kind { Table, Latex, Translation };
+    const struct {
+        Kind kind;
+        int status;
+        QByteArray body;
+        QString code;
+        QString expected;
+    } cases[]{
+        {Kind::Table, 401, R"({"code":"account_required","detail":"Unauthorized"})",
+         QStringLiteral("account_required"), QStringLiteral("Sign in to your Snow Shot account")},
+        {Kind::Latex, 401, R"({"code":"invalid_session"})", QStringLiteral("invalid_session"),
+         QStringLiteral("session is no longer valid")},
+        {Kind::Translation, 402, R"({"error":{"code":"insufficient_credits"}})",
+         QStringLiteral("insufficient_credits"), QStringLiteral("Purchase credits in Account")},
+        {Kind::Latex, 402, R"({"code":"outstanding_balance"})",
+         QStringLiteral("outstanding_balance"), QStringLiteral("outstanding balance")},
+        {Kind::Table, 429, R"({"code":"funds_temporarily_reserved"})",
+         QStringLiteral("funds_temporarily_reserved"), QStringLiteral("reserved by other calls")},
+        {Kind::Translation, 429, R"({"code":"allowance_exhausted"})",
+         QStringLiteral("allowance_exhausted"),
+         QStringLiteral("daily free allowance is exhausted")},
+        {Kind::Translation, 503, R"({"code":"operator_budget_exhausted"})",
+         QStringLiteral("operator_budget_exhausted"),
+         QStringLiteral("service has reached its usage limit")},
+        {Kind::Translation, 401, {}, {}, QStringLiteral("Sign in to your Snow Shot account")},
+        {Kind::Latex, 402, {}, {}, QStringLiteral("This request requires payment")},
+        {Kind::Table, 422, R"({"code":"future_error","title":"Image cannot be processed"})",
+         QStringLiteral("future_error"), QStringLiteral("Image cannot be processed")},
+    };
+    for (const auto& scenario : cases) {
+        QTcpServer server;
+        require(server.listen(QHostAddress::LocalHost), "problem response fixture listens");
+        SnowShotApiClient client(QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort()));
+        QImage source(8, 8, QImage::Format_RGBA8888);
+        source.fill(Qt::white);
+        bool finished = false;
+        const auto completion = [&](auto result) {
+            require(!result.succeeded() && result.httpStatus == scenario.status &&
+                        result.code == scenario.code && result.error.contains(scenario.expected),
+                    "HTTP error preserves its code and provides the correct user-facing cause");
+            finished = true;
+        };
+        SnowShotApiClient::RequestToken token = 0;
+        switch (scenario.kind) {
+        case Kind::Table:
+            token = client.extractTable(source, &client, completion);
+            break;
+        case Kind::Latex:
+            token = client.extractLatex(source, &client, completion);
+            break;
+        case Kind::Translation:
+            token = client.streamTranslation(
+                {QStringLiteral("ai-model"), {}, {}, QStringLiteral("hello")}, &client,
+                [](const QString&) {}, completion);
+            break;
+        }
+        require(token != 0, "start request for HTTP problem fixture");
+        waitForHttpRequest(server, "HTTP/1.1 " + QByteArray::number(scenario.status) +
+                                       " Error\r\nContent-Type: application/problem+json\r\n"
+                                       "Content-Length: " +
+                                       QByteArray::number(scenario.body.size()) +
+                                       "\r\nConnection: close\r\n\r\n" + scenario.body);
+        translation_tests::waitUntil([&] { return finished; }, "HTTP error reaches the consumer");
     }
 }
 
@@ -581,12 +663,14 @@ void imageConversionUsesVisionAndRejectsIncompleteStreams() {
     const QByteArray delta =
         "data: {\"choices\":[{\"delta\":{\"content\":\"# Hello\\n\"}}]}\r\n\r\n";
     const QVector<QByteArray> streams{
-        delta + "data: [DONE]\n\n",
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"private reasoning\"}}]}\n\n" +
+            delta + "data: [DONE]\n\n",
         "data: [DONE]\n\n",
         delta,
         delta +
             "data: {\"choices\":[{\"finish_reason\":\"length\",\"delta\":{}}]}\n\ndata: [DONE]\n\n",
         delta + "event: error\ndata: {\"code\":\"provider_failure\",\"detail\":\"failed\"}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"private reasoning\"}}]}\n\n"
         "data: invalid-json\n\ndata: [DONE]\n\n",
         "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"private reasoning\"}}]}\n\ndata: "
         "[DONE]\n\n",
@@ -599,17 +683,23 @@ void imageConversionUsesVisionAndRejectsIncompleteStreams() {
         image.fill(Qt::white);
         bool finished = false;
         QString source;
+        QList<bool> reasoningProgress;
         SnowShotImageConversionResult result;
         QEventLoop loop;
         const auto format = index % 2 == 0 ? SnowShotImageConversionFormat::Markdown
                                            : SnowShotImageConversionFormat::Html;
+        const auto model =
+            index % 2 == 0 ? QStringLiteral("ai-model") : QStringLiteral("qwen3.8-flash");
         const auto token = client.streamImageConversion(
-            {QStringLiteral("vision-test"), image, format}, &client,
-            [&](const QString& text) { source += text; },
+            {model, image, format}, &client, [&](const QString& text) { source += text; },
             [&](SnowShotImageConversionResult value) {
                 result = value;
                 finished = true;
                 loop.quit();
+            },
+            [&](bool active) {
+                require(!finished, "reasoning settles before conversion completion");
+                reasoningProgress.append(active);
             });
         require(token != 0, "conversion starts asynchronously");
         const auto response =
@@ -625,12 +715,21 @@ void imageConversionUsesVisionAndRejectsIncompleteStreams() {
                 "conversion accepts only a nonempty completed stream");
         require(!source.contains(QStringLiteral("private reasoning")),
                 "reasoning is never displayed");
+        require(reasoningProgress == ((index == 0 || index == 5 || index == 6)
+                                          ? QList<bool>{true, false}
+                                          : QList<bool>{}),
+                "output, stream errors, and DONE each end a reported reasoning phase");
         const auto body =
             QJsonDocument::fromJson(request.mid(request.indexOf("\r\n\r\n") + 4)).object();
-        require(body.value(QStringLiteral("model")) == QStringLiteral("vision-test") &&
+        require(body.value(QStringLiteral("model")) == model &&
                     body.value(QStringLiteral("stream")).toBool() &&
                     body.value(QStringLiteral("max_tokens")).toInt() == 8192,
                 "conversion uses selected vision model and bounded streamed output");
+        require(body.value(QStringLiteral("thinking")).toObject().value(QStringLiteral("type")) ==
+                        QStringLiteral("enabled") &&
+                    body.value(QStringLiteral("reasoning_effort")) == QStringLiteral("low") &&
+                    !body.contains(QStringLiteral("enable_thinking")),
+                "Fast conversion requests GLM low reasoning");
         const auto messages = body.value(QStringLiteral("messages")).toArray();
         const QString prompt =
             messages.at(0).toObject().value(QStringLiteral("content")).toString();
@@ -802,6 +901,49 @@ void translationPromptPreservesEditorContract() {
             messages.at(1).toObject().value(QStringLiteral("content")).toString() == input.text,
             "OCR text, embedded instructions, whitespace, and placeholders must be sent verbatim");
     }
+}
+
+void manualProxyRoutesHttpAndHttpsRequests() {
+    QTcpServer proxy;
+    require(proxy.listen(QHostAddress::LocalHost), "manual proxy fixture listens");
+    SnowShotApiClient client(QStringLiteral("http://proxy-target.invalid"));
+    client.setProxyConfiguration(QStringLiteral("manual"),
+                                 QStringLiteral("http://127.0.0.1:%1").arg(proxy.serverPort()));
+    bool completed = false;
+    QEventLoop completionLoop;
+    const auto token =
+        client.fetchChatModels(QStringLiteral("en-US"), &client, [&](SnowShotChatModelsResult) {
+            completed = true;
+            completionLoop.quit();
+        });
+    require(token != 0, "manual HTTP proxy request starts");
+    const auto request = waitForHttpRequest(
+        proxy,
+        QByteArrayLiteral("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                          "11\r\nConnection: close\r\n\r\n{\"data\":[]}"));
+    require(request.startsWith("GET http://proxy-target.invalid/api/v2/chat/models HTTP/1.1"),
+            "HTTP requests reach the configured proxy with an absolute target URL");
+    if (!completed) {
+        QTimer::singleShot(5000, &completionLoop, &QEventLoop::quit);
+        completionLoop.exec();
+    }
+    require(completed, "proxied HTTP response is processed");
+    require(client.setBaseUrl(QStringLiteral("https://proxy-target.invalid")),
+            "select HTTPS server");
+    const auto secureToken =
+        client.fetchChatModels(QStringLiteral("en-US"), &client, [](SnowShotChatModelsResult) {});
+    require(secureToken != 0, "manual HTTPS proxy request starts");
+    const auto tunnel = waitForHttpRequest(
+        proxy, QByteArrayLiteral(
+                   "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+    require(tunnel.startsWith("CONNECT proxy-target.invalid:443 HTTP/1.1"),
+            "HTTPS requests establish a CONNECT tunnel through the configured HTTP proxy");
+    client.cancel(secureToken);
+    client.setProxyConfiguration(QStringLiteral("none"), {});
+    auto* manager = client.findChild<QNetworkAccessManager*>();
+    require(manager && manager->proxy().type() == QNetworkProxy::NoProxy &&
+                manager->proxyFactory() == nullptr,
+            "direct mode removes the manual proxy");
 }
 
 void apiClientUsesModelCatalogAndStreamingChatContracts() {
@@ -1200,8 +1342,8 @@ void customModelConcurrency() {
     require(translation != 0, "translation before image accepted");
     respond(6);
     waitUntil([&] { return requests.size() == 8; }, "image starts after translation finishes");
-    require(received[requests[7]].contains("data:image/webp;base64,"),
-            "queued image body is retained");
+    require(received[requests[7]].contains("data:image/png;base64,"),
+            "queued custom image body retains its PNG");
     respond(7);
     waitUntil([&] { return completions == 8; }, "image and translation complete");
 
@@ -1238,6 +1380,7 @@ void customModelsUseIndependentOpenAiConnections() {
                                                 true};
     model.provider = QStringLiteral("qwen");
     SnowShotApiClient client(QStringLiteral("http://127.0.0.1:1"));
+    client.setAccountAccessToken("private-snow-shot-session");
     client.setCustomModels({model});
     require(client.cachedChatModels().size() == 1 &&
                 client.cachedChatModels().first().supportsVision &&
@@ -1288,6 +1431,8 @@ void customModelsUseIndependentOpenAiConnections() {
         }
         require(done && result.succeeded() && text == QStringLiteral("Hallo"),
                 "custom SSE streams successfully");
+        require(!request.contains("private-snow-shot-session"),
+                "account credentials never reach a custom model provider");
         require(request.startsWith("POST /v1/chat/completions HTTP/1.1"),
                 "custom endpoint appends only chat/completions");
         require(variant == 2 ? !request.contains("Authorization:")
@@ -1307,8 +1452,8 @@ void customModelsUseIndependentOpenAiConnections() {
         require(!request.contains(model.selectionId().toUtf8()) &&
                     !request.contains("Display Name"),
                 "local identity is not sent to provider");
-        require((variant != 1 && variant != 4) || request.contains("data:image/webp;base64,"),
-                "vision request includes image content");
+        require((variant != 1 && variant != 4) || request.contains("data:image/png;base64,"),
+                "custom vision request includes PNG image content");
         QObject::disconnect(&server, nullptr, nullptr, nullptr);
     }
     // Catalog outages must not hide local configurations.
@@ -1459,8 +1604,12 @@ void customProvidersControlReasoningAcrossWorkflows() {
                                                 {},
                                                 QStringLiteral("provider-model"),
                                                 true};
-    QImage image(16, 16, QImage::Format_RGBA8888);
-    image.fill(Qt::white);
+    QImage image(3200, 32, QImage::Format_RGBA8888);
+    image.fill(QColor(50, 80, 110, 170));
+    image.setPixelColor(0, 0, Qt::blue);
+    image.setDevicePixelRatio(2.0);
+    const QByteArray expectedPng = snow_shot::image_codec::encodePng(image, 6);
+    const auto pngPrefix = QStringLiteral("data:image/png;base64,");
     for (const auto& provider : {QStringLiteral("openai"), QStringLiteral("qwen"),
                                  QStringLiteral("deepseek"), QStringLiteral("doubao")}) {
         for (const bool enabled : {false, true}) {
@@ -1518,9 +1667,17 @@ void customProvidersControlReasoningAcrossWorkflows() {
                                                          : QStringLiteral("disabled")}},
                             "DeepSeek and Doubao send only the explicit thinking type");
                 }
-                if (workflow != 0)
-                    require(QJsonDocument(body).toJson().contains("data:image/webp;base64,"),
-                            "provider-aware image requests retain image content");
+                if (workflow != 0) {
+                    const QString url = visionImageUrl(body);
+                    require(url.startsWith(pngPrefix), "custom vision uses a PNG data URL");
+                    const QByteArray png =
+                        QByteArray::fromBase64(url.mid(pngPrefix.size()).toLatin1());
+                    require(png == expectedPng, "custom vision encodes at PNG compression level 6");
+                    const QImage uploaded =
+                        snow_shot::image_codec::decode(png, snow::image::Format::png, "vision.png");
+                    require(uploaded.size() == image.size(),
+                            "custom vision uploads physical pixels without resizing");
+                }
                 server.delta(index, workflow == 3
                                         ? QStringLiteral("<table><tr><td>cell</td></tr></table>")
                                         : QStringLiteral("x^2"));
@@ -2072,7 +2229,7 @@ void visionExtractionPreservesTypedOutputAndImageDetails() {
                                           ++tableCompletions;
                                       }) != 0,
             "vision table extraction starts");
-    require(client.extractLatexVision(image, QStringLiteral("latex-vision"), &receiver,
+    require(client.extractLatexVision(image, QStringLiteral("ai-model"), &receiver,
                                       [&](auto result) {
                                           latex = result;
                                           ++latexCompletions;
@@ -2083,12 +2240,22 @@ void visionExtractionPreservesTypedOutputAndImageDetails() {
     for (int index = 0; index < server.streams.size(); ++index) {
         const auto body = server.streams.at(index).body;
         const bool isTable = body.value(QStringLiteral("model")) == QStringLiteral("table-vision");
-        require(isTable || body.value(QStringLiteral("model")) == QStringLiteral("latex-vision"),
+        require(isTable || body.value(QStringLiteral("model")) == QStringLiteral("ai-model"),
                 "vision extraction sends the selected model ID");
         require(body.value(QStringLiteral("stream")).toBool() &&
-                    body.value(QStringLiteral("max_tokens")).toInt() == 8192 &&
-                    !body.value(QStringLiteral("enable_thinking")).toBool(),
+                    body.value(QStringLiteral("max_tokens")).toInt() == 8192,
                 "builtin vision extraction requests bounded deterministic streamed output");
+        if (isTable) {
+            require(body.value(QStringLiteral("enable_thinking")) == QJsonValue(false) &&
+                        !body.contains(QStringLiteral("reasoning_effort")),
+                    "other built-in vision requests use the existing reasoning field");
+        } else {
+            require(
+                body.value(QStringLiteral("thinking")).toObject().value(QStringLiteral("type")) ==
+                        QStringLiteral("enabled") &&
+                    body.value(QStringLiteral("reasoning_effort")) == QStringLiteral("low"),
+                "Fast formula extraction requests GLM low reasoning");
+        }
         const auto messages = body.value(QStringLiteral("messages")).toArray();
         const QString prompt =
             messages.first().toObject().value(QStringLiteral("content")).toString();
@@ -2159,6 +2326,103 @@ QByteArray contentFrame(const QString& text, bool crlf = false) {
     if (crlf)
         frame.replace("\n", "\r\n");
     return frame;
+}
+
+void latexVisionProgressPreservesFinalContract() {
+    for (const bool custom : {false, true}) {
+        translation_tests::Server server;
+        SnowShotApiClient client(server.url());
+        QString model = QStringLiteral("vision");
+        if (custom) {
+            snow_shot::CustomAiModelConfiguration configuration{
+                QStringLiteral("11111111-2222-4333-8444-555555555555"),
+                QStringLiteral("Streaming formula fixture"),
+                server.url(),
+                {},
+                QStringLiteral("vision"),
+                true};
+            client.setCustomModels({configuration});
+            model = configuration.selectionId();
+            server.streamPath = "/chat/completions";
+        }
+        QImage image(40, 24, QImage::Format_RGBA8888);
+        image.fill(Qt::white);
+        QStringList chunks;
+        SnowShotLatexResult output;
+        int completions = 0;
+        require(client.extractLatexVision(
+                    image, model, &client,
+                    [&](SnowShotLatexResult result) {
+                        output = std::move(result);
+                        ++completions;
+                    },
+                    [&](const QString& chunk) { chunks.append(chunk); }) != 0,
+                "formula extraction accepts an optional progress callback");
+        translation_tests::waitUntil([&] { return server.streams.size() == 1; },
+                                     "streaming formula request arrives");
+        server.send(0, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hidden\"}}]}\n\n");
+        server.delta(0, QStringLiteral("```la"));
+        translation_tests::waitUntil([&] { return chunks.size() == 1; },
+                                     "formula chunks are delivered before completion");
+        const QString unicodeChunk = QStringLiteral("tex\n\\frac{α");
+        const QByteArray frame = contentFrame(unicodeChunk);
+        const qsizetype split = frame.indexOf(QStringLiteral("α").toUtf8()) + 1;
+        auto* reply = client.findChild<QNetworkAccessManager*>()->findChild<QNetworkReply*>();
+        require(reply != nullptr && split > 0, "fragmented formula fixture has a live reply");
+        int reads = 0;
+        QObject::connect(reply, &QIODevice::readyRead, &client, [&] { ++reads; });
+        server.send(0, frame.left(split));
+        translation_tests::waitUntil([&] { return reads > 0; },
+                                     "the first UTF-8 fragment reaches the parser");
+        require(chunks.size() == 1 && completions == 0,
+                "incomplete SSE events do not publish broken UTF-8 or final output");
+        server.send(0, frame.mid(split));
+        translation_tests::waitUntil([&] { return chunks.size() == 2; },
+                                     "the completed UTF-8 event publishes once");
+        server.delta(0, QStringLiteral("}{β}\n```"));
+        translation_tests::waitUntil([&] { return chunks.size() == 3; },
+                                     "subsequent formula chunks remain ordered");
+        require(completions == 0 && chunks == QStringList{QStringLiteral("```la"), unicodeChunk,
+                                                          QStringLiteral("}{β}\n```")},
+                "progress contains only ordered raw content while completion remains pending");
+        server.finish(0);
+        translation_tests::waitUntil([&] { return completions == 1; },
+                                     "streamed formula completes exactly once");
+        require(output.succeeded() && output.latex == QStringLiteral("\\frac{α}{β}"),
+                "progress does not change final fence normalization or formula validation");
+    }
+
+    for (int variant = 0; variant < 3; ++variant) {
+        translation_tests::Server server;
+        QPointer<SnowShotApiClient> client(new SnowShotApiClient(server.url()));
+        auto receiver = std::make_unique<QObject>();
+        QImage image(40, 24, QImage::Format_RGBA8888);
+        image.fill(Qt::white);
+        SnowShotApiClient::RequestToken token = 0;
+        int chunks = 0;
+        int completions = 0;
+        token = client->extractLatexVision(
+            image, QStringLiteral("vision"), receiver.get(), [&](auto) { ++completions; },
+            [&](const QString&) {
+                ++chunks;
+                if (variant == 0)
+                    client->cancel(token);
+                else if (variant == 1)
+                    receiver.reset();
+                else
+                    delete client.data();
+            });
+        require(token != 0, "formula callback lifetime fixture starts");
+        translation_tests::waitUntil([&] { return server.streams.size() == 1; },
+                                     "formula callback lifetime fixture connects");
+        server.send(0, contentFrame(QStringLiteral("x")) + contentFrame(QStringLiteral("+1")) +
+                           "data: [DONE]\n\n");
+        translation_tests::waitUntil([&] { return chunks == 1; },
+                                     "formula progress may retire its own request or consumer");
+        translation_tests::flushEvents();
+        require(completions == 0, "retired formula progress never receives a stale completion");
+        delete client.data();
+    }
 }
 
 // Finish HTTP before queued parser batches run, independently of local socket timing.
@@ -2529,10 +2793,232 @@ void visionExtractionRejectsIncompleteAndInvalidResponses() {
         else if (!server.disconnected(0))
             server.finish(0);
         translation_tests::waitUntil([&] { return completed; }, "invalid vision stream completes");
-        require(
-            !result.succeeded() && result.html.isEmpty() && !result.error.isEmpty(),
-            "invalid fragments, incomplete streams, and empty output never become usable tables");
+        if (scenario == 0 || scenario == 1)
+            require(result.succeeded(),
+                    "the table importer decides renderability after transport completion");
+        else if (scenario == 3)
+            require(!result.succeeded() && result.html.isEmpty() &&
+                        result.code == QStringLiteral("length"),
+                    "token-limited output must fail even when its HTML is renderable");
+        else if (scenario == 5)
+            require(result.html.isEmpty() && result.error.isEmpty(),
+                    "empty completed table output represents no recognizable table");
+        else
+            require(!result.succeeded() && result.html.isEmpty() && !result.error.isEmpty(),
+                    "invalid or incomplete transports are never format-correction candidates");
     }
+}
+
+void tableVisionCorrectionsReusePreparedConversation() {
+    for (const auto& builtInModel :
+         {QStringLiteral("ai-model"), QStringLiteral("expert-model"), QString{}}) {
+        const bool custom = builtInModel.isEmpty();
+        const bool expert = snowShotExpertModelId(builtInModel);
+        translation_tests::Server server;
+        SnowShotApiClient client(server.url());
+        QString model = builtInModel;
+        if (custom) {
+            snow_shot::CustomAiModelConfiguration config{
+                QStringLiteral("11111111-1111-4111-8111-111111111111"),
+                QStringLiteral("Fixture"),
+                server.url() + QStringLiteral("/v1"),
+                {},
+                QStringLiteral("fixture-model"),
+                true};
+            client.setCustomModels({config});
+            model = config.selectionId();
+            server.streamPath = "/v1/chat/completions";
+        }
+        std::atomic_int encodes{0};
+        SnowShotApiClientTestAccess::prepare(client, [&](const QImage& sourceImage) {
+            ++encodes;
+            return custom ? snow_shot::image_codec::encodePng(sourceImage, 6)
+                          : QByteArrayLiteral("identical-encoded-image");
+        });
+        auto conversation = std::make_shared<SnowShotTableVisionConversation>();
+        QImage image(16, 16, QImage::Format_RGBA8888);
+        image.fill(Qt::white);
+        QString source;
+        int completions = 0;
+        QList<bool> reasoningProgress;
+        const auto delta = [&](const QString& text) { source += text; };
+        const auto progress = [&](bool active) { reasoningProgress.append(active); };
+        const auto completion = [&](SnowShotTranslationResult result) {
+            require(result.succeeded(), "table transport does not validate syntax");
+            ++completions;
+        };
+        require(client.streamTableVision(image, model, conversation, &client, delta, completion,
+                                         progress) != 0,
+                "prepare a streaming table conversation");
+        translation_tests::waitUntil([&] { return server.streams.size() == 1; },
+                                     "initial table request");
+        if (expert) {
+            server.reasoning(0, QString{});
+            server.reasoning(0, QStringLiteral("first "));
+            server.reasoning(0, QStringLiteral("thought"));
+            translation_tests::waitUntil([&] { return !reasoningProgress.isEmpty(); },
+                                         "reasoning progress arrives before any output");
+        }
+        server.delta(0, QStringLiteral("Unusable response"));
+        translation_tests::waitUntil([&] { return !source.isEmpty(); },
+                                     "raw delta arrives before completion");
+        require(completions == 0, "progress does not require a terminal event");
+        require(reasoningProgress == (expert ? QList<bool>{true, false} : QList<bool>{}),
+                "each reasoning phase starts once and content ends it");
+        server.finish(0);
+        translation_tests::waitUntil([&] { return completions == 1; }, "initial completion");
+        const QString failed = std::exchange(source, {});
+        require(failed == QStringLiteral("Unusable response"),
+                "table output excludes reasoning deltas");
+        reasoningProgress.clear();
+        require(client.correctTableVision(conversation, failed, &client, delta, completion,
+                                          progress) != 0,
+                "correct using the prepared conversation");
+        translation_tests::waitUntil([&] { return server.streams.size() == 2; },
+                                     "correction request");
+        const auto first = server.streams[0].body.value(QStringLiteral("messages")).toArray();
+        const auto second = server.streams[1].body.value(QStringLiteral("messages")).toArray();
+        if (custom) {
+            require(visionImageUrl(server.streams[1].body)
+                        .startsWith(QStringLiteral("data:image/png;base64,")),
+                    "custom table correction reuses a PNG data URL");
+        }
+        if (expert) {
+            for (const auto& stream : server.streams) {
+                require(stream.body.value(QStringLiteral("reasoning_effort")) ==
+                                QStringLiteral("low") &&
+                            stream.body.value(QStringLiteral("max_completion_tokens")).toInt() ==
+                                8192 &&
+                            !stream.body.contains(QStringLiteral("max_tokens")) &&
+                            !stream.body.contains(QStringLiteral("enable_thinking")) &&
+                            !stream.body.contains(QStringLiteral("thinking")) &&
+                            !stream.body.contains(QStringLiteral("temperature")),
+                        "Expert extraction and correction use Kimi request parameters");
+            }
+            require(second[2].toObject().value(QStringLiteral("reasoning_content")) ==
+                        QStringLiteral("first thought"),
+                    "Expert correction preserves the assistant reasoning");
+        } else if (!custom) {
+            for (const auto& stream : server.streams) {
+                require(stream.body.value(QStringLiteral("reasoning_effort")) ==
+                                QStringLiteral("low") &&
+                            stream.body.value(QStringLiteral("thinking"))
+                                    .toObject()
+                                    .value(QStringLiteral("type")) == QStringLiteral("enabled"),
+                        "Fast table extraction and correction request GLM low reasoning");
+            }
+        }
+        require(encodes == 1 && first.size() == 2 && second.size() == 4 && first[0] == second[0] &&
+                    first[1] == second[1] &&
+                    second[2].toObject().value(QStringLiteral("content")).toString() == failed,
+                "correction preserves the prefix and image and appends two turns");
+        const auto requestId = [](const QByteArray& headers) {
+            for (const auto& line : headers.split('\n'))
+                if (line.toLower().startsWith("x-request-id:"))
+                    return line.trimmed();
+            return QByteArray{};
+        };
+        require(!requestId(server.streams[0].headers).isEmpty() &&
+                    requestId(server.streams[0].headers) != requestId(server.streams[1].headers),
+                "correction has an independent operation identity");
+        server.send(1, QByteArrayLiteral(
+                           "data: {\"choices\":[{\"delta\":{\"reasoning_content\":"
+                           "\"recheck the source\",\"content\":\"<table><tr><td>Fixed\"}}]}\n\n"));
+        server.finish(1);
+        translation_tests::waitUntil([&] { return completions == 2; }, "correction completion");
+        require(source == QStringLiteral("<table><tr><td>Fixed"), "repair replaces its source");
+        require(reasoningProgress == QList<bool>{true, false},
+                "correction reports independent reasoning progress for every provider");
+    }
+}
+
+void customVisionBoundsTheSerializedBody() {
+    constexpr qsizetype maximumBytes = 10 * 1024 * 1024;
+    QTcpServer server;
+    require(server.listen(QHostAddress::LocalHost), "custom vision size fixture listens");
+    const snow_shot::CustomAiModelConfiguration model{
+        QStringLiteral("11111111-1111-4111-8111-111111111111"),
+        QStringLiteral("Vision size fixture"),
+        QStringLiteral("http://127.0.0.1:%1/v1").arg(server.serverPort()),
+        {},
+        QStringLiteral("provider-model"),
+        true};
+    SnowShotApiClient client(QString{});
+    client.setCustomModels({model});
+    const auto conversation = std::make_shared<SnowShotTableVisionConversation>();
+
+    QImage noise(1700, 1600, QImage::Format_RGB888);
+    auto* pixels = noise.bits();
+    quint32 random = 0x12345678;
+    for (qsizetype index = 0; index < noise.sizeInBytes(); ++index) {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        pixels[index] = static_cast<uchar>(random);
+    }
+    const QByteArray oversizedPng = snow_shot::image_codec::encodePng(noise, 6);
+    require(oversizedPng.size() < maximumBytes && (oversizedPng.size() + 2) / 3 * 4 > maximumBytes,
+            "oversized fixture fits as PNG and exceeds the limit as Base64");
+
+    std::optional<SnowShotTranslationResult> result;
+    const auto delta = [](const QString&) {};
+    const auto completion = [&](SnowShotTranslationResult value) { result = std::move(value); };
+    const auto waitForResult = [&] {
+        translation_tests::waitUntil([&] { return result.has_value(); },
+                                     "custom vision size request completes");
+        return std::exchange(result, std::nullopt).value();
+    };
+    const QByteArray events =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Unusable response\"}}]}\n\ndata: [DONE]\n\n";
+    const QByteArray response =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " +
+        QByteArray::number(events.size()) + "\r\nConnection: close\r\n\r\n" + events;
+    const auto receiveBodySize = [&] {
+        const auto request = waitForHttpRequest(server, response);
+        require(waitForResult().succeeded(), "request within the custom vision limit succeeds");
+        return request.size() - request.indexOf("\r\n\r\n") - 4;
+    };
+    const auto checkTooLarge = [&](const QString& error) {
+        const auto failure = waitForResult();
+        translation_tests::flushEvents();
+        require(failure.code == QStringLiteral("payload_too_large") && failure.error == error &&
+                    failure.httpStatus == 0,
+                "oversized custom vision requests return local smaller-area guidance");
+        require(!server.hasPendingConnections() &&
+                    SnowShotApiClientTestAccess::customQueued(client) == 0 &&
+                    SnowShotApiClientTestAccess::requests(client) == 0,
+                "oversized custom vision requests leave no connection or queued work");
+    };
+    require(client.streamTableVision(noise.copy(0, 0, 1600, 1500), model.selectionId(),
+                                     conversation, &client, delta, completion) != 0,
+            "large initial custom table request starts");
+    const qsizetype initialSize = receiveBodySize();
+    require(initialSize > 2 * 1024 * 1024 && initialSize < maximumBytes,
+            "custom vision sends a PNG body beyond the built-in request limit");
+
+    QString failedSource = QStringLiteral("Unusable \"response\"\n\u6d4b\u8bd5");
+    const auto startCorrection = [&] {
+        require(client.correctTableVision(conversation, failedSource, &client, delta, completion) !=
+                    0,
+                "custom table correction starts");
+    };
+    startCorrection();
+    const qsizetype initialCorrectionSize = receiveBodySize();
+    require(initialCorrectionSize > initialSize && initialCorrectionSize < maximumBytes,
+            "correction adds its own turns to the serialized body");
+    // ASCII padding adds one wire byte per character after UTF-8 encoding and JSON escaping.
+    failedSource += QString(maximumBytes - initialCorrectionSize, u'x');
+    startCorrection();
+    require(receiveBodySize() == maximumBytes, "a complete body of exactly 10 MiB is sent");
+
+    failedSource += u'x';
+    startCorrection();
+    checkTooLarge(QStringLiteral("The image is too large to recognize. Select a smaller area"));
+
+    require(
+        client.streamImageConversion({model.selectionId(), noise}, &client, delta, completion) != 0,
+        "large custom image conversion starts preparation");
+    checkTooLarge(QStringLiteral("The image is too large to convert. Select a smaller area"));
 }
 
 void visionPreparationRetainsMemoryActivity() {
@@ -2752,6 +3238,12 @@ void visionLatexResponsesMustContainCompleteSource() {
         {QStringLiteral("\\text{literal \\{ braces \\} and <table>markup</table>}"), true},
         {QStringLiteral("\\unsupportedcommand[optional]{x}"), true},
         {QStringLiteral("\\begin{aligned}a&=b\\\\c&=d\\end{aligned}"), true},
+        {QStringLiteral("\\begin{gathered}x^2\\\\y_1\\end{gathered}"), true},
+        {QStringLiteral("f(x)=\\begin{cases}x&\\text{if }x>0\\\\0&\\text{otherwise}"
+                        "\\end{cases}\\quad\\text{(1)}"),
+         true},
+        {QStringLiteral("\\left(x+1\\right."), true},
+        {QStringLiteral("\\text{50\\% of A\\&B}"), true},
         {QStringLiteral("\\begin{matrix}\\begin{aligned}a&=b\\end{aligned}\\end{matrix}"), true},
         {QStringLiteral("\\verb|{| + x"), true},
         {QStringLiteral("\\begin{verbatim}{literal\\end{verbatim}"), true},
@@ -2905,8 +3397,149 @@ void abortObserversMayDestroyApiClient() {
     }
 }
 
+void documentUploadPreservesPixelsAndRawResults() {
+    QTcpServer server;
+    require(server.listen(QHostAddress::LocalHost), "document fixture listens");
+    SnowShotApiClient client(QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort()));
+    client.setAccountAccessToken(QByteArrayLiteral("document-test-token"));
+    QImage original(3001, 13, QImage::Format_RGBA8888);
+    original.fill(QColor(17, 73, 151, 123));
+    original.setPixelColor(1234, 7, QColor(255, 23, 91, 19));
+    bool finished = false;
+    require(client.extractDocument(
+                original, &client,
+                [&](auto result) {
+                    require(result.succeeded() &&
+                                result.raw.value(QStringLiteral("custom")).toInt() == 42,
+                            "provider object remains raw");
+                    finished = true;
+                }) != 0,
+            "document starts immediately");
+    const QByteArray body = R"({"code":0,"data":{"md_results":"# Report","custom":42}})";
+    const auto request = waitForHttpRequest(
+        server, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                    QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+    translation_tests::waitUntil([&] { return finished; }, "document completes");
+    require(request.startsWith("POST /api/v1/document/extract ") && request.contains("image/png") &&
+                request.contains("Bearer document-test-token"),
+            "authenticated PNG route");
+    const auto offset = request.indexOf(QByteArray::fromHex("89504e470d0a1a0a"));
+    require(offset >= 0, "PNG signature");
+    const auto image = QImage::fromData(request.mid(offset), "PNG");
+    const auto decoded = image.convertToFormat(original.format());
+    require(decoded.size() == original.size(), "original dimensions survive encoding");
+    for (int row = 0; row < original.height(); ++row)
+        require(std::memcmp(original.constScanLine(row), decoded.constScanLine(row),
+                            static_cast<size_t>(original.width()) * 4) == 0,
+                "every original alpha pixel survives lossless PNG encoding");
+    finished = false;
+    require(client.extractDocument(original, &client,
+                                   [&](auto result) {
+                                       require(result.httpStatus == 413 &&
+                                                   result.error.contains(
+                                                       QStringLiteral("Select a smaller area")),
+                                               "413 uses actionable size message");
+                                       finished = true;
+                                   }) != 0,
+            "second request starts");
+    waitForHttpRequest(server,
+                       "HTTP/1.1 413 Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    translation_tests::waitUntil([&] { return finished; }, "oversize failure completes");
+    finished = false;
+    static_cast<void>(client.extractDocument(original, &client, [&](auto result) {
+        require(!result.succeeded() &&
+                    result.error.contains(QStringLiteral("response is too large")),
+                "document responses have a dedicated 16 MiB bound");
+        finished = true;
+    }));
+    waitForHttpRequest(server,
+                       "HTTP/1.1 200 OK\r\nContent-Length: 16777217\r\nConnection: close\r\n\r\n");
+    translation_tests::waitUntil([&] { return finished; }, "bounded document response completes");
+    QImage noise(1800, 1800, QImage::Format_RGBA8888);
+    quint32 random = 0x12345678;
+    for (qsizetype index = 0; index < noise.sizeInBytes(); ++index) {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        noise.bits()[index] = static_cast<uchar>(random);
+    }
+    finished = false;
+    static_cast<void>(client.extractDocument(noise, &client, [&](auto result) {
+        require(!result.succeeded() && result.code == QStringLiteral("payload_too_large"),
+                "encoded PNG limit is enforced before upload");
+        finished = true;
+    }));
+    translation_tests::waitUntil([&] { return finished; }, "oversized encoding completes");
+    require(!server.hasPendingConnections(), "oversized PNG never reaches the server");
+    bool cancelledCallback = false;
+    const auto cancelled =
+        client.extractDocument(original, &client, [&](auto) { cancelledCallback = true; });
+    client.cancel(cancelled);
+    require(QThreadPool::globalInstance()->waitForDone(5000), "cancelled document encoder settles");
+    QCoreApplication::processEvents();
+    require(!cancelledCallback && !server.hasPendingConnections(),
+            "stale encoding cannot upload or publish");
+}
+
+void documentAuthenticationMatchesTable() {
+    for (const bool expiredSession : {false, true}) {
+        QString tableError;
+        const QByteArray code = expiredSession ? "invalid_session" : "account_required";
+        for (const bool document : {false, true}) {
+            QTcpServer server;
+            require(server.listen(QHostAddress::LocalHost), "authentication fixture listens");
+            SnowShotApiClient client(
+                QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort()));
+            if (expiredSession)
+                client.setAccountAccessToken(QByteArrayLiteral("expired-test-token"));
+            QImage image(8, 8, QImage::Format_RGBA8888);
+            image.fill(Qt::white);
+            int completions = 0;
+            QString message;
+            const auto completion = [&](auto result) {
+                require(!result.succeeded() && result.httpStatus == 401 &&
+                            result.code == QString::fromLatin1(code),
+                        "recognition preserves the server's authentication error");
+                message = result.error;
+                ++completions;
+            };
+            const auto token = document ? client.extractDocument(image, &client, completion)
+                                        : client.extractTable(image, &client, completion);
+            require(token != 0 && completions == 0,
+                    "recognition starts without a client-side authentication rejection");
+            const QByteArray body = "{\"code\":\"" + code + "\"}";
+            const auto request = waitForHttpRequest(
+                server, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/problem+json\r\n"
+                        "Content-Length: " +
+                            QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" +
+                            body);
+            require(request.startsWith(document ? "POST /api/v1/document/extract "
+                                                : "POST /api/v1/table/extract "),
+                    "anonymous and expired-session requests reach their recognition endpoint");
+            const auto headers = request.left(request.indexOf("\r\n\r\n")).toLower();
+            require(expiredSession ? headers.contains("authorization: bearer expired-test-token")
+                                   : !headers.contains("authorization:"),
+                    "recognition sends authorization only when a token exists");
+            translation_tests::waitUntil([&] { return completions != 0; },
+                                         "server authentication response completes");
+            require(completions == 1 && !message.isEmpty(),
+                    "server authentication failure completes exactly once");
+            if (document)
+                require(message == tableError,
+                        "document and table recognition share authentication messages");
+            else
+                tableError = message;
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     QCoreApplication application(argc, argv);
+    if (application.arguments().contains(QStringLiteral("--document-only"))) {
+        documentUploadPreservesPixelsAndRawResults();
+        documentAuthenticationMatchesTable();
+        return 0;
+    }
 
     if (application.arguments().contains(QStringLiteral("--cancel-destruction-only"))) {
         abortObserversMayDestroyApiClient();
@@ -2914,11 +3547,26 @@ int main(int argc, char** argv) {
     }
 
     if (application.arguments().contains(QStringLiteral("--stream-lifetime-only"))) {
+        latexVisionProgressPreservesFinalContract();
         finishedChatStreamFailuresReleaseRepliesAndActivity();
         chatStreamsYieldBetweenBatchesAndCancelSafely();
         imageConversionUsesVisionAndRejectsIncompleteStreams();
         return 0;
     }
+    if (application.arguments().contains(QStringLiteral("--table-vision-only"))) {
+        tableVisionCorrectionsReusePreparedConversation();
+        customVisionBoundsTheSerializedBody();
+        visionExtractionPreservesTypedOutputAndImageDetails();
+        visionExtractionRejectsIncompleteAndInvalidResponses();
+        visionLatexResponsesMustContainCompleteSource();
+        visionQueuedDrainsCheckElapsedDeadlineBeforeTimerDelivery();
+        typedVisionStreamsCompleteAfterEveryQueuedFrame();
+        visionPreparationRetainsMemoryActivity();
+        visionExtractionDeadlinesCoverPreparationAndCustomQueues();
+        visionExtractionCannotOutrunAnExpiredTimerEvent();
+        return 0;
+    }
+    tableVisionCorrectionsReusePreparedConversation();
     modelNotificationsAllowClientDestruction();
     abortObserversMayDestroyApiClient();
     if (application.arguments().contains(QStringLiteral("--lifetime-only")))
@@ -2953,6 +3601,7 @@ int main(int argc, char** argv) {
             "transport failures without a code should remain concise");
     customServerDefaultsAndValidation();
     jsonResponsesAreBoundedDuringTransfer();
+    officialHttpErrorsDescribeTheFailure();
     boundedResponsesMeasureDecodedBodiesAndFollowRedirects();
     requestsKeepTheirOriginalServer();
     oldCatalogCannotReplaceNewServerModels();
@@ -2961,6 +3610,7 @@ int main(int argc, char** argv) {
     ensuredCatalogsAndFingerprintsFollowTheServer();
     obsoleteLocalesCannotReplaceTheCurrentCatalog();
     visionExtractionPreservesTypedOutputAndImageDetails();
+    latexVisionProgressPreservesFinalContract();
     finishedChatStreamFailuresReleaseRepliesAndActivity();
     chatStreamsYieldBetweenBatchesAndCancelSafely();
     largeFragmentedStreamEventsPublishExactlyOnce();
@@ -2979,7 +3629,9 @@ int main(int argc, char** argv) {
     customModelConcurrency();
     customModelsUseIndependentOpenAiConnections();
     customProvidersControlReasoningAcrossWorkflows();
+    customVisionBoundsTheSerializedBody();
     providerChangesCancelActiveQueuedAndPreparingRequests();
+    manualProxyRoutesHttpAndHttpsRequests();
     apiClientUsesModelCatalogAndStreamingChatContracts();
     translationPromptPreservesEditorContract();
     failedRequestsIdentifyTheirKindWithoutContent();

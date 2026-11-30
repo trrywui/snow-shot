@@ -378,7 +378,7 @@ void pageActionsAndLifecycle() {
                 surface->findChild<QToolButton*>(QStringLiteral("ad-modal-minimize")) &&
                 surface->findChild<QToolButton*>(QStringLiteral("ad-modal-always-on-top")),
             "standalone chrome exposes a taskbar window with minimize and pin buttons");
-    require(modal->acceptButton()->text() == QStringLiteral("Copy and Close") &&
+    require(modal->acceptButton()->text() == QStringLiteral("Copy and close") &&
                 modal->rejectButton()->text() == QStringLiteral("Close"),
             "footer buttons offer copy-and-close and close");
     const QRect available = qApp->primaryScreen()->availableGeometry().adjusted(16, 16, -16, -16);
@@ -402,6 +402,16 @@ void pageActionsAndLifecycle() {
     server.delta(0, QStringLiteral("translated result"));
     waitUntil([&] { return result->toPlainText() == QStringLiteral("translated result"); },
               "standalone renders streamed output");
+    auto& configuration = storage::ApplicationStorage::instance().configuration();
+    const QString standaloneKey = QStringLiteral("extended_features/standalone_translation_window");
+    require(configuration.setValue(standaloneKey, false, storage::ConfigurationWriteOrigin::Remote),
+            "save synchronized changes to the standalone preference");
+    flushEvents();
+    require(modal->isOpen() && controller->translating() &&
+                result->toPlainText() == QStringLiteral("translated result"),
+            "a remote preference leaves work in an existing standalone window intact");
+    require(configuration.setValue(standaloneKey, true, storage::ConfigurationWriteOrigin::Remote),
+            "restore the preference for later requests");
     const QString snapshotDirectory = qEnvironmentVariable("SNOW_TRANSLATION_QA_DIR");
     if (!snapshotDirectory.isEmpty()) {
         require(QDir().mkpath(snapshotDirectory),
@@ -624,6 +634,9 @@ int main(int argc, char** argv) {
     require(directory.isValid() &&
                 storage.initialize({directory.path(), directory.path(), 60000}).success,
             "initialize isolated standalone translation storage");
+    require(storage.configuration().setValue(QStringLiteral("screenshot_translation/model"),
+                                             QStringLiteral("general")),
+            "select the server fixture for translation UI tests");
     styles::ThemeManager::instance().initialize(app);
     if (app.arguments().contains(QStringLiteral("--native-display-check"))) {
         nativeDisplayCheck();

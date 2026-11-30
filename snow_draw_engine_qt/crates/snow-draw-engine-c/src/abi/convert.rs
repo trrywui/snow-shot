@@ -5,16 +5,16 @@ pub(crate) use patch_payloads::*;
 use snow_draw_engine::{
     ActiveTool, AngleStyle, AngleType, AngleUnit, ArrowPathCommand, ArrowType, Arrowhead,
     ArrowheadDisplayDashMode, ArrowheadDisplayFillMode, ArrowheadDisplayPrimitive,
-    ArrowheadDisplayPrimitiveKind, CanvasFilterType, ColorRgba8, CornerRadii, CursorCommand,
-    CursorStyle, DisplayFillStyle, DisplayTextHorizontalAlign, DisplayTextVerticalAlign,
-    DistanceStyle, DistanceUnit, ElementId, EngineConfig, FillStyle, FilterStyle, GridConfig,
-    HistoryState, InputEvent, InteractionOutput, KeyCode, KeyEvent, KeyEventType, Modifiers, Point,
-    PointerButton, PointerButtons, PointerCaptureCommand, PointerDevice, PointerEvent,
-    PointerEventType, RectangleShapeStyle, RuntimeConfig, SerialNumberStyle, SerialNumberType,
-    ShapeKind, ShapeStyle, SnapConfig, SpotlightConfig, StrokeStyle, StyleDefaults,
-    StyleToolbarSource, TextElementInfo, TextHorizontalAlign, TextLayoutOverride, TextLayoutSize,
-    TextStyle, TextVerticalAlign, Vector2, WatermarkConfig, WatermarkTemplateApplicationTime,
-    WheelDeltaKind, WheelEvent, ZoomFocus, normalize_font_family,
+    ArrowheadDisplayPrimitiveKind, BracketStyle, CanvasFilterType, ColorRgba8, CornerRadii,
+    CursorCommand, CursorStyle, DisplayFillStyle, DisplayTextHorizontalAlign,
+    DisplayTextVerticalAlign, DistanceStyle, DistanceUnit, ElementId, EngineConfig, FillStyle,
+    FilterStyle, GridConfig, HistoryState, InputEvent, InteractionOutput, KeyCode, KeyEvent,
+    KeyEventType, Modifiers, Point, PointerButton, PointerButtons, PointerCaptureCommand,
+    PointerDevice, PointerEvent, PointerEventType, RectangleShapeStyle, RuntimeConfig,
+    SerialNumberStyle, SerialNumberType, ShapeKind, ShapeStyle, SnapConfig, SpotlightConfig,
+    StrokeStyle, StyleDefaults, StyleToolbarSource, TextElementInfo, TextHorizontalAlign,
+    TextLayoutOverride, TextLayoutSize, TextStyle, TextVerticalAlign, Vector2, WatermarkConfig,
+    WatermarkTemplateApplicationTime, WheelDeltaKind, WheelEvent, ZoomFocus, normalize_font_family,
 };
 
 use crate::abi::text::{
@@ -664,6 +664,27 @@ impl From<CornerRadii> for SnowCornerRadii {
     }
 }
 
+impl From<SnowBracketStyle> for BracketStyle {
+    fn from(value: SnowBracketStyle) -> Self {
+        Self {
+            stroke: value.stroke.into(),
+            stroke_width: value.stroke_width,
+        }
+    }
+}
+impl From<BracketStyle> for SnowBracketStyle {
+    fn from(value: BracketStyle) -> Self {
+        Self {
+            stroke: value.stroke.into(),
+            stroke_width: value.stroke_width,
+        }
+    }
+}
+impl Default for SnowBracketStyle {
+    fn default() -> Self {
+        BracketStyle::default().into()
+    }
+}
 impl From<SnowAngleStyle> for AngleStyle {
     fn from(value: SnowAngleStyle) -> Self {
         Self {
@@ -716,6 +737,10 @@ impl From<SnowDistanceStyle> for DistanceStyle {
                 SnowDistanceUnit::M => DistanceUnit::M,
                 SnowDistanceUnit::Km => DistanceUnit::Km,
                 SnowDistanceUnit::Mm => DistanceUnit::Mm,
+                SnowDistanceUnit::Pt => DistanceUnit::Pt,
+                SnowDistanceUnit::In => DistanceUnit::In,
+                SnowDistanceUnit::Ft => DistanceUnit::Ft,
+                SnowDistanceUnit::Um => DistanceUnit::Um,
             },
             decimal_places: value.decimal_places.min(255) as u8,
             endpoint_ratio: value.endpoint_scale,
@@ -736,6 +761,10 @@ impl From<DistanceStyle> for SnowDistanceStyle {
                 DistanceUnit::M => SnowDistanceUnit::M,
                 DistanceUnit::Km => SnowDistanceUnit::Km,
                 DistanceUnit::Mm => SnowDistanceUnit::Mm,
+                DistanceUnit::Pt => SnowDistanceUnit::Pt,
+                DistanceUnit::In => SnowDistanceUnit::In,
+                DistanceUnit::Ft => SnowDistanceUnit::Ft,
+                DistanceUnit::Um => SnowDistanceUnit::Um,
             },
             decimal_places: value.decimal_places as u32,
             endpoint_scale: value.endpoint_ratio,
@@ -1120,6 +1149,29 @@ pub(crate) unsafe fn raw_c_enum_is_valid<E: crate::abi::raw_enum::SnowRawEnum>(
     E::from_raw(raw).is_some()
 }
 
+pub(crate) unsafe fn shape_style_enums_are_valid(shape: *const SnowShapeStyle) -> bool {
+    unsafe {
+        raw_c_enum_is_valid(std::ptr::addr_of!((*shape).fill_style))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).start_arrowhead))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).end_arrowhead))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).stroke_style))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).stroke_rendering_style))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).arrow_type))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).arrow_shaft_type))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).highlight_shape))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).shape))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).brush_mode))
+    }
+}
+
+pub(crate) unsafe fn text_style_enums_are_valid(style: *const SnowTextStyle) -> bool {
+    unsafe {
+        raw_c_enum_is_valid(std::ptr::addr_of!((*style).fill_style))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*style).horizontal_align))
+            && raw_c_enum_is_valid(std::ptr::addr_of!((*style).vertical_align))
+    }
+}
+
 unsafe fn runtime_style_default_enums_are_valid(defaults: *const SnowStyleDefaults) -> bool {
     let shapes = [
         unsafe { std::ptr::addr_of!((*defaults).rectangle) },
@@ -1130,21 +1182,11 @@ unsafe fn runtime_style_default_enums_are_valid(defaults: *const SnowStyleDefaul
         unsafe { std::ptr::addr_of!((*defaults).rectangle_highlight) },
         unsafe { std::ptr::addr_of!((*defaults).pen_highlight) },
     ];
-    for shape in shapes {
-        if !unsafe {
-            raw_c_enum_is_valid(std::ptr::addr_of!((*shape).fill_style))
-                && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).start_arrowhead))
-                && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).end_arrowhead))
-                && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).stroke_style))
-                && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).stroke_rendering_style))
-                && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).arrow_type))
-                && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).arrow_shaft_type))
-                && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).highlight_shape))
-                && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).shape))
-                && raw_c_enum_is_valid(std::ptr::addr_of!((*shape).brush_mode))
-        } {
-            return false;
-        }
+    if shapes
+        .into_iter()
+        .any(|shape| !unsafe { shape_style_enums_are_valid(shape) })
+    {
+        return false;
     }
 
     unsafe {
@@ -1160,9 +1202,7 @@ unsafe fn runtime_style_default_enums_are_valid(defaults: *const SnowStyleDefaul
             && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).spotlight_shape))
             && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).rectangle_filter.filter_type))
             && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).pen_filter.filter_type))
-            && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).text.fill_style))
-            && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).text.horizontal_align))
-            && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).text.vertical_align))
+            && text_style_enums_are_valid(std::ptr::addr_of!((*defaults).text))
             && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).serial_number.numeric_type))
             && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).serial_number.fill_style))
             && raw_c_enum_is_valid(std::ptr::addr_of!((*defaults).serial_number.stroke_style))
@@ -1237,6 +1277,7 @@ pub(crate) fn runtime_config_from_c(
                 brush_eraser: defaults.brush_eraser.into(),
                 distance: defaults.distance.into(),
                 angle: defaults.angle.into(),
+                bracket: defaults.bracket.into(),
                 magnifier: defaults.magnifier.into(),
                 speech_bubble: ShapeStyle::from(defaults.speech_bubble).rectangle_shape_style(),
                 text: TextStyle {
@@ -1429,6 +1470,7 @@ impl From<StyleDefaults> for SnowStyleDefaults {
             brush_eraser: value.editor.brush_eraser.into(),
             distance: value.editor.distance.into(),
             angle: value.editor.angle.into(),
+            bracket: value.editor.bracket.into(),
             magnifier: value.editor.magnifier.into(),
             speech_bubble: snow_draw_engine::ShapeStyle::from_rectangle_shape_style(
                 value.editor.speech_bubble,
@@ -1464,7 +1506,9 @@ impl Default for SnowStyleToolbarState {
             distance_style: SnowDistanceStyle::default(),
             distance_style_mixed: 0,
             angle_style: SnowAngleStyle::default(),
+            bracket_style: SnowBracketStyle::default(),
             angle_style_mixed: 0,
+            bracket_style_mixed: 0,
             distance_measured_length: 0.0,
             magnifier_style: SnowMagnifierStyle::default(),
             magnifier_style_mixed: 0,
@@ -1517,6 +1561,7 @@ pub(crate) fn snow_active_tool_to_rust(value: SnowActiveTool) -> ActiveTool {
         SnowActiveTool::BrushEraser => ActiveTool::BrushEraser,
         SnowActiveTool::Distance => ActiveTool::Distance,
         SnowActiveTool::Angle => ActiveTool::Angle,
+        SnowActiveTool::Bracket => ActiveTool::Bracket,
         SnowActiveTool::Magnifier => ActiveTool::Magnifier,
         SnowActiveTool::SpeechBubble => ActiveTool::SpeechBubble,
         SnowActiveTool::Watermark => ActiveTool::Watermark,
@@ -1543,6 +1588,7 @@ pub(crate) fn snow_active_tool_from_rust(value: ActiveTool) -> SnowActiveTool {
         ActiveTool::BrushEraser => SnowActiveTool::BrushEraser,
         ActiveTool::Distance => SnowActiveTool::Distance,
         ActiveTool::Angle => SnowActiveTool::Angle,
+        ActiveTool::Bracket => SnowActiveTool::Bracket,
         ActiveTool::Magnifier => SnowActiveTool::Magnifier,
         ActiveTool::SpeechBubble => SnowActiveTool::SpeechBubble,
         ActiveTool::Watermark => SnowActiveTool::Watermark,
@@ -1552,7 +1598,7 @@ pub(crate) fn snow_active_tool_from_rust(value: ActiveTool) -> SnowActiveTool {
 }
 
 pub(crate) fn snow_active_tool_mask_to_rust(value: u64) -> u64 {
-    const TOOLS: [SnowActiveTool; 21] = [
+    const TOOLS: [SnowActiveTool; 22] = [
         SnowActiveTool::Select,
         SnowActiveTool::Shape,
         SnowActiveTool::Arrow,
@@ -1572,6 +1618,7 @@ pub(crate) fn snow_active_tool_mask_to_rust(value: u64) -> u64 {
         SnowActiveTool::BrushEraser,
         SnowActiveTool::Distance,
         SnowActiveTool::Angle,
+        SnowActiveTool::Bracket,
         SnowActiveTool::Magnifier,
         SnowActiveTool::SpeechBubble,
     ];
@@ -1613,7 +1660,9 @@ pub(crate) fn snow_style_toolbar_source_from_rust(
         StyleToolbarSource::DefaultDistance => SnowStyleToolbarSource::DefaultDistance,
         StyleToolbarSource::SelectedDistance => SnowStyleToolbarSource::SelectedDistance,
         StyleToolbarSource::DefaultAngle => SnowStyleToolbarSource::DefaultAngle,
+        StyleToolbarSource::DefaultBracket => SnowStyleToolbarSource::DefaultBracket,
         StyleToolbarSource::SelectedAngle => SnowStyleToolbarSource::SelectedAngle,
+        StyleToolbarSource::SelectedBracket => SnowStyleToolbarSource::SelectedBracket,
         StyleToolbarSource::DefaultMagnifier => SnowStyleToolbarSource::DefaultMagnifier,
         StyleToolbarSource::SelectedMagnifier => SnowStyleToolbarSource::SelectedMagnifier,
         StyleToolbarSource::DefaultSpeechBubble => SnowStyleToolbarSource::DefaultSpeechBubble,
@@ -1837,6 +1886,7 @@ pub(crate) fn snow_cursor_style_from_rust(value: CursorStyle) -> SnowCursorStyle
         CursorStyle::Hidden => SnowCursorStyle::Hidden,
         CursorStyle::Stroke => SnowCursorStyle::Stroke,
         CursorStyle::Eraser => SnowCursorStyle::Eraser,
+        CursorStyle::SerialNumber => SnowCursorStyle::SerialNumber,
     }
 }
 
@@ -1927,6 +1977,7 @@ mod tests {
         for (style, expected) in [
             (CursorStyle::Stroke, SnowCursorStyle::Stroke),
             (CursorStyle::Eraser, SnowCursorStyle::Eraser),
+            (CursorStyle::SerialNumber, SnowCursorStyle::SerialNumber),
         ] {
             let output = snow_interaction_output_from_rust(InteractionOutput {
                 cursor: CursorCommand::Set(style),

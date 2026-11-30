@@ -1,4 +1,5 @@
 #include "snow_shot/presentation/screenshotocrpresentation.h"
+#include "snow_shot/presentation/screenshotocrtextlayout.h"
 #include "snow_shot/presentation/screenshotrecognitionsessioncontroller.h"
 #include "snow_shot/presentation/screenshotrecognitionwindow.h"
 #include "snow_shot/presentation/translationpagecontroller.h"
@@ -22,12 +23,15 @@
 #include <QJsonObject>
 #include <QMimeData>
 #include <QNetworkReply>
+#include <QSignalBlocker>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTextDocument>
 #include <QThread>
+#include <QTimer>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
@@ -77,6 +81,16 @@ void require(bool condition, const char* message) {
     }
 }
 
+qreal renderedFontSize(const ScreenshotOcrLine& line) {
+    ScreenshotOcrTextLayout layout;
+    QTransform transform;
+    qreal size = 0;
+    require(configureScreenshotOcrTextLayout(layout, line, {}, QApplication::font(), Qt::black, {},
+                                             &transform, &size),
+            "translated OCR font size must be measurable");
+    return size;
+}
+
 void waitUntil(const std::function<bool()>& condition, const char* message) {
     QElapsedTimer timer;
     timer.start();
@@ -87,9 +101,17 @@ void waitUntil(const std::function<bool()>& condition, const char* message) {
     require(condition(), message);
 }
 
+QTimer* translationUpdateTimer(const ScreenshotRecognitionSessionController& controller) {
+    auto* timer = controller.findChild<QTimer*>(QStringLiteral("screenshotTranslationUpdateTimer"));
+    require(timer != nullptr, "the translation controller owns a batching timer");
+    return timer;
+}
+
 void configureTranslation(bool overlay = true, const QString& model = QStringLiteral("model-a")) {
     const snow_shot::storage::ScreenshotTranslationSettings settings;
-    require(settings.setOriginalImageTranslationEnabled(overlay), "set translation display mode");
+    require(settings.setOriginalImageTranslationEnabled(overlay) &&
+                settings.setCopyTranslationResultsAsImage(false),
+            "set translation display mode and use text for clipboard assertions");
     require(settings.setConfiguration({QStringLiteral("en"), QStringLiteral("zh-Hans"), model,
                                        QStringLiteral("original")}),
             "set translation languages and model");
@@ -220,13 +242,17 @@ class TranslationServer final : public QObject {
             return;
         }
         socket->setProperty("handled", true);
-        if (input.startsWith("GET ")) {
-            ++modelRequests;
-            if (holdModels) {
-                return;
+        const bool typesRequest = input.startsWith("GET /api/v2/translation/types ");
+        if (typesRequest || input.startsWith("GET /api/v2/chat/models ")) {
+            if (!typesRequest) {
+                ++modelRequests;
+                if (holdModels)
+                    return;
             }
+            const bool rejected = !typesRequest && rejectModels;
             const QByteArray body =
-                rejectModels
+                typesRequest ? QByteArrayLiteral("{\"code\":0,\"data\":[{\"type\":0}]}")
+                : rejected
                     ? QByteArrayLiteral("{\"detail\":\"unavailable\"}")
                     : QByteArrayLiteral(
                           "{\"code\":0,\"data\":[{\"model\":\"model-a\",\"name\":\"Model A\","
@@ -234,7 +260,7 @@ class TranslationServer final : public QObject {
                           "{\"model\":\"qwen\",\"name\":\"Qwen\",\"supports_vision\":false,"
                           "\"translation_mode\":\"qwen-mt\"}]}");
             const QByteArray status =
-                rejectModels ? QByteArrayLiteral("503 Unavailable") : QByteArrayLiteral("200 OK");
+                rejected ? QByteArrayLiteral("503 Unavailable") : QByteArrayLiteral("200 OK");
             socket->write(
                 QByteArrayLiteral("HTTP/1.1 ") + status +
                 QByteArrayLiteral("\r\nContent-Type: application/json\r\nContent-Length: ") +
@@ -256,13 +282,38 @@ class TranslationServer final : public QObject {
     int orderedStreams = 0;
 };
 
+class ParagraphFixture final : public ScreenshotOcrRecognitionPort {
+  public:
+    RequestToken requests = 0;
+    RequestToken recognize(ScreenshotOcrRequest, QObject*, Completion) override {
+        return 0;
+    }
+    RequestToken groupParagraphs(ScreenshotOcrParagraphRequest request, QObject* receiver,
+                                 ParagraphCompletion completion) override {
+        QVector<int> group;
+        for (int i = static_cast<int>(request.quads.size()) - 1; i >= 0; --i)
+            group.push_back(i);
+        QTimer::singleShot(0, receiver, [completion = std::move(completion), group] {
+            completion({{group}, {}});
+        });
+        return ++requests;
+    }
+    void cancel(RequestToken) override {}
+    bool reprioritize(RequestToken, ScreenshotOcrRequestPriority) override {
+        return true;
+    }
+};
+
 struct SessionProbe {
+    ParagraphFixture paragraphFixture;
     std::shared_ptr<ScreenshotOcrPresentation> source =
         std::make_shared<ScreenshotOcrPresentation>();
     std::shared_ptr<ScreenshotOcrPresentation> displayed;
     std::unique_ptr<ScreenshotRecognitionSessionController> controller;
     QStringList errors;
     QString primaryTarget;
+    QString translationService;
+    QVector<SnowShotChatModel> translationServices;
     int textUpdates = 0;
     int backgrounds = 0;
     bool streaming = false;
@@ -286,6 +337,11 @@ struct SessionProbe {
         actions.setTextTargetLanguage = [this](const QString& language) {
             primaryTarget = language;
         };
+        actions.setTextTranslationServices = [this](const QVector<SnowShotChatModel>& models,
+                                                    const QString& selection, bool) {
+            translationServices = models;
+            translationService = selection;
+        };
         actions.translationSettingsOwner = [settingsOwner]() { return settingsOwner; };
         actions.applyOcrPresentation = [this, recognitionWindow](auto presentation) {
             displayed = std::move(presentation);
@@ -297,13 +353,14 @@ struct SessionProbe {
         if (ocr != nullptr) {
             actions.applyOcrBackgroundImage = [](auto, QImage, QRectF) {};
         }
-        actions.updateOcrText = [this, recognitionWindow](int index, const QString& text) {
-            ++textUpdates;
+        actions.updateOcrTexts = [this, recognitionWindow](const auto& updates) {
+            textUpdates += static_cast<int>(updates.size());
             require(displayed != source, "stream updates must not modify the source presentation");
             if (recognitionWindow != nullptr) {
-                recognitionWindow->updateOcrText(index, text);
+                recognitionWindow->updateOcrTexts(updates);
             } else {
-                displayed->setLineText(index, text);
+                for (const auto& update : updates)
+                    displayed->setLineText(update.index, update.text, update.streaming);
             }
         };
         actions.showStatus = [this](const QString& text, bool error) {
@@ -319,8 +376,8 @@ struct SessionProbe {
                 require(!undo && !redo && !reset, "overlay translation has no editing history");
             }
         };
-        controller = std::make_unique<ScreenshotRecognitionSessionController>(ocr, nullptr, api,
-                                                                              std::move(actions));
+        controller = std::make_unique<ScreenshotRecognitionSessionController>(
+            ocr ? ocr : &paragraphFixture, nullptr, api, std::move(actions));
         const int imageHeight = std::max(240, boxes * 25);
         source->selection = QRect(0, 0, 160, imageHeight);
         for (int index = 0; index < boxes; ++index) {
@@ -353,8 +410,9 @@ struct SessionProbe {
 
 void translationImageCopyHonorsSelectionAndSnapshots() {
     const snow_shot::storage::ScreenshotTranslationSettings settings;
-    const auto restore =
-        qScopeGuard([&] { static_cast<void>(settings.setCopyTranslationResultsAsImage(false)); });
+    const bool previousCopy = settings.copyTranslationResultsAsImage();
+    const auto restore = qScopeGuard(
+        [&] { static_cast<void>(settings.setCopyTranslationResultsAsImage(previousCopy)); });
     for (const bool overlay : {true, false}) {
         configureTranslation(overlay);
         TranslationServer server;
@@ -517,15 +575,29 @@ void smartLayoutStreamsParagraphsAndSwitchesModes() {
                 session.source->lines.size() == 3 &&
                 session.source->lines[0].text == QStringLiteral("source 0"),
             "Smart Merge sends one paragraph with combined geometry and preserves original OCR");
+    const auto paragraphQuad = session.displayed->lines[0].quad;
+    const auto sourceQuads = session.displayed->lines[0].sourceLineQuads;
+    require(session.displayed->lines[0].smartMergeTranslation &&
+                session.displayed->lines[0].fontSizeCapRatio &&
+                session.displayed->lines[0].sourceTextMetrics &&
+                session.displayed->lines[0].sourceTextMetrics->inkThicknessEm > 0 &&
+                !session.source->lines[0].smartMergeTranslation,
+            "the Smart Merge overlay retains the rendered OCR metrics for streaming");
     server.delta(0, QStringLiteral("partial paragraph"));
     waitUntil([&]() { return session.textUpdates == 1; },
               "merged paragraph streams into its block");
+    require(session.displayed->lines[0].smartMergeTranslation &&
+                session.displayed->lines[0].quad == paragraphQuad &&
+                session.displayed->lines[0].sourceLineQuads == sourceQuads,
+            "streaming updates preserve original paragraph and source row geometry");
     require(settings.setLayoutProcessing(QStringLiteral("original")),
             "switch layout while streaming");
     server.waitForStreams(4);
     waitUntil([&]() { return server.disconnected(0); },
               "layout change cancels stale paragraph request");
     require(session.displayed->lines.size() == 3 &&
+                !session.displayed->lines[0].smartMergeTranslation &&
+                session.displayed->lines[0].fontSizeCapRatio &&
                 session.displayed->lines[0].text == QStringLiteral("source 0") &&
                 server.streams[1].text == QStringLiteral("source 0") &&
                 server.streams[3].text == QStringLiteral("source 2"),
@@ -553,6 +625,41 @@ void smartLayoutStreamsParagraphsAndSwitchesModes() {
     require(session.displayed->lines[0].text == QStringLiteral("finished paragraph") &&
                 session.source->lines[2].text == QStringLiteral("source 2"),
             "merged output and original remain independent");
+    require(session.displayed->lines[0].smartMergeTranslation &&
+                session.displayed->lines[0].quad == paragraphQuad &&
+                session.displayed->lines[0].sourceLineQuads == sourceQuads,
+            "layout changes and retries must recover the same paragraph fit geometry");
+}
+
+void smartLayoutTranslatesVerticalColumnsInReadingOrder() {
+    configureTranslation();
+    const snow_shot::storage::ScreenshotTranslationSettings settings;
+    require(settings.setLayoutProcessing(QStringLiteral("smart_merge")), "enable Smart Merge");
+    TranslationServer server;
+    SnowShotApiClient api(server.url());
+    SessionProbe session(&api, 3);
+    const QVector<QRectF> boxes{{20, 0, 14, 110}, {43, 68, 14, 48}, {42, 12, 14, 48}};
+    for (int i = 0; i < boxes.size(); ++i) {
+        auto& line = session.source->lines[i];
+        const auto& bounds = boxes[i];
+        line.quad = {bounds.topLeft(), bounds.topRight(), bounds.bottomRight(),
+                     bounds.bottomLeft()};
+        line.direction = ScreenshotOcrTextDirection::Vertical;
+    }
+    session.source->prepareForRendering();
+
+    session.controller->beginTextTranslation();
+    server.waitForStreams(1);
+    require(server.streams[0].text == QStringLiteral("source 2 source 1 source 0") &&
+                session.displayed->lines.size() == 1 &&
+                session.displayed->lines[0].direction == ScreenshotOcrTextDirection::Vertical &&
+                session.displayed->lines[0].sourceLineIndices == QVector<int>{2, 1, 0},
+            "Smart Merge sends the full right column before the left column");
+    server.delta(0, QStringLiteral("translated vertical paragraph"));
+    server.finish(0);
+    waitUntil([&] { return !session.streaming; }, "vertical translation finishes");
+    require(session.displayed->lines[0].text == QStringLiteral("translated vertical paragraph"),
+            "the translated text streams back into the vertical paragraph");
 }
 
 void sourceSelectionSurvivesOriginalImageTranslation() {
@@ -709,6 +816,41 @@ void sourceSelectionSurvivesOriginalImageTranslation() {
             "reinstalling an explicitly cleared model cannot revive its retired character gesture");
 }
 
+void fontChangesRefitStreamingAndCompletedTranslations() {
+    configureTranslation();
+    const QFont original = QApplication::font();
+    const auto restore = qScopeGuard([&] { QApplication::setFont(original); });
+    auto wide = original;
+    wide.setStretch(150);
+    auto narrow = original;
+    narrow.setStretch(65);
+    QApplication::setFont(wide);
+    TranslationServer server;
+    SnowShotApiClient api(server.url());
+    SessionProbe session(&api, 1, QStringLiteral("font-change"), false, nullptr, nullptr, nullptr,
+                         {QStringLiteral("WWWWWWWWWWWWWWWWWWWW")});
+    session.controller->beginTextTranslation();
+    server.waitForStreams(1);
+    server.delta(0, QStringLiteral("字"));
+    waitUntil([&] { return session.textUpdates == 1; }, "receive the translated prefix");
+    const auto frozen = session.controller->recognitionResultsSnapshot().translatedText;
+    const auto oldSize = renderedFontSize(session.source->lines.first());
+    QApplication::setFont(narrow);
+    const auto newSize = renderedFontSize(session.source->lines.first());
+    const auto& live = session.displayed->lines.first();
+    require(newSize > oldSize * 1.2 && std::abs(renderedFontSize(live) - newSize) < 0.01 &&
+                live.translationStreaming && frozen &&
+                frozen->lines.first().fontSizeCapRatio != live.fontSizeCapRatio,
+            "a font change must remeasure the live OCR source while preserving a frozen snapshot");
+    server.finish(0);
+    waitUntil([&] { return !session.streaming; }, "complete the same translation request");
+    QApplication::setFont(wide);
+    require(std::abs(renderedFontSize(session.displayed->lines.first()) - oldSize) < 0.01 &&
+                session.displayed->lines.first().text == QStringLiteral("字") &&
+                server.streams.size() == 1,
+            "a completed overlay must follow the font without translating its text again");
+}
+
 void streamsIndividualBoxesAndKeepsOriginals() {
     configureTranslation();
     TranslationServer server;
@@ -722,6 +864,9 @@ void streamsIndividualBoxesAndKeepsOriginals() {
     for (int index = 0; index < 6; ++index) {
         require(server.streams[index].text == session.source->lines[index].text,
                 "each request must carry exactly its source OCR box");
+        require(session.displayed->lines[index].fontSizeCapRatio &&
+                    !session.source->lines[index].fontSizeCapRatio,
+                "each translated box owns an immutable source font cap");
     }
     const int backgrounds = session.backgrounds;
     server.delta(2, QStringLiteral("third"));
@@ -732,14 +877,29 @@ void streamsIndividualBoxesAndKeepsOriginals() {
                 session.displayed->lines[1].text == QStringLiteral("source 1") &&
                 session.displayed->lines[5].text == QStringLiteral("source 5"),
             "streaming boxes should retain independent display content");
+    require(session.displayed->lines[0].translationStreaming &&
+                session.displayed->lines[2].translationStreaming &&
+                !session.displayed->lines[1].translationStreaming,
+            "only blocks that received a delta use the streaming layout");
     const auto snapshot = session.controller->recognitionResultsSnapshot();
     require(snapshot.text.has_value() &&
                 snapshot.text->presentation->lines[2].text == QStringLiteral("source 2"),
             "pin snapshots must retain source OCR independently of displayed translation");
-    require(snapshot.translatedText != nullptr && snapshot.translatedText != session.displayed &&
+    require(snapshot.translatedText != nullptr && !snapshot.translatedTextComplete &&
+                session.controller->cachedCompletedTranslationText().isEmpty() &&
+                snapshot.translatedText != session.displayed &&
                 snapshot.translatedText->lines[2].text == QStringLiteral("third") &&
                 snapshot.translatedText->lines[1].text == QStringLiteral("source 1"),
             "a pin snapshot must freeze partial translation and untouched source boxes");
+    for (int index = 0; index < 6; ++index) {
+        require(!snapshot.translatedText->lines[index].translationStreaming &&
+                    snapshot.translatedText->lines[index].fontSizeCapRatio ==
+                        session.displayed->lines[index].fontSizeCapRatio,
+                "partial translation snapshots retain every source font cap");
+        require(renderedFontSize(snapshot.translatedText->lines[index]) <=
+                    renderedFontSize(session.source->lines[index]) + 0.0001,
+                "streamed text and its frozen snapshot cannot exceed the original font size");
+    }
     session.displayed->beginTextSelection(ScreenshotOcrTextPosition{0, 1});
     session.displayed->updateTextSelection(ScreenshotOcrTextPosition{0, 4});
     session.displayed->finishTextSelection();
@@ -767,7 +927,10 @@ void streamsIndividualBoxesAndKeepsOriginals() {
     server.finish(2);
     waitUntil([&] { return session.displayed->lines[2].text == QStringLiteral("third box"); },
               "the streamed delta reaches the selected translated box");
-    require(snapshot.translatedText->lines[2].text == QStringLiteral("third"),
+    waitUntil([&] { return !session.displayed->lines[2].translationStreaming; },
+              "a finished block returns to final layout while its neighbor is still streaming");
+    require(session.displayed->lines[0].translationStreaming &&
+                snapshot.translatedText->lines[2].text == QStringLiteral("third"),
             "later translation deltas must not modify a previously captured pin snapshot");
     require(session.displayed->selectedText() == QStringLiteral("first\nthird box") &&
                 session.displayed->lineSelectionPreview(2) ==
@@ -865,8 +1028,9 @@ void partialFailuresRetryOnlyFailedBoxes() {
     require(session.errors.first().contains(QStringLiteral("test failure")) ||
                 session.errors.first().contains(QStringLiteral("The model returned no content")),
             "overlay failure summary includes the underlying reason");
-    require(session.displayed->lines[0].text == QStringLiteral("partial"),
-            "the first failed box should keep its partial output");
+    require(session.displayed->lines[0].text == QStringLiteral("partial") &&
+                !session.displayed->lines[0].translationStreaming,
+            "a failed box keeps its partial output in the final layout");
     require(session.displayed->lines[1].text == QStringLiteral("source 1"),
             "failure before a delta should keep the second source box");
     require(session.displayed->lines[2].text == QStringLiteral("source 2"),
@@ -1177,6 +1341,45 @@ void quickPrimaryTargetRestartsOriginalBlocks() {
             "translation");
 }
 
+void quickServiceRestartsOriginalBlocks() {
+    configureTranslation();
+    const snow_shot::storage::ScreenshotTranslationSettings settings;
+    const auto original = settings.configuration();
+    TranslationServer server;
+    SnowShotApiClient api(server.url());
+    SessionProbe session(&api, 2);
+    session.controller->beginTextTranslation();
+    server.waitForStreams(2);
+    require(session.translationService == QStringLiteral("model-a") &&
+                std::any_of(session.translationServices.cbegin(),
+                            session.translationServices.cend(),
+                            [](const auto& model) { return model.id == QStringLiteral("qwen"); }),
+            "quick service state publishes the saved service and shared catalog");
+    server.delta(0, QStringLiteral("old partial"));
+    waitUntil([&] { return session.textUpdates == 1; }, "show a partial result before switching");
+    session.controller->applyTextTranslationService(QStringLiteral("qwen"));
+    server.waitForStreams(4);
+    const auto selected = settings.configuration();
+    require(selected.modelId == QStringLiteral("qwen") &&
+                session.translationService == QStringLiteral("qwen") &&
+                selected.sourceLanguage == original.sourceLanguage &&
+                selected.targetLanguage == original.targetLanguage &&
+                selected.secondaryTargetLanguage == original.secondaryTargetLanguage &&
+                session.displayed->lines[0].text == QStringLiteral("source 0") &&
+                session.displayed->lines[1].text == QStringLiteral("source 1"),
+            "quick service changes persist only the service and discard old partial output");
+    for (int index = 0; index < 2; ++index) {
+        waitUntil([&] { return server.disconnected(index); }, "switching cancels the old service");
+        const auto& request = server.streams[index + 2];
+        require(request.body.value(QStringLiteral("model")) == QStringLiteral("qwen") &&
+                    request.text == session.source->lines[index].text,
+                "the selected service translates each original block");
+    }
+    session.controller->applyTextTranslationService(QStringLiteral("qwen"));
+    QCoreApplication::processEvents();
+    require(server.streams.size() == 4, "reselecting the service does not restart translation");
+}
+
 void mixedOriginalBoxesShareOneDetectedTarget() {
     configureTranslation();
     const snow_shot::storage::ScreenshotTranslationSettings settings;
@@ -1345,6 +1548,8 @@ void renderSnapshotsAndLateCallbacksStayIsolated() {
             "streaming must not mutate a worker's snapshot");
     ocr.reset();
     waitUntil([&]() { return !session.streaming; }, "OCR provider loss should cancel translation");
+    require(!session.displayed->lines[0].translationStreaming,
+            "cancellation retires the preview layout for partial text");
     for (int index = 0; index < 4; ++index) {
         waitUntil([&]() { return server.disconnected(index); }, "OCR provider loss closes streams");
     }
@@ -1394,18 +1599,76 @@ void fragmentedUnicodeStreamsUpdateOnlyCompleteEvents() {
     server.finish(0);
     waitUntil([&]() { return !session.streaming; }, "single-box translation should finish");
 }
+
+void streamingBurstsCoalesceByBoxAndFlushOnCompletion() {
+    configureTranslation();
+    TranslationServer server;
+    SnowShotApiClient api(server.url());
+    SessionProbe session(&api, 1);
+    session.controller->beginTextTranslation();
+    server.waitForStreams(1);
+
+    const QSignalBlocker timerBlocked(translationUpdateTimer(*session.controller));
+    const auto token = TranslationServer::deltaEvent(QStringLiteral("x"));
+    server.send(0, token.repeated(24));
+    waitUntil([&] { return session.controller->textDraft() == QString(24, u'x'); },
+              "receive the complete burst before flushing");
+    require(session.textUpdates == 0 && session.controller->flushTranslationUpdates() &&
+                session.textUpdates == 1 && session.displayed->lines[0].text == QString(24, u'x') &&
+                session.displayed->lines[0].translationStreaming,
+            "a burst only refits the affected overlay box once");
+
+    server.send(0, token.repeated(24));
+    waitUntil([&] { return session.controller->textDraft() == QString(48, u'x'); },
+              "receive the final burst before completing the stream");
+    require(session.textUpdates == 1, "the final burst stays queued until completion");
+    server.finish(0);
+    waitUntil([&] { return !session.streaming; }, "the final burst completes");
+    require(session.textUpdates == 2 && !session.displayed->lines[0].translationStreaming &&
+                session.displayed->lines[0].text == QString(48, u'x'),
+            "completion publishes the last text and retires the stream in one visual update");
+}
+
+void denseOverlayPreparationUsesTheLatestConfiguration() {
+    configureTranslation();
+    const snow_shot::storage::ScreenshotTranslationSettings settings;
+    TranslationServer server;
+    SnowShotApiClient api(server.url());
+    ScreenshotRecognitionWindow window({});
+    SessionProbe session(&api, 40, QStringLiteral("dense-overlay"), false, nullptr, nullptr,
+                         &window);
+    require(settings.setLayoutProcessing(QStringLiteral("smart_merge")), "select Smart Merge");
+    session.controller->beginTextEditing();
+    require(!window.showsOcrLayer() && window.findChild<QTextEdit*>(),
+            "the source is open in the OCR text editor");
+    session.controller->beginTextTranslation();
+    require(session.streaming && session.displayed == session.source && window.showsOcrLayer() &&
+                !window.findChild<QTextEdit*>() && server.streams.isEmpty(),
+            "dense translation restores the source overlay while the worker prepares its layout");
+
+    require(settings.setLayoutProcessing(QStringLiteral("original")), "replace pending merge");
+    server.waitForStreams(kBuiltInTranslationConcurrency);
+    require(session.displayed != session.source && session.displayed->lines.size() == 40 &&
+                server.streams[0].text == QStringLiteral("source 0"),
+            "only the latest layout may publish or send translation requests");
+    session.controller->invalidate();
+    require(!session.controller->hasTarget(), "invalidation retires the current dense overlay");
+}
 } // namespace
 
 void runOriginalImageTranslationTests() {
     translationImageCopyHonorsSelectionAndSnapshots();
     mixedOriginalBoxesShareOneDetectedTarget();
     quickPrimaryTargetRestartsOriginalBlocks();
+    quickServiceRestartsOriginalBlocks();
     customModelPageAndScreenshotParity(false);
     customModelPageAndScreenshotParity(true);
     translationSettingsSwitchKeepsReadableSize();
     confirmingTranslationDisplayModeRestartsTranslation();
     smartLayoutStreamsParagraphsAndSwitchesModes();
+    smartLayoutTranslatesVerticalColumnsInReadingOrder();
     sourceSelectionSurvivesOriginalImageTranslation();
+    fontChangesRefitStreamingAndCompletedTranslations();
     streamsIndividualBoxesAndKeepsOriginals();
     fourBoxesAndOwnerClosure();
     partialFailuresRetryOnlyFailedBoxes();
@@ -1417,6 +1680,8 @@ void runOriginalImageTranslationTests() {
     emptyFormattedAndPreparationFailures();
     renderSnapshotsAndLateCallbacksStayIsolated();
     fragmentedUnicodeStreamsUpdateOnlyCompleteEvents();
+    streamingBurstsCoalesceByBoxAndFlushOnCompletion();
+    denseOverlayPreparationUsesTheLatestConfiguration();
 }
 
 #if defined(SNOW_SHOT_TEST_PINNED_TRANSLATION)
@@ -1475,9 +1740,31 @@ void runPinnedOriginalImageTranslationTests() {
             require(actual.text == expected.text && actual.quad == expected.quad &&
                         actual.paragraph == expected.paragraph &&
                         actual.sourceLineQuads == expected.sourceLineQuads &&
+                        actual.sourceLineIndices == expected.sourceLineIndices &&
                         actual.direction == expected.direction,
                     "pin persistence must retain paragraph geometry and rendering metadata");
+            require(actual.smartMergeTranslation && expected.smartMergeTranslation &&
+                        actual.sourceTextMetrics == expected.sourceTextMetrics &&
+                        actual.fontSizeCapRatio == expected.fontSizeCapRatio &&
+                        std::abs(renderedFontSize(actual) - renderedFontSize(expected)) < 0.0001,
+                    "pin restoration reconstructs the source metrics and Smart Merge fit");
             auto* content = window->findChild<ScreenshotRecognitionWindow*>();
+            require(content != nullptr, "the merged pin must have a visible recognition view");
+            {
+                const auto savedFont = QApplication::font();
+                const auto resetFont = qScopeGuard([&] { QApplication::setFont(savedFont); });
+                QFont changed = savedFont;
+                changed.setStretch(savedFont.stretch() == 150 ? 80 : 150);
+                QApplication::setFont(changed);
+                const auto displayed =
+                    content->imageSnapshot(image, mergedConfig.canvasSourceRect, {}, {}, {});
+                require(displayed && displayed->lines.size() == 1 &&
+                            displayed->lines.first().sourceTextMetrics &&
+                            displayed->lines.first().sourceTextMetrics->measuredFont ==
+                                QApplication::font() &&
+                            displayed->lines.first().text == expected.text,
+                        "the mapped pin display and export must use the current font metrics");
+            }
             auto* layer =
                 content == nullptr
                     ? nullptr
@@ -1499,8 +1786,11 @@ void runPinnedOriginalImageTranslationTests() {
             }
             require(copied, "merged pinned paragraphs must remain visible and copyable");
             const auto record = window->persistenceSnapshot();
+            require(record.textType == snow_shot::storage::PinnedTextType::TranslationResults,
+                    "initial and restored screenshot translations select translation results");
             mergedConfig.recognitionResults = {};
             mergedConfig.persistedRecognitionResults = record.recognitionResults;
+            mergedConfig.persistedTextType = record.textType;
             mergedConfig.persistedRecognitionVisible = record.recognitionVisible;
             mergedConfig.persistedTranslationVisible = record.translationVisible;
             require(mergedServer.streams.size() == 1, "pinning must not retranslate merged text");
@@ -1543,9 +1833,29 @@ void runPinnedOriginalImageTranslationTests() {
     require(layer != nullptr && layer->isVisible() && ocrGlyphItems(layer).size() == 2,
             "pinned translation should display both OCR boxes in the embedded text layer");
     const auto items = ocrGlyphItems(layer);
-    server.delta(0, QStringLiteral("translated"));
-    waitUntil([&]() { return controller->textDraft().startsWith(QStringLiteral("translated")); },
-              "pinned translation should consume streamed text");
+    const auto* firstGlyphItem =
+        *std::min_element(items.cbegin(), items.cend(), [](const auto* left, const auto* right) {
+            return left->sceneBoundingRect().top() < right->sceneBoundingRect().top();
+        });
+    server.delta(0, QStringLiteral("t"));
+    const QRectF initial = firstGlyphItem->sceneBoundingRect();
+    waitUntil(
+        [&] {
+            return controller->textDraft().startsWith(QStringLiteral("t\n")) &&
+                   firstGlyphItem->sceneBoundingRect() != initial;
+        },
+        "pinned translation displays the first letter");
+    const QRectF firstLetter = firstGlyphItem->sceneBoundingRect();
+    server.delta(0, QStringLiteral("ranslated"));
+    waitUntil(
+        [&] {
+            return controller->textDraft().startsWith(QStringLiteral("translated")) &&
+                   firstGlyphItem->sceneBoundingRect().right() > firstLetter.right();
+        },
+        "pinned translation should display the streamed word");
+    const QRectF word = firstGlyphItem->sceneBoundingRect();
+    require(std::abs(word.left() - firstLetter.left()) < 0.5 && word.right() > firstLetter.right(),
+            "the pinned preview grows rightward from the first letter");
     require(ocrGlyphItems(layer) == items && controller->recognitionClipboardMimeData()->text() ==
                                                  QStringLiteral("translated\nsource 1"),
             "pinned overlay must update existing text items and copy translated display text");
@@ -1619,6 +1929,29 @@ void runPinnedOriginalImageTranslationTests() {
                     QStringLiteral("translated after rotation\nvertical result") &&
                 seed.source->lines[0].text == QStringLiteral("source 0"),
             "zoomed, rotated and resized pins must retain text mapping and immutable source OCR");
+    {
+        const QSignalBlocker timerBlocked(translationUpdateTimer(*controller));
+        server.delta(1, QStringLiteral(" queued for save"));
+        waitUntil(
+            [&] { return controller->textDraft().endsWith(QStringLiteral("queued for save")); },
+            "receive a translation delta while the display is still queued");
+        const auto displayed = [&] {
+            return content->imageSnapshot(background, config.canvasSourceRect, {}, {}, {}, true);
+        };
+        const auto before = displayed();
+        require(before && before->lines[1].text == QStringLiteral("vertical result"),
+                "the displayed pin still contains the previous text");
+        const auto output =
+            controller->imageExportSnapshot(background, config.canvasSourceRect, {}, {});
+        require(output && output->lines[1].text == QStringLiteral("vertical result") &&
+                    displayed()->lines[1].text == QStringLiteral("vertical result"),
+                "image output freezes the visible translation while a later delta is queued");
+        const auto artifact = pinned->fileSaveArtifact();
+        const auto after = displayed();
+        require(artifact && after &&
+                    after->lines[1].text == QStringLiteral("vertical result queued for save"),
+                "the legacy viewport source publishes the queued translation");
+    }
     server.finish(0);
     server.finish(1);
     waitUntil([&]() { return server.disconnected(0) && server.disconnected(1); },
@@ -1645,6 +1978,8 @@ void runPinnedOriginalImageTranslationTests() {
             scenario == 3 ? sourceViewRecord.recognitionVisible : visible;
         config.persistedTranslationVisible =
             scenario == 3 ? sourceViewRecord.translationVisible : visible && translated;
+        config.persistedTextType =
+            scenario == 3 ? sourceViewRecord.textType : partialRecord.textType;
         auto* restored = new ScreenshotPinnedWindow;
         QPointer<ScreenshotPinnedWindow> restoredGuard(restored);
         require(restored->present(config), "recreate a saved translation pin");
@@ -1660,6 +1995,18 @@ void runPinnedOriginalImageTranslationTests() {
                     session->recognitionResultsSnapshot().translatedText->lines[0].text ==
                         QStringLiteral("translated"),
                 "restoration must retain separate original OCR and frozen partial translation");
+        const auto restoredResults = session->recognitionResultsSnapshot();
+        require(!restoredResults.translatedTextComplete &&
+                    session->cachedCompletedTranslationText().isEmpty(),
+                "restored partial and legacy overlays are available for display only");
+        for (int index = 0; index < restoredResults.translatedText->lines.size(); ++index) {
+            const auto& line = restoredResults.translatedText->lines[index];
+            require(line.fontSizeCapRatio &&
+                        renderedFontSize(line) <=
+                            renderedFontSize(restoredResults.text->presentation->lines[index]) +
+                                0.0001,
+                    "current and legacy pin payloads reconstruct bounded original font sizes");
+        }
         require(restored->findChild<ScreenshotPinnedEditController*>() == nullptr,
                 "initial and restored translations must keep the toolbar hidden");
         if (visible) {
@@ -1731,38 +2078,47 @@ void runPinnedOriginalImageTranslationTests() {
         restored->close();
         waitUntil([&]() { return restoredGuard.isNull(); }, "close restored translation pin");
     }
-    for (const int invalidTranslation : {0, 1, 2}) {
-        config.recognitionResults = partialResults;
-        config.recognitionResults.translatedText.reset();
-        if (invalidTranslation == 1) {
-            config.recognitionResults.translatedText =
-                std::make_shared<ScreenshotOcrPresentation>();
-        } else if (invalidTranslation == 2) {
-            config.recognitionResults.translatedText =
-                std::make_shared<ScreenshotOcrPresentation>();
-            config.recognitionResults.translatedText->selection =
-                partialResults.translatedText->selection;
-            config.recognitionResults.translatedText->lines = partialResults.translatedText->lines;
-            config.recognitionResults.translatedText->lines[0].quad.translate(10, 10);
+    for (const bool overlay : {false, true}) {
+        configureTranslation(overlay);
+        for (const int invalidTranslation : {0, 1, 2}) {
+            config.recognitionResults = partialResults;
+            config.recognitionResults.translatedText.reset();
+            if (invalidTranslation == 1) {
+                config.recognitionResults.translatedText =
+                    std::make_shared<ScreenshotOcrPresentation>();
+            } else if (invalidTranslation == 2) {
+                config.recognitionResults.translatedText =
+                    std::make_shared<ScreenshotOcrPresentation>();
+                config.recognitionResults.translatedText->selection =
+                    partialResults.translatedText->selection;
+                config.recognitionResults.translatedText->lines =
+                    partialResults.translatedText->lines;
+                config.recognitionResults.translatedText->lines[0].quad.translate(10, 10);
+            }
+            config.restorePersistentState = false;
+            config.persistedRecognitionResults.clear();
+            config.recognitionVisible = true;
+            config.translationVisible = true;
+            auto* fallback = new ScreenshotPinnedWindow;
+            QPointer<ScreenshotPinnedWindow> fallbackGuard(fallback);
+            require(fallback->present(config), "present a pin without valid translation data");
+            auto* session = fallback->findChild<ScreenshotRecognitionSessionController*>();
+            waitUntil([&]() { return session->active(); }, "display the valid source OCR fallback");
+            require(session->translating() &&
+                        session->originalImageTranslationActive() == overlay &&
+                        session->cachedRecognitionResults().text->presentation->lines[0].text ==
+                            QStringLiteral("source 0") &&
+                        session->cachedRecognitionResults().text->presentation->lines[1].text ==
+                            QStringLiteral("source 1") &&
+                        fallback->persistenceSnapshot().recognitionVisible == overlay &&
+                        fallback->persistenceSnapshot().textType ==
+                            snow_shot::storage::PinnedTextType::TranslationResults,
+                    "missing or invalid cached translation starts translation while retaining "
+                    "source OCR");
+            fallback->close();
+            waitUntil([&]() { return fallbackGuard.isNull(); },
+                      "close the translation fallback pin");
         }
-        config.restorePersistentState = false;
-        config.persistedRecognitionResults.clear();
-        config.recognitionVisible = true;
-        config.translationVisible = true;
-        auto* fallback = new ScreenshotPinnedWindow;
-        QPointer<ScreenshotPinnedWindow> fallbackGuard(fallback);
-        require(fallback->present(config), "present a pin without valid translation data");
-        auto* session = fallback->findChild<ScreenshotRecognitionSessionController*>();
-        waitUntil([&]() { return session->active(); }, "display the valid source OCR fallback");
-        require(!session->translating() &&
-                    session->recognitionClipboardMimeData()->text() ==
-                        QStringLiteral("source 0\nsource 1") &&
-                    fallback->persistenceSnapshot().recognitionVisible &&
-                    !fallback->persistenceSnapshot().translationVisible,
-                "missing or invalid translation must fall back to OCR and clear translation "
-                "visibility");
-        fallback->close();
-        waitUntil([&]() { return fallbackGuard.isNull(); }, "close the translation fallback pin");
     }
 }
 #endif

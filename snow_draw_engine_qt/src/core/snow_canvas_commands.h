@@ -116,6 +116,8 @@ MutationResult setDistanceStylePatch(SnowRuntime runtime, SnowViewport viewport,
                                      const SnowDistanceStyle& style, std::uint32_t properties);
 MutationResult setAngleStylePatch(SnowRuntime runtime, SnowViewport viewport,
                                   const SnowAngleStyle& style, std::uint32_t properties);
+MutationResult setBracketStylePatch(SnowRuntime runtime, SnowViewport viewport,
+                                    const SnowBracketStyle& style, std::uint32_t properties);
 MutationResult setMagnifierStylePatch(SnowRuntime runtime, SnowViewport viewport,
                                       const SnowMagnifierStyle& style, std::uint32_t properties,
                                       bool creationDefaults);
@@ -140,8 +142,8 @@ MutationResult setBrushEraserCreationStyle(SnowRuntime runtime, SnowViewport vie
 MutationResult setTextStyle(SnowRuntime runtime, SnowViewport viewport, const SnowTextStyle& style,
                             std::uint32_t properties,
                             const std::vector<SnowTextLayoutOverride>& layouts = {});
-MutationResult setTextCreationStyle(SnowRuntime runtime, SnowViewport viewport,
-                                    const SnowTextStyle& style, std::uint32_t properties);
+MutationResult rememberDraftTextStyle(SnowRuntime runtime, SnowViewport viewport,
+                                      const SnowTextStyle& style, std::uint32_t properties);
 MutationResult setSerialNumberStylePatch(SnowRuntime runtime, SnowViewport viewport,
                                          const SnowSerialNumberStyle& style,
                                          std::uint32_t properties);

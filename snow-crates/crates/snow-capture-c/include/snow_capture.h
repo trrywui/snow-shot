@@ -57,6 +57,11 @@ typedef enum SnowCaptureBackendKind {
     SNOW_CAPTURE_BACKEND_SCREEN_CAPTURE_KIT = 4,
 } SnowCaptureBackendKind;
 
+/* Desktop and monitor screenshot preference. On Windows, prefer WGC when any
+ * active display uses HDR, otherwise prefer GDI. An inconclusive query keeps
+ * the process's last confirmed preference, initially GDI. Other platforms use Auto. */
+#define SNOW_CAPTURE_SCREENSHOT_BACKEND_DISPLAY_AUTO 5u
+
 typedef enum SnowCaptureWgcUpdateMode {
     SNOW_CAPTURE_WGC_UPDATE_MODE_AUTO = 0,
     SNOW_CAPTURE_WGC_UPDATE_MODE_COMPLETE_ONLY = 1,
@@ -87,7 +92,8 @@ typedef struct SnowCaptureDesktopSessionConfig {
     size_t capture_retry_count;
     uint8_t wgc_update_mode;
     /* Preferred backend; remaining backends are tried in default order on eligible failures.
-       AUTO retains the default priority for each capture target. */
+       AUTO retains the default priority for each capture target. A desktop screenshot
+       can opt into SNOW_CAPTURE_SCREENSHOT_BACKEND_DISPLAY_AUTO. */
     uint8_t capture_backend;
     uint8_t pixel_format;
     uint8_t reserved[29];
@@ -242,6 +248,44 @@ typedef struct SnowCaptureStreamConfig {
     SnowCaptureExclusions exclusions;
 } SnowCaptureStreamConfig;
 
+#define SNOW_CAPTURE_WINDOW_STREAM_CONFIG_VERSION 1u
+
+/* Independent native window stream. Windows always uses WGC; macOS uses
+ * ScreenCaptureKit's persistent window profile. Cursor capture is disabled.
+ * target_fps is 1..30 and buffer_depth is 1..3. */
+typedef struct SnowCaptureWindowStreamConfig {
+    uint32_t version;
+    uint32_t struct_size;
+    intptr_t window_id;
+    uint32_t target_fps;
+    uint32_t buffer_depth;
+    uint32_t max_consecutive_errors;
+    uint32_t reserved0;
+    size_t capture_retry_count;
+    uint8_t pixel_format;
+    uint8_t reserved[31];
+} SnowCaptureWindowStreamConfig;
+
+#define SNOW_CAPTURE_WINDOW_GEOMETRY_VERSION 1u
+#define SNOW_CAPTURE_WINDOW_GEOMETRY_PHYSICAL_PIXELS 0u
+#define SNOW_CAPTURE_WINDOW_GEOMETRY_DESKTOP_POINTS 1u
+
+/* Geometry belongs to the retained frame, not to a later window query.
+ * The desktop bounds are in units; pixel dimensions describe the frame raster. */
+typedef struct SnowCaptureWindowGeometry {
+    uint32_t version;
+    uint32_t struct_size;
+    double x;
+    double y;
+    double width;
+    double height;
+    uint32_t pixel_width;
+    uint32_t pixel_height;
+    uint64_t generation;
+    uint8_t units;
+    uint8_t reserved[7];
+} SnowCaptureWindowGeometry;
+
 typedef struct SnowCaptureStreamEvent {
     SnowCaptureStreamEventKind kind;
     SnowCaptureStreamFrame* frame;
@@ -339,7 +383,10 @@ typedef struct SnowCaptureTargetScreenshotRequest {
     SnowCaptureScreenshotRequest screenshot;
     const char* monitor_utf8;
     uint8_t pixel_format;
-    uint8_t reserved[7];
+    /* Preferred backend, retaining automatic fallback. Zero keeps target Auto priority.
+       A monitor target can opt into SNOW_CAPTURE_SCREENSHOT_BACKEND_DISPLAY_AUTO. */
+    uint8_t capture_backend;
+    uint8_t reserved[6];
     /* Optional thread-safe callback before native/CPU raster preparation. Invoked
      * synchronously on capture/native workers, which are joined before return.
      * Rejection is sticky for this transaction, including backend fallback.
@@ -369,34 +416,19 @@ typedef struct SnowCaptureDisplayDescriptor {
 } SnowCaptureDisplayDescriptor;
 SnowCaptureDesktopLayout* snow_capture_desktop_session_layout_snapshot(SnowCaptureDesktopSession*,
                                                                        uint8_t refresh);
-/* Temporary, read-only layout diagnostics. A topology value of zero means that
- * no registered macOS display callback was observable at that instant. The
- * before/after values refer to the most recent worker rebuild attempt; zero means
- * that observation was unavailable. Call on the session owner thread. */
-typedef struct SnowCaptureLayoutDiagnostics {
-    uint32_t version, struct_size;
-    size_t worker_count;
-    uint64_t cached_topology_before, cached_topology_after, current_topology;
-} SnowCaptureLayoutDiagnostics;
-uint8_t snow_capture_desktop_session_layout_diagnostics(const SnowCaptureDesktopSession*,
-                                                        SnowCaptureLayoutDiagnostics*);
-uint8_t snow_capture_desktop_session_cached_display_id(const SnowCaptureDesktopSession*, size_t,
-                                                       uint32_t*);
 void snow_capture_desktop_layout_destroy(SnowCaptureDesktopLayout*);
-/* Actual source of this immutable layout: 0 cache reuse, 1 explicit refresh,
- * 2 empty cache, 3 topology change; 255 means the layout is null. */
-uint8_t snow_capture_desktop_layout_source(const SnowCaptureDesktopLayout*);
 size_t snow_capture_desktop_layout_count(const SnowCaptureDesktopLayout*);
 uint8_t snow_capture_desktop_layout_display(const SnowCaptureDesktopLayout*, size_t,
                                             SnowCaptureDisplayDescriptor*);
-/* Uses the exact layout snapshot and rejects changed display configuration.
- * On macOS, REFRESH_LAYOUT is invalid here; refresh when creating the snapshot. */
 SnowCaptureScreenshotResult*
 snow_capture_desktop_session_capture_with_layout(SnowCaptureDesktopSession*,
                                                  const SnowCaptureScreenshotRequest*,
                                                  const SnowCaptureDesktopLayout*);
 
 uint8_t snow_capture_desktop_session_refresh_layout(SnowCaptureDesktopSession* session);
+/* Refresh layout and prepare each monitor once, revalidating retained snapshot backends.
+ * No frame is acquired. On failure the caller can discard the session and retry on demand. */
+uint8_t snow_capture_desktop_session_recover(SnowCaptureDesktopSession* session);
 uint8_t snow_capture_desktop_session_reset_to_prepared(SnowCaptureDesktopSession* session);
 /* Captures every display and, when focused_window is nonzero, the requested
  * window as one all-or-nothing transaction. The returned result owns its
@@ -438,6 +470,9 @@ uint8_t snow_capture_region_session_capture(SnowCaptureRegionSession* session,
 /* Starts a continuous region stream. Frames are delivered as explicit leases;
  * a frame event must be released with snow_capture_stream_frame_release(). */
 SnowCaptureStream* snow_capture_stream_create_region(const SnowCaptureStreamConfig* config);
+SnowCaptureStream* snow_capture_stream_create_window(const SnowCaptureWindowStreamConfig* config);
+uint8_t snow_capture_stream_frame_window_geometry(const SnowCaptureStreamFrame* frame,
+                                                  SnowCaptureWindowGeometry* out_geometry);
 void snow_capture_stream_destroy(SnowCaptureStream* stream);
 uint8_t snow_capture_stream_stop(SnowCaptureStream* stream);
 uint8_t snow_capture_stream_set_target_fps(SnowCaptureStream* stream, uint32_t target_fps);

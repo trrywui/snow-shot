@@ -464,7 +464,7 @@ startImagePreparation(QObject* context, QImage original, const QTransform& trans
                     transformed = prepareImagePixels(original, transform, cancelled);
                 if (transformed.isNull() && !cancelled->load())
                     error = QCoreApplication::translate("SnowImageQtCodec",
-                                                        "Could not decode animated image.");
+                                                        "Could not decode animated image");
             }
             if (cancelled->load())
                 return;
@@ -519,9 +519,9 @@ struct AnimationDecodeWorker final {
         const auto outputBytes = ImagePreparationReservation::transformedRasterBytes(
             request.source->firstFrame, request.transform);
         if (!outputBytes) {
-            completion({}, {},
-                       QCoreApplication::translate("SnowImageQtCodec",
-                                                   "Could not decode animated image."));
+            completion(
+                {}, {},
+                QCoreApplication::translate("SnowImageQtCodec", "Could not decode animated image"));
             return;
         }
         {
@@ -592,7 +592,7 @@ struct AnimationDecodeWorker final {
                             resetRequired = true;
                             if (error.isEmpty() && !cancelled())
                                 error = QCoreApplication::translate(
-                                    "SnowImageQtCodec", "Could not decode animated image.");
+                                    "SnowImageQtCodec", "Could not decode animated image");
                             break;
                         }
                         ++diagnostics->compositedFrames;
@@ -609,7 +609,7 @@ struct AnimationDecodeWorker final {
                                   original.sizeInBytes() * 3 + *outputBytes + 8 * 1024 * 1024});
                     if (!memoryBudget().reserve(this, admittedBytes)) {
                         error = QCoreApplication::translate("SnowImageQtCodec",
-                                                            "Could not decode animated image.");
+                                                            "Could not decode animated image");
                     }
                     if (error.isEmpty()) {
                         transformed =
@@ -617,7 +617,7 @@ struct AnimationDecodeWorker final {
                     }
                     if (transformed.isNull() && error.isEmpty())
                         error = QCoreApplication::translate("SnowImageQtCodec",
-                                                            "Could not decode animated image.");
+                                                            "Could not decode animated image");
                     if (!cancelled() && !transformed.isNull())
                         frameCache().insert(request.source, request.frameIndex, request.transform,
                                             original, transformed);
@@ -1024,7 +1024,7 @@ struct ScreenshotAnimationPlayback::Impl {
             if (hooks.error)
                 hooks.error(error.isEmpty()
                                 ? QCoreApplication::translate("SnowImageQtCodec",
-                                                              "Could not decode animated image.")
+                                                              "Could not decode animated image")
                                 : std::move(error));
             return;
         }
@@ -1217,6 +1217,23 @@ void ScreenshotAnimationPlayback::setSource(std::shared_ptr<const ScreenshotAnim
         m_impl->requestFrame(0, true);
     m_impl->changed();
 }
+bool ScreenshotAnimationPlayback::adoptCroppedSource(
+    std::shared_ptr<const ScreenshotAnimationSource> source, QImage original, QImage transformed,
+    const QTransform& transform) {
+    if (!source || !m_impl->source || m_impl->transformHeld || original.isNull() ||
+        transformed.isNull() || source->frameDurationsNs != m_impl->source->frameDurationsNs)
+        return false;
+    m_impl->settleDisplayed();
+    m_impl->cancel();
+    m_impl->source = std::move(source);
+    m_impl->transform = transform;
+    m_impl->displayedTransform = transform;
+    m_impl->anchor = m_impl->now();
+    m_impl->publish(std::move(original), std::move(transformed), m_impl->displayedIndex);
+    m_impl->changed();
+    return true;
+}
+
 void ScreenshotAnimationPlayback::clear() {
     m_impl->cancel();
     m_impl->source.reset();
@@ -1296,7 +1313,7 @@ quint64 ScreenshotAnimationPlayback::prepareTransform(const QTransform& transfor
         if (frame.isNull() || transformed.isNull() || !error.isEmpty()) {
             if (error.isEmpty())
                 error = QCoreApplication::translate("SnowImageQtCodec",
-                                                    "Could not decode animated image.");
+                                                    "Could not decode animated image");
             owner.releaseTransformHold();
             if (completion)
                 completion({}, std::move(error));

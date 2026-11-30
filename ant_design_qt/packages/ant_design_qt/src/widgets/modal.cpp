@@ -1,9 +1,9 @@
 #include "modal.h"
-#include "window_size_icon.h"
 #include "detail/pointer_region.h"
 #include "detail/native_window_chrome.h"
 
 #include "antd_icons.h"
+#include "icons/widget_icons.h"
 #include "theme/theme.h"
 
 #ifdef Q_OS_MACOS
@@ -947,46 +947,25 @@ bool isFocusableWidget(QWidget* widget) {
          focusPolicy == Qt::WheelFocus;
 }
 
+QWidget* effectiveFocusTarget(QWidget* widget) {
+  while (widget && widget->focusProxy()) {
+    widget = widget->focusProxy();
+  }
+  return widget;
+}
+
 }  // namespace
 
-AdModal* AdModalService::showStaticRequest(const AdModalService::Request& request,
-                                           AdModal::Preset defaultPreset, QWidget* ownerWindow) {
-  QWidget* resolvedOwnerWindow = ownerWindow ? ownerWindow : QApplication::activeWindow();
-  auto* modal = new AdModal(resolvedOwnerWindow);
-  modal->staticServiceOwned_ = true;
-  modal->setCentered(true);
-  modal->setMaskVisible(true);
-  modal->setCloseOnMaskClick(false);
-  modal->setCloseOnEscape(true);
-  modal->setCloseButtonVisible(false);
-  modal->setFooterVisible(true);
-  modal->setPreset(request.preset.value_or(defaultPreset));
-  modal->setStandardButtons(modal->preset() == AdModal::Preset::Confirm
-                                ? (AdModal::StandardButton::Ok | AdModal::StandardButton::Cancel)
-                                : AdModal::StandardButton::Ok);
-  modal->setPreferredWidth(416);
-  modal->setOwnerWindow(resolvedOwnerWindow);
-
-  switch (modal->preset()) {
-    case AdModal::Preset::Info:
-      modal->setWindowTitle(AdModal::tr("Information"));
-      break;
-    case AdModal::Preset::Success:
-      modal->setWindowTitle(AdModal::tr("Success"));
-      break;
-    case AdModal::Preset::Error:
-      modal->setWindowTitle(AdModal::tr("Error"));
-      break;
-    case AdModal::Preset::Warning:
-      modal->setWindowTitle(AdModal::tr("Warning"));
-      break;
-    case AdModal::Preset::Confirm:
-      modal->setWindowTitle(AdModal::tr("Confirm"));
-      break;
-    case AdModal::Preset::Plain:
-      break;
+AdModal* AdModalService::create(const Request& request, QObject* lifetimeOwner,
+                                QWidget* ownerWindow) {
+  auto* modal = new AdModal(lifetimeOwner);
+  modal->setOwnerWindow(ownerWindow);
+  if (request.preset) {
+    modal->setPreset(*request.preset);
   }
-
+  if (request.windowModality) {
+    modal->setWindowModality(*request.windowModality);
+  }
   if (request.title.has_value()) {
     modal->setWindowTitle(request.title.value());
   }
@@ -1045,26 +1024,62 @@ AdModal* AdModalService::showStaticRequest(const AdModalService::Request& reques
   if (request.onAccept || request.onReject) {
     modal->setClosePolicy(AdModal::ClosePolicy::Manual);
     QObject::connect(modal, &AdModal::closeRequested, modal,
-                     [modal, request](AdModal::CloseReason reason) {
-                       if (!modal) {
-                         return;
-                       }
+                     [modal, onAccept = request.onAccept,
+                      onReject = request.onReject](AdModal::CloseReason reason) {
                        if (reason == AdModal::CloseReason::OkAction) {
-                         if (request.onAccept) {
-                           request.onAccept(modal);
+                         if (onAccept) {
+                           onAccept(modal);
                          } else {
                            modal->accept();
                          }
                          return;
                        }
-                       if (request.onReject) {
-                         request.onReject(modal);
+                       if (onReject) {
+                         onReject(modal);
                        } else {
                          modal->reject();
                        }
                      });
   }
 
+  return modal;
+}
+
+AdModal* AdModalService::showStaticRequest(const Request& request, AdModal::Preset defaultPreset,
+                                           QWidget* ownerWindow) {
+  Request options = request;
+  options.preset = options.preset.value_or(defaultPreset);
+  options.centered = options.centered.value_or(true);
+  options.closeOnMaskClick = options.closeOnMaskClick.value_or(false);
+  options.closeButtonVisible = options.closeButtonVisible.value_or(false);
+  options.preferredWidth = options.preferredWidth.value_or(416);
+  if (!options.standardButtons && *options.preset != AdModal::Preset::Confirm) {
+    options.standardButtons = AdModal::StandardButton::Ok;
+  }
+  if (!options.title) {
+    switch (*options.preset) {
+      case AdModal::Preset::Info:
+        options.title = AdModal::tr("Information");
+        break;
+      case AdModal::Preset::Success:
+        options.title = AdModal::tr("Success");
+        break;
+      case AdModal::Preset::Error:
+        options.title = AdModal::tr("Error");
+        break;
+      case AdModal::Preset::Warning:
+        options.title = AdModal::tr("Warning");
+        break;
+      case AdModal::Preset::Confirm:
+        options.title = AdModal::tr("Confirm");
+        break;
+      case AdModal::Preset::Plain:
+        break;
+    }
+  }
+  QWidget* owner = ownerWindow ? ownerWindow : QApplication::activeWindow();
+  auto* modal = create(options, owner, owner);
+  modal->staticServiceOwned_ = true;
   AdModal::registerStaticServiceModal(modal);
   QObject::connect(modal, &AdModal::finished, modal, &QObject::deleteLater);
   modal->open();
@@ -1433,14 +1448,20 @@ void AdModal::setCloseOnEscape(bool value) {
   emit closeOnEscapeChanged(closeOnEscape_);
 }
 
-bool AdModal::closeButtonVisible() const { return closeButtonVisible_; }
+bool AdModal::closeButtonVisible() const {
+  return closeButtonVisible_.value_or(preset_ == Preset::Plain);
+}
 
 void AdModal::setCloseButtonVisible(bool value) {
   if (closeButtonVisible_ == value) {
     return;
   }
+  const bool wasVisible = closeButtonVisible();
   closeButtonVisible_ = value;
-  emit closeButtonVisibleChanged(closeButtonVisible_);
+  if (wasVisible == value) {
+    return;
+  }
+  emit closeButtonVisibleChanged(value);
   refreshVisibility();
 }
 
@@ -1552,8 +1573,12 @@ void AdModal::setPreset(Preset value) {
   if (preset_ == value) {
     return;
   }
+  const bool wasCloseButtonVisible = closeButtonVisible();
   preset_ = value;
   emit presetChanged(preset_);
+  if (wasCloseButtonVisible != closeButtonVisible()) {
+    emit closeButtonVisibleChanged(closeButtonVisible());
+  }
   refreshVisibility();
   applyVisualStyle();
 }
@@ -2342,6 +2367,8 @@ void AdModal::ensureOverlay() {
 
   headerLayout->addWidget(windowIconLabel, 0, Qt::AlignVCenter);
   headerLayout->addWidget(titleLabel, 1, Qt::AlignVCenter);
+  // Keep the actions at the edge even when the title is hidden or moved into the body.
+  headerLayout->addStretch();
   headerLayout->addWidget(minimizeButton, 0, Qt::AlignTop);
   headerLayout->addWidget(maximizeButton, 0, Qt::AlignTop);
   headerLayout->addWidget(alwaysOnTopButton, 0, Qt::AlignTop);
@@ -2762,9 +2789,7 @@ void AdModal::refreshTexts() {
 bool AdModal::showsHeader() const {
   const bool hasTitle = !windowTitle_.trimmed().isEmpty();
   const bool confirmMode = preset_ != Preset::Plain;
-  const bool showPanelCloseButton =
-      closeButtonVisible_ && !(usesWindowSurface() && preset_ == Preset::Confirm);
-  return confirmMode ? showPanelCloseButton : (hasTitle || showPanelCloseButton);
+  return closeButtonVisible() || (!confirmMode && hasTitle);
 }
 
 bool AdModal::showsFooter() const {
@@ -2776,8 +2801,6 @@ bool AdModal::showsFooter() const {
 void AdModal::refreshVisibility() {
   const bool hasTitle = !windowTitle_.trimmed().isEmpty();
   const bool confirmMode = preset_ != Preset::Plain;
-  const bool showPanelCloseButton =
-      closeButtonVisible_ && !(usesWindowSurface() && preset_ == Preset::Confirm);
   const bool showTextContent = contentLoading_ || !contentWidget_;
   const bool showAcceptButton = standardButtons_.testFlag(StandardButton::Ok);
   const bool showRejectButton = standardButtons_.testFlag(StandardButton::Cancel);
@@ -2792,7 +2815,7 @@ void AdModal::refreshVisibility() {
   }
 
   if (closeButton_) {
-    closeButton_->setVisible(showPanelCloseButton);
+    closeButton_->setVisible(closeButtonVisible());
   }
 
   const bool windowChrome = usesWindowSurface();
@@ -2983,7 +3006,7 @@ void AdModal::updateAccessibility() {
   }
 }
 
-QWidget* AdModal::nextFocusableFrom(QWidget* start, bool next) const {
+QWidget* AdModal::nextFocusableFrom(QWidget* start, bool next, QWidget* excluded) const {
   if (!overlay_ || !start) {
     return nullptr;
   }
@@ -2993,7 +3016,13 @@ QWidget* AdModal::nextFocusableFrom(QWidget* start, bool next) const {
   while (cursor && !visited.contains(cursor)) {
     visited.insert(cursor);
     if (cursor != overlay_.data() && overlay_->isAncestorOf(cursor) && isFocusableWidget(cursor)) {
-      return cursor;
+      // Composite controls and their internal editors can share the same effective
+      // focus target. Visiting a proxy back to the current control consumes Tab
+      // without moving focus (for example QAbstractSpinBox's line edit).
+      QWidget* target = effectiveFocusTarget(cursor);
+      if (target != excluded && overlay_->isAncestorOf(target) && isFocusableWidget(target)) {
+        return target;
+      }
     }
     cursor = next ? cursor->nextInFocusChain() : cursor->previousInFocusChain();
   }
@@ -3008,7 +3037,10 @@ QWidget* AdModal::firstFocusableWidget(bool reverse) const {
 QWidget* AdModal::resolveInitialFocusTarget() const {
   if (initialFocusWidget_ && overlay_ && overlay_->isAncestorOf(initialFocusWidget_) &&
       isFocusableWidget(initialFocusWidget_)) {
-    return initialFocusWidget_;
+    QWidget* target = effectiveFocusTarget(initialFocusWidget_);
+    if (overlay_->isAncestorOf(target) && isFocusableWidget(target)) {
+      return target;
+    }
   }
   if (acceptButtonControl_ && acceptButtonControl_->isVisible() &&
       acceptButtonControl_->isEnabled()) {
@@ -3043,18 +3075,10 @@ bool AdModal::focusNextPrevChildInModal(bool next) {
     return true;
   }
 
-  QWidget* cursor = current;
-  QSet<QWidget*> visited;
-  while (cursor && !visited.contains(cursor)) {
-    visited.insert(cursor);
-    cursor = next ? cursor->nextInFocusChain() : cursor->previousInFocusChain();
-    if (!cursor) {
-      break;
-    }
-    if (overlay_->isAncestorOf(cursor) && isFocusableWidget(cursor)) {
-      cursor->setFocus(next ? Qt::TabFocusReason : Qt::BacktabFocusReason);
-      return true;
-    }
+  QWidget* start = next ? current->nextInFocusChain() : current->previousInFocusChain();
+  if (QWidget* target = nextFocusableFrom(start, next, effectiveFocusTarget(current))) {
+    target->setFocus(next ? Qt::TabFocusReason : Qt::BacktabFocusReason);
+    return true;
   }
 
   QWidget* wrap = firstFocusableWidget(!next);
@@ -3209,28 +3233,17 @@ void AdModal::applyVisualStyle() {
         style.closeButtonBorderColor, style.closeButtonBorderWidth, style.closeButtonRadius);
   };
 
-  applyChromeButton(closeButton_,
-                    outlined_icons::Close(adqt::icons::IconColors::primary(style.closeIconColor)));
-  applyChromeButton(minimizeButton_,
-                    outlined_icons::Minus(adqt::icons::IconColors::primary(style.closeIconColor)));
-  applyChromeButton(
-      maximizeButton_,
-      overlay_->isMaximized()
-          ? outlined_icons::Copy(adqt::icons::IconColors::primary(style.closeIconColor))
-          : outlined_icons::Border(adqt::icons::IconColors::primary(style.closeIconColor)));
+  const auto chromeColors = adqt::icons::IconColors::primary(style.closeIconColor);
+  applyChromeButton(closeButton_, outlined_icons::Close(chromeColors));
+  applyChromeButton(minimizeButton_, outlined_icons::Minus(chromeColors));
+  applyChromeButton(maximizeButton_, overlay_->isMaximized()
+                                         ? icons::outlined::WindowRestore(chromeColors)
+                                         : icons::outlined::WindowMaximize(chromeColors));
   if (maximizeButton_) {
-#ifdef Q_OS_WIN
-    maximizeButton_->setIcon(QIcon(windowSizeIconPixmap(
-        overlay_->isMaximized(), style.closeIconColor, panel_->devicePixelRatioF())));
-    maximizeButton_->setIconSize(QSize(10, 10));
-#endif
     maximizeButton_->setEnabled(windowResizable_ && !acceptButtonBusy_);
   }
-  applyChromeButton(
-      alwaysOnTopButton_,
-      windowAlwaysOnTop_
-          ? filled_icons::Pushpin(adqt::icons::IconColors::primary(style.closeIconColor))
-          : outlined_icons::Pushpin(adqt::icons::IconColors::primary(style.closeIconColor)));
+  applyChromeButton(alwaysOnTopButton_, windowAlwaysOnTop_ ? filled_icons::Pushpin(chromeColors)
+                                                           : outlined_icons::Pushpin(chromeColors));
 
   if (rejectButtonControl_) {
     rejectButtonControl_->setEnabled(!acceptButtonBusy_);
@@ -3399,7 +3412,7 @@ AdModal::VisualStyle AdModal::resolveVisualStyle() const {
   context.contentLoading = contentLoading_;
   context.acceptButtonBusy = acceptButtonBusy_;
   context.maskVisible = !usesWindowSurface() && maskVisible_;
-  context.closeButtonVisible = closeButtonVisible_;
+  context.closeButtonVisible = closeButtonVisible();
   context.standardButtons = standardButtons_;
   context.preset = preset_;
 

@@ -12,6 +12,7 @@ class QTemporaryDir;
 namespace screenshot_pinned_drag_export {
 // URL receivers can begin reading after the native drag finishes. Reserve their temporary files
 // for a supported transfer window, admitting new drags only while count and byte budgets allow.
+// Cocoa's IgnoreAction is ambiguous, so macOS applies that grace to every published drag.
 class FileRetention final : public QObject {
   public:
     using Clock = std::function<qint64()>;
@@ -49,7 +50,7 @@ class ScreenshotPinnedDragExport final : public QObject {
     ~ScreenshotPinnedDragExport() override;
     void start(
         std::shared_ptr<ScreenshotExportArtifact> artifact, Completion completion,
-        std::function<bool()> canStart = [] { return true; });
+        std::function<bool()> canStart = [] { return true; }, QObject* gesture = nullptr);
     void cancel();
     bool busy() const;
     bool dragging() const;

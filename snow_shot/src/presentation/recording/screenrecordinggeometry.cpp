@@ -6,7 +6,7 @@
 #include <cmath>
 
 namespace {
-constexpr int kPhysicalBorderWidth = 2;
+constexpr qreal kBaseBorderWidth = 2.0;
 // The encoder may expand an odd-sized capture by one physical pixel. Keep
 // that expansion in a transparent gap instead of on the visible frame.
 constexpr int kPhysicalBorderPadding = 1;
@@ -15,9 +15,115 @@ qreal validScale(qreal scale) {
     return std::isfinite(scale) && scale > 0.0 ? scale : 1.0;
 }
 
+qreal physicalBorderWidth(qreal scale) {
+#ifdef Q_OS_WIN
+    return std::ceil(kBaseBorderWidth * scale);
+#else
+    Q_UNUSED(scale);
+    return kBaseBorderWidth;
+#endif
+}
+
+bool entersFollowMargin(qreal cursor, qreal origin, qreal extent, qreal minOrigin,
+                        qreal maxOrigin) {
+    const qreal margin = extent / 12.0;
+    return (origin > minOrigin && cursor <= origin + margin) ||
+           (origin < maxOrigin && cursor >= origin + extent - margin);
+}
+
+qreal easeFollowOrigin(qreal origin, qreal target, qreal fraction) {
+#ifdef Q_OS_MACOS
+    constexpr qreal settleDistance = 0.25;
+#else
+    constexpr qreal settleDistance = 0.5;
+#endif
+    const qreal next = origin + (target - origin) * fraction;
+    return qAbs(target - next) <= settleDistance ? target : next;
+}
+
+qreal keepFollowCursorInView(qreal origin, qreal cursor, qreal extent, qreal minOrigin,
+                             qreal maxOrigin) {
+    // Leave room for the cursor at the far edge, including when the guide is rasterized.
+    const qreal edgeInset = qMin(1.0, extent * 0.5);
+    return qBound(minOrigin, qBound(cursor - (extent - edgeInset), origin, cursor), maxOrigin);
+}
+
 } // namespace
 
 namespace snow_shot::presentation::recording {
+QRectF ScreenRecordingAreaFrameMetrics::expandedRect(const QRectF& selectionRect) const {
+    const qreal inset = borderWidth + paddingWidth;
+    return selectionRect.adjusted(-inset, -inset, inset, inset);
+}
+
+ScreenRecordingAreaFrameMetrics screenRecordingAreaFrameMetrics(qreal physicalScale) {
+    const qreal scale = validScale(physicalScale);
+    return {physicalBorderWidth(scale) / scale, kPhysicalBorderPadding / scale};
+}
+
+ScreenRecordingFollowGuideMotion::ScreenRecordingFollowGuideMotion(
+    const QSizeF& selectionSize, const QRectF& bounds, const QPointF& cursor, bool smoothMovement,
+    bool reduceJitter, qreal physicalScale)
+    : m_interior(bounds), m_smoothMovement(smoothMovement), m_reduceJitter(reduceJitter) {
+    const qreal inset = physicalBorderWidth(validScale(physicalScale)) + kPhysicalBorderPadding;
+    m_interior.adjust(inset, inset, -inset, -inset);
+    if (selectionSize.isEmpty() || !m_interior.isValid())
+        return;
+    const qreal fit = qMin(1.0, qMin(m_interior.width() / selectionSize.width(),
+                                     m_interior.height() / selectionSize.height()));
+    m_size = selectionSize * fit;
+    recenter(cursor);
+}
+
+QPointF ScreenRecordingFollowGuideMotion::centeredOrigin(const QPointF& center) const {
+    return {qBound(m_interior.left(), center.x() - m_size.width() / 2.0,
+                   qMax(m_interior.left(), m_interior.right() - m_size.width())),
+            qBound(m_interior.top(), center.y() - m_size.height() / 2.0,
+                   qMax(m_interior.top(), m_interior.bottom() - m_size.height()))};
+}
+
+void ScreenRecordingFollowGuideMotion::track(const QPointF& cursor) {
+    if (m_size.isEmpty())
+        return;
+    // Use the destination's margins while the guide is catching up, as the capture crop does.
+    const qreal maxX = qMax(m_interior.left(), m_interior.right() - m_size.width());
+    const qreal maxY = qMax(m_interior.top(), m_interior.bottom() - m_size.height());
+    if (!m_reduceJitter ||
+        entersFollowMargin(cursor.x(), m_target.x(), m_size.width(), m_interior.left(), maxX) ||
+        entersFollowMargin(cursor.y(), m_target.y(), m_size.height(), m_interior.top(), maxY)) {
+        m_target = centeredOrigin(cursor);
+    }
+    if (!m_smoothMovement) {
+        m_position = m_target;
+        return;
+    }
+    m_position = {
+        keepFollowCursorInView(m_position.x(), cursor.x(), m_size.width(), m_interior.left(), maxX),
+        keepFollowCursorInView(m_position.y(), cursor.y(), m_size.height(), m_interior.top(), maxY),
+    };
+}
+
+void ScreenRecordingFollowGuideMotion::advance(std::chrono::duration<qreal> elapsed) {
+    // Match the recording crop's 50 ms half-life.
+    constexpr auto halfLife = std::chrono::duration<qreal>(std::chrono::milliseconds(50));
+    const qreal fraction = 1.0 - std::exp2(-elapsed / halfLife);
+    m_position = {easeFollowOrigin(m_position.x(), m_target.x(), fraction),
+                  easeFollowOrigin(m_position.y(), m_target.y(), fraction)};
+}
+
+void ScreenRecordingFollowGuideMotion::recenter(const QPointF& center) {
+    m_position = m_target = centeredOrigin(center);
+}
+
+bool ScreenRecordingFollowGuideMotion::isMoving() const {
+    // A final tick sets each axis exactly to its target.
+    return m_position.x() != m_target.x() || m_position.y() != m_target.y();
+}
+
+QRectF ScreenRecordingFollowGuideMotion::viewport() const {
+    return m_size.isEmpty() ? QRectF() : QRectF(m_position, m_size);
+}
+
 int screenRecordingMinimumExtent(qreal physicalScale) {
     return qMax(1, static_cast<int>(std::ceil(10.0 / validScale(physicalScale))));
 }
@@ -67,36 +173,63 @@ ScreenRecordingObservedGeometry screenRecordingObservedGeometry(const QRect& phy
     const qreal scale = validScale(physicalScale);
     const QRectF selection(physicalInsets.left() / scale, physicalInsets.top() / scale,
                            selected.width() / scale, selected.height() / scale);
-    const qreal inset = screenRecordingPhysicalFrameInset / scale;
-    return {selected, selection.adjusted(-inset, -inset, inset, inset), selection,
-            kPhysicalBorderPadding / scale};
+    const auto metrics = screenRecordingAreaFrameMetrics(scale);
+    return {selected, metrics.expandedRect(selection), selection, metrics.paddingWidth};
 }
 
 ScreenRecordingAreaFrameGeometry screenRecordingAreaFrameGeometry(const QRectF& logicalRegion,
-                                                                  qreal physicalScale) {
+                                                                  qreal physicalScale,
+                                                                  qreal minimumWindowInset) {
     if (!logicalRegion.isValid() || logicalRegion.isEmpty()) {
         return {};
     }
 
-    const qreal scale = validScale(physicalScale);
-    const qreal borderWidth = static_cast<qreal>(kPhysicalBorderWidth) / scale;
-    const qreal paddingWidth = static_cast<qreal>(kPhysicalBorderPadding) / scale;
-    const qreal frameInset = borderWidth + paddingWidth;
-    const QRectF frameGeometry =
-        logicalRegion.adjusted(-frameInset, -frameInset, frameInset, frameInset);
-    const QRect windowGeometry = frameGeometry.toAlignedRect();
+    const auto metrics = screenRecordingAreaFrameMetrics(physicalScale);
+    const qreal inset = qMax(metrics.borderWidth + metrics.paddingWidth, minimumWindowInset);
+    const QRect windowGeometry =
+        logicalRegion.adjusted(-inset, -inset, inset, inset).toAlignedRect();
     const QRectF selectionRect = logicalRegion.translated(-windowGeometry.topLeft());
-    const QRectF frameRect =
-        selectionRect.adjusted(-frameInset, -frameInset, frameInset, frameInset);
 
-    return ScreenRecordingAreaFrameGeometry{
-        windowGeometry, frameRect, selectionRect, borderWidth, paddingWidth,
-    };
+    return {windowGeometry, metrics.expandedRect(selectionRect), selectionRect, metrics.borderWidth,
+            metrics.paddingWidth};
 }
 
-ScreenRecordingAreaBorderGeometry screenRecordingAreaBorderGeometry(const QRectF& frameRect,
-                                                                    const QRectF& selectionRect,
-                                                                    qreal paddingWidth) {
+ScreenRecordingAreaFrameGeometry screenRecordingFollowFrameGeometry(const QRectF& logicalRegion,
+                                                                    qreal physicalScale) {
+    auto geometry = screenRecordingAreaFrameGeometry(logicalRegion, physicalScale);
+    if (!logicalRegion.isValid() || logicalRegion.isEmpty())
+        return geometry;
+    // Keep one physical pixel outside the frame for native origin/size rounding.
+    // The extra logical pixel covers every fractional origin without resizing
+    // the backing store as the viewport pans. The painted frame remains exact.
+    const qreal guard = 1.0 / validScale(physicalScale);
+    const QRectF frame = geometry.frameRect.translated(geometry.windowGeometry.topLeft());
+    const QRectF envelope = frame.adjusted(-guard, -guard, guard, guard);
+    geometry.windowGeometry = QRect(QPoint(static_cast<int>(std::floor(envelope.left())),
+                                           static_cast<int>(std::floor(envelope.top()))),
+                                    QSize(static_cast<int>(std::ceil(envelope.width())) + 1,
+                                          static_cast<int>(std::ceil(envelope.height())) + 1));
+    geometry.selectionRect = logicalRegion.translated(-geometry.windowGeometry.topLeft());
+    geometry.frameRect = frame.translated(-geometry.windowGeometry.topLeft());
+    return geometry;
+}
+
+ScreenRecordingAreaBorderGeometry screenRecordingAreaBorderGeometry(QRectF frameRect,
+                                                                    QRectF selectionRect,
+                                                                    qreal paddingWidth,
+                                                                    qreal physicalScale) {
+#ifdef Q_OS_WIN
+    const qreal scale = validScale(physicalScale);
+    // Snap before drawing so the rasterizer cannot round the two edges of a strip differently.
+    const QRectF aligned(QPointF((selectionRect.topLeft() * scale).toPoint()) / scale,
+                         QSizeF((selectionRect.size() * scale).toSize()) / scale);
+    const QPointF nearOffset = aligned.topLeft() - selectionRect.topLeft();
+    const QPointF farOffset = aligned.bottomRight() - selectionRect.bottomRight();
+    frameRect.adjust(nearOffset.x(), nearOffset.y(), farOffset.x(), farOffset.y());
+    selectionRect = aligned;
+#else
+    Q_UNUSED(physicalScale);
+#endif
     const qreal selectionRight = selectionRect.left() + selectionRect.width();
     const qreal selectionBottom = selectionRect.top() + selectionRect.height();
     const qreal borderInnerLeft = selectionRect.left() - paddingWidth;

@@ -79,6 +79,8 @@ limited_integer!(KeyboardSize, 32, 128);
 limited_integer!(WebcamSize, 50, 500);
 limited_integer!(MouseHighlightRadius, 8, 128);
 limited_integer!(Percentage, 0, 100);
+limited_integer!(PinnedOpacityPercent, 10, 100);
+limited_integer!(PinnedScalePercent, 10, 500);
 limited_integer!(ArtifactChunkSize, 1, 262144);
 limited_integer!(ExportQuality, 1, 100);
 integer_choices!(FrameRate, [5, 10, 15, 24, 30, 60, 120, 83]);
@@ -129,6 +131,7 @@ enum DocumentToolStyleMutation {
     Standard(Box<DocumentMutation<StandardToolStyle>>),
     BrushEraser(DocumentMutation<BrushEraserToolStyle>),
     Angle(DocumentMutation<AngleToolStyle>),
+    Bracket(DocumentMutation<BracketToolStyle>),
 }
 input!(Section { section: Option<String> });
 choices!(AppAction {
@@ -224,6 +227,7 @@ choices!(DocumentCanvasTool {
     Magnifier,
     Distance,
     Angle,
+    Bracket,
     Select,
     Rectangle,
     Arrow,
@@ -399,6 +403,10 @@ recording_options! {
     progress_bar_color: String,
     show_cursor: bool,
     show_keyboard: bool,
+    record_number_keys: bool,
+    record_letters_and_symbols: bool,
+    record_control_keys: bool,
+    preserve_keyboard_shortcuts: bool,
     mouse_highlight: bool,
     webcam: bool,
     webcam_size: WebcamSize,
@@ -456,7 +464,20 @@ choices!(Flip {
     Horizontal,
     Vertical
 });
-input!(PinnedProperties { geometry: Option<[f64; 4]>, scale_percent: Option<f64>, opacity_percent: Option<Percentage>, click_through: Option<bool>, click_through_opacity_percent: Option<Percentage>, always_on_top: Option<bool>, show_border: Option<bool>, show_shadow: Option<bool>, thumbnail: Option<bool>, hide_to_top: Option<bool>, rotation: Option<Rotation>, flip: Option<Flip> });
+input!(PinnedProperties {
+    geometry: Option<[f64; 4]>,
+    scale_percent: Option<PinnedScalePercent>,
+    opacity_percent: Option<PinnedOpacityPercent>,
+    click_through: Option<bool>,
+    click_through_opacity_percent: Option<Percentage>,
+    always_on_top: Option<bool>,
+    show_border: Option<bool>,
+    show_shadow: Option<bool>,
+    thumbnail: Option<bool>,
+    hide_to_top: Option<bool>,
+    rotation: Option<Rotation>,
+    flip: Option<Flip>
+});
 input!(PinnedUpdate {
     id: String,
     properties: PinnedProperties
@@ -1429,6 +1450,43 @@ mod tests {
     }
 
     #[test]
+    fn pinned_percentage_ranges_match_the_window() {
+        let published = Value::Object(model::<PinnedProperties>(None).unwrap());
+        for (key, min, max) in [
+            ("scale_percent", 10, 500),
+            ("opacity_percent", 10, 100),
+            ("click_through_opacity_percent", 0, 100),
+        ] {
+            let choices = published["properties"][key]["anyOf"].as_array().unwrap();
+            let reference = choices
+                .iter()
+                .find_map(|choice| choice["$ref"].as_str())
+                .unwrap();
+            assert_eq!(
+                published
+                    .pointer(reference.strip_prefix('#').unwrap())
+                    .unwrap(),
+                &json!({"type":"integer", "minimum":min, "maximum":max}),
+                "published range for {key}"
+            );
+            for (value, valid) in [
+                (json!(min - 1), false),
+                (json!(min), true),
+                (json!(max), true),
+                (json!(max + 1), false),
+                (json!(25.5), false),
+            ] {
+                let input = json!({"id":"pin", "expected_revision":1, "properties":{(key):value}});
+                assert_eq!(
+                    schema("snow_shot_pinned_update", Some(input)).is_ok(),
+                    valid,
+                    "{key} {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn pinned_shadow_visibility_is_an_independent_boolean_property() {
         for border in [false, true] {
             for shadow in [false, true] {
@@ -1561,6 +1619,54 @@ mod audio_gain_tests {
                 )
                 .is_err()
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod keyboard_filter_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn recording_keyboard_filters_accept_only_supplied_boolean_values() {
+        let omitted: RecordingOptions = serde_json::from_value(json!({})).unwrap();
+        assert!(omitted.record_number_keys.0.is_none());
+        assert!(omitted.record_letters_and_symbols.0.is_none());
+        assert!(omitted.record_control_keys.0.is_none());
+        assert!(omitted.preserve_keyboard_shortcuts.0.is_none());
+        let published = model::<RecordingOptions>(None).unwrap();
+        for key in [
+            "record_number_keys",
+            "record_letters_and_symbols",
+            "record_control_keys",
+            "preserve_keyboard_shortcuts",
+        ] {
+            assert_eq!(published["properties"][key]["type"], "boolean", "{key}");
+            for value in [json!(true), json!(false)] {
+                let options = Value::Object(Map::from_iter([(key.into(), value)]));
+                assert!(serde_json::from_value::<RecordingOptions>(options.clone()).is_ok());
+                assert!(
+                    schema(
+                        "snow_shot_recording_start",
+                        Some(json!({"region": [0, 0, 320, 240], "options": options}))
+                    )
+                    .is_ok(),
+                    "{key}"
+                );
+            }
+            for value in [json!(1), json!("true"), Value::Null, json!([]), json!({})] {
+                let options = Value::Object(Map::from_iter([(key.into(), value)]));
+                assert!(serde_json::from_value::<RecordingOptions>(options.clone()).is_err());
+                assert!(
+                    schema(
+                        "snow_shot_recording_start",
+                        Some(json!({"region": [0, 0, 320, 240], "options": options}))
+                    )
+                    .is_err(),
+                    "{key}"
+                );
+            }
         }
     }
 }
