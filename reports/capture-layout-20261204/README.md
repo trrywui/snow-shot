@@ -53,7 +53,8 @@ Qt ID 在失败时复查仍为 `69734406`，屏幕数量、几何和缩放没有
 仅替代 Rust C ABI 与 CoreGraphics 外部接口，生产 settings、worker 和结果交付保留。
 
 - Red：添加“刷新成功后 ID 再变化”的用例，旧实现失败，退出码 8，失败断言为首次截图必须使用当前 ID。
-- Green：加入校验后，同一用例及既有 worker 回归通过；首次取帧一次，请求身份不变。
+- Green：加入校验后，同一用例及既有 worker 回归通过；首次调用取帧入口一次，请求身份不变。
+  计数边界为 Rust C ABI 取帧入口，不表示测量了 ScreenCaptureKit 内部调用；上游原有内部恢复未修改。
 - 边界回归通过：刷新失败保留原始错误、刷新仍过期时拒绝且不循环、系统查询失败 / 空结果、
   多屏顺序变化复用、后续正常截图无额外枚举、当前系统 ID 日志保存。
 - worker、workflow、macOS display-wake、diagnostics、selection-presentation 五组相关 CTest 全部通过。
@@ -61,16 +62,33 @@ Qt ID 在失败时复查仍为 `69734406`，屏幕数量、几何和缩放没有
 - 仅运行相关测试，不运行完整 CTest 或 Cargo workspace。
 - 维护版构建脚本的 4 项回归、两个修改的 C++ 文件格式检查及 diff 空白检查通过。
 
-维护版目标 `1.1.9+up.1.6.9`，构建号 11；正式构建、打包与签名验收待完成。
+## 发行产物验证
+
+维护版 `1.1.9+up.1.6.9`，构建号 11。正式构建和打包通过。
+发行代码构建自 `8c970789252e`；后续仅补充验收记录和发布说明，不改变发行代码。
+
+- 生产配置关闭测试、测试入口及 MCP；Ninja 规则不包含测试用的 CoreGraphics 接口替换。
+- OCR 资产、三个 Mach-O 程序的系统依赖与 macOS 14.4 下限审计通过，第三方许可随应用收集。
+- 打包应用的 Cocoa `--startup-probe` 在 macOS 14.8.9 上退出码为 0，未初始化用户存储或权限服务。
+- 固定 Bundle ID 和证书验证通过；新包与 1.1.8 的 designated requirement 完全一致。
+  证书 SHA1 为 `E2AC5BEA62E3D6643F4DC4ADB155F3BA31D9860E`。
+  OCR 验证器 JSON 的 `signature` 沿用上游硬编码标签，实际身份以 codesign 和固定证书校验为准。
+- DMG 只读挂载校验通过：版本 1.1.9、构建号 11、系统下限 14.4，
+  仅包含 `Snow Shot.app` 和 `Applications` 链接，没有 Sparkle 或 MCP。
+- SHA256 复核通过：`6d302bc7a0382fb5581a14c9a5b6b9cc2216f872a30f0ddd04fcdb10006e8bdb`。
+- 交付标签 `v1.1.9+up.1.6.9`，仅提供 DMG 和 SHA256；没有生成或上传依赖源码包。
+  没有替换本机应用、改动真实配置或系统隐私授权。
 
 ## Standards
 
 对比命令 `git diff bb9b58cb4`，依据 AGENTS.md、CONTRIBUTING.md 与 code-review 技能审查。
 同一 agent 分开执行规范和需求两轮，没有委派子 agent。规范审查未发现未解决问题。
 外部输入有边界检查，CoreGraphics 查询和集合仅在请求内使用，测试适配只作用于测试目标。
+Standards：0 项未解决问题。
 
 ## Spec
 
 需求为先检查上游，再恢复并补强截图前缓存校验，按需更新并继续同一次截图，
 保留低占用策略和临时日志，不替换本机应用。需求审查未发现代码实现缺项。
 Qt / 帧错误仍会拒绝，后台没有新增任务；真实休眠和覆盖安装仍须由维护者手动验证。
+Spec：0 项未解决问题。
