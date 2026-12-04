@@ -1,6 +1,6 @@
 # Snow Shot Intel macOS 维护分支
 
-正式名称为 **Snow Shot**，版本 **1.1.8+up.1.6.9**，Bundle ID 为 `io.github.trrywui.snowshot`。
+正式名称为 **Snow Shot**，版本 **1.1.9+up.1.6.9**，Bundle ID 为 `io.github.trrywui.snowshot`。
 最低系统为 macOS 14.4，架构为 x86_64。由 trrywui 维护，源自 mg-chao/snow-shot 的 `16e874fd8a07`。
 
 ## 构建隔离
@@ -43,16 +43,16 @@ bash scripts/macos14-personal.sh package
 `macos14-personal-jpeg` feature 使 TurboJPEG 与静态 Qt 的 JPEG v8 ABI 一致，不应删除。
 
 ```text
-.tools/macos14-personal/artifacts/1.1.8+up.1.6.9/Snow Shot.app
-.tools/macos14-personal/artifacts/1.1.8+up.1.6.9/snow-shot-1.1.8+up.1.6.9-intel.dmg
-.tools/macos14-personal/artifacts/1.1.8+up.1.6.9/snow-shot-1.1.8+up.1.6.9-intel.dmg.sha256
+.tools/macos14-personal/artifacts/1.1.9+up.1.6.9/Snow Shot.app
+.tools/macos14-personal/artifacts/1.1.9+up.1.6.9/snow-shot-1.1.9+up.1.6.9-intel.dmg
+.tools/macos14-personal/artifacts/1.1.9+up.1.6.9/snow-shot-1.1.9+up.1.6.9-intel.dmg.sha256
 ```
 
 打包保留 OCR 模型、许可证和第三方声明，并验证签名、Mach-O 系统依赖及最低版本。
 不覆盖已有同版本产物；重打包前先移动对应版本目录保存回退材料。
 
 版本唯一配置为 `snow_shot/packaging/macos/maintained-release.json`。
-应用和 Git 标签使用完整 SemVer；macOS 数字版本为 `1.1.8`，内部构建号为 `10`。
+应用和 Git 标签使用完整 SemVer；macOS 数字版本为 `1.1.9`，内部构建号为 `11`。
 后续发布递增维护版本及构建号，上游版本需与根构建声明一致。
 
 ## 固定签名与覆盖升级权限
@@ -199,6 +199,19 @@ Rust 外层布局代数、自建系统唤醒监听及对应诊断 FFI。原有�
 
 自动化回归不模拟真实休眠，也不代替维护者覆盖安装、权限继承及长期闲置试用。
 实际验证结果见 `reports/upstream-1.6.9-20261130/README.md`。
+
+## 截图前活动屏幕校验（1.1.9）
+
+12 月 3 / 4 日的日志证明，唤醒时刷新成功后，首次截图仍可能复用与 Qt 不一致的后端 ID。
+worker 现在在初始布局发布和像素获取前，通过 CoreGraphics 读取当前活动屏幕 ID，
+按集合核对缓存。ID 一致则复用；不一致时额外刷新一次并重新核对，再继续同一截图请求。
+查询失败、刷新失败或更新后仍不一致则保留错误并拒绝布局，不绕过原有 Qt / 帧匹配检查。
+
+仅在截图触发时增加元数据校验，不增加后台任务、整次截图重试或持久状态。
+继续保留临时日志，新增 `capture.system_layout`、`capture.layout_invalidated`，
+按需刷新来源为 `active_display_refresh`。低占用设置和固定签名策略不变。
+已核对上游 1.7.4 / `931bf192b`，未发现对应处理，本次不完整合并该版本。
+回归与验收见 `reports/capture-layout-20261204/README.md`。
 
 ## 内存和 CPU 采样
 

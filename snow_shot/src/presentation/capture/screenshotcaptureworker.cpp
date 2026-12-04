@@ -17,6 +17,12 @@
 #include <QMetaObject>
 #include <QStringList>
 
+#ifdef Q_OS_MACOS
+#include <CoreGraphics/CGDirectDisplay.h>
+#include <QSet>
+#include <array>
+#endif
+
 #include <limits>
 #include <algorithm>
 #include <cmath>
@@ -45,6 +51,60 @@ QString nativeCaptureError(const char* fallback) {
     const char* message = snow_capture_last_error_message();
     return QString::fromUtf8(message != nullptr && *message != '\0' ? message : fallback);
 }
+
+#ifdef Q_OS_MACOS
+bool layoutMatchesActiveDisplays(const SnowCaptureDesktopLayout* layout, quint64 requestId,
+                                 QString& error) {
+    std::array<CGDirectDisplayID, 128> displayIds{};
+    uint32_t count = 0;
+    const CGError status =
+        CGGetActiveDisplayList(static_cast<uint32_t>(displayIds.size()), displayIds.data(), &count);
+    if (status != kCGErrorSuccess || count == 0 || count > displayIds.size()) {
+        error = QStringLiteral("Failed to query active macOS displays (CGError %1, count %2)")
+                    .arg(static_cast<int>(status))
+                    .arg(count);
+        return false;
+    }
+    QSet<CGDirectDisplayID> active;
+    for (uint32_t index = 0; index < count; ++index) {
+        active.insert(displayIds[index]);
+        snow_shot::diagnostics::logEvent(
+            QStringLiteral("snow_shot.capture_trace"), QStringLiteral("capture.system_layout"),
+            {{QStringLiteral("operation"), QString::number(requestId)},
+             {QStringLiteral("display_index"), static_cast<qint64>(index)},
+             {QStringLiteral("display_id"), static_cast<qint64>(displayIds[index])}});
+    }
+    const size_t cachedCount = snow_capture_desktop_layout_count(layout);
+    if (cachedCount != count) {
+        snow_shot::diagnostics::logEvent(
+            QStringLiteral("snow_shot.capture_trace"), QStringLiteral("capture.layout_invalidated"),
+            {{QStringLiteral("operation"), QString::number(requestId)},
+             {QStringLiteral("reason"), QStringLiteral("active_display_count_changed")},
+             {QStringLiteral("native_count"), static_cast<qint64>(cachedCount)},
+             {QStringLiteral("count"), static_cast<qint64>(count)}});
+        return false;
+    }
+    for (size_t index = 0; index < cachedCount; ++index) {
+        SnowCaptureDisplayDescriptor display{};
+        display.version = 1;
+        display.struct_size = sizeof(display);
+        if (!snow_capture_desktop_layout_display(layout, index, &display)) {
+            error = QStringLiteral("Invalid desktop layout snapshot");
+            return false;
+        }
+        if (!active.remove(display.display_id)) {
+            snow_shot::diagnostics::logEvent(
+                QStringLiteral("snow_shot.capture_trace"),
+                QStringLiteral("capture.layout_invalidated"),
+                {{QStringLiteral("operation"), QString::number(requestId)},
+                 {QStringLiteral("reason"), QStringLiteral("active_display_ids_changed")},
+                 {QStringLiteral("display_id"), static_cast<qint64>(display.display_id)}});
+            return false;
+        }
+    }
+    return active.isEmpty();
+}
+#endif
 } // namespace
 
 ScreenshotCaptureWorker::~ScreenshotCaptureWorker() {
@@ -128,13 +188,38 @@ void ScreenshotCaptureWorker::capture(const ScreenshotCaptureRequest& request,
         QElapsedTimer timer;
         timer.start();
         layout.reset(snow_capture_desktop_session_layout_snapshot(m_session, 0));
+        bool refreshedForDisplayChange = false;
+#ifdef Q_OS_MACOS
+        // A successful wake refresh can retain a temporary display ID. Validate at use time,
+        // before publishing a layout or acquiring pixels; keep this user request intact.
+        if (layout && !layoutMatchesActiveDisplays(layout.get(), request.requestId,
+                                                   captureResult.errorMessage)) {
+            if (captureResult.errorMessage.isEmpty()) {
+                refreshedForDisplayChange = true;
+                layout.reset(snow_capture_desktop_session_layout_snapshot(m_session, 1));
+                if (layout &&
+                    !layoutMatchesActiveDisplays(layout.get(), request.requestId,
+                                                 captureResult.errorMessage) &&
+                    captureResult.errorMessage.isEmpty()) {
+                    captureResult.errorMessage = QStringLiteral(
+                        "Refreshed desktop layout does not match active macOS displays");
+                }
+            }
+            if (!captureResult.errorMessage.isEmpty()) {
+                postCaptureResult(coordinator, std::move(captureResult));
+                return;
+            }
+        }
+#endif
         snow_shot::diagnostics::logEvent(
             QStringLiteral("snow_shot.capture_trace"), QStringLiteral("capture.layout_snapshot"),
             {{QStringLiteral("operation"), QString::number(request.requestId)},
              {QStringLiteral("refresh_id"), QString::number(request.layoutRevision)},
              {QStringLiteral("duration_ms"), timer.elapsed()},
              {QStringLiteral("layout_source"),
-              revisionChanged ? QStringLiteral("revision_refresh") : QStringLiteral("cache_reuse")},
+              refreshedForDisplayChange ? QStringLiteral("active_display_refresh")
+              : revisionChanged         ? QStringLiteral("revision_refresh")
+                                        : QStringLiteral("cache_reuse")},
              {QStringLiteral("outcome"),
               layout ? QStringLiteral("succeeded") : QStringLiteral("failed")}});
         if (!layout) {

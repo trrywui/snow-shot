@@ -7,6 +7,10 @@
 
 #include "snow_capture.h"
 
+#ifdef Q_OS_MACOS
+#include <CoreGraphics/CGDirectDisplay.h>
+#endif
+
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
@@ -18,6 +22,7 @@
 #include <QTimer>
 #include <QThread>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdlib>
@@ -60,8 +65,15 @@ namespace {
 int created = 0;
 int destroyed = 0;
 int captured = 0;
+int publishedLayouts = 0;
 int layoutRefreshes = 0;
 uint32_t actualDisplayId = 1;
+std::optional<uint32_t> refreshedDisplayId;
+#ifdef Q_OS_MACOS
+bool failDisplayQuery = false;
+bool emptyDisplayList = false;
+bool reverseDisplayOrder = false;
+#endif
 int preparations = 0;
 bool failLayoutRefresh = false;
 int leases = 0;
@@ -120,6 +132,7 @@ capture(ScreenshotCaptureWorker& worker, bool restoreColors = false, bool captur
                     "native layout must be queued before frames with the same request identity");
             layoutDisplayId = layout.displays.first().nativeDisplayId;
             ++layouts;
+            ++publishedLayouts;
         });
     QObject::connect(&coordinator, &ScreenshotCaptureCoordinator::captureFinished, &coordinator,
                      [&](const ScreenshotCaptureResult& value) {
@@ -423,18 +436,21 @@ void nativeLayoutTracePreservesIdsAndOriginalErrors() {
     require(diagnostics.flush(), "native trace flushes");
     QFile log(diagnostics.status().currentFile);
     require(log.open(QIODevice::ReadOnly), "native trace opens");
-    bool nativeId = false, originalError = false;
+    bool nativeId = false, systemId = false, originalError = false;
     for (const auto& line : log.readAll().split('\n')) {
         const auto record = QJsonDocument::fromJson(line).object();
         const auto event = record.value(QStringLiteral("event")).toString();
         const auto fields = record.value(QStringLiteral("fields")).toObject();
         nativeId |=
             event == u"capture.native_layout" && fields.value(QStringLiteral("display_id")) == 43;
+        systemId |=
+            event == u"capture.system_layout" && fields.value(QStringLiteral("display_id")) == 43;
         originalError |=
             event == u"capture.finished" && record.value(QStringLiteral("message")).toString() ==
                                                 u"injected native capture failure";
     }
-    require(nativeId && originalError, "native ID and original failure must survive in the log");
+    require(nativeId && systemId && originalError,
+            "native and live system IDs and the original failure must survive in the log");
     diagnostics.shutdown();
 }
 
@@ -467,6 +483,98 @@ void displayWakeRefreshesLayoutBeforeCapture() {
                 layoutRefreshes == refreshesBeforeNext && captured == initialCaptures + 3,
             "unchanged revisions must reuse the layout without extra enumeration");
     actualDisplayId = 1;
+}
+
+void firstCaptureValidatesAnIdChangedAfterSuccessfulWakeRefresh() {
+    ScreenshotCaptureWorker worker;
+    worker.prepare(1, {});
+    actualDisplayId = 2077749241;
+    worker.refreshLayout(17, {});
+    // December 3/4 failures: same revision, count, size and scale after a successful refresh.
+    actualDisplayId = 69734406;
+    const int capturesBefore = captured;
+    const int refreshesBefore = layoutRefreshes;
+    const auto first = capture(worker, false, false, {}, {}, 17);
+    require(first.succeeded && first.displays.first().nativeDisplayId == 69734406 &&
+                captured == capturesBefore + 1 && layoutRefreshes == refreshesBefore + 1,
+            "the first screenshot must publish the current display and acquire exactly one frame");
+    const auto next = capture(worker, false, false, {}, {}, 17);
+    require(next.succeeded && next.displays.first().nativeDisplayId == 69734406 &&
+                layoutRefreshes == refreshesBefore + 1,
+            "a validated cache must remain reusable without another native enumeration");
+    actualDisplayId = 1;
+}
+
+void failedPreflightRefreshPreservesTheErrorWithoutPublishingALayout() {
+    ScreenshotCaptureWorker worker;
+    worker.prepare(1, {});
+    actualDisplayId = 69734406;
+    failLayoutRefresh = true;
+    const int capturesBefore = captured;
+    const int layoutsBefore = publishedLayouts;
+    const auto failed = capture(worker);
+    failLayoutRefresh = false;
+    require(!failed.succeeded && failed.displays.isEmpty() && captured == capturesBefore &&
+                publishedLayouts == layoutsBefore &&
+                failed.errorMessage == QStringLiteral("injected native layout refresh failure"),
+            "failed preflight refresh must preserve the native error without pixels or a layout");
+    require(capture(worker).succeeded, "a later user request can recover after the native error");
+    actualDisplayId = 1;
+}
+
+void aStillStaleRefreshDoesNotAcquireFramesOrLoop() {
+    ScreenshotCaptureWorker worker;
+    worker.prepare(1, {});
+    actualDisplayId = 2;
+    refreshedDisplayId = 1;
+    const int capturesBefore = captured;
+    const int layoutsBefore = publishedLayouts;
+    const int refreshesBefore = layoutRefreshes;
+    const auto failed = capture(worker);
+    refreshedDisplayId.reset();
+    require(!failed.succeeded && failed.displays.isEmpty() && captured == capturesBefore &&
+                publishedLayouts == layoutsBefore && layoutRefreshes == refreshesBefore + 1 &&
+                failed.errorMessage.contains(QStringLiteral("Refreshed desktop layout")),
+            "an inconsistent refreshed layout must fail without acquiring pixels or looping");
+    const auto next = capture(worker);
+    require(next.succeeded && next.displays.first().nativeDisplayId == 2,
+            "the next user request must validate the layout again");
+    actualDisplayId = 1;
+}
+
+void unavailableSystemDisplaysDoNotValidateTheCache() {
+    ScreenshotCaptureWorker worker;
+    worker.prepare(1, {});
+    for (const bool empty : {false, true}) {
+        failDisplayQuery = !empty;
+        emptyDisplayList = empty;
+        const int capturesBefore = captured;
+        const int layoutsBefore = publishedLayouts;
+        const int refreshesBefore = layoutRefreshes;
+        const auto failed = capture(worker);
+        require(!failed.succeeded && failed.displays.isEmpty() && captured == capturesBefore &&
+                    publishedLayouts == layoutsBefore && layoutRefreshes == refreshesBefore &&
+                    failed.errorMessage.contains(QStringLiteral("CGError")),
+                "failed or empty system queries must not accept a cache or enumerate blindly");
+    }
+    failDisplayQuery = false;
+    emptyDisplayList = false;
+    require(capture(worker).succeeded, "system query failure must not poison the next request");
+}
+
+void displayEnumerationOrderDoesNotInvalidateTheCache() {
+    ScreenshotCaptureWorker worker;
+    secondDisplayBackend = SNOW_CAPTURE_BACKEND_SCREEN_CAPTURE_KIT;
+    reverseDisplayOrder = true;
+    worker.prepare(1, {});
+    const int refreshesBefore = layoutRefreshes;
+    const auto result = capture(worker);
+    reverseDisplayOrder = false;
+    secondDisplayBackend.reset();
+    require(result.succeeded && result.displays.size() == 2 &&
+                result.displays.at(0).nativeDisplayId == 1 &&
+                result.displays.at(1).nativeDisplayId == 2 && layoutRefreshes == refreshesBefore,
+            "the same display set in a different order must reuse the existing layout");
 }
 #endif
 
@@ -654,6 +762,19 @@ void cursorCompositionFailureStillPublishesCleanImage() {
 // Substitute only the native API; settings, policy, worker, and result delivery are production
 // code.
 extern "C" {
+#ifdef Q_OS_MACOS
+CGError CGGetActiveDisplayList(uint32_t capacity, CGDirectDisplayID* displays, uint32_t* count) {
+    if (failDisplayQuery) {
+        *count = 0;
+        return kCGErrorFailure;
+    }
+    const uint32_t available = emptyDisplayList ? 0 : secondDisplayBackend ? 2 : 1;
+    *count = std::min(capacity, available);
+    for (uint32_t index = 0; index < *count; ++index)
+        displays[index] = actualDisplayId + (reverseDisplayOrder ? *count - 1 - index : index);
+    return kCGErrorSuccess;
+}
+#endif
 SnowCaptureDesktopLayout*
 snow_capture_desktop_session_layout_snapshot(SnowCaptureDesktopSession* session, uint8_t refresh) {
     if (refresh && !snow_capture_desktop_session_refresh_layout(session))
@@ -679,7 +800,7 @@ uint8_t snow_capture_desktop_layout_display(const SnowCaptureDesktopLayout* layo
     d->backing_scale = invalidLayout ? 0 : 1;
 #ifdef Q_OS_MACOS
     d->coordinate_space = 1;
-    d->display_id = layout->displayId;
+    d->display_id = layout->displayId + static_cast<uint32_t>(index);
 #endif
     return 1;
 }
@@ -737,9 +858,11 @@ uint8_t snow_capture_desktop_session_state(SnowCaptureDesktopSession* session,
 uint8_t snow_capture_desktop_session_refresh_layout(SnowCaptureDesktopSession* session) {
     ++layoutRefreshes;
     refreshedBackend = session->config.capture_backend;
-    if (failLayoutRefresh)
+    if (failLayoutRefresh) {
+        lastError = "injected native layout refresh failure";
         return 0;
-    session->cachedDisplayId = actualDisplayId;
+    }
+    session->cachedDisplayId = refreshedDisplayId.value_or(actualDisplayId);
     return 1;
 }
 
@@ -909,6 +1032,11 @@ int main(int argc, char** argv) {
 #elif defined(Q_OS_MACOS)
     nativeLayoutTracePreservesIdsAndOriginalErrors();
     displayWakeRefreshesLayoutBeforeCapture();
+    firstCaptureValidatesAnIdChangedAfterSuccessfulWakeRefresh();
+    failedPreflightRefreshPreservesTheErrorWithoutPublishingALayout();
+    aStillStaleRefreshDoesNotAcquireFramesOrLoop();
+    unavailableSystemDisplaysDoNotValidateTheCache();
+    displayEnumerationOrderDoesNotInvalidateTheCache();
 #endif
     failedReplacementDoesNotCaptureWithOldBackend();
     modeChangeAfterCaptureFailurePreservesRetainedFrame();

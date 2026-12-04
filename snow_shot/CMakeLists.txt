@@ -4599,6 +4599,11 @@ if(SNOW_SHOT_BUILD_TESTS)
         "${SNOW_SHOT_CAPTURE_CRATES_DIR}/crates/snow-capture-c/include"
         "${SNOW_SHOT_CAPTURE_CRATES_DIR}/crates/snow-recording-c/include")
     target_link_libraries(snow-shot-capture-worker-tests PRIVATE snow_shot_storage Qt6::Gui)
+    if(APPLE)
+        target_compile_definitions(snow-shot-capture-worker-tests PRIVATE
+            CGGetActiveDisplayList=snow_test_CGGetActiveDisplayList)
+        target_link_libraries(snow-shot-capture-worker-tests PRIVATE "-framework CoreGraphics")
+    endif()
     add_test(NAME snow-shot-capture-worker-tests COMMAND snow-shot-capture-worker-tests)
 
     if(APPLE)
