@@ -3,6 +3,7 @@
 #include "snow_shot/presentation/screenshotcapturecoordinator.h"
 
 #include "screenshotcaptureworker.h"
+#include "capturecursor.h"
 
 #include "snow_capture.h"
 
@@ -41,11 +42,8 @@ bool ScreenshotCaptureCoordinator::hasWorker() const {
     return m_worker != nullptr;
 }
 
-void ScreenshotCaptureCoordinator::prepareAsync(quint64 requestId) {
-    const QPointer<ScreenshotCaptureCoordinator> coordinator(this);
-    static_cast<void>(postWorkerTask([coordinator, requestId](ScreenshotCaptureWorker& worker) {
-        worker.prepare(requestId, coordinator);
-    }));
+void ScreenshotCaptureCoordinator::prepareAsync() {
+    static_cast<void>(postWorkerTask([](ScreenshotCaptureWorker& worker) { worker.prepare(); }));
 }
 
 void ScreenshotCaptureCoordinator::refreshLayoutAsync(quint64 requestId) {
@@ -64,15 +62,14 @@ void ScreenshotCaptureCoordinator::captureAsync(const ScreenshotCaptureRequest& 
         ScreenshotCaptureResult result;
         result.requestId = request.requestId;
         result.purpose = request.purpose;
-        result.errorMessage = QStringLiteral("Failed to create capture cancellation token");
+        result.failure = QStringLiteral("Failed to create capture cancellation token");
         emit captureFinished(std::move(result));
         return;
     }
     m_activeCancellation = cancellation;
     ScreenshotCaptureRequest preparedRequest = request;
     if (request.captureCursor && !preparedRequest.cursorSnapshot) {
-        preparedRequest.cursorSnapshot = std::shared_ptr<SnowCaptureCursorSnapshot>(
-            snow_capture_cursor_snapshot_create(), snow_capture_cursor_snapshot_destroy);
+        preparedRequest.cursorSnapshot = snow_shot::presentation::capture::sampleCursor();
         // Cursor sampling is optional to screenshot success. Never substitute stale
         // backend metadata when the global cursor cannot be sampled.
     }
@@ -85,7 +82,7 @@ void ScreenshotCaptureCoordinator::captureAsync(const ScreenshotCaptureRequest& 
         ScreenshotCaptureResult result;
         result.requestId = request.requestId;
         result.purpose = request.purpose;
-        result.errorMessage = QStringLiteral("Capture worker is unavailable");
+        result.failure = QStringLiteral("Capture worker is unavailable");
         emit captureFinished(std::move(result));
     }
 }

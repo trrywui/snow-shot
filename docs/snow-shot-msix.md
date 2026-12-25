@@ -192,18 +192,20 @@ Before submission:
   19041 and Windows 11. Check launch, all three languages, offline Small OCR,
   shortcuts, capture, annotation, pinning and recording.
 - Check denied microphone/camera access, startup enable/disable, user-disabled and
-  policy-disabled startup, and Explorer's Edit action. Right-click supported image
-  and text files with another app set as their default: check Edit with Snow Shot
-  in Windows 10's classic menu and Windows 11's modern menu and Show more options.
-  Test multiple selections, Unicode paths and paths containing spaces; unsupported
-  files and folders must not offer the command. Verify the MCP alias with a
+  policy-disabled startup, and Explorer actions. Right-click supported image
+  and text files with another app set as their default. Check the merge toggle in
+  Windows 10's classic menu and Windows 11's Show more options. Check that the modern
+  Windows 11 menu lists each checked action once with either toggle setting.
+  Test one and several checked actions on a TXT file and a mixed PNG/TXT selection.
+  Compress images must skip the TXT silently. Check Unicode paths, spaces, and selections
+  containing an out-of-scope file or folder. Verify the MCP alias with a
   real stdin/stdout initialization handshake from two simultaneous clients.
 - Test coexistence with a standalone installation. Upgrade from a lower package
   version and verify that Store settings/data are preserved. Check quiet restart
   and uninstall.
-- Keep edited pins and a recording active during an update. Check deferred shutdown,
-  cancellation and next-launch recovery after both successful and interrupted
-  recording finalization. Apply the recovery limitations below when assessing results.
+- Keep edited pins and a recording active during an update. Check shutdown
+  deferral and cancellation. Interrupt an overlay export and verify that the
+  finalized MP4 remains playable in the output folder.
 - Run [Windows App Certification Kit](https://learn.microsoft.com/en-us/windows/uwp/debug-test-perf/windows-app-certification-kit)
   against the real package in an active administrative user session. Retain its
   XML/HTML report, package hashes, OS/build/architecture and test results.
@@ -214,26 +216,27 @@ scripts do not run WACK, upload to Partner Center or complete publisher review.
 ## Store behavior and recovery limits
 
 Startup is initially disabled. Users can enable it in Settings, subject to Windows
-policy. The package declares supported file types and an Explorer Edit with Snow Shot
-command without changing the user's default file associations. The native
+policy. The package declares supported file types, six Explorer actions and a submenu parent
+without changing the user's default file associations. The native
 `SnowShotExplorerCommand.dll` implements `IExplorerCommand` and is registered by
 the MSIX manifest for both classic menus and the Windows 11 modern menu. Windows
-manages registration and removes it when the package is uninstalled; Snow Shot
-does not write runtime shell registrations. See Microsoft's
+manages registration and removes it when the package is uninstalled. Snow Shot
+stores the chosen scope, menu layout, visible actions and access keys in the package's local
+settings. See Microsoft's
 [packaged Explorer command guidance](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/integrate-packaged-app-with-file-explorer).
 MCP uses the console alias
 `snow-shot-store-mcp.exe`.
 
 The Store build uses separate default settings/data locations from the standalone
-app. It omits administrator launch and runtime shell-registration controls.
+app. It omits administrator launch.
 Microphone and camera features remain subject to Windows privacy settings.
 
 During an update, Snow Shot can defer cooperative shutdown while work is active.
 When notified of forced shutdown, it attempts to preserve work for up to four
-seconds. The most recent pin edit may still be lost. Recording recovery can reopen
-a finalized `.snowrec` source or reveal retained files on the next launch.
-Interrupted raw staging may require manual recovery; keeping it does not guarantee
-that incomplete media can be played or exported.
+seconds. The most recent pin edit may still be lost. Snow Shot attempts to finalize
+the active recording and leaves completed source files in the output folder.
+A forced exit during capture can leave incomplete media. The next launch
+does not resume exports or prompt for recording recovery.
 
 ## Submit and roll out updates
 
@@ -264,11 +267,11 @@ Suggested reviewer notes, to confirm against the submitted build:
 > app. Core capture and bundled Small OCR work offline without an account. Launch
 > from Start, capture a region, annotate/save it and pin an image. Recording has
 > microphone and camera controls and supports Windows permission denial. Explorer's
-> Snow Shot Edit action opens supported files. Optional official online recognition
+> Snow Shot actions open supported files. Optional official online recognition
 > and AI features need a network connection; custom providers need configuration.
 > About links to privacy and feedback. Settings can enable startup and authenticated
 > local MCP through snow-shot-store-mcp.exe. Microsoft Store manages updates.
-> Administrator launch and runtime shell-registration controls are absent.
+> Settings also controls which Snow Shot actions appear in Explorer.
 
 Test updates through a private package flight before expanding production
 [gradual rollout](https://learn.microsoft.com/en-us/windows/apps/publish/gradual-package-rollout).

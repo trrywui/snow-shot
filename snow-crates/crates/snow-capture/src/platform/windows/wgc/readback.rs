@@ -10,6 +10,7 @@ use windows::core::Interface;
 use crate::backend::CaptureBlitRegion;
 use crate::convert::{HdrFrameContext, SurfaceConversionOptions};
 use crate::error::{CaptureError, CaptureResult};
+use crate::first_frame::Acquisition;
 use crate::frame::CapturePixelFormat;
 use crate::frame::{DirtyRect, Frame};
 use crate::timing::{stage_checkpoint, stage_record_since};
@@ -93,6 +94,16 @@ impl ReadbackSlot {
     fn invalidate_submission(&mut self) {
         self.metadata = None;
     }
+
+    fn complete_copy(
+        &mut self,
+        ready: impl FnOnce(&Self) -> CaptureResult<bool>,
+    ) -> CaptureResult<bool> {
+        if self.query_pending && ready(self)? {
+            self.query_pending = false;
+        }
+        Ok(!self.query_pending)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +163,36 @@ impl ReadbackPipeline {
         self.next_slot = 0;
     }
 
+    pub fn pending_copies_complete(
+        &mut self,
+        context: &ID3D11DeviceContext,
+    ) -> CaptureResult<bool> {
+        self.complete_pending_copies(|slot| slot_ready(context, slot))
+    }
+
+    pub fn wait_for_pending_copies(
+        &mut self,
+        acquisition: &Acquisition,
+        context: &ID3D11DeviceContext,
+    ) -> CaptureResult<()> {
+        self.complete_pending_copies(|slot| {
+            wait_for_slot(acquisition, context, slot).map(|()| true)
+        })?;
+        Ok(())
+    }
+
+    fn complete_pending_copies(
+        &mut self,
+        mut ready: impl FnMut(&ReadbackSlot) -> CaptureResult<bool>,
+    ) -> CaptureResult<bool> {
+        for slot in &mut self.slots {
+            if !slot.complete_copy(&mut ready)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub fn contains(&self, epoch: u64, generation: u64, target: ReadbackTarget) -> bool {
         self.slots.iter().any(|slot| {
             slot.metadata.as_ref().is_some_and(|metadata| {
@@ -164,6 +205,7 @@ impl ReadbackPipeline {
 
     pub fn prefetch(
         &mut self,
+        acquisition: &Acquisition,
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         source: &ID3D11Texture2D,
@@ -175,6 +217,7 @@ impl ReadbackPipeline {
             return Ok(false);
         };
         self.submit(
+            acquisition,
             device,
             context,
             source,
@@ -188,6 +231,7 @@ impl ReadbackPipeline {
 
     pub fn ensure_submitted(
         &mut self,
+        acquisition: &Acquisition,
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         source: &ID3D11Texture2D,
@@ -201,6 +245,7 @@ impl ReadbackPipeline {
             return Ok(());
         }
         if !self.submit(
+            acquisition,
             device,
             context,
             source,
@@ -218,6 +263,7 @@ impl ReadbackPipeline {
     #[allow(clippy::too_many_arguments)]
     fn submit(
         &mut self,
+        acquisition: &Acquisition,
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         source: &ID3D11Texture2D,
@@ -259,7 +305,7 @@ impl ReadbackPipeline {
             index
         } else if force {
             let index = self.oldest_slot();
-            wait_for_slot(context, &self.slots[index])?;
+            wait_for_slot(acquisition, context, &self.slots[index])?;
             index
         } else {
             return Ok(false);
@@ -329,6 +375,7 @@ impl ReadbackPipeline {
 
     pub fn read_into(
         &mut self,
+        acquisition: &Acquisition,
         context: &ID3D11DeviceContext,
         epoch: u64,
         generation: u64,
@@ -349,9 +396,9 @@ impl ReadbackPipeline {
             })
             .ok_or(CaptureError::Timeout)?;
         let readback_wait_begin = stage_checkpoint();
-        wait_for_slot(context, &self.slots[slot_index])?;
+        self.slots[slot_index]
+            .complete_copy(|slot| wait_for_slot(acquisition, context, slot).map(|()| true))?;
         stage_record_since("wgc.readback_wait", readback_wait_begin);
-        self.slots[slot_index].query_pending = false;
 
         let metadata = self.slots[slot_index]
             .metadata
@@ -372,9 +419,9 @@ impl ReadbackPipeline {
                 && history_matches_parent
                 && !metadata.dirty_rects.is_empty();
             if use_incremental_conversion {
-                self.map_dirty(context, slot_index, destination, &metadata)?;
+                self.map_dirty(acquisition, context, slot_index, destination, &metadata)?;
             } else {
-                self.map_complete(context, slot_index, destination, &metadata)?;
+                self.map_complete(acquisition, context, slot_index, destination, &metadata)?;
             }
         }
 
@@ -397,6 +444,7 @@ impl ReadbackPipeline {
 
     fn map_complete(
         &self,
+        acquisition: &Acquisition,
         context: &ID3D11DeviceContext,
         slot_index: usize,
         destination: &mut Frame,
@@ -413,12 +461,14 @@ impl ReadbackPipeline {
         };
         match metadata.target {
             ReadbackTarget::Full => surface::map_staging_to_frame(
+                acquisition,
                 context,
                 staging,
                 slot.resource.as_ref(),
                 &metadata.staging_desc,
                 destination,
                 options,
+                surface::ReadbackConversion::Standard,
                 "failed to map WGC full-frame readback",
             ),
             ReadbackTarget::Region(blit)
@@ -428,16 +478,19 @@ impl ReadbackPipeline {
                     && destination.height() == blit.height =>
             {
                 surface::map_staging_to_frame(
+                    acquisition,
                     context,
                     staging,
                     slot.resource.as_ref(),
                     &metadata.staging_desc,
                     destination,
                     options,
+                    surface::ReadbackConversion::Standard,
                     "failed to map WGC region readback",
                 )
             }
             ReadbackTarget::Region(blit) => surface::map_staging_rect_to_frame(
+                acquisition,
                 context,
                 staging,
                 slot.resource.as_ref(),
@@ -459,6 +512,7 @@ impl ReadbackPipeline {
 
     fn map_dirty(
         &self,
+        acquisition: &Acquisition,
         context: &ID3D11DeviceContext,
         slot_index: usize,
         destination: &mut Frame,
@@ -482,6 +536,7 @@ impl ReadbackPipeline {
         };
         let converted = match metadata.target {
             ReadbackTarget::Full => surface::map_staging_dirty_rects_to_frame(
+                acquisition,
                 context,
                 staging,
                 slot.resource.as_ref(),
@@ -494,6 +549,7 @@ impl ReadbackPipeline {
                 "failed to map WGC dirty full-frame readback",
             )?,
             ReadbackTarget::Region(blit) => surface::map_staging_dirty_rects_to_frame_with_offset(
+                acquisition,
                 context,
                 staging,
                 slot.resource.as_ref(),
@@ -509,7 +565,7 @@ impl ReadbackPipeline {
             )?,
         };
         if converted == 0 {
-            self.map_complete(context, slot_index, destination, metadata)?;
+            self.map_complete(acquisition, context, slot_index, destination, metadata)?;
         }
         Ok(())
     }
@@ -627,7 +683,11 @@ fn slot_ready(context: &ID3D11DeviceContext, slot: &ReadbackSlot) -> CaptureResu
     }
 }
 
-fn wait_for_slot(context: &ID3D11DeviceContext, slot: &ReadbackSlot) -> CaptureResult<()> {
+fn wait_for_slot(
+    acquisition: &Acquisition,
+    context: &ID3D11DeviceContext,
+    slot: &ReadbackSlot,
+) -> CaptureResult<()> {
     if !slot.query_pending {
         return Ok(());
     }
@@ -641,14 +701,15 @@ fn wait_for_slot(context: &ID3D11DeviceContext, slot: &ReadbackSlot) -> CaptureR
         std::hint::spin_loop();
     }
     unsafe { context.Flush() };
-    let deadline = Instant::now() + QUERY_WAIT_TIMEOUT;
+    let deadline = Instant::now() + acquisition.initial_wait(QUERY_WAIT_TIMEOUT);
     while Instant::now() < deadline {
+        acquisition.check()?;
         if query_ready(context, query)? {
             return Ok(());
         }
         std::thread::yield_now();
     }
-    Err(CaptureError::Timeout)
+    Err(acquisition.after_error(CaptureError::Timeout))
 }
 
 fn copy_complete_target(
@@ -782,6 +843,73 @@ fn intersect_with_region(rect: DirtyRect, blit: CaptureBlitRegion) -> Option<Dir
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_readback_retries_a_timed_out_copy_without_another_frame() -> anyhow::Result<()> {
+        use crate::backend::CaptureMode;
+        use snow_d3d11::SharedDevice;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory4};
+
+        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1()? };
+        let device = SharedDevice::create_compute(&unsafe { factory.EnumWarpAdapter()? })?;
+        let context = device.context();
+        let source = device.texture(4, 3, DXGI_FORMAT_B8G8R8A8_UNORM, 0)?;
+        let pixels = [23u8, 61, 107, 255].repeat(12);
+        unsafe {
+            context.UpdateSubresource(source.raw(), 0, None, pixels.as_ptr().cast(), 16, 0);
+        }
+        let mut canonical = super::super::CanonicalSurface::new();
+        canonical.borrow_complete(source.raw(), source.desc(), 123, Instant::now())?;
+        let metadata = canonical.latest().unwrap().clone();
+        let target = ReadbackTarget::Region(CaptureBlitRegion {
+            src_x: 0,
+            src_y: 0,
+            width: 4,
+            height: 3,
+            dst_x: 0,
+            dst_y: 0,
+        });
+        let mut readback = ReadbackPipeline::new();
+        let acquisition = Acquisition::default();
+        readback.ensure_submitted(
+            &acquisition,
+            device.device(),
+            context,
+            source.raw(),
+            source.desc(),
+            None,
+            &metadata,
+            target,
+        )?;
+
+        let timeout = readback.complete_pending_copies(|_| Err(CaptureError::Timeout));
+        let result =
+            super::super::finish_borrowed_capture(CaptureMode::Continuous, timeout, |_| {
+                canonical.invalidate();
+                readback.invalidate_submissions();
+            });
+        assert!(matches!(result, Err(CaptureError::Timeout)));
+        assert!(!readback.complete_pending_copies(|_| Ok(false))?);
+        assert!(canonical.has_baseline());
+        assert!(readback.contains(metadata.epoch, metadata.generation, target));
+
+        let mut frame = Frame::from_rgba8(4, 3, vec![0; pixels.len()])?;
+        let delivery = readback.read_into(
+            &acquisition,
+            context,
+            metadata.epoch,
+            metadata.generation,
+            target,
+            &mut frame,
+            None,
+            false,
+        )?;
+        assert_eq!(delivery.system_relative_time_hns, 123);
+        assert_eq!(frame.as_bytes(), [107, 61, 23, 255].repeat(12));
+        assert!(readback.pending_copies_complete(context)?);
+        Ok(())
+    }
 
     #[test]
     fn region_dirty_rects_are_clipped_and_made_local() {

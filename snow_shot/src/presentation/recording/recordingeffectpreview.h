@@ -1,7 +1,7 @@
 #ifndef SNOW_SHOT_RECORDINGEFFECTPREVIEW_H
 #define SNOW_SHOT_RECORDINGEFFECTPREVIEW_H
 
-#include "snow_draw_engine_qt/snow_canvas_custom_renderer.h"
+#include "snow_draw_qt/snow_canvas_custom_renderer.h"
 #include "recordingeffectssource.h"
 #include <QColor>
 #include <QImage>
@@ -28,14 +28,15 @@ class RecordingEffectPreview final : public QObject, public SnowCanvasCustomRend
                    const QColor& keyboardForeground = QColor(Qt::white), int keyboardSize = 64,
                    const QColor& highlight = QColor(0, 0, 0, 0), bool recordMouseClicks = false,
                    int highlightRadius = 41, uint32_t playbackOverlay = 0,
-                   const QColor& progressBarColor = QColor(22, 119, 255),
+                   const QColor& progressBarColor = QColor(22, 119, 255), int progressBarSize = 12,
                    SnowWebcam* webcam = nullptr, int webcamSize = 150, uint32_t webcamShape = 0,
                    const QPoint& webcamOffset = QPoint(48, 48), bool recordMouseScrolling = false,
                    uint32_t webcamOrientation = 0, bool recordNumberKeys = true,
                    bool recordLettersAndSymbols = true, bool recordControlKeys = true,
                    bool preserveKeyboardShortcuts = true);
     void setEligible(bool eligible);
-    void setStatusPrompts(bool enabled, const QString& format, bool microphone, bool systemAudio);
+    void setStatusPrompts(bool enabled, const QString& format, bool microphone, bool systemAudio,
+                          bool showWithoutPreview = false);
     void stopAndClear(bool present = false);
     void prepareForSessionEnd();
     [[nodiscard]] bool active() const;
@@ -62,6 +63,7 @@ class RecordingEffectPreview final : public QObject, public SnowCanvasCustomRend
     CanvasStatusReadout* m_readout;
     RecordingStatusPrompt* m_statusPrompt;
     bool m_showStatusPrompts = true;
+    bool m_showStatusWithoutPreview = false;
     bool m_previewVisible = false;
     QTimer m_configurationTimer;
     QRect m_capture;
@@ -77,6 +79,7 @@ class RecordingEffectPreview final : public QObject, public SnowCanvasCustomRend
     QColor m_keyboardForeground{Qt::white};
     int m_keyboardSize = 64;
     uint32_t m_playbackOverlay = 0;
+    int m_progressBarSize = 12;
     QColor m_progressBarColor{22, 119, 255};
     std::shared_ptr<RecordingEffectsFrame> m_playbackFrame;
     bool m_playbackDirty = true;

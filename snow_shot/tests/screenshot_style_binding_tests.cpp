@@ -3,12 +3,14 @@
 #include "snow_shot/presentation/screenshottoolpalette.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/settingsadapters.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
+#include "test_require.h"
 #include <QKeyEvent>
 #include <QInputMethodEvent>
 #include "widgets/button.h"
 #include "widgets/input_line_edit.h"
+#include "widgets/input_text_edit.h"
 #include "widgets/popover.h"
 #include "widgets/select.h"
 #include "widgets/slider.h"
@@ -28,19 +30,13 @@
 #include <QToolButton>
 #include <limits>
 #include <memory>
-#include <cstdlib>
-#include <iostream>
 
 void runScreenshotSelectedFilterStyleTests();
 
 namespace {
 using namespace snow_shot::presentation;
-void require(bool condition, const char* message) {
-    if (!condition) {
-        std::cerr << message << std::endl;
-        std::exit(1);
-    }
-}
+using snow_shot::tests::require;
+
 ScreenshotToolPalette::Options options() {
     ScreenshotToolPalette::Options result;
     result.showTextTool = true;
@@ -53,12 +49,14 @@ ScreenshotToolPalette::Options options() {
 }
 class StyleBindingCanvas final : public SnowCanvasWidget {
   public:
+    using SnowCanvasWidget::SnowCanvasWidget;
     int angleAdjustmentConnectionCount() const {
         return receivers(SIGNAL(angleAdjustmentTargetChanged()));
     }
 };
 void styleBindingsReleaseConnectionsForPooledEditors() {
-    StyleBindingCanvas canvas;
+    SnowCanvasRuntime canvasRuntime;
+    StyleBindingCanvas canvas{canvasRuntime};
     ScreenshotToolPalette palette(options());
     const int originalConnections = canvas.angleAdjustmentConnectionCount();
     for (int capture = 0; capture < 160; ++capture) {
@@ -73,7 +71,8 @@ void styleBindingsReleaseConnectionsForPooledEditors() {
 }
 void styleBindingsTolerateEditorDestruction() {
     {
-        SnowCanvasWidget canvas;
+        SnowCanvasRuntime canvasRuntime;
+        SnowCanvasWidget canvas{canvasRuntime};
         auto palette = std::make_unique<ScreenshotToolPalette>(options());
         ScreenshotStyleBinding binding(*palette, canvas, nullptr);
         palette.reset();
@@ -81,14 +80,16 @@ void styleBindingsTolerateEditorDestruction() {
     }
     {
         ScreenshotToolPalette palette(options());
-        auto canvas = std::make_unique<SnowCanvasWidget>();
+        SnowCanvasRuntime canvasRuntime;
+        auto canvas = std::make_unique<SnowCanvasWidget>(canvasRuntime);
         ScreenshotStyleBinding binding(palette, *canvas, nullptr);
         canvas.reset();
         palette.angleValueAdjustmentRequested(1, false);
     }
 }
 struct Editor {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     ScreenshotToolPalette palette{options()};
     ScreenshotStyleBinding binding{palette, canvas, &palette};
     Editor() {
@@ -147,8 +148,10 @@ void boundDraftEditsReachOtherEditorsAndPreserveUneditedFields() {
                               {seqArrow, QJsonObject{{width, 9}, {marker, 2}}}}),
             "seed independent styles with unknown future properties");
     const auto initial = screenshotCanvasToolStyleDefaults();
-    SnowCanvasWidget canvas;
-    SnowCanvasWidget peer;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
+    SnowCanvasRuntime peerRuntime;
+    SnowCanvasWidget peer{peerRuntime};
     ScreenshotToolPalette palette(options());
     ScreenshotToolPalette peerPalette(options());
     ScreenshotStyleBinding binding(palette, canvas, &palette);
@@ -213,7 +216,8 @@ void boundDraftEditsReachOtherEditorsAndPreserveUneditedFields() {
 }
 
 void arrowCreationDefaultsRestoreShaftAndRatio() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     auto defaults = screenshotCanvasToolStyleDefaults();
     defaults.arrow.arrowRatio = 2.7;
     defaults.arrow.arrowOutlineWidth = 8.0;
@@ -1212,6 +1216,17 @@ struct WatermarkEditor {
         return editor;
     }
 
+    void editText(const QString& value) {
+        palette.show();
+        auto* popup = text()->findChild<adqt::widgets::AdPopover*>();
+        require(popup != nullptr, "the watermark text popover should exist");
+        popup->show();
+        auto* editor = popup->contentWidget()->findChild<adqt::widgets::AdTextEdit*>();
+        require(editor != nullptr && popup->isVisible(), "the watermark editor should open");
+        editor->setPlainText(value);
+        popup->hide();
+    }
+
     QLineEdit* templateText() {
         auto* select = palette.findChild<adqt::widgets::AdSelect*>(
             QStringLiteral("screenshotWatermarkTemplateSelect"));
@@ -1232,15 +1247,15 @@ void watermarkContentEditsPersistOnlyCommittedFields() {
     require(settings.setContent({}), "start watermark edits without saved content");
     WatermarkEditor editor;
     editor.activate();
-    editor.text()->setText(QStringLiteral("  版权所有 © 雪  "));
-    const QString text = QStringLiteral("版权所有 © 雪");
-    const QString templateValue = QStringLiteral("  {text} / {YYYY-MM-DD_HH-mm-ss}  ");
-    editor.editTemplate(templateValue);
+    const QString text = QStringLiteral("版权所有 © 雪\n\nSecond line\n");
+    editor.editText(text);
+    const QString templateValue = QStringLiteral("  {text}\n{YYYY-MM-DD_HH-mm-ss}  ");
+    editor.editTemplate(QStringLiteral(R"(  {text}\n{YYYY-MM-DD_HH-mm-ss}  )"));
     require(editor.binding.lastSaveSucceeded() == true &&
                 settings.content() == snow_shot::storage::WatermarkContent{text, templateValue} &&
                 editor.canvas.canvasWatermarkConfig().text == text &&
                 editor.canvas.canvasWatermarkConfig().templateValue == templateValue,
-            "successful editor commits save trimmed text and exact manual template whitespace");
+            "successful editor commits save line breaks and exact template whitespace");
     const auto stored = snow_shot::storage::ApplicationStorage::instance()
                             .configuration()
                             .value(QStringLiteral("drawing/watermark_content"))
@@ -1255,6 +1270,17 @@ void watermarkContentEditsPersistOnlyCommittedFields() {
                 SnowCanvasWatermarkEdit{stale, SnowCanvasWatermarkFontSize}) &&
                 settings.content() == snow_shot::storage::WatermarkContent{text, templateValue},
             "appearance-only commits preserve saved text and template");
+    stale.bold = true;
+    stale.italic = true;
+    stale.horizontalAlign = SnowCanvasTextHorizontalAlign::Right;
+    require(editor.canvas.commitStyleEdit(
+                SnowCanvasWatermarkEdit{stale, SnowCanvasWatermarkBold | SnowCanvasWatermarkItalic |
+                                                   SnowCanvasWatermarkHorizontalAlign}),
+            "save the watermark emphasis and alignment");
+    const auto style = screenshotCanvasToolStyleDefaults().watermark;
+    require(style.bold && style.italic && style.horizontalAlign == stale.horizontalAlign &&
+                settings.content() == snow_shot::storage::WatermarkContent{text, templateValue},
+            "watermark formatting should round-trip through creation preferences");
     stale.text = QStringLiteral("Updated");
     require(
         editor.canvas.commitStyleEdit(SnowCanvasWatermarkEdit{stale, SnowCanvasWatermarkText}) &&
@@ -1269,7 +1295,7 @@ void watermarkContentEditsPersistOnlyCommittedFields() {
                 plain.canvas.canvasWatermarkConfig().templateValue.isEmpty() &&
                 !plain.canvas.canvasWatermarkConfig().templateApplicationTime.has_value(),
             "plain text restores without a template or application time");
-    plain.text()->clear();
+    plain.editText({});
     require(settings.content() == snow_shot::storage::WatermarkContent{},
             "clearing text persists empty content");
     plain.reopen();
@@ -1391,7 +1417,7 @@ void rejectedWatermarkRestorationCanRetryWithoutSaving() {
         editor.palette.setWatermarkConfig(editor.canvas.canvasWatermarkConfig());
         return false;
     });
-    editor.text()->setText(QStringLiteral("Rejected"));
+    editor.editText(QStringLiteral("Rejected"));
     require(editor.canvas.canvasWatermarkConfig() == applied && settings.content() == saved &&
                 editor.text()->text() == applied.text,
             "rejected text edits preserve the document, saved content, and synchronized editor");
@@ -1622,7 +1648,8 @@ void runScreenshotSequenceNumberRestartTests() {
 }
 
 void runScreenshotStylePersistenceFailureTest() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     ScreenshotToolPalette palette(options());
     ScreenshotStyleBinding binding(palette, canvas, &palette, {},
                                    [](const SnowCanvasStyleEdit&) { return false; });
@@ -1717,7 +1744,7 @@ void runAngleStyleBindingTests() {
             "momentum consumes without changing discrete angle values");
     palette.angleValueAdjustmentRequested(-1, true);
     require(label() == QStringLiteral("92.0°"), "palette angle wheel signal reaches the canvas");
-    auto selected = canvas.canvasAngleStyle();
+    auto selected = canvas.canvasStyleToolbarState().angleStyle;
     selected.strokeWidth = 7;
     selected.unit = SnowCanvasAngleUnit::Radians;
     const auto properties = static_cast<quint32>(SnowCanvasAngleStyleProperty::StrokeWidth) |
@@ -1733,7 +1760,7 @@ void runAngleStyleBindingTests() {
     require(palette.creationStyleDefaults() == expectedDefaults,
             "selected angle styling preserves untouched properties and other tool defaults");
     require(canvas.resetEditingState() && canvas.setCanvasTool(SnowCanvasTool::Angle) &&
-                canvas.canvasAngleStyle() == expectedDefaults.angle,
+                canvas.canvasStyleToolbarState().angleStyle == expectedDefaults.angle,
             "selected styling updates future angle creation defaults property by property");
     selected = defaults.angle;
     selected.strokeWidth = 4;
@@ -1773,7 +1800,6 @@ void runBracketStyleBindingTests() {
     SnowCanvasRuntime runtime;
     SnowCanvasWidget canvas(runtime);
     canvas.resize(400, 300);
-    canvas.setWheelZoomEnabled(false);
     auto defaults = screenshotCanvasToolStyleDefaults();
     defaults.bracket.strokeWidth = 5;
     auto settings = options();
@@ -1797,7 +1823,7 @@ void runBracketStyleBindingTests() {
     changed.strokeWidth = 7;
     require(canvas.commitStyleEdit(SnowCanvasBracketStyleEdit{changed, 2}) && saves == 1 &&
                 palette.creationStyleDefaults().bracket == changed &&
-                canvas.canvasBracketStyle() == changed,
+                canvas.canvasStyleToolbarState().bracketStyle == changed,
             "shared host binding applies and persists bracket style patches once");
     require(palette.creationStyleDefaults() != defaults,
             "style default equality detects independent bracket appearance changes");
@@ -1811,7 +1837,8 @@ void runBracketStyleBindingTests() {
     };
     const auto camera = canvas.canvasToViewTransform();
     const auto beforeWidth = canvas.canvasStyleToolbarState();
-    require(hostWheel(0, 120) && canvas.canvasBracketStyle().strokeWidth == 8 && saves == 2,
+    require(hostWheel(0, 120) && canvas.canvasStyleToolbarState().bracketStyle.strokeWidth == 8 &&
+                saves == 2,
             "canvas wheel routes bracket width through the shared style binding once");
     require(canvas.canvasStyleToolbarState() != beforeWidth,
             "toolbar state equality detects bracket appearance changes");
@@ -1819,11 +1846,12 @@ void runBracketStyleBindingTests() {
     mixedWidth.bracketStyleMixed =
         static_cast<quint32>(SnowCanvasBracketStyleProperty::StrokeWidth);
     require(mixedWidth != beforeWidth, "toolbar state equality detects mixed bracket properties");
-    require(hostWheel(-1, 120) && canvas.canvasBracketStyle().strokeWidth == 7 && saves == 3,
+    require(hostWheel(-1, 120) && canvas.canvasStyleToolbarState().bracketStyle.strokeWidth == 7 &&
+                saves == 3,
             "precise bracket wheel direction takes precedence over angle delta");
     for (const auto modifiers : {Qt::ControlModifier, Qt::ShiftModifier, Qt::AltModifier})
-        require(!hostWheel(0, 120, modifiers) && canvas.canvasBracketStyle().strokeWidth == 7 &&
-                    saves == 3,
+        require(!hostWheel(0, 120, modifiers) &&
+                    canvas.canvasStyleToolbarState().bracketStyle.strokeWidth == 7 && saves == 3,
                 "modified host wheels leave bracket style unchanged");
     require(canvas.canvasToViewTransform() == camera,
             "bracket style wheels leave the camera unchanged");
@@ -1835,24 +1863,38 @@ void runBracketStyleBindingTests() {
     mouse(canvas, QEvent::MouseButtonRelease, {180, 250});
     require(canvas.canvasStyleToolbarState().source ==
                     SnowCanvasStyleToolbarSource::SelectedBracket &&
-                canvas.canvasBracketStyle().strokeWidth == 8,
+                canvas.canvasStyleToolbarState().bracketStyle.strokeWidth == 8,
             "bracket commits with the preview's updated width");
-    require(hostWheel(0, -120) && canvas.canvasBracketStyle().strokeWidth == 7,
+    require(hostWheel(0, -120) && canvas.canvasStyleToolbarState().bracketStyle.strokeWidth == 7,
             "shared host wheel edits the selected bracket");
-    require(canvas.undo() && canvas.canvasBracketStyle().strokeWidth == 8 && canvas.redo() &&
-                canvas.canvasBracketStyle().strokeWidth == 7,
+    require(canvas.undo() && canvas.canvasStyleToolbarState().bracketStyle.strokeWidth == 8 &&
+                canvas.redo() && canvas.canvasStyleToolbarState().bracketStyle.strokeWidth == 7,
             "selected bracket wheel styling undoes and redoes atomically");
     for (const double limit : {1.0, 72.0}) {
-        auto style = canvas.canvasBracketStyle();
+        auto style = canvas.canvasStyleToolbarState().bracketStyle;
         style.strokeWidth = limit;
         require(canvas.commitStyleEdit(
                     SnowCanvasBracketStyleEdit{style, 2, SnowCanvasStyleEditTarget::Selection}),
                 "prepare selected bracket width boundary");
         const int before = saves;
         require(hostWheel(0, limit == 1 ? -120 : 120) && saves == before &&
-                    canvas.canvasBracketStyle().strokeWidth == limit,
+                    canvas.canvasStyleToolbarState().bracketStyle.strokeWidth == limit,
                 "bracket boundary wheel is consumed without duplicate edits or saves");
     }
+
+    auto mark = canvas.canvasStyleToolbarState().bracketStyle;
+    mark.symbolType = SnowCanvasSymbolType::CheckMark;
+    require(canvas.commitStyleEdit(
+                SnowCanvasBracketStyleEdit{mark, 4, SnowCanvasStyleEditTarget::Selection}),
+            "convert the selected bracket to a check mark");
+    const auto markWidth = canvas.canvasStyleToolbarState().bracketStyle.symbolWidth;
+    const int previousSaves = saves;
+    require(hostWheel(0, 120) &&
+                canvas.canvasStyleToolbarState().bracketStyle.symbolWidth == markWidth + 1 &&
+                canvas.canvasStyleToolbarState().bracketStyle.strokeWidth == mark.strokeWidth &&
+                palette.creationStyleDefaults().bracket.symbolWidth == markWidth + 1 &&
+                saves == previousSaves + 1,
+            "a host wheel updates selected and future mark widths once");
 
     require(canvas.setCanvasTool(SnowCanvasTool::Select), "select bracket opacity");
     palette.setActiveTool(ScreenshotToolPalette::Tool::Select);

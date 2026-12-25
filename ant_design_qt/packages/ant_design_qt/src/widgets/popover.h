@@ -109,9 +109,13 @@ class AdPopover final : public QObject, private detail::OverlayPopupControllerDe
   bool isVisible() const;
   void setVisible(bool value);
   void show();
+  // Opens a hover-triggered automatic popover immediately and uses its hover close delay.
+  void showForHover();
   void hide();
   void toggle();
   void preparePopup();
+  // Discard the surface and factory-created content while keeping its configuration.
+  void releasePopupResources();
 
   // Borrowed surface; null until preparation/opening. Does not create native resources.
   QWidget* surfaceWidget() const { return popupSurface_; }
@@ -152,6 +156,7 @@ class AdPopover final : public QObject, private detail::OverlayPopupControllerDe
 
   int hoverCloseDelayMs() const { return hoverCloseDelayMs_; }
   void setHoverCloseDelayMs(int value);
+  void setHoverCloseHeld(bool held);
 
   bool isEnabled() const { return enabled_; }
   void setEnabled(bool value);
@@ -384,6 +389,8 @@ class AdPopover final : public QObject, private detail::OverlayPopupControllerDe
   ContentFactory contentFactory_;
   FactoryContentLifetime factoryContentLifetime_ = FactoryContentLifetime::Retained;
   bool updatingFactoryContent_ = false;
+  bool releasingPopupResources_ = false;
+  quint64 popupReleaseGeneration_ = 0;
   bool contentCreatedByFactory_ = false;
 
   QPointer<QWidget> popupSurface_;

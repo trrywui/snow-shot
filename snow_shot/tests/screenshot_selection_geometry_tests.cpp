@@ -403,9 +403,11 @@ void interactionRevisionTracksSelectionReentryAndGestureBoundaries() {
             "entering initial smart selection must invalidate selection browsing");
     revision = interaction.selectionModeRevision();
     interaction.confirmSelection();
-    interaction.applySelectionParams();
     interaction.setMoveTool(true, false);
     interaction.setCanvasTool(ScreenshotActiveTool::Shape);
+    interaction.confirmSelection();
+    require(interaction.editing() && interaction.activeTool() == ScreenshotActiveTool::Shape,
+            "confirming new selection geometry must preserve the active editor");
     require(interaction.selectionModeRevision() == revision,
             "history confirmation and drawing-tool changes must preserve selection browsing");
     require(!interaction.enterSelectionDrag(ScreenshotSelectionDragMode::None) &&
@@ -420,8 +422,10 @@ void interactionRevisionTracksSelectionReentryAndGestureBoundaries() {
             "rebasing an active selection gesture must retain its revision");
     interaction.finishDrag();
     interaction.confirmSelection();
-    require(interaction.selectionModeRevision() == revision,
-            "finishing and confirming selection edits must preserve their revision");
+    require(interaction.selectionModeRevision() == revision && interaction.editing() &&
+                interaction.activeTool() == ScreenshotActiveTool::Shape,
+            "finishing and confirming selection edits must restore the editor and preserve its "
+            "revision");
     interaction.returnToSelectionMode(true);
     require(interaction.selectionModeRevision() > revision,
             "returning to smart framing must invalidate browsing without a geometry change");
@@ -577,9 +581,9 @@ void changedAspectRatioResizeTracksDrivenAxis() {
     }
 
     using Preset = ScreenshotSelectionAspectRatioPreset;
-    for (const auto preset :
-         {Preset::Square, Preset::Landscape3x2, Preset::Landscape4x3, Preset::Landscape16x9,
-          Preset::Portrait2x3, Preset::Portrait3x4, Preset::Portrait9x16}) {
+    for (const auto preset : {Preset::Square, Preset::Landscape3x2, Preset::Landscape4x3,
+                              Preset::Landscape16x9, Preset::Landscape16x10, Preset::Portrait2x3,
+                              Preset::Portrait3x4, Preset::Portrait9x16, Preset::Portrait10x16}) {
         const qreal ratio = screenshotSelectionAspectRatioHeightOverWidth(preset);
         const QRectF resized = draggedScreenshotSelectionRect(
             ScreenshotSelectionDragMode::BottomRight, origin, QPointF(450, 400), QPointF(440, 450),
@@ -641,9 +645,9 @@ void persistedAspectRatioLockConstrainsNewMarquee() {
 
 void aspectRatioPresetsPreserveWidthAndExactGeometry() {
     using Preset = ScreenshotSelectionAspectRatioPreset;
-    const Preset presets[] = {Preset::Square,        Preset::Landscape3x2, Preset::Landscape4x3,
-                              Preset::Landscape16x9, Preset::Portrait2x3,  Preset::Portrait3x4,
-                              Preset::Portrait9x16};
+    const Preset presets[] = {Preset::Square,        Preset::Landscape3x2,   Preset::Landscape4x3,
+                              Preset::Landscape16x9, Preset::Landscape16x10, Preset::Portrait2x3,
+                              Preset::Portrait3x4,   Preset::Portrait9x16,   Preset::Portrait10x16};
     const QRectF bounds(0, 0, 1000, 1000);
     for (const Preset preset : presets) {
         require(screenshotSelectionAspectRatioPresetFromId(
@@ -690,12 +694,16 @@ void closestAspectRatioPresetUsesUnconstrainedRectangle() {
                     Preset::Landscape4x3 &&
                 screenshotSelectionClosestAspectRatioPreset(QRectF(0, 0, 170, 100)) ==
                     Preset::Landscape16x9 &&
+                screenshotSelectionClosestAspectRatioPreset(QRectF(0, 0, 160, 100)) ==
+                    Preset::Landscape16x10 &&
                 screenshotSelectionClosestAspectRatioPreset(QRectF(0, 0, 100, 150)) ==
                     Preset::Portrait2x3 &&
                 screenshotSelectionClosestAspectRatioPreset(QRectF(0, 0, 75, 100)) ==
                     Preset::Portrait3x4 &&
                 screenshotSelectionClosestAspectRatioPreset(QRectF(0, 0, 100, 170)) ==
-                    Preset::Portrait9x16,
+                    Preset::Portrait9x16 &&
+                screenshotSelectionClosestAspectRatioPreset(QRectF(0, 0, 100, 160)) ==
+                    Preset::Portrait10x16,
             "closest preset must cover every landscape and portrait ratio");
     require(screenshotSelectionClosestAspectRatioPreset(QRectF(0, 0, 7, 8)) == Preset::Square,
             "equal distances must prefer the toolbar's first preset");
@@ -1246,11 +1254,13 @@ void globalMouseDesktopPointsMapAcrossMixedScaleDisplays() {
                 canvasPoint,
             "global drag mapping must invert display presentation without quantizing the pointer");
     snow_shot::capture_detail::ScrollingSelectionMovement movement;
-    require(movement.begin(ScreenshotScrollingRecognitionMode::Horizontal,
-                           ScreenshotScrollingRecognitionMode::Horizontal,
-                           QRect(199, 199, 600, 400), begin),
-            "begin mixed-DPI scrolling movement");
-    require(movement.update(finish, QRect(0, 0, 4320, 1800)) == QRect(2700, 199, 600, 400),
+    require(
+        movement.begin(ScreenshotScrollingRecognitionMode::Horizontal,
+                       ScreenshotScrollingRecognitionMode::Horizontal, QRect(199, 199, 600, 400),
+                       geometry.canvasPositionForLogicalPoint(displays, QPointF(-1100.5, -100.5))),
+        "begin mixed-DPI scrolling movement");
+    require(movement.update(geometry.canvasPositionForLogicalPoint(displays, QPoint(300, 200)),
+                            QRect(0, 0, 4320, 1800)) == QRect(2700, 199, 600, 400),
             "scrolling movement must cross mixed-DPI displays without scaling or off-axis drift");
     ScreenshotDisplaySession empty;
     require(geometry.physicalPositionForLogicalPoint(empty, QPoint(-10, 20)) == QPoint(-10, 20),
@@ -1488,6 +1498,48 @@ void toolbarAtDisplaySeamStaysOutsideTheSelection() {
     }
 }
 
+void screenshotToolbarInsetsRightAndBottomOnlyInFallback() {
+    constexpr int gap = 4;
+    const ScreenshotGeometryMapper geometry;
+    CapturedDisplayModel display;
+    display.active = true;
+    display.logicalRect = QRect(-1200, -900, 1200, 900);
+    display.canvasRect = QRect(0, 0, 1800, 1350);
+    const QRect& bounds = display.logicalRect;
+    ScreenshotToolbarPlacementSnapshot toolbar;
+    toolbar.bottom = {QRect(100, 0, 200, 40), QRect(0, 44, 300, 36), QRect(0, 0, 300, 80)};
+    toolbar.top = {QRect(100, 40, 200, 40), QRect(0, 0, 300, 36), QRect(0, 0, 300, 80)};
+
+    const auto place = [&](const QRect& selection) {
+        ScreenshotToolbarPresentationState state;
+        state.selectionPixels = selection;
+        state.selectionCanvas = selection;
+        return snow_shot::presentation::screenshotToolbarPlacement(state, geometry, &display,
+                                                                   toolbar, bounds, gap);
+    };
+
+    for (const auto& [selectionWidth, expectedRightGap] :
+         {std::pair{1800, gap}, std::pair{1794, gap}, std::pair{1785, 9}}) {
+        const auto placement = place(QRect(0, 0, selectionWidth, 1350));
+        const QRect occupied =
+            toolbar.bottom.occupiedContentRect.translated(placement.contentPosition);
+        require(!placement.usesTopRightPlacement && bounds.contains(occupied),
+                "fallback must use the bottom layout and keep both toolbar rows on the display");
+        require(bounds.right() - occupied.right() == expectedRightGap &&
+                    bounds.bottom() - occupied.bottom() == gap,
+                "fallback must apply the logical margin independently to both occupied edges");
+    }
+
+    const auto below = place(QRect(0, 150, 1800, 300));
+    const auto above = place(QRect(0, 1200, 1800, 150));
+    require(!below.usesTopRightPlacement && above.usesTopRightPlacement &&
+                toolbar.bottom.occupiedContentRect.translated(below.contentPosition).right() ==
+                    bounds.right() &&
+                toolbar.top.occupiedContentRect.translated(above.contentPosition).right() ==
+                    bounds.right(),
+            "fitting bottom and top anchors must keep their original display-edge positions");
+}
+
 void logicalPinSelectionUsesDesktopBounds() {
     ScreenshotDisplaySession displays;
     for (const auto& entry :
@@ -1511,8 +1563,8 @@ void logicalPinSelectionUsesDesktopBounds() {
         const QRect selection = desktop.translated(-geometry.canvasOrigin());
         for (const int padding : {0, 7}) {
             const QSize surfaceSize = selection.size() + QSize(padding * 2, padding * 2);
-            const auto placement =
-                geometry.pinnedImagePlacement(displays, selection, surfaceSize, padding);
+            const auto placement = geometry.pinnedImagePlacement(displays, selection, surfaceSize,
+                                                                 QPoint(padding, padding));
             require(placement.valid &&
                         placement.geometry.nativeGeometry ==
                             desktop.adjusted(-padding, -padding, padding, padding) &&
@@ -1548,8 +1600,12 @@ placeHistoryPin(ScreenshotDisplaySession& displays,
                 const char* message) {
     ScreenshotGeometryMapper geometry;
     geometry.rebuild(displays);
-    const ScreenshotResultStyle style{record.selection.cornerRadius, record.selection.shadowWidth,
-                                      record.selection.shadowColor};
+    ScreenshotResultStyle style{record.selection.cornerRadius, record.selection.shadowWidth,
+                                record.selection.shadowColor};
+    style.borderType = record.selection.borderType;
+    style.borderWidth = record.selection.borderWidth;
+    style.shadowOffset = record.selection.shadowOffset;
+    style.borderOffset = record.selection.borderOffset;
     auto captured = record;
     captured.desktopGeometry = snow_shot::storage::CaptureHistoryDesktopGeometry{
         geometry.canvasOrigin(), displays.displayAt(0).canvasUsesPoints};
@@ -1558,9 +1614,8 @@ placeHistoryPin(ScreenshotDisplaySession& displays,
     const auto live = screenshotSelectionPinRequest(displays, geometry, selection, style);
     const auto layout = ScreenshotResultCompositor::layoutForContent(selection.size(), style);
     const auto expected = geometry.pinnedImagePlacement(
-        displays, selection, layout.outputRect.size(), layout.effectInsets.left());
-    const int padding = layout.effectInsets.left();
-    const QRectF expectedSurface = QRectF(selection).adjusted(-padding, -padding, padding, padding);
+        displays, selection, layout.outputRect.size(), layout.contentRect.topLeft());
+    const QRectF expectedSurface = QRectF(selection).marginsAdded(layout.effectInsets);
     require(layout.isValid() && expected.valid &&
                 actual.geometry.nativeGeometry == live.geometry.nativeGeometry &&
                 actual.geometry.canvasSourceRect == live.geometry.canvasSourceRect &&
@@ -1664,6 +1719,20 @@ void historyPinMatchesScreenshotSelectionPlacement() {
         require(shadowed.geometry.nativeGeometry == QRect(32, 42, 216, 116) &&
                     shadowed.initialWindowSize == QSize(216, 116),
                 "shadow padding must expand the history pin the same way as a screenshot pin");
+        auto shifted = historyRecord(QRect(40, 50, 200, 100), QSize(216, 111), 4);
+        shifted.selection.shadowOffset = QPoint(12, -7);
+        shifted.selection.borderOffset = QPoint(-15, 8);
+        const auto shadowPin = placeHistoryPin(displays, shifted, shifted.selection.rectangle,
+                                               "history pins retain asymmetric shadow padding");
+        require(shadowPin.geometry.nativeGeometry == QRect(40, 39, 216, 111),
+                "the pin's origin subtracts the leading insets only");
+        shifted.selection.borderType = ScreenshotSelectionBorderType::Border;
+        shifted.selection.borderWidth = 3;
+        shifted.result = snow_shot::storage::CaptureHistoryResultRecord{QSize(218, 111), 1};
+        const auto borderPin = placeHistoryPin(displays, shifted, shifted.selection.rectangle,
+                                               "a border pin ignores the stored shadow offset");
+        require(borderPin.geometry.nativeGeometry == QRect(22, 50, 218, 111),
+                "a shifted border must not move the selected desktop pixels");
     }
     {
         ScreenshotDisplaySession displays;
@@ -2050,6 +2119,7 @@ int main() {
     logicalPinSelectionUsesDesktopBounds();
     shadowWidthPreservesSelectionAndToolbarPlacement();
     toolbarAtDisplaySeamStaysOutsideTheSelection();
+    screenshotToolbarInsetsRightAndBottomOnlyInFallback();
     lockedAspectRatioAppliesToEveryResizeHandle();
     lockedResizeStaysInsideBoundsWithoutDistorting();
     lockedResizeAllowsFlippingAcrossOppositeEdges();

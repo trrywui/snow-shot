@@ -6,14 +6,18 @@
 #include "snow_shot/presentation/components/icons/snowshoticons.h"
 #include "snow_shot/storage/settingsadapters.h"
 #include "snow_shot/storage/floatingtoolbarsettings.h"
+#include "snow_shot/storage/imageeditingtoolbarsettings.h"
+#include "snow_shot/presentation/imageeditingmode.h"
 #include "antd_icons.h"
 
+#include <QAnyStringView>
 #include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QVector>
 
 #include <algorithm>
+#include <optional>
 
 namespace snow_shot::presentation::toolbar_layout {
 
@@ -70,6 +74,10 @@ enum class Icon {
     ImageStitching,
     ImageSplitting,
     ImageEditing,
+    CropRows,
+    CropColumns,
+    ExpandRows,
+    ExpandColumns,
     Select,
     Shape,
     Arrow,
@@ -151,7 +159,7 @@ struct EditorDescriptor {
         {Item::Angle, "angle",
          QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Angle annotation"), Icon::Angle},
         {Item::Bracket, "bracket",
-         QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Bracket annotation"),
+         QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Symbol annotation"),
          Icon::Bracket},
         {Item::Line, "line", QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Line"),
          Icon::Line},
@@ -168,7 +176,7 @@ struct EditorDescriptor {
         {Item::SequenceNumber, "serial-number",
          QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Sequence number"),
          Icon::SequenceNumber},
-        {Item::Filter, "filter", QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Filter"),
+        {Item::Filter, "filter", QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Mosaic"),
          Icon::Filter},
         {Item::Eraser, "eraser", QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Eraser"),
          Icon::Eraser},
@@ -205,6 +213,33 @@ struct EditorDescriptor {
     result.append({QStringLiteral("separator"), QStringLiteral("undo"), QStringLiteral("redo")});
     result.insert(1, QStringLiteral("select-separator"));
     return result;
+}
+
+struct ImageEditingStripTool {
+    ImageEditingMode mode;
+    const char* id;
+    const char* objectName;
+    const char* label;
+    Icon icon;
+};
+
+inline constexpr ImageEditingStripTool imageEditingStripTools[]{
+    {ImageEditingMode::CropRows, "crop-rows", "imageEditingCropRows",
+     QT_TRANSLATE_NOOP("ScreenshotToolPalette", "Vertical crop"), Icon::CropRows},
+    {ImageEditingMode::CropColumns, "crop-columns", "imageEditingCropColumns",
+     QT_TRANSLATE_NOOP("ScreenshotToolPalette", "Horizontal crop"), Icon::CropColumns},
+    {ImageEditingMode::ExpandRows, "expand-rows", "imageEditingExpandRows",
+     QT_TRANSLATE_NOOP("ScreenshotToolPalette", "Vertical expansion"), Icon::ExpandRows},
+    {ImageEditingMode::ExpandColumns, "expand-columns", "imageEditingExpandColumns",
+     QT_TRANSLATE_NOOP("ScreenshotToolPalette", "Horizontal expansion"), Icon::ExpandColumns},
+};
+
+[[nodiscard]] inline std::optional<std::size_t> imageEditingStripIndex(QAnyStringView id) {
+    for (std::size_t i = 0; i < std::size(imageEditingStripTools); ++i) {
+        if (id == QLatin1String(imageEditingStripTools[i].id))
+            return i;
+    }
+    return std::nullopt;
 }
 
 [[nodiscard]] inline const QVector<EditorDescriptor>& actionDescriptors() {
@@ -260,6 +295,9 @@ struct EditorDescriptor {
             {"save-as-file", "ScreenshotToolbarEditorSettingsWidget",
              QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget", "Save as file"),
              Icon::SaveAsFile},
+            {"image-editing", "ScreenshotToolbarEditorSettingsWidget",
+             QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget", "Image editing"),
+             Icon::ImageEditing},
             {"copy", "PinnedToolbarEditorSettingsWidget",
              QT_TRANSLATE_NOOP("PinnedToolbarEditorSettingsWidget", "Copy to clipboard"),
              Icon::Copy},
@@ -269,6 +307,8 @@ struct EditorDescriptor {
              QT_TRANSLATE_NOOP("ScreenshotToolbarEditorSettingsWidget", "Cancel screenshot"),
              Icon::Cancel},
         };
+        for (const auto& strip : imageEditingStripTools)
+            result.push_back({strip.id, "ScreenshotToolPalette", strip.label, strip.icon});
         result.removeIf([](const EditorDescriptor& descriptor) {
             return !app::editionActionToolAvailable(QString::fromLatin1(descriptor.id));
         });
@@ -370,9 +410,10 @@ editorDescriptors(storage::ScreenshotToolbarLayoutKind kind) {
                 id == QStringLiteral("convert-to-html") ||
                 id == QStringLiteral("text-recognition") ||
                 id == QStringLiteral("text-translation") || id == QStringLiteral("save-as-file") ||
-                id == QStringLiteral("quick-save") || id == QStringLiteral("upload-to-cloud") ||
-                id == QStringLiteral("print") || id == QStringLiteral("airdrop") ||
-                id == QStringLiteral("copy") || id == QStringLiteral("confirm")) {
+                id == QStringLiteral("image-editing") || id == QStringLiteral("quick-save") ||
+                id == QStringLiteral("upload-to-cloud") || id == QStringLiteral("print") ||
+                id == QStringLiteral("airdrop") || id == QStringLiteral("copy") ||
+                id == QStringLiteral("confirm")) {
                 result.push_back(descriptor);
             }
         }
@@ -386,11 +427,20 @@ editorDescriptors(storage::ScreenshotToolbarLayoutKind kind) {
              Icon::Separator});
         return result;
     }
-    if (kind == storage::ScreenshotToolbarLayoutKind::ActionTools) {
+    if (kind == storage::ScreenshotToolbarLayoutKind::ActionTools ||
+        kind == storage::ScreenshotToolbarLayoutKind::ImageEditingActionTools) {
         auto result = actionDescriptors();
-        result.removeIf([](const EditorDescriptor& descriptor) {
-            return QLatin1String(descriptor.id) == QLatin1String("confirm");
-        });
+        if (kind == storage::ScreenshotToolbarLayoutKind::ImageEditingActionTools) {
+            const auto ids = storage::imageEditingToolbarItemIds();
+            result.removeIf([&ids](const EditorDescriptor& descriptor) {
+                return !ids.contains(QLatin1String(descriptor.id));
+            });
+        } else {
+            result.removeIf([](const EditorDescriptor& descriptor) {
+                return QLatin1String(descriptor.id) == QLatin1String("confirm") ||
+                       imageEditingStripIndex(QLatin1String(descriptor.id)).has_value();
+            });
+        }
         result.push_back(
             {"separator", "DrawingToolbarEditorSettingsWidget",
              QT_TRANSLATE_NOOP("DrawingToolbarEditorSettingsWidget", "Separator component"),
@@ -450,8 +500,9 @@ editorDescriptors(storage::ScreenshotToolbarLayoutKind kind) {
         {QStringLiteral("text-recognition")},
         {QStringLiteral("text-translation")},
         {QStringLiteral("scrolling-screenshot")},
-        {QStringLiteral("upload-to-cloud"), QStringLiteral("airdrop"), QStringLiteral("print"),
-         QStringLiteral("quick-save"), QStringLiteral("save-as-file")},
+        {QStringLiteral("image-editing"), QStringLiteral("upload-to-cloud"),
+         QStringLiteral("airdrop"), QStringLiteral("print"), QStringLiteral("quick-save"),
+         QStringLiteral("save-as-file")},
         {QStringLiteral("separator")},
         {QStringLiteral("cancel")},
         {QStringLiteral("copy")},
@@ -468,6 +519,8 @@ defaultPositions(storage::ScreenshotToolbarLayoutKind kind) {
         }
         return positions;
     }
+    if (kind == storage::ScreenshotToolbarLayoutKind::ImageEditingActionTools)
+        return storage::defaultImageEditingToolbarLayout().positions;
     if (kind == storage::ScreenshotToolbarLayoutKind::FloatingTools)
         return storage::defaultFloatingToolbarLayout().positions;
     if (kind == storage::ScreenshotToolbarLayoutKind::PinnedActionTools) {
@@ -478,8 +531,9 @@ defaultPositions(storage::ScreenshotToolbarLayoutKind kind) {
             {QStringLiteral("text-recognition")},
             {QStringLiteral("text-translation")},
             {QStringLiteral("separator")},
-            {QStringLiteral("upload-to-cloud"), QStringLiteral("airdrop"), QStringLiteral("print"),
-             QStringLiteral("quick-save"), QStringLiteral("save-as-file")},
+            {QStringLiteral("image-editing"), QStringLiteral("upload-to-cloud"),
+             QStringLiteral("airdrop"), QStringLiteral("print"), QStringLiteral("quick-save"),
+             QStringLiteral("save-as-file")},
             {QStringLiteral("copy")},
             {QStringLiteral("confirm-separator")},
             {QStringLiteral("confirm")},
@@ -646,6 +700,23 @@ normalizedLayout(const storage::ScreenshotToolbarLayout& input, const QStringLis
             hidden.contains(QStringLiteral("save-as-file"))) {
             result.hidden.push_back(QStringLiteral("airdrop"));
             hidden.insert(QStringLiteral("airdrop"));
+        }
+    }
+    const QString imageEditing = QStringLiteral("image-editing");
+    const QString saveAsFile = QStringLiteral("save-as-file");
+    if (known.contains(imageEditing) && !positioned.contains(imageEditing) &&
+        !hidden.contains(imageEditing)) {
+        for (QStringList& position : result.positions) {
+            if (position.contains(saveAsFile)) {
+                // The popover displays the saved stack in reverse.
+                position.prepend(imageEditing);
+                positioned.insert(imageEditing);
+                break;
+            }
+        }
+        if (hidden.contains(saveAsFile)) {
+            result.hidden.push_back(imageEditing);
+            hidden.insert(imageEditing);
         }
     }
     if (migrateScreenshotLayout && !result.positions.isEmpty() &&
@@ -845,17 +916,20 @@ normalizedLayout(const storage::ScreenshotToolbarLayout& input,
         return normalizedLayout(input, defaultOrder(kind), defaultPositions(kind), false, false,
                                 {QStringLiteral("duration")});
     }
-    if (kind == storage::ScreenshotToolbarLayoutKind::FloatingTools) {
+    if (kind == storage::ScreenshotToolbarLayoutKind::FloatingTools ||
+        kind == storage::ScreenshotToolbarLayoutKind::ImageEditingActionTools) {
+        const auto defaults = kind == storage::ScreenshotToolbarLayoutKind::FloatingTools
+                                  ? storage::defaultFloatingToolbarLayout()
+                                  : storage::defaultImageEditingToolbarLayout();
         auto candidate = input;
-        for (const auto& id : storage::defaultFloatingToolbarLayout().hidden) {
+        for (const auto& id : defaults.hidden) {
             const bool positioned =
                 std::any_of(candidate.positions.cbegin(), candidate.positions.cend(),
                             [&id](const QStringList& position) { return position.contains(id); });
             if (!positioned && !candidate.hidden.contains(id))
                 candidate.hidden.append(id);
         }
-        return normalizedLayout(candidate, defaultOrder(kind), defaultPositions(kind), false,
-                                false);
+        return normalizedLayout(candidate, defaultOrder(kind), defaults.positions, false, false);
     }
     return normalizedLayout(input, defaultOrder(kind), defaultPositions(kind),
                             kind == storage::ScreenshotToolbarLayoutKind::ActionTools);
@@ -1000,6 +1074,14 @@ moveItemToHidden(const storage::ScreenshotToolbarLayout& input,
         return custom::ImageSplitting();
     case Icon::ImageEditing:
         return custom::ImageEditing();
+    case Icon::CropRows:
+        return custom::CropVertical();
+    case Icon::CropColumns:
+        return custom::CropHorizontal();
+    case Icon::ExpandRows:
+        return custom::ExpandVertical();
+    case Icon::ExpandColumns:
+        return custom::ExpandHorizontal();
     case Icon::Select:
         return custom::ToolSelect();
     case Icon::Shape:
@@ -1041,7 +1123,7 @@ moveItemToHidden(const storage::ScreenshotToolbarLayout& input,
     case Icon::Separator:
         return {};
     case Icon::BarcodeRecognition:
-        return custom::ScanQrcode();
+        return adqt::icons::antd::outlined::Qrcode();
     case Icon::DocumentRecognition:
         return custom::DocumentRecognition();
     case Icon::TableRecognition:
@@ -1061,7 +1143,7 @@ moveItemToHidden(const storage::ScreenshotToolbarLayout& input,
     case Icon::TextRecognition:
         return custom::TextRecognition();
     case Icon::TextTranslation:
-        return custom::OcrTranslate();
+        return adqt::icons::antd::outlined::Translation();
     case Icon::ScrollingScreenshot:
         return custom::ScrollingScreenshot();
     case Icon::QuickSave:

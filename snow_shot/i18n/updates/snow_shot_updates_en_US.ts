@@ -554,8 +554,8 @@
             <translation>Could not update the application. Please try again</translation>
         </message>
         <message>
-            <source>This build uses manual updates. Download new versions from https://github.com/trrywui/snow-shot/releases.</source>
-            <translation>This build uses manual updates. Download new versions from https://github.com/trrywui/snow-shot/releases.</translation>
+            <source>This build uses manual updates. Download new versions from https://github.com/trrywui/snow-shot/releases</source>
+            <translation>This build uses manual updates. Download new versions from https://github.com/trrywui/snow-shot/releases</translation>
         </message>
     </context>
 </TS>

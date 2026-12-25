@@ -25,6 +25,7 @@ std::atomic<int> activeStreams{0};
 std::atomic<int> createdStreams{0};
 std::atomic<int> liveFrames{0};
 std::atomic<bool> captureFails{false};
+std::atomic<SnowCaptureErrorStatus> captureErrorStatus{SNOW_CAPTURE_ERROR_OTHER};
 std::atomic<bool> blockCapture{false};
 std::atomic<bool> captureBlocked{false};
 std::atomic<bool> cleanupEntered{false};
@@ -34,9 +35,11 @@ std::mutex backendMutex;
 std::condition_variable backendChanged;
 std::atomic<int> sourceWidth{100};
 std::atomic<int> sourceHeight{80};
+std::atomic<int> sourceX{100};
 int activeMonitors = 0;
 int createdMonitors = 0;
 bool nativeFramesEnabled = false;
+bool thumbnailEnabled = false;
 bool nativePresentationFails = false;
 std::atomic<int> nativeReadbacks{0};
 std::atomic<bool> nativeReadbackFails{false};
@@ -60,26 +63,27 @@ template <typename Predicate> bool waitFor(Predicate predicate, int timeout = 40
     return predicate();
 }
 
+class LiveWindowTranslator final : public QTranslator {
+  public:
+    explicit LiveWindowTranslator(QString prefix) : m_prefix(std::move(prefix)) {}
+    bool isEmpty() const override {
+        return false;
+    }
+    QString translate(const char* context, const char* text, const char*, int) const override {
+        return QByteArray(context) == "LiveWindowSource" ? m_prefix + QString::fromUtf8(text)
+                                                         : QString();
+    }
+
+  private:
+    const QString m_prefix;
+};
+
 void stateMessagesFollowLanguageChanges(snow_shot::presentation::LiveWindowSource& source,
                                         const char* expectedSourceText) {
-    class Translator final : public QTranslator {
-      public:
-        explicit Translator(QString prefix) : m_prefix(std::move(prefix)) {}
-        bool isEmpty() const override {
-            return false;
-        }
-        QString translate(const char* context, const char* text, const char*, int) const override {
-            return QByteArray(context) == "LiveWindowSource" ? m_prefix + QString::fromUtf8(text)
-                                                             : QString();
-        }
-
-      private:
-        const QString m_prefix;
-    };
     const auto before = source.state();
     const bool nativePresentation = source.usesNativePresentation();
     for (const auto& prefix : {QStringLiteral("first-locale:"), QStringLiteral("next-locale:")}) {
-        Translator translator(prefix);
+        LiveWindowTranslator translator(prefix);
         require(QCoreApplication::installTranslator(&translator),
                 "Install the live-source translator.");
         QEvent languageChange(QEvent::LanguageChange);
@@ -181,7 +185,7 @@ uint8_t snow_capture_stream_frame_info(const SnowCaptureStreamFrame* frame,
 uint8_t snow_capture_stream_frame_window_geometry(const SnowCaptureStreamFrame* frame,
                                                   SnowCaptureWindowGeometry* geometry) {
     *geometry = {};
-    geometry->x = 100;
+    geometry->x = sourceX;
     geometry->y = 200;
     geometry->width = frame->width;
     geometry->height = frame->height;
@@ -189,6 +193,12 @@ uint8_t snow_capture_stream_frame_window_geometry(const SnowCaptureStreamFrame* 
 }
 void snow_capture_stream_frame_release(SnowCaptureStreamFrame* frame) {
     delete frame;
+}
+const char* snow_capture_last_error_message() {
+    return "injected window capture failure";
+}
+SnowCaptureErrorStatus snow_capture_last_error_status() {
+    return captureErrorStatus;
 }
 }
 
@@ -274,7 +284,7 @@ class FakeNativeMonitor final : public NativeWindowMonitor {
     }
     NativeState inspect() override {
         const auto state = sourceState.load();
-        return {state, QRect(100, 200, sourceWidth, sourceHeight),
+        return {state, QRect(sourceX, 200, sourceWidth, sourceHeight),
                 state == LiveWindowState::Unavailable
                     ? QCoreApplication::translate("LiveWindowSource",
                                                   "The selected window is no longer available")
@@ -299,6 +309,10 @@ class FakeNativePresentation final : public NativeWindowPresentation {
     }
     bool present(const LiveWindowPresentation& value, const QRectF&, const QRect&,
                  QString*) override {
+        if (thumbnailEnabled && nativePresentationFails) {
+            m_presenting = false;
+            return false;
+        }
         m_presenting = value.visible;
         return true;
     }
@@ -316,12 +330,96 @@ std::unique_ptr<NativeWindowMonitor> createNativeWindowMonitor(const LiveWindowT
     return std::make_unique<FakeNativeMonitor>(target.nativeId);
 }
 std::unique_ptr<NativeWindowPresentation> createNativeWindowPresentation(const LiveWindowTarget&) {
+    if (!nativeFramesEnabled && !thumbnailEnabled)
+        return {};
     return std::make_unique<FakeNativePresentation>();
 }
 } // namespace snow_shot::presentation::live_window_detail
 
 namespace {
 void shutdownDoesNotWaitForNativeCleanup();
+void thumbnailsCaptureOnlyOnDemand() {
+    using namespace snow_shot::presentation;
+    thumbnailEnabled = true;
+    const LiveWindowTarget target{42, 7, QRect(100, 200, 100, 80), QPoint(150, 240)};
+    const QRect selection(120, 220, 60, 40);
+    QWidget shell;
+    LiveWindowPresentation presentation;
+    presentation.owner = &shell;
+    for (bool failAttachment : {false, true}) {
+        nativePresentationFails = failAttachment;
+        const int initialStreams = createdStreams;
+        auto source = createLiveWindowSource(target, selection);
+        bool ready = false;
+        source->initialize([&](bool ok, const auto&) { ready = ok; });
+        require(ready && source->initialFrame().isNull() &&
+                    source->initialDesktopRegion() == selection,
+                "Thumbnail initialization completes from source geometry.");
+        int displayedFrames = 0;
+        sourceState = LiveWindowState::Minimized;
+        notifyNativeState();
+        sourceState = LiveWindowState::Live;
+        notifyNativeState();
+        require(source->state() == LiveWindowState::Live && createdStreams == initialStreams,
+                "Source monitoring before shell attachment does not start capture.");
+        QObject::connect(source.get(), &LiveWindowSource::frameChanged,
+                         [&](const QImage&) { ++displayedFrames; });
+        require(source->setPresentation(presentation),
+                "The shell accepts native or fallback display.");
+        if (!failAttachment) {
+            sourceX = 700;
+            sourceWidth = 30;
+            notifyNativeState();
+            presentation.effectiveOpacity = 0.8;
+            require(source->setPresentation(presentation) && source->usesNativePresentation() &&
+                        createdStreams == initialStreams,
+                    "Opening and updating a thumbnail never creates a pixel stream.");
+            sourceState = LiveWindowState::Minimized;
+            notifyNativeState();
+            sourceState = LiveWindowState::Live;
+            notifyNativeState();
+            require(source->usesNativePresentation() && createdStreams == initialStreams,
+                    "Restoring source visibility resumes DWM without WGC.");
+            captureFails = true;
+            for (auto status :
+                 {SNOW_CAPTURE_ERROR_OTHER, SNOW_CAPTURE_ERROR_BLOCKING_FIRST_FRAME_TIMEOUT}) {
+                captureErrorStatus = status;
+                int failures = 0;
+                source->requestFrame(
+                    [&](const QImage& image, const snow_shot::CaptureFailure& error) {
+                        require(image.isNull() && error.failed(),
+                                "Snapshot failure reaches its caller.");
+                        ++failures;
+                    });
+                require(waitFor([&] { return failures == 1 && activeStreams == 0; }) &&
+                            source->state() == LiveWindowState::Live &&
+                            source->usesNativePresentation(),
+                        "An unsuccessful action releases capture while retaining its thumbnail.");
+            }
+            captureFails = false;
+            captureErrorStatus = SNOW_CAPTURE_ERROR_OTHER;
+            QImage image;
+            source->requestFrame([&](const QImage& frame, const auto&) { image = frame; });
+            require(
+                waitFor([&] { return !image.isNull() && activeStreams == 0; }) &&
+                    image.size() == selection.size() && image.pixelColor(0, 0).alpha() == 255 &&
+                    image.pixelColor(10, 0).alpha() == 0 && displayedFrames == 0,
+                "A new snapshot uses the original local crop after the source moves and shrinks.");
+            nativePresentationFails = true;
+            sourceX = 100;
+            sourceWidth = 100;
+            notifyNativeState();
+        }
+        require(waitFor([&] { return displayedFrames > 0 && activeStreams == 1; }) &&
+                    !source->usesNativePresentation(),
+                "A failed attachment or update starts continuous fallback display.");
+        nativePresentationFails = false;
+        require(waitFor([&] { return source->usesNativePresentation() && activeStreams == 0; }),
+                "A working thumbnail retires the fallback capture stream.");
+        source->shutdown();
+    }
+    thumbnailEnabled = false;
+}
 void nativePresentationAvoidsContinuousReadback() {
     using namespace snow_shot::presentation;
     nativeFramesEnabled = true;
@@ -331,7 +429,7 @@ void nativePresentationAvoidsContinuousReadback() {
     auto second = createLiveWindowSource(target, QRect(130, 230, 20, 20));
     int initialized = 0;
     for (auto source : {first, second})
-        source->initialize([&](bool ok, const QString&) {
+        source->initialize([&](bool ok, const snow_shot::CaptureFailure&) {
             require(ok, "Native pixel leases support initial raster publication.");
             ++initialized;
         });
@@ -349,7 +447,8 @@ void nativePresentationAvoidsContinuousReadback() {
     require(nativeReadbacks == reads && activeStreams == 1,
             "GPU presentation shares one stream without continuous CPU readback.");
     QImage snapshot;
-    first->requestFrame([&](const QImage& image, const QString&) { snapshot = image; });
+    first->requestFrame(
+        [&](const QImage& image, const snow_shot::CaptureFailure&) { snapshot = image; });
     require(waitFor([&] { return !snapshot.isNull(); }), "Image actions receive CPU snapshots.");
     require(snapshot.size() == QSize(60, 40) && snapshot.pixelColor(0, 0) == QColor(40, 120, 200) &&
                 nativeReadbacks == reads + 1,
@@ -372,8 +471,8 @@ void nativePresentationAvoidsContinuousReadback() {
     require(nativeReadbacks == reads + 1, "Showing GPU content does not require CPU readback.");
     nativeReadbackFails = true;
     bool readbackRejected = false;
-    first->requestFrame([&](const QImage& image, const QString& error) {
-        readbackRejected = image.isNull() && !error.isEmpty();
+    first->requestFrame([&](const QImage& image, const snow_shot::CaptureFailure& error) {
+        readbackRejected = image.isNull() && error.failed();
     });
     require(waitFor([&] { return readbackRejected; }),
             "A failed CPU readback completes the image action with an error.");
@@ -410,10 +509,10 @@ void shutdownDoesNotWaitForNativeCleanup() {
         std::weak_ptr<LiveWindowSource> weakSource = source;
         int cancellations = 0;
         bool initialized = false;
-        source->initialize([&](bool ok, const QString& error) {
+        source->initialize([&](bool ok, const snow_shot::CaptureFailure& error) {
             initialized = ok;
             if (!ok) {
-                require(!error.isEmpty(), "Cancelled initialization supplies an error.");
+                require(error.failed(), "Cancelled initialization supplies an error.");
                 ++cancellations;
             }
         });
@@ -421,8 +520,8 @@ void shutdownDoesNotWaitForNativeCleanup() {
             require(waitFor([&] { return initialized; }), "Initialize pending-frame fixture.");
             require(waitFor([&] { return activeStreams == 0; }), "Initial capture goes idle.");
             blockCapture = true;
-            source->requestFrame([&](const QImage& frame, const QString& error) {
-                require(frame.isNull() && !error.isEmpty(), "Pending snapshot is cancelled.");
+            source->requestFrame([&](const QImage& frame, const snow_shot::CaptureFailure& error) {
+                require(frame.isNull() && error.failed(), "Pending snapshot is cancelled.");
                 ++cancellations;
             });
         }
@@ -450,23 +549,38 @@ void shutdownDoesNotWaitForNativeCleanup() {
 
 void failedInitializationCanRestart() {
     using namespace snow_shot::presentation;
+    using Kind = snow_shot::CaptureFailure::Kind;
     const LiveWindowTarget target{42, 7, QRect(100, 200, 100, 80), QPoint(150, 240)};
     sourceState = LiveWindowState::Live;
     captureFails = true;
     auto source = createLiveWindowSource(target, QRect(120, 220, 60, 40));
+
+    LiveWindowTranslator translator(QStringLiteral("pin-locale:"));
+    require(QCoreApplication::installTranslator(&translator), "Install the pinning translator.");
+    const auto expectedMessage =
+        QStringLiteral("pin-locale:The live window display could not be initialized");
     int completions = 0;
-    source->initialize([&](bool ok, const QString& error) {
-        require(!ok && !error.isEmpty(), "The first initialization reports capture failure.");
-        ++completions;
-    });
-    require(waitFor([&] { return completions == 1 && activeStreams == 0; }),
-            "Failed initialization releases the failed capture stream.");
+    for (const auto& [status, kind] :
+         {std::pair{SNOW_CAPTURE_ERROR_OTHER, Kind::Other},
+          std::pair{SNOW_CAPTURE_ERROR_FIRST_FRAME_TIMEOUT, Kind::FirstFrameTimeout}}) {
+        captureErrorStatus = status;
+        const int expectedCompletions = completions + 1;
+        source->initialize([&](bool ok, const snow_shot::CaptureFailure& error) {
+            require(!ok && error.kind == kind && error.detail == expectedMessage,
+                    "Initialization reports translated text and preserves the native status.");
+            ++completions;
+        });
+        require(waitFor([&] { return completions == expectedCompletions && activeStreams == 0; }),
+                "Failed initialization releases the failed capture stream.");
+    }
+    QCoreApplication::removeTranslator(&translator);
+    captureErrorStatus = SNOW_CAPTURE_ERROR_OTHER;
     captureFails = false;
-    source->initialize([&](bool ok, const QString&) {
+    source->initialize([&](bool ok, const snow_shot::CaptureFailure&) {
         require(ok, "A new worker can retry failed initialization.");
         ++completions;
     });
-    require(waitFor([&] { return completions == 2; }), "Retried initialization completes once.");
+    require(waitFor([&] { return completions == 3; }), "Retried initialization completes once.");
     source->shutdown();
     source.reset();
     require(waitFor([&] { return activeStreams == 0; }), "Retry cleanup releases all streams.");
@@ -480,7 +594,7 @@ void failedMonitorsDoNotAccumulate() {
     const QRect selection(120, 220, 60, 40);
     auto source = createLiveWindowSource(target, selection);
     bool initialized = false;
-    source->initialize([&](bool ok, const QString&) {
+    source->initialize([&](bool ok, const snow_shot::CaptureFailure&) {
         require(ok, "Initialize the live monitor fixture.");
         initialized = true;
     });
@@ -491,8 +605,8 @@ void failedMonitorsDoNotAccumulate() {
         target.nativeId = id;
         auto failed = createLiveWindowSource(target, selection);
         int completions = 0;
-        failed->initialize([&](bool ok, const QString& error) {
-            require(!ok && !error.isEmpty(), "Monitor initialization failure is reported.");
+        failed->initialize([&](bool ok, const snow_shot::CaptureFailure& error) {
+            require(!ok && error.failed(), "Monitor initialization failure is reported.");
             ++completions;
         });
         require(completions == 1, "A failed monitor completes initialization synchronously.");
@@ -540,7 +654,7 @@ void callbacksMayShutdownTheirSource() {
                                      source->shutdown();
                              });
         }
-        source->initialize([&](bool ok, const QString&) {
+        source->initialize([&](bool ok, const snow_shot::CaptureFailure&) {
             ++initializationCount;
             initialized = ok;
             if (scenario == 0)
@@ -587,16 +701,17 @@ void callbacksMayShutdownTheirSource() {
             } else {
                 int completed = 0;
                 int successful = 0;
-                source->requestFrame([&](const QImage& frame, const QString&) {
+                source->requestFrame([&](const QImage& frame, const snow_shot::CaptureFailure&) {
                     ++completed;
                     successful += !frame.isNull() ? 1 : 0;
                     source->shutdown();
                 });
-                source->requestFrame([&](const QImage& frame, const QString& error) {
-                    ++completed;
-                    require(frame.isNull() && !error.isEmpty(),
-                            "Later frame requests are cancelled after a callback shuts down.");
-                });
+                source->requestFrame(
+                    [&](const QImage& frame, const snow_shot::CaptureFailure& error) {
+                        ++completed;
+                        require(frame.isNull() && error.failed(),
+                                "Later frame requests are cancelled after a callback shuts down.");
+                    });
                 require(waitFor([&] { return stopped && completed == 2; }),
                         "Reentrant shutdown completes every outstanding frame request once.");
                 require(successful == 1, "Only the pre-shutdown request receives image pixels.");
@@ -620,11 +735,11 @@ int main(int argc, char** argv) {
     auto first = createLiveWindowSource(target, QRect(120, 220, 60, 40));
     auto second = createLiveWindowSource(target, QRect(130, 230, 20, 20));
     int initialized = 0;
-    first->initialize([&](bool ok, const QString&) {
+    first->initialize([&](bool ok, const snow_shot::CaptureFailure&) {
         require(ok, "First source initializes from a real mocked capture frame.");
         ++initialized;
     });
-    second->initialize([&](bool ok, const QString&) {
+    second->initialize([&](bool ok, const snow_shot::CaptureFailure&) {
         require(ok, "Second source initializes independently.");
         ++initialized;
     });
@@ -676,8 +791,8 @@ int main(int argc, char** argv) {
     stateMessagesFollowLanguageChanges(
         *first, "The window is minimized. The latest content cannot be displayed");
     bool refused = false;
-    first->requestFrame([&](const QImage& image, const QString& error) {
-        refused = image.isNull() && !error.isEmpty();
+    first->requestFrame([&](const QImage& image, const snow_shot::CaptureFailure& error) {
+        refused = image.isNull() && error.failed();
     });
     require(refused, "Image actions refuse minimized sources instead of returning stale pixels.");
     sourceState = LiveWindowState::Live;
@@ -708,7 +823,8 @@ int main(int argc, char** argv) {
     bool completedOnShutdown = false;
     int stoppedCount = 0;
     QObject::connect(first.get(), &LiveWindowSource::stopped, [&] { ++stoppedCount; });
-    first->requestFrame([&](const QImage&, const QString&) { completedOnShutdown = true; });
+    first->requestFrame(
+        [&](const QImage&, const snow_shot::CaptureFailure&) { completedOnShutdown = true; });
     first->shutdown();
     require(activeMonitors == 1, "Closing one crop retains its peer's lifecycle observer.");
     require(completedOnShutdown, "Shutdown completes every outstanding image-operation callback.");
@@ -734,5 +850,23 @@ int main(int argc, char** argv) {
     failedInitializationCanRestart();
     failedMonitorsDoNotAccumulate();
     nativePresentationAvoidsContinuousReadback();
+    require(waitFor([] { return activeStreams == 0; }), "Previous native streams are retired.");
+    sourceState = LiveWindowState::Live;
+    thumbnailsCaptureOnlyOnDemand();
+    captureFails = true;
+    captureErrorStatus = SNOW_CAPTURE_ERROR_BLOCKING_FIRST_FRAME_TIMEOUT;
+    auto timedOut = createLiveWindowSource(target, QRect(100, 200, 60, 40));
+    bool timeoutCompleted = false;
+    timedOut->initialize([&](bool ok, const snow_shot::CaptureFailure& error) {
+        require(!ok && error.silent() &&
+                    error.detail == QStringLiteral("injected window capture failure") &&
+                    activeStreams == 0,
+                "Blocking timeout completes live-window initialization silently after cleanup.");
+        timeoutCompleted = true;
+    });
+    require(waitFor([&] { return timeoutCompleted; }), "Live-window timeout was delivered.");
+    timedOut->shutdown();
+    captureErrorStatus = SNOW_CAPTURE_ERROR_OTHER;
+    captureFails = false;
     return EXIT_SUCCESS;
 }

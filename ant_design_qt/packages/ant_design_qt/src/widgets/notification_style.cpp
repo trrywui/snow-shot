@@ -17,9 +17,9 @@ QColor validOr(const QColor& value, const QColor& fallback) {
 NotificationVisualStyle resolveNotificationVisualStyle(
     AdNotification::Type type, const QFont& baseFont, const AdNotification::ComponentTokens& tokens,
     const adqt::theme::ResolvedTheme& resolved) {
-  const adqt::theme::AdThemePalette& colors = resolved.theme.palette;
-  const adqt::theme::AdThemeMetrics& metrics = resolved.theme.metrics;
-  const adqt::theme::AdThemeMotion& motion = resolved.theme.motion;
+  const adqt::theme::ThemeColors& colors = resolved.values;
+  const adqt::theme::ThemeMetrics& metrics = resolved.values;
+  const adqt::theme::ThemeMotion& motion = resolved.values;
 
   NotificationVisualStyle style;
   style.backgroundColor = validOr(colors.colorBgElevated, QColor("#ffffff"));
@@ -28,9 +28,11 @@ NotificationVisualStyle resolveNotificationVisualStyle(
   style.iconColor = validOr(colors.colorInfo, QColor("#1677ff"));
   style.closeColor = validOr(colors.colorTextTertiary, QColor("#00000073"));
   style.closeHoverColor = validOr(colors.colorText, QColor("#000000e0"));
-  style.closeHoverBackground = validOr(colors.colorFillTertiary, QColor("#0000000f"));
+  style.closeHoverBackground = validOr(colors.colorFillSecondary, QColor(0, 0, 0, 15));
+  style.closeActiveBackground = validOr(colors.colorFill, QColor(0, 0, 0, 38));
   style.closeFocusColor = validOr(colors.colorPrimaryBorder, QColor("#91caff"));
   style.progressTrackColor = QColor(0, 0, 0, 10);
+  style.progressStartColor = validOr(colors.colorPrimaryBorderHover, QColor("#69b1ff"));
   style.progressColor = validOr(colors.colorPrimary, QColor("#1677ff"));
   style.borderColor = QColor(Qt::transparent);
   if (tokens.backgroundColor.has_value() && tokens.backgroundColor->isValid()) {
@@ -68,14 +70,16 @@ NotificationVisualStyle resolveNotificationVisualStyle(
   style.metrics.zIndexPopup = std::max(0, metrics.popupZIndexBase + 1050);
   style.metrics.width = 384;
   style.metrics.paddingHorizontal = std::max(0, qRound(metrics.sizeLG));
-  style.metrics.paddingVertical = std::max(0, qRound(metrics.size));
+  style.metrics.paddingVertical = std::max(0, qRound(metrics.sizeMD));
   style.metrics.borderRadius = std::max(0, qRound(metrics.borderRadiusLG));
   style.metrics.iconSize = std::max(16, qRound(metrics.fontSizeLG * metrics.lineHeightLG));
   style.metrics.iconContentGap = std::max(0, qRound(metrics.sizeSM));
   style.metrics.titleDescriptionGap = std::max(0, qRound(metrics.sizeXS));
+  style.metrics.actionsGap = std::max(0, qRound(metrics.sizeSM));
   style.metrics.titleLineHeight = std::max(1, qRound(metrics.fontSizeLG * metrics.lineHeightLG));
   style.metrics.descriptionLineHeight = std::max(1, qRound(metrics.fontSize * metrics.lineHeight));
   style.metrics.closeButtonSize = std::max(18, qRound(metrics.controlHeightLG * 0.55));
+  style.metrics.closeButtonRadius = std::max(0, qRound(metrics.borderRadiusSM));
   style.metrics.focusOutlineWidth = std::max<qreal>(1.0, metrics.lineWidth * 2.0);
   style.metrics.marginBottom = std::max(0, qRound(metrics.size));
   style.metrics.edgeMargin = std::max(0, qRound(metrics.sizeLG));
@@ -110,6 +114,7 @@ NotificationVisualStyle resolveNotificationVisualStyle(
 #undef ADQT_NOTIFICATION_INT_TOKEN
 
   if (tokens.progressColor.has_value() && tokens.progressColor->isValid()) {
+    style.progressStartColor = tokens.progressColor.value();
     style.progressColor = tokens.progressColor.value();
   }
   return style;

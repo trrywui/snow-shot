@@ -2,13 +2,17 @@
 #include "widgets/image.h"
 
 #include <QBuffer>
+#include <QLabel>
+#include <QPainter>
 #include <QRegularExpression>
+#include <QSet>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTest>
 #include <QTimer>
+#include <QToolButton>
 #include <QTranslator>
 #include <QVBoxLayout>
 
@@ -96,6 +100,74 @@ class ImageTests final : public QObject {
   Q_OBJECT
 
  private slots:
+  void fillPaintsToTheRoundedBounds() {
+    CountingLoader loader;
+    AdImage image;
+    image.resize(96, 72);
+    image.setPreviewEnabled(false);
+    image.setImageLoader(&loader);
+    image.setFitMode(AdImage::FitMode::Fill);
+    AdImage::ComponentTokens tokens;
+    tokens.borderRadius = 10;
+    image.setComponentTokens(tokens);
+    AdImage::SemanticStyles styles;
+    styles.root.borderColor = Qt::transparent;
+    image.setSemanticStyles(styles);
+    QSignalSpy sizeChanged(&image, &AdImage::naturalImageSizeChanged);
+    image.setSource(QUrl(QStringLiteral("test:cover")));
+    QTRY_COMPARE(image.naturalImageSize(), QSize(32, 24));
+    QCOMPARE(sizeChanged.size(), 1);
+
+    const QImage painted = image.grab().toImage();
+    QCOMPARE(painted.pixelColor(painted.width() - 1, painted.height() / 2), QColor(Qt::red));
+    QCOMPARE(painted.pixelColor(painted.width() / 2, painted.height() - 1), QColor(Qt::red));
+    QVERIFY(painted.pixelColor(0, 0) != QColor(Qt::red));
+
+    image.setSource({});
+    QVERIFY(image.naturalImageSize().isEmpty());
+    QCOMPARE(sizeChanged.size(), 2);
+  }
+
+  void roundedBorderAlignsEveryEdgeAtFractionalDpi() {
+    CountingLoader loader;
+    AdImage image;
+    image.resize(61, 45);
+    image.setImageLoader(&loader);
+    image.setPreviewEnabled(false);
+    image.setFitMode(AdImage::FitMode::Fill);
+    AdImage::ComponentTokens tokens;
+    tokens.borderRadius = 6;
+    tokens.borderWidth = 1.0;
+    image.setComponentTokens(tokens);
+    AdImage::SemanticStyles styles;
+    styles.root.borderColor = Qt::blue;
+    image.setSemanticStyles(styles);
+    image.setSource(QUrl(QStringLiteral("test:cover")));
+    QTRY_VERIFY(!image.naturalImageSize().isEmpty());
+
+    constexpr qreal dpr = 1.5;
+    const QPoint offset(1, 3);
+    QImage painted((image.size() + QSize(8, 8)) * dpr, QImage::Format_ARGB32_Premultiplied);
+    painted.setDevicePixelRatio(dpr);
+    painted.fill(Qt::transparent);
+    QPainter painter(&painted);
+    image.render(&painter, offset, QRegion(), QWidget::DrawChildren);
+    painter.end();
+
+    const QPoint center = (offset + image.rect().center()) * dpr;
+    int edges[4]{};
+    for (int x = 0; x < painted.width(); ++x) {
+      if (painted.pixelColor(x, center.y()) == QColor(Qt::blue)) ++edges[x < center.x() ? 0 : 1];
+    }
+    for (int y = 0; y < painted.height(); ++y) {
+      if (painted.pixelColor(center.x(), y) == QColor(Qt::blue)) ++edges[y < center.y() ? 2 : 3];
+    }
+    for (int pixels : edges) {
+      QCOMPARE(pixels, 2);
+    }
+    QCOMPARE(painted.pixelColor(center), QColor(Qt::red));
+  }
+
   void closedTlsConnectionFailsCleanly() {
     QTest::failOnWarning(QRegularExpression(QStringLiteral("QIODevice::read.*device not open")));
     QTcpServer server;
@@ -169,6 +241,7 @@ class ImageTests final : public QObject {
     QEvent languageChange(QEvent::LanguageChange);
     QCoreApplication::sendEvent(&image, &languageChange);
     QCOMPARE(image.previewText(), QStringLiteral("translated:Preview"));
+    QCOMPARE(image.accessibleDescription(), QStringLiteral("translated:Image"));
     QCOMPARE(previewTextSpy.count(), 1);
     QCOMPARE(previewTextSpy.constFirst().constFirst().toString(),
              QStringLiteral("translated:Preview"));
@@ -179,6 +252,47 @@ class ImageTests final : public QObject {
     QCOMPARE(image.previewText(), QStringLiteral("Inspect"));
     QCOMPARE(previewTextSpy.count(), 0);
     QCoreApplication::removeTranslator(&translator);
+  }
+
+  void failedLoadWaitsForExplicitRetry() {
+    DeferredLoader loader;
+    AdImage image;
+    image.setImageLoader(&loader);
+    image.setDecodePolicy(AdImage::DecodePolicy::FitWidget);
+    image.setRetryOnFailure(false);
+    image.setSource(QUrl(QStringLiteral("test:missing")));
+    QCOMPARE(loader.replies.size(), 1);
+    loader.replies.front()->abort();
+    QVERIFY(image.loadFailed());
+    image.show();
+    for (int i = 0; i < 5; ++i) {
+      image.resize(150 + i, 100);
+      image.grab();
+      QCoreApplication::processEvents();
+    }
+    QCOMPARE(loader.replies.size(), 1);
+
+    image.reload();
+    QCOMPARE(loader.replies.size(), 2);
+    loader.replies.back()->complete(QImage(40, 30, QImage::Format_RGB32));
+    QVERIFY(!image.loadFailed());
+    QCOMPARE(image.naturalImageSize(), QSize(40, 30));
+  }
+
+  void failedLoadRecoversOnRepaintByDefault() {
+    DeferredLoader loader;
+    AdImage image;
+    image.setImageLoader(&loader);
+    image.setSource(QUrl(QStringLiteral("test:temporary-failure")));
+    QCOMPARE(loader.replies.size(), 1);
+    loader.replies.front()->abort();
+    QVERIFY(image.loadFailed());
+
+    image.grab();
+    QCOMPARE(loader.replies.size(), 2);
+    loader.replies.back()->complete(QImage(40, 30, QImage::Format_RGB32));
+    QVERIFY(!image.loadFailed());
+    QCOMPARE(image.naturalImageSize(), QSize(40, 30));
   }
 
   void whenVisibleAndFitWidgetOptions() {
@@ -381,6 +495,58 @@ class ImageTests final : public QObject {
     QVERIFY(reply.isNull());
   }
 
+  void viewerRetranslatesWithoutRestartingTheLoad_data() {
+    QTest::addColumn<QString>("locale");
+    for (const char* locale : {"zh_CN", "zh_TW", "ru"}) {
+      QTest::newRow(locale) << QString::fromLatin1(locale);
+    }
+  }
+
+  void viewerRetranslatesWithoutRestartingTheLoad() {
+    QFETCH(QString, locale);
+    QTranslator translator;
+    QVERIFY(
+        translator.load(QStringLiteral(":/ant_design_qt/i18n/ant_design_qt_%1.qm").arg(locale)));
+    const auto translated = [&translator](const char* source) {
+      return translator.translate("adqt::widgets::ImagePreviewDialog", source);
+    };
+    QVERIFY(QCoreApplication::installTranslator(&translator));
+
+    DeferredLoader loader;
+    QWidget owner;
+    owner.resize(480, 320);
+    owner.show();
+    AdImageListModel model;
+    model.setItems({{QUrl(QStringLiteral("test:preview")), QStringLiteral("Preview")}});
+    AdImageViewer viewer;
+    viewer.setOwnerWindow(&owner);
+    viewer.setImageLoader(&loader);
+    viewer.setModel(&model);
+    viewer.openAt(0);
+    QTRY_VERIFY(viewer.isVisible());
+
+    auto* status = owner.findChild<QLabel*>(QStringLiteral("ad-image-preview-loading"));
+    auto* zoom = owner.findChild<QToolButton*>(QStringLiteral("ad-image-preview-zoom-in"));
+    QVERIFY(status && status->isVisible() && zoom);
+    QCOMPARE(status->text(), translated("Loading image..."));
+    QCOMPARE(zoom->toolTip(), translated("Zoom in"));
+
+    QVERIFY(QCoreApplication::removeTranslator(&translator));
+    QTRY_COMPARE(status->text(), QStringLiteral("Loading image..."));
+    QCOMPARE(zoom->toolTip(), QStringLiteral("Zoom in"));
+    QCOMPARE(loader.replies.size(), 1);
+    loader.replies.front()->abort();
+    QCOMPARE(status->text(), QStringLiteral("Failed to load image"));
+
+    QVERIFY(QCoreApplication::installTranslator(&translator));
+    QTRY_COMPARE(status->text(), translated("Failed to load image"));
+    QCOMPARE(zoom->toolTip(), translated("Zoom in"));
+    QCOMPARE(loader.replies.size(), 1);
+    model.setItems({});
+    QCOMPARE(status->text(), translated("No preview available"));
+    QVERIFY(QCoreApplication::removeTranslator(&translator));
+  }
+
   void viewerNavigationAndCloseReleaseReplies() {
     DeferredLoader loader;
     QWidget owner;
@@ -419,6 +585,173 @@ class ImageTests final : public QObject {
     QTRY_VERIFY(loader.replies[2].isNull());
     viewer.close();
     QTRY_VERIFY(!viewer.isVisible());
+  }
+
+  void pendingPreviewUsesTheSelectionAtShowTime() {
+    CountingLoader loader;
+    QWidget owner;
+    AdImageListModel model;
+    model.setItems({{QUrl(QStringLiteral("test:A")), {}}, {QUrl(QStringLiteral("test:B")), {}}});
+    AdImageViewer viewer;
+    viewer.setOwnerWindow(&owner);
+    viewer.setImageLoader(&loader);
+    viewer.setModel(&model);
+    QList<QUrl> delivered;
+    connect(&viewer, &AdImageViewer::currentItemChanged, this,
+            [&](int row, int count, const AdImageItem& item, const QSize& size) {
+              QCOMPARE(row, viewer.currentRow());
+              QCOMPARE(count, viewer.rowCount());
+              QCOMPARE(item.source, viewer.itemAt(row).source);
+              QVERIFY(!size.isEmpty());
+              delivered.append(item.source);
+            });
+
+    viewer.openAt(0);
+    model.setItems({{QUrl(QStringLiteral("test:C")), {}}, {QUrl(QStringLiteral("test:D")), {}}});
+    QVERIFY(!viewer.isVisible());
+    QCOMPARE(loader.calls, 0);
+    owner.show();
+    QTRY_COMPARE(delivered.size(), 1);
+    QCOMPARE(delivered.back(), QUrl(QStringLiteral("test:C")));
+    QCOMPARE(loader.sources, delivered);
+
+    owner.hide();
+    viewer.openAt(0);
+    viewer.setCurrentRow(1);
+    QCOMPARE(loader.calls, 1);
+    owner.show();
+    QTRY_COMPARE(delivered.size(), 2);
+    QCOMPARE(delivered.back(), QUrl(QStringLiteral("test:D")));
+    QCOMPARE(loader.sources, delivered);
+
+    owner.hide();
+    viewer.openAt(0);
+    model.setItems({});
+    owner.show();
+    QCoreApplication::processEvents();
+    QVERIFY(!viewer.isVisible());
+    QCOMPARE(viewer.currentRow(), -1);
+    QCOMPARE(loader.calls, 2);
+  }
+
+  void pendingPreviewFollowsOwnerAndLoaderChanges() {
+    QWidget first;
+    QWidget second;
+    CountingLoader original;
+    CountingLoader replacement;
+    AdImageListModel model;
+    model.setItems({{QUrl(QStringLiteral("test:A")), {}}, {QUrl(QStringLiteral("test:B")), {}}});
+    AdImageViewer viewer;
+    viewer.setModel(&model);
+    viewer.setOwnerWindow(&first);
+    viewer.setImageLoader(&original);
+    viewer.openAt(0);
+    viewer.activate(1);
+    viewer.setOwnerWindow(&second);
+    viewer.setImageLoader(&replacement);
+    first.show();
+    QCoreApplication::processEvents();
+    QVERIFY(!viewer.isVisible());
+    QCOMPARE(viewer.currentRow(), 1);
+    QCOMPARE(original.calls, 0);
+    QCOMPARE(replacement.calls, 0);
+
+    second.show();
+    QTRY_VERIFY(viewer.isVisible());
+    QCOMPARE(replacement.sources, QList<QUrl>{QUrl(QStringLiteral("test:B"))});
+    first.hide();
+    viewer.setOwnerWindow(&first);
+    QVERIFY(!viewer.isVisible());
+    viewer.close();
+    first.show();
+    QCoreApplication::processEvents();
+    QVERIFY(!viewer.isVisible());
+    QCOMPARE(replacement.calls, 1);
+  }
+
+  void viewerReadsOnlyTheCurrentItemAndItsOpenableNeighbors() {
+    class LargeModel final : public QAbstractListModel {
+     public:
+      int rowCount(const QModelIndex& parent = {}) const override {
+        return parent.isValid() ? 0 : 10000;
+      }
+      QVariant data(const QModelIndex& index, int role) const override {
+        rowsRead.insert(index.row());
+        if (role == AdImageItemRoles::SourceRole && index.row() != unavailable) {
+          return QUrl(QStringLiteral("test:%1").arg(index.row()));
+        }
+        return {};
+      }
+      int unavailable = -1;
+      mutable QSet<int> rowsRead;
+    } model;
+    QWidget owner;
+    owner.show();
+    DeferredLoader loader;
+    AdImageViewer viewer;
+    viewer.setOwnerWindow(&owner);
+    viewer.setImageLoader(&loader);
+    viewer.setModel(&model);
+    model.rowsRead.clear();
+    viewer.openAt(5000);
+    QTRY_VERIFY(viewer.isVisible());
+    QCOMPARE(model.rowsRead, (QSet<int>{4999, 5000, 5001}));
+    QCOMPARE(loader.replies.size(), 1);
+
+    model.unavailable = 5001;
+    emit model.dataChanged(model.index(5001), model.index(5001), {AdImageItemRoles::SourceRole});
+    QCOMPARE(loader.replies.size(), 1);
+    viewer.activate(1);
+    QCOMPARE(viewer.currentRow(), 5002);
+    QCOMPARE(loader.replies.size(), 2);
+    QCOMPARE(loader.abortCalls, 1);
+  }
+
+  void closedViewerTracksSelectionWithoutLoadingImages() {
+    DeferredLoader loader;
+    DeferredLoader replacement;
+    QWidget owner;
+    QWidget otherOwner;
+    owner.show();
+    otherOwner.show();
+    AdImageListModel model;
+    model.setItems({{QUrl(QStringLiteral("test:original")), {}}});
+    AdImageViewer viewer;
+    viewer.setOwnerWindow(&owner);
+    viewer.setImageLoader(&loader);
+    viewer.setModel(&model);
+    viewer.openAt(0);
+    QTRY_VERIFY(viewer.isVisible());
+    QCOMPARE(loader.replies.size(), 1);
+    QImage pixels(80, 60, QImage::Format_ARGB32_Premultiplied);
+    pixels.fill(Qt::green);
+    loader.replies[0]->complete(pixels);
+    QTRY_VERIFY(loader.replies[0].isNull());
+    QVERIFY(!pixels.isDetached());
+    viewer.close();
+    QVERIFY(pixels.isDetached());
+
+    model.setItems(
+        {{QUrl(QStringLiteral("test:first")), {}}, {QUrl(QStringLiteral("test:second")), {}}});
+    viewer.setCurrentRow(1);
+    viewer.activate(-1);
+    viewer.setImageLoader(&replacement);
+    viewer.setOwnerWindow(&otherOwner);
+    QVERIFY(!viewer.isVisible());
+    QCOMPARE(viewer.currentRow(), 1);
+    QCOMPARE(loader.replies.size(), 1);
+    QCOMPARE(replacement.replies.size(), 0);
+
+    viewer.setVisible(true);
+    QTRY_VERIFY(viewer.isVisible());
+    QCOMPARE(replacement.replies.size(), 1);
+    model.setItems({{QUrl(QStringLiteral("test:updated")), {}}});
+    QCOMPARE(viewer.currentRow(), 0);
+    QCOMPARE(replacement.replies.size(), 2);
+    QCOMPARE(replacement.abortCalls, 1);
+    model.setItems({});
+    QVERIFY(!viewer.isVisible());
+    QCOMPARE(replacement.abortCalls, 2);
   }
 
   void staleCompletionsAreIgnoredAndRepliesReleased() {

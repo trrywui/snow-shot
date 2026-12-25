@@ -1,6 +1,7 @@
 #ifndef SNOW_SHOT_PRESENTATION_SCREENSHOTINTERACTIONSTATE_H
 #define SNOW_SHOT_PRESENTATION_SCREENSHOTINTERACTIONSTATE_H
 
+#include "snow_shot/presentation/screenshotrecognitionmode.h"
 #include "snow_shot/presentation/screenshotselectiongeometry.h"
 #include "snow_shot/presentation/screenshotselectioneffectgeometry.h"
 
@@ -10,6 +11,11 @@
 #include <optional>
 
 class ScreenshotSelectionModel;
+
+struct ScreenshotSelectionViewport {
+    QRect pixels;
+    QRectF canvas;
+};
 
 enum class ScreenshotActiveTool {
     Move,
@@ -43,13 +49,34 @@ enum class ScreenshotActiveTool {
     SpeechBubble,
     Bracket,
     Document,
+    SmartEraser,
 };
 
-[[nodiscard]] inline bool isScreenshotRecognitionTool(ScreenshotActiveTool tool) {
-    return tool == ScreenshotActiveTool::Ocr || tool == ScreenshotActiveTool::TextTranslation ||
-           tool == ScreenshotActiveTool::Document || tool == ScreenshotActiveTool::Table ||
-           tool == ScreenshotActiveTool::Latex || tool == ScreenshotActiveTool::Qr ||
-           tool == ScreenshotActiveTool::Markdown || tool == ScreenshotActiveTool::Html;
+[[nodiscard]] constexpr std::optional<ScreenshotRecognitionMode>
+recognitionModeForTool(ScreenshotActiveTool tool) {
+    switch (tool) {
+    case ScreenshotActiveTool::Ocr:
+    case ScreenshotActiveTool::TextTranslation:
+        return ScreenshotRecognitionMode::Text;
+    case ScreenshotActiveTool::Table:
+        return ScreenshotRecognitionMode::Table;
+    case ScreenshotActiveTool::Qr:
+        return ScreenshotRecognitionMode::Qr;
+    case ScreenshotActiveTool::Markdown:
+        return ScreenshotRecognitionMode::Markdown;
+    case ScreenshotActiveTool::Html:
+        return ScreenshotRecognitionMode::Html;
+    case ScreenshotActiveTool::Latex:
+        return ScreenshotRecognitionMode::Latex;
+    case ScreenshotActiveTool::Document:
+        return ScreenshotRecognitionMode::Document;
+    default:
+        return std::nullopt;
+    }
+}
+
+[[nodiscard]] constexpr bool isScreenshotRecognitionTool(ScreenshotActiveTool tool) {
+    return recognitionModeForTool(tool).has_value();
 }
 
 enum class ScreenshotCaptureMode {
@@ -85,6 +112,24 @@ class ScreenshotInteractionState final {
     void setSelectionBackgroundPreviewVisible(bool visible) {
         m_selectionBackgroundPreviewVisible = visible;
     }
+    std::optional<int> selectionBackgroundPreviewOpacity() const {
+        return m_selectionBackgroundPreviewOpacity;
+    }
+    bool setSelectionBackgroundPreviewOpacity(std::optional<int> percent) {
+        if (m_selectionBackgroundPreviewOpacity == percent)
+            return false;
+        m_selectionBackgroundPreviewOpacity = percent;
+        return true;
+    }
+    std::optional<int> selectionBackgroundPreviewBlur() const {
+        return m_selectionBackgroundPreviewBlur;
+    }
+    bool setSelectionBackgroundPreviewBlur(std::optional<int> percent) {
+        if (m_selectionBackgroundPreviewBlur == percent)
+            return false;
+        m_selectionBackgroundPreviewBlur = percent;
+        return true;
+    }
     ScreenshotSelectionEffectHandle hoveredEffectHandle() const {
         return m_hoveredEffectHandle;
     }
@@ -109,7 +154,6 @@ class ScreenshotInteractionState final {
     void setTableTool();
     void setQrTool();
     void confirmSelection();
-    void applySelectionParams();
     void enterScrollingCapture();
     void returnToSelectionMode(bool selectorReady);
     [[nodiscard]] bool enterSelectionDrag(ScreenshotSelectionDragMode dragMode);
@@ -133,10 +177,18 @@ class ScreenshotInteractionState final {
     [[nodiscard]] bool movingSelection() const;
     [[nodiscard]] bool editing() const;
     [[nodiscard]] bool scrollingCapture() const;
+    // These tools use the selection's pixel bounds without replacing its editable geometry.
+    [[nodiscard]] bool usesRectangularViewport() const;
+    [[nodiscard]] ScreenshotSelectionViewport
+    selectionViewport(const ScreenshotSelectionModel& selection,
+                      std::optional<QRect> scrollingViewport = std::nullopt) const;
     [[nodiscard]] bool selecting() const;
     [[nodiscard]] bool preselectionActive(const ScreenshotSelectionModel& selection) const;
     [[nodiscard]] bool cursorMovementEnabled() const;
-    [[nodiscard]] bool selectionToolbarMode() const;
+    [[nodiscard]] bool guidesAvailable() const;
+    [[nodiscard]] bool canEditSelectionProperties() const;
+    // A border drag may first switch from a recognition tool to Move.
+    [[nodiscard]] bool canResizeSelectionFromBorder() const;
     [[nodiscard]] bool canResizeSelection() const;
     [[nodiscard]] bool selectionHandlesVisible() const;
 
@@ -144,6 +196,8 @@ class ScreenshotInteractionState final {
     void resetEffectEditors();
     std::optional<EffectGesture> m_effectGesture;
     bool m_selectionBackgroundPreviewVisible = false;
+    std::optional<int> m_selectionBackgroundPreviewOpacity;
+    std::optional<int> m_selectionBackgroundPreviewBlur;
     ScreenshotSelectionEffectHandle m_hoveredEffectHandle = ScreenshotSelectionEffectHandle::None;
     bool m_effectEditorsSuppressed = false;
     ScreenshotActiveTool m_activeTool = ScreenshotActiveTool::Move;
@@ -151,7 +205,6 @@ class ScreenshotInteractionState final {
     ScreenshotSelectionDragMode m_dragMode = ScreenshotSelectionDragMode::None;
     bool m_dragging = false;
     bool m_marqueeGesture = false;
-    bool m_recognitionSelectionActive = false;
     quint64 m_selectionModeRevision = 0;
 };
 

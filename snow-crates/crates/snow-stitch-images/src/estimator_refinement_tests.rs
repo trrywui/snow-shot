@@ -205,11 +205,40 @@ fn document(axis: StitchAxis, scroll: u32, extent: u32) -> Frame {
 }
 
 #[test]
+fn streaming_decisions_track_committed_motion_without_history() {
+    for axis in [StitchAxis::Vertical, StitchAxis::Horizontal] {
+        let mut stitcher = crate::Stitcher::new(crate::StitchOptions {
+            axis,
+            ..Default::default()
+        })
+        .unwrap();
+        let seed = || document(axis, 40, 256);
+        assert!(stitcher.push(seed()).unwrap().is_none());
+        // Append, reverse within the canvas, duplicate, prepend, then revisit the seed.
+        for (scroll, position) in [(120, 80), (80, 40), (80, 40), (0, 0), (40, 40)] {
+            let decision = stitcher.push(document(axis, scroll, 256)).unwrap().unwrap();
+            assert_eq!(
+                decision.after.viewport_position, position,
+                "{axis:?} at {scroll}"
+            );
+        }
+        let (width, height) = stitcher.image_dimensions().unwrap();
+        assert_eq!(axis.primary_extent(width, height), 376);
+        let mut blank = seed();
+        blank.pixels_mut().fill(128);
+        let unmatched = stitcher.push(blank).unwrap().unwrap();
+        assert_eq!(unmatched.after.viewport_position, 40);
+        assert_eq!(stitcher.input_count(), 7);
+        stitcher.reset();
+        assert!(stitcher.push(seed()).unwrap().is_none());
+    }
+}
+
+#[test]
 fn refinement_keeps_reference_coordinates_after_rejection_and_reverse_scroll() {
     for axis in [StitchAxis::Vertical, StitchAxis::Horizontal] {
         let options = crate::StitchOptions {
             axis,
-            record_decisions: true,
             ..Default::default()
         };
         let first = document(axis, 0, 256);
@@ -222,14 +251,26 @@ fn refinement_keeps_reference_coordinates_after_rejection_and_reverse_scroll() {
             vec![128; first.pixels().len()],
         )
         .unwrap();
-        assert_eq!(stitcher.push(blank).unwrap().unwrap().accepted_offset, None);
+        let rejected = stitcher.push(blank).unwrap().unwrap();
+        assert_eq!(rejected.accepted_offset, None);
+        assert_eq!(
+            rejected.before.viewport_position,
+            rejected.after.viewport_position
+        );
+        assert_eq!(rejected.growth, 0);
         let recovered = stitcher.push(document(axis, 40, 256)).unwrap().unwrap();
+        assert_eq!(recovered.previous_raw_index, rejected.input_index);
+        assert_eq!(recovered.reference_mode, crate::ReferenceMode::CanvasWindow);
         assert_eq!(
             recovered.accepted_offset,
             Some(-40),
             "{axis:?}: {recovered:?}"
         );
         assert_eq!(recovered.after.viewport_position, 40);
+        assert_eq!(
+            recovered.motion_diagnostics.unwrap().stage,
+            MotionStage::FastMatch
+        );
         for (scroll, offset) in [(80, -40), (40, 40), (0, 40)] {
             let decision = stitcher.push(document(axis, scroll, 256)).unwrap().unwrap();
             assert_eq!(
@@ -238,7 +279,13 @@ fn refinement_keeps_reference_coordinates_after_rejection_and_reverse_scroll() {
                 "{axis:?}: {decision:?}"
             );
             assert_eq!(decision.after.viewport_position, i64::from(scroll));
+            assert_eq!(decision.growth, if scroll == 80 { 40 } else { 0 });
+            assert_eq!(decision.reference_mode, crate::ReferenceMode::Viewport);
+            assert_eq!(
+                decision.motion_diagnostics.unwrap().stage,
+                MotionStage::FastMatch
+            );
         }
-        assert_eq!(stitcher.finish().unwrap().image, document(axis, 0, 336));
+        assert_eq!(stitcher.finish().unwrap(), document(axis, 0, 336));
     }
 }

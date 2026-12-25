@@ -45,6 +45,8 @@ enum class Action {
     MultiSelect,
     Crop,
     PanCrop,
+    ApplyCrop,
+    CancelCrop,
     Move,
     ForceMove,
     Export,
@@ -78,7 +80,7 @@ using Values = QMap<QString, QJsonValue>;
 [[nodiscard]] QString operationId(Binding binding);
 [[nodiscard]] QString operationLabel(Binding binding);
 [[nodiscard]] QString modifierLabel(Qt::KeyboardModifier modifier);
-[[nodiscard]] QString modifierLabel(const QString& id);
+[[nodiscard]] Qt::KeyboardModifier modifierFlag(const QString& id);
 [[nodiscard]] QString bindingLabel(Binding binding);
 [[nodiscard]] QString title(Action action);
 [[nodiscard]] QList<Binding> choices(Kind kind);

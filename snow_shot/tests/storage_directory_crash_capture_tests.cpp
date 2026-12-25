@@ -7,6 +7,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
 #include <QProcess>
 #include <QTemporaryDir>
 #include <QThread>
@@ -89,6 +90,11 @@ int fixture(const QString& root, bool stableDatabase) {
                     snapshot.readAll().contains("crash.summary"),
                 "migrated legacy crash reports remain exportable");
     }
+    migrate(source, true);
+    require(app.status().effectiveMode == storage::StorageMode::ApplicationData &&
+                logger.status().sessionId == initialSession && logger.crashPipeName() == pipe &&
+                logger.crashCaptureDirectory() == database && logger.flush(),
+            "returning to the default leaves the active log and crash database intact");
     migrate(QDir(root).filePath(QStringLiteral("second")), false);
     require(logger.status().directory == logDirectory &&
                 logger.status().sessionId == initialSession &&
@@ -150,7 +156,7 @@ void verifyMigration(bool stableDatabase) {
         std::fprintf(stderr, "%s", child.readAllStandardError().constData());
     }
     require(QFileInfo::exists(directory.filePath(QStringLiteral("completed"))),
-            "application survives both migrations with native crash capture enabled");
+            "application survives repeated migrations with native crash capture enabled");
     require(child.exitStatus() == QProcess::CrashExit || child.exitCode() != 0,
             "fixture reaches its intentional crash");
     const auto captured =
@@ -162,8 +168,9 @@ void verifyMigration(bool stableDatabase) {
     const QByteArray bytes = dump.readAll();
     QFile completed(directory.filePath(QStringLiteral("completed")));
     require(completed.open(QIODevice::ReadOnly), "completed session identity is readable");
+    const auto session = completed.readAll();
     require(bytes.startsWith("MDMP") && bytes.contains("migration.crash_capture_verified") &&
-                bytes.contains(completed.readAll()),
+                bytes.contains(session),
             "post-migration dump retains the current session and breadcrumbs");
     diagnostics::DiagnosticsOptions recoveryOptions;
     recoveryOptions.directories = {directory.filePath(QStringLiteral("second/logs"))};
@@ -173,11 +180,36 @@ void verifyMigration(bool stableDatabase) {
     recoveryOptions.installMessageHandler = false;
     diagnostics::DiagnosticsService recovery;
     require(recovery.initialize(recoveryOptions), "recovery logger starts without native capture");
+#ifdef Q_OS_WIN
+    const auto exitRecord =
+        QDir(recoveryOptions.crashCaptureDirectory)
+            .filePath(QStringLiteral("exit-%1.record").arg(QString::fromLatin1(session)));
+    QElapsedTimer timer;
+    timer.start();
+    while (!QFileInfo::exists(exitRecord) && timer.elapsed() < 5000)
+        QThread::msleep(25);
+#endif
     const auto exported = recovery.exportDay(QDate::currentDate()).get();
     QFile snapshot(exported.path);
-    require(exported.success && snapshot.open(QIODevice::ReadOnly) &&
-                snapshot.readAll().contains("crash.summary"),
+    require(exported.success && snapshot.open(QIODevice::ReadOnly), "crash-day export opens");
+    const auto day = snapshot.readAll();
+    require(day.contains("crash.summary"),
             "stable capture database remains included in crash-day export");
+#ifdef Q_OS_WIN
+    QJsonObject observed;
+    for (const auto& line : day.split('\n')) {
+        const auto row = QJsonDocument::fromJson(line).object();
+        const auto fields = row.value(QStringLiteral("fields")).toObject();
+        if (row.value(QStringLiteral("event")).toString() == u"session.summary" &&
+            fields.value(QStringLiteral("session")).toString() == QString::fromLatin1(session))
+            observed = fields;
+    }
+    require(observed.value(QStringLiteral("exit_code")).toInteger(-1) ==
+                    static_cast<quint32>(child.exitCode()) &&
+                observed.value(QStringLiteral("application_dump_status")).toString() ==
+                    u"available",
+            "recovery joins the process exit and dump using the preserved capture database");
+#endif
 }
 } // namespace
 

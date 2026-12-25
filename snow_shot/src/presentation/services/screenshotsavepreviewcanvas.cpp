@@ -1,4 +1,4 @@
-#include "snow_shot/shortcuts/shortcutbinding.h"
+#include "snow_shot/shortcuts/shortcutresolver.h"
 #include "snow_shot/presentation/screenshotsavepreviewcanvas.h"
 #include "screenshotexportmemory_p.h"
 #include "snow_shot/presentation/canvasstatusreadout.h"
@@ -36,7 +36,8 @@ ScreenshotSavePreviewCanvas::ScreenshotSavePreviewCanvas(QWidget* parent) : QWid
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
-    auto* toolbar = new snow_shot::presentation::components::CanvasActionToolbar(this);
+    using snow_shot::presentation::components::CanvasActionToolbar;
+    auto* toolbar = new CanvasActionToolbar(CanvasActionToolbar::Role::Preview, this);
     toolbar->setObjectName(QStringLiteral("savePreviewCanvasToolbar"));
     m_fitButton = toolbar->addAction(
         snow_shot::presentation::icons::custom::outlined::FitToWindow(), "savePreviewFit");
@@ -391,16 +392,16 @@ void ScreenshotSavePreviewCanvas::wheelEvent(QWheelEvent* event) {
     event->accept();
 }
 void ScreenshotSavePreviewCanvas::keyPressEvent(QKeyEvent* event) {
-    if (snow_shot::shortcuts::commandKey(*event) == Qt::Key_Left)
+    const auto key = snow_shot::shortcuts::commandKey(*event);
+    if (key == Qt::Key_Left)
         setSplitRatio(m_split - 0.02);
-    else if (snow_shot::shortcuts::commandKey(*event) == Qt::Key_Right)
+    else if (key == Qt::Key_Right)
         setSplitRatio(m_split + 0.02);
-    else if (snow_shot::shortcuts::commandKey(*event) == Qt::Key_Home)
+    else if (key == Qt::Key_Home)
         fitImage(true);
-    else if (snow_shot::shortcuts::commandKey(*event) == Qt::Key_Plus ||
-             snow_shot::shortcuts::commandKey(*event) == Qt::Key_Equal)
+    else if (key == Qt::Key_Plus || key == Qt::Key_Equal)
         zoomAt(m_zoom * 1.15, QRectF(rect()).center());
-    else if (snow_shot::shortcuts::commandKey(*event) == Qt::Key_Minus)
+    else if (key == Qt::Key_Minus)
         zoomAt(m_zoom / 1.15, QRectF(rect()).center());
     else
         QWidget::keyPressEvent(event);

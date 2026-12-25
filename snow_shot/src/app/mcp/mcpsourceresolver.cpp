@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "snow_shot/app/mcp/mcpsourceresolver.h"
 #include "mcpasyncwork_p.h"
-#include "snow_draw_engine_qt/snow_canvas_image.h"
+#include "snow_draw_qt/snow_canvas_image.h"
+#include "snow_shot/presentation/directcapturebudget.h"
 #include "snow_shot/presentation/screenshotpinnedrecognition.h"
-#include "snow_shot/presentation/screenshotresultcompositor.h"
+#include "snow_shot/presentation/screenshotselectionpersistence.h"
 #include "snow_shot/storage/capturehistoryrepository.h"
 
 #include <QApplication>
@@ -15,7 +16,6 @@
 #include <QSet>
 #include <QTimer>
 #include <atomic>
-#include <cmath>
 #include <mutex>
 
 namespace snow_shot::app::mcp {
@@ -119,18 +119,29 @@ struct McpSourceResolver::Impl {
             completion(std::move(data),
                        rejected->load() ? QStringLiteral("resource_limit") : std::move(error));
         };
-        auto done = [sourceDone](QImage image, QJsonObject metadata, QString error) mutable {
-            Source data;
-            data.image = std::move(image);
-            data.metadata = std::move(metadata);
-            sourceDone(std::move(data), std::move(error));
-        };
         if (source == u"capture") {
+            const auto scale = params.value(QStringLiteral("scale")).toDouble(1.0);
             const int delay = params.value(QStringLiteral("delay_seconds")).toInt(0);
-            if (delay < 0 || delay > 10) {
-                done({}, {}, QStringLiteral("invalid_parameters"));
+            if (delay < 0 || delay > 10 || !presentation::validDirectCaptureScale(scale)) {
+                sourceDone({}, QStringLiteral("invalid_parameters"));
                 return;
             }
+            auto done = [sourceDone = std::move(sourceDone), scale](ScreenshotCaptureImage capture,
+                                                                    QJsonObject metadata,
+                                                                    QString error) mutable {
+                Source data;
+                data.cursorVisible = capture.cursorVisible;
+                if (!capture.image.isNull()) {
+                    // Both rasters stay in native pixels until the final render.
+                    data.canvasBounds =
+                        QRect(QPoint(),
+                              presentation::directCaptureScaledSize(capture.image.size(), scale));
+                    data.images.append(
+                        {std::move(capture.image), data.canvasBounds, std::move(capture.cursor)});
+                }
+                data.metadata = std::move(metadata);
+                sourceDone(std::move(data), std::move(error));
+            };
             auto* timer = new QTimer(&q);
             timer->setSingleShot(true);
             delays.insert(key, timer);
@@ -162,18 +173,14 @@ struct McpSourceResolver::Impl {
                         done({}, {}, QStringLiteral("busy"));
                         return;
                     }
-                    const auto scale = params.value(QStringLiteral("scale")).toDouble(1.0);
-                    if (!std::isfinite(scale) || scale < 0.1 || scale > 4.0) {
-                        done({}, {}, QStringLiteral("invalid_parameters"));
-                        return;
-                    }
                     captureKey = key;
                     const auto capture = ports.capture;
                     const bool accepted =
                         capture &&
                         capture(
                             params,
-                            [this, guard, key, canceled, done](QImage image, QJsonObject metadata,
+                            [this, guard, key, canceled, done](ScreenshotCaptureImage image,
+                                                               QJsonObject metadata,
                                                                QString error) mutable {
                                 if (!guard)
                                     return;
@@ -196,11 +203,11 @@ struct McpSourceResolver::Impl {
         }
         if (source != u"clipboard" && source != u"history" && source != u"pinned" &&
             source != u"text" && source != u"html") {
-            done({}, {}, QStringLiteral("unsupported_source"));
+            sourceDone({}, QStringLiteral("unsupported_source"));
             return;
         }
         if (watchers.size() >= 2) {
-            done({}, {}, QStringLiteral("queue_full"));
+            sourceDone({}, QStringLiteral("queue_full"));
             return;
         }
         // The watcher owns the source slot from snapshot admission through worker completion.
@@ -242,21 +249,21 @@ struct McpSourceResolver::Impl {
             if (!guard || canceled->load())
                 return;
             releaseSlot();
-            done({}, {}, QStringLiteral("invalid_source"));
+            sourceDone({}, QStringLiteral("invalid_source"));
             return;
         }
         if (suspended) {
             releaseSlot();
-            done({}, {}, QStringLiteral("busy"));
+            sourceDone({}, QStringLiteral("busy"));
             return;
         }
         if (rejected->load()) {
             releaseSlot();
-            done({}, {}, QStringLiteral("resource_limit"));
+            sourceDone({}, QStringLiteral("resource_limit"));
             return;
         }
         QObject::connect(watcher, &QFutureWatcher<Source>::finished, &q,
-                         [this, watcher, sourceDone = std::move(sourceDone)]() mutable {
+                         [this, watcher, sourceDone]() mutable {
                              watchers.remove(watcher);
                              Source result;
                              try {
@@ -298,7 +305,8 @@ struct McpSourceResolver::Impl {
                         original.html = params.value(QStringLiteral("html")).toString();
                     result.originalContent = original;
                     const auto content = ScreenshotClipboardContentReader::renderOriginalText(
-                        original, 1.0, {}, budget);
+                        original, 1.0,
+                        {.allocate = budget, .cancelled = [canceled] { return canceled->load(); }});
                     if (content)
                         result.image = content->image;
                     return result;
@@ -319,15 +327,15 @@ struct McpSourceResolver::Impl {
                         decodeScreenshotPinnedRecognition(record->recognitionResults, font));
                     if (record->sourceKind == storage::PinnedWindowSourceKind::ClipboardText) {
                         const auto content = ScreenshotClipboardContentReader::renderOriginalText(
-                            result.originalContent, record->firstCreationTextDpi, {}, budget,
-                            swatchStyle);
+                            result.originalContent, record->firstCreationTextDpi,
+                            {.allocate = budget,
+                             .cancelled = [canceled] { return canceled->load(); },
+                             .colorSwatchStyle = swatchStyle});
                         if (content)
                             result.image = content->image;
                     }
-                    // A pinned record retains original pixels plus a separate
-                    // transform. Its annotations already use the current canvas
-                    // coordinates, so import the transformed background into the
-                    // current content rectangle without flattening annotations.
+                    // Editable imports use the pin's displayed coordinates for the background,
+                    // annotations, and undo history.
                     const auto originalPixels = result.image.size();
                     const auto transformedPixels =
                         record->imageTransform.mapRect(QRectF(QPointF(), originalPixels))
@@ -344,8 +352,7 @@ struct McpSourceResolver::Impl {
                     if (!record->imageTransform.isIdentity())
                         result.image = snowCanvasTransformImage(
                             result.image, record->imageTransform, Qt::SmoothTransformation);
-                    const auto style = decodeScreenshotResultStyle(record->resultStyle);
-                    if (result.image.isNull() || !style)
+                    if (result.image.isNull())
                         return Source{};
                     const auto contentBounds = !record->contentCanvasRect.isEmpty()
                                                    ? record->contentCanvasRect
@@ -360,16 +367,8 @@ struct McpSourceResolver::Impl {
                         originalPixels, record->imageTransform, result.image.size(),
                         selectionBounds);
                     result.images.append({result.image, selectionBounds});
-                    result.selection = ScreenshotSelectionParams{selectionBounds.toAlignedRect(),
-                                                                 style->cornerRadius,
-                                                                 style->shadowWidth,
-                                                                 style->shadowColor,
-                                                                 false,
-                                                                 false,
-                                                                 style->region};
-                    result.selection->borderType = style->borderType;
-                    result.selection->borderWidth = style->borderWidth;
-                    result.selection->borderColor = style->borderColor;
+                    // The transformed bitmap already includes the entire selection effect.
+                    result.selection.emplace().selection = selectionBounds.toAlignedRect();
                     result.documentSession = record->canvasSession;
                     if (!livePinTool.isEmpty())
                         result.tool = livePinTool;
@@ -418,18 +417,10 @@ struct McpSourceResolver::Impl {
                     if (!payload)
                         return result;
                     result.documentHistory = payload->canvasHistory;
+                    result.cursorVisible = record.cursorVisible;
                     result.canvasBounds = record.canvasBounds;
-                    const auto& selected = record.selection;
-                    result.selection = ScreenshotSelectionParams{
-                        selected.rectangle,       selected.cornerRadius,
-                        selected.shadowWidth,     selected.shadowColor,
-                        selected.lockAspectRatio, selected.lockDragAspectRatio,
-                        selected.region};
-                    result.selection->layoutCompaction = selected.layoutCompaction;
-                    result.selection->backgroundOpacityPercent = selected.backgroundOpacityPercent;
-                    result.selection->borderType = selected.borderType;
-                    result.selection->borderWidth = selected.borderWidth;
-                    result.selection->borderColor = selected.borderColor;
+                    result.selection =
+                        snow_shot::presentation::presentationSelection(record.selection);
                     for (qsizetype index = 0;
                          index < payload->displayImages.size() && index < record.displays.size();
                          ++index) {
@@ -437,7 +428,11 @@ struct McpSourceResolver::Impl {
                         const auto& display = record.displays[index];
                         const auto bounds = display.sourceCanvasRect.value_or(
                             QRect(display.sourceCanvasOrigin.value_or(QPoint()), image.size()));
-                        result.images.append({image, QRectF(bounds)});
+                        ScreenshotCursorPatch cursor;
+                        if (record.cursorAvailable && display.cursor)
+                            cursor = {payload->cursorPatches.value(index),
+                                      display.cursor->pixelRect};
+                        result.images.append({image, QRectF(bounds), std::move(cursor)});
                     }
                     return result;
                 }
@@ -446,7 +441,7 @@ struct McpSourceResolver::Impl {
             pendingSlot.dismiss();
         } catch (...) {
             releaseSlot();
-            done({}, {}, QStringLiteral("invalid_source"));
+            sourceDone({}, QStringLiteral("invalid_source"));
         }
     }
 

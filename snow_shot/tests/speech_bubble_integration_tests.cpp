@@ -3,7 +3,7 @@
 #include "snow_shot/presentation/screenshotdefaultstyles.h"
 #include "snow_shot/presentation/screenshottoolbarlayoutmodel.h"
 #include "snow_shot/storage/applicationstorage.h"
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
 
 #include <QApplication>
 #include <QDir>
@@ -54,7 +54,8 @@ void defaultsPersistIndependently() {
     require(restored.speechBubble == changed && restored.rectangle == initial.rectangle &&
                 restored.text == initial.text,
             "partial Speech Bubble edits preserve other appearance and Shape/Text defaults");
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     applyScreenshotCanvasToolStyles(canvas, restored);
     require(canvas.setCanvasTool(SnowCanvasTool::SpeechBubble) &&
                 canvas.canvasStyleToolbarState().source ==

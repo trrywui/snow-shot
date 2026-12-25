@@ -1,50 +1,41 @@
-//! Portable deterministic deferred-export benchmark. Release with `bench-timing` only.
-//! Prepare outside measurement: `prepare DIR WIDTH HEIGHT static|moving|cursor|stationary|hdr`.
-//! Measure in a fresh process: `render DIR OUTPUT none|bar|time|trail|combined 0|1 THREADS [SPEED]`.
-//! Three seconds at 60 FPS; no capture, audio, webcam, or desktop permissions.
-use std::{fs, path::Path, time::Instant};
+//! Measure playback export from a synthetic fixed-rate MP4 with no desktop permissions.
+//! Prepare the recording outside the timed process. Use a performance preset.
+#[path = "support/mp4.rs"]
+mod mp4;
 
-use anyhow::{Context, Result, bail};
-use snow_core::cancellation::CancellationToken;
-use snow_recording_effects::keyboard_overlay::KeyEvent;
+use anyhow::{Result, bail};
 use snow_recording_export::{
-    ExportExecutionMode, ExportFormat, SoftwareH264Priority, StreamingEncoder,
-    StreamingEncoderConfig, VideoCodec, deferred::render_bundle_range_with_speed,
-    read_deferred_output_settings, write_deferred_output_settings,
+    ExportFormat, StreamingEncoder, StreamingEncoderConfig,
+    clip::{ClipExportOptions, ClipExportPlan, ClipExportTarget, ClipSource},
+    streaming::reencode_source_quality,
 };
 use snow_recording_model::{
-    BundleAssetKind, EffectsConfig, FinalizedTimeline, InputMouseButton, InputStoreWriter,
-    IntermediateRecordingProfile, KeyboardOverlayConfig, MouseStore, PlaybackOverlay,
-    PlaybackSpeed, RecordedInput, RecordedInputEvent, RecordedMouseClick, RecordingBundleAsset,
-    RenderConfig, RenderMetadata, SessionManifest, TrimRange, VideoEncodeConfig,
-    VideoEncodingSpeed, read_bundle_render_metadata, write_mouse_records, write_recording_bundle,
-    write_render_metadata,
+    PlaybackOverlay, PlaybackSpeed, VideoCodec, VideoEncodeConfig, VideoEncodingSpeed,
 };
+use std::{fs, path::Path, sync::Arc, time::Instant};
 
 const FPS: u32 = 60;
 const FRAMES: u64 = 180;
 const DURATION_MS: u64 = 3000;
 
-fn style() -> KeyboardOverlayConfig {
-    KeyboardOverlayConfig {
-        font: None,
-        keycap_size: 64,
-        background_rgba: [31, 31, 31, 204],
-        text_rgba: [255, 255, 255, 217],
-        border_rgba: [66, 66, 66, 100],
-        labels: Default::default(),
+const QUALITY: u8 = 80;
+
+fn capture_profile(path: &Path, width: u32, height: u32) -> StreamingEncoderConfig {
+    StreamingEncoderConfig {
+        video: VideoEncodeConfig {
+            quality: reencode_source_quality(QUALITY),
+            speed: VideoEncodingSpeed::VeryFast,
+        },
+        encode_threads: 1,
+        ..StreamingEncoderConfig::mp4(path.into(), width, height, FPS)
     }
 }
 
 fn prepare(root: &Path, width: u32, height: u32, scene: &str) -> Result<()> {
-    let hdr = scene == "hdr";
-    let (moving, cursor, stationary) = match scene {
-        "static" => (false, false, false),
-        "moving" => (true, false, false),
-        "cursor" => (false, true, false),
-        "stationary" => (false, false, true),
-        "hdr" => (false, false, true),
-        _ => bail!("source must be static, moving, cursor, stationary, or hdr"),
+    let moving = match scene {
+        "static" => false,
+        "moving" => true,
+        _ => bail!("source must be static or moving"),
     };
     if width < 256 || height < 256 || width > 4096 || height > 4096 {
         bail!("fixture dimensions must be in 256..=4096");
@@ -54,36 +45,8 @@ fn prepare(root: &Path, width: u32, height: u32, scene: &str) -> Result<()> {
     }
     fs::create_dir_all(root)?;
     let video = root.join("source.mp4");
-    let config = StreamingEncoderConfig {
-        output_path: root.join("unused.mp4"),
-        format: ExportFormat::Mp4,
-        width,
-        height,
-        fps: FPS,
-        codec: VideoCodec::H264,
-        prefer_hardware_h264: false,
-        execution_mode: ExportExecutionMode::SoftwareOnly,
-        software_h264_priority: SoftwareH264Priority::X264First,
-        video: VideoEncodeConfig {
-            quality: 80,
-            speed: VideoEncodingSpeed::VeryFast,
-        },
-        encode_threads: 1,
-        loop_animated_images: false,
-        audio: Vec::new(),
-    };
-    let mut source_config = config.clone();
-    source_config.output_path = video.clone();
-    if hdr {
-        source_config.codec = VideoCodec::H265;
-    }
-    let mut builder = StreamingEncoder::builder(source_config).recording_source();
-    if hdr {
-        builder = builder.hdr10_cpu_input();
-    }
-    let mut encoder = builder.create()?;
-    let mut pixels = vec![0; width as usize * height as usize * 4];
-    let mut index_bytes = snow_recording_model::video_index::VIDEO_INDEX_MAGIC.to_vec();
+    let mut encoder = StreamingEncoder::create(capture_profile(&video, width, height))?;
+    let mut pixels = snow_memory::RasterBuffer::zeroed(width as usize * height as usize * 4);
     let count = if moving { FRAMES } else { 1 };
     for index in 0..count {
         for (y, row) in pixels.chunks_exact_mut(width as usize * 4).enumerate() {
@@ -100,181 +63,48 @@ fn prepare(root: &Path, width: u32, height: u32, scene: &str) -> Result<()> {
                 pixel.copy_from_slice(&color);
             }
         }
-        if hdr {
-            let format = encoder.input_pixel_format();
-            let mut frame = ffmpeg_next::frame::Video::new(format, width, height);
-            for plane in 0..frame.planes() {
-                let value = if plane == 0 { 600u16 } else { 512u16 };
-                let value = if format == ffmpeg_next::format::Pixel::P010LE {
-                    value << 6
-                } else {
-                    value
-                };
-                for sample in frame.data_mut(plane).chunks_exact_mut(2) {
-                    sample.copy_from_slice(&value.to_le_bytes());
-                }
-            }
-            encoder.push_prepared_video_frame_at_pts(index, frame)?;
-        } else {
-            pixels = encoder.push_owned_rgba_frame_at_pts(index, pixels)?;
-        }
+        pixels = encoder.push_raster_rgba_frame_at_pts(index, pixels)?;
         pixels.resize(width as usize * height as usize * 4, 0);
-        let at = index * 1000 / u64::from(FPS);
-        let next = if index + 1 == count {
-            DURATION_MS
-        } else {
-            (index + 1) * 1000 / u64::from(FPS)
-        };
-        index_bytes.extend(index.to_le_bytes());
-        index_bytes.extend(at.to_le_bytes());
-        index_bytes.extend(((next - at) as u32).to_le_bytes());
     }
     encoder.finish_at_duration_ms(DURATION_MS)?;
-    let input = root.join("input.bin");
-    let mut writer = InputStoreWriter::new(&input)?;
-    let mut sequence = 0;
-    if cursor {
-        writer.push(&RecordedInputEvent {
-            timestamp_ms: 0,
-            sequence,
-            event: RecordedInput::CursorShape(snow_recording_model::CursorShapeRecord {
-                shape_id: 1,
-                hotspot_x: 0,
-                hotspot_y: 0,
-                width: 18,
-                height: 18,
-                mode: snow_recording_model::CursorShapeCompositionMode::AlphaBlend,
-                shape_rgba: [240, 220, 20, 255].repeat(18 * 18),
-            }),
-        })?;
-        sequence += 1;
-    }
-    for index in 0..FRAMES {
-        let at = index * 1000 / u64::from(FPS);
-        let position = if stationary {
-            (100, 100)
-        } else {
-            (
-                (100 + index * 9 % u64::from(width - 200)) as i32,
-                (100 + index * 7 % u64::from(height - 200)) as i32,
-            )
-        };
-        let mut events = vec![RecordedInput::Pointer {
-            position: Some(position),
-            continuity: 0,
-            at_ms: at,
-        }];
-        if cursor {
-            events.push(RecordedInput::Cursor(
-                snow_recording_model::CursorFrameRecord {
-                    timestamp_ms: at,
-                    x: 80,
-                    y: 80,
-                    visible: true,
-                    shape_id: Some(1),
-                },
-            ));
-        }
-        if index.is_multiple_of(15) {
-            let key = KeyEvent {
-                at_ms: at,
-                key: 65,
-                down: true,
-                label: "A".into(),
-                modifiers: vec![(0x11, "Ctrl".into())],
-            };
-            events.push(RecordedInput::Click(RecordedMouseClick {
-                x: position.0,
-                y: position.1,
-                button: InputMouseButton::Left,
-                down: true,
-                key: KeyEvent {
-                    key: 0x200,
-                    label: "Left click".into(),
-                    ..key.clone()
-                },
-            }));
-            events.push(RecordedInput::Key(key.clone()));
-            events.push(RecordedInput::Key(KeyEvent { down: false, ..key }));
-        }
-        for event in events {
-            writer.push(&RecordedInputEvent {
-                timestamp_ms: at,
-                sequence,
-                event,
-            })?;
-            sequence += 1;
-        }
-    }
-    writer.finish()?;
-    let metadata = RenderMetadata {
-        render: RenderConfig {
-            output_width: width,
-            output_height: height,
-            output_fps: FPS,
-            effects: EffectsConfig {
-                show_cursor: cursor,
-                ..Default::default()
-            },
-            playback_overlay: PlaybackOverlay::None,
-        },
-        timeline: FinalizedTimeline::new(DURATION_MS, FPS).map_err(anyhow::Error::msg)?,
-        coded_width: width,
-        coded_height: height,
-    };
-    let render = root.join("render.bin");
-    let settings = root.join("settings.bin");
-    let mouse = root.join("mouse.bin");
-    let index = root.join("index.bin");
-    write_render_metadata(&render, &metadata)?;
-    write_deferred_output_settings(&settings, &config)?;
-    write_mouse_records(&mouse, &MouseStore::new())?;
-    fs::write(&index, index_bytes)?;
-    let manifest = SessionManifest {
-        media: snow_recording_model::media::RecordedMedia::new(
-            if hdr {
-                snow_media::ColorDescription::HDR10
-            } else {
-                snow_media::ColorDescription::SRGB
-            },
-            snow_media::CursorMode::Separate,
-            Vec::new(),
-        ),
-        video_codec: if hdr {
-            VideoCodec::H265
-        } else {
-            VideoCodec::H264
-        },
-        session_id: "postprocessing-benchmark".into(),
-        output_dir: root.to_path_buf(),
-        keep_temp_files: false,
-        fps: FPS,
-        intermediate_profile: IntermediateRecordingProfile::EditFast,
-        recording_video: config.video,
-        width,
-        height,
-        capture_origin_x: 0,
-        capture_origin_y: 0,
-        audio_tracks: Vec::new(),
-        pause_intervals: Vec::new(),
-    };
-    let assets: Vec<_> = [
-        (BundleAssetKind::VideoIndex, &index),
-        (BundleAssetKind::MouseStore, &mouse),
-        (BundleAssetKind::InputEvents, &input),
-        (BundleAssetKind::RenderMetadata, &render),
-        (BundleAssetKind::OutputSettings, &settings),
-    ]
-    .into_iter()
-    .map(|(kind, path)| RecordingBundleAsset {
-        kind,
-        asset_id: None,
-        path,
-    })
-    .collect();
-    write_recording_bundle(&video, &manifest, &assets)?;
-    fs::rename(video, root.join("source.snowrec"))?;
     Ok(())
+}
+
+fn export_options(
+    source: &ClipSource,
+    case: &str,
+    hardware: bool,
+    speed: PlaybackSpeed,
+    codec: VideoCodec,
+) -> Result<ClipExportOptions> {
+    let playback_overlay = match case {
+        "none" => PlaybackOverlay::None,
+        "bar" => PlaybackOverlay::ProgressBar {
+            height: PlaybackOverlay::DEFAULT_BAR_HEIGHT,
+            rgba: [22, 119, 255, 255],
+        },
+        "time" => PlaybackOverlay::PlaybackTime { rgba: [255; 4] },
+        _ => bail!("case must be none, bar or time"),
+    };
+    // All cases, including "none", encode from the higher-quality capture to the same target.
+    Ok(ClipExportOptions {
+        target: Some(ClipExportTarget {
+            format: ExportFormat::Mp4,
+            maximum_size: source.canvas(),
+            fps: FPS,
+            codec,
+            video: VideoEncodeConfig {
+                quality: QUALITY,
+                ..source.config.video
+            },
+            execution_mode: ExportFormat::Mp4.encoder_mode(hardware),
+            loop_images: false,
+            audio_bitrate_kbps: 160,
+        }),
+        speed,
+        playback_overlay,
+        ..Default::default()
+    })
 }
 
 fn render(
@@ -283,84 +113,55 @@ fn render(
     case: &str,
     hardware: bool,
     threads: u8,
-    speed: PlaybackSpeed,
+    extra: &[String],
 ) -> Result<()> {
-    let bundle = root.join("source.snowrec");
-    let mut config = read_deferred_output_settings(&bundle)?;
-    config.output_path = output.to_path_buf();
-    config.prefer_hardware_h264 = hardware;
-    config.execution_mode = if hardware {
-        ExportExecutionMode::HardwarePreferred
-    } else {
-        ExportExecutionMode::SoftwareOnly
+    let speed = PlaybackSpeed::from_percent(extra.first().map_or(Ok(100), |value| value.parse())?)
+        .map_err(anyhow::Error::msg)?;
+    let codec = match extra.get(1).map(String::as_str) {
+        None | Some("h264") => VideoCodec::H264,
+        Some("h265") => VideoCodec::H265,
+        _ => bail!("codec must be h264 or h265"),
     };
+    let input = root.join("source.mp4");
+    let mut config = capture_profile(&input, 0, 0);
     config.encode_threads = threads;
-    let mut metadata = read_bundle_render_metadata(&bundle)?.context("missing render metadata")?;
-    metadata.render.playback_overlay = match case {
-        "none" | "trail" => PlaybackOverlay::None,
-        "bar" | "combined" => PlaybackOverlay::ProgressBar {
-            rgba: [22, 119, 255, 255],
-        },
-        "time" => PlaybackOverlay::PlaybackTime { rgba: [255; 4] },
-        _ => bail!("case must be none, bar, time, trail, or combined"),
-    };
-    if case == "trail" {
-        metadata.render.effects.mouse_trail_rgba = [255, 40, 60, 180];
+    let source = mp4::open_source(config)?;
+    let mut options = export_options(&source, case, hardware, speed, codec)?;
+    let target = options.target.as_mut().expect("MP4 benchmark target");
+    if let Some(size) = extra.get(2) {
+        let Some((width, height)) = size.split_once('x') else {
+            bail!("expected WIDTHxHEIGHT");
+        };
+        target.maximum_size = (width.parse()?, height.parse()?);
+        if target.maximum_size.0 == 0 || target.maximum_size.1 == 0 {
+            bail!("output limits must be positive");
+        }
     }
-    if case == "combined" {
-        metadata.render.effects.show_keyboard = true;
-        metadata.render.effects.keyboard = Some(style());
-        metadata.render.effects.mouse_trail_rgba = [255, 40, 60, 180];
-        metadata.render.effects.mouse_click_rgba = [40, 180, 255, 160];
+    let range = source.range(0, source.frame_count())?;
+    let (width, height) = snow_recording_export::scaled_output_dimensions(
+        source.canvas().0,
+        source.canvas().1,
+        Some(target.maximum_size.0),
+        Some(target.maximum_size.1),
+        target.format,
+    );
+    let plan = ClipExportPlan::new(Arc::new(source), range, &options)?;
+    if plan.reuses_source() {
+        bail!("benchmark requires a video encode for every case");
     }
-    let started = Instant::now();
-    let result = render_bundle_range_with_speed(
-        &bundle,
-        config.clone(),
-        metadata,
-        TrimRange::new(0, DURATION_MS * 1000, DURATION_MS * 1000).map_err(anyhow::Error::msg)?,
-        speed,
-        &CancellationToken::default(),
-        |_, _, _, _| {},
-    )?;
-    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let input = ffmpeg_next::format::input(output)?;
-    let stream = input
-        .streams()
-        .best(ffmpeg_next::media::Type::Video)
-        .context("missing output video")?;
-    let duration_ms = stream.duration() as f64 * f64::from(stream.time_base()) * 1000.0;
-    anyhow::ensure!(
-        (duration_ms - DURATION_MS as f64 * 100.0 / f64::from(speed.percent())).abs() <= 1.0,
-        "output duration changed: {duration_ms}"
-    );
-    let decoder = ffmpeg_next::codec::context::Context::from_parameters(stream.parameters())?
-        .decoder()
-        .video()?;
-    anyhow::ensure!(
-        (decoder.width(), decoder.height()) == (config.width, config.height),
-        "output dimensions changed"
-    );
-    let stages = result.runtime_report.stage_durations_ms;
+    let start = Instant::now();
+    plan.export(output, &Default::default(), |_| {})?;
+    let elapsed = start.elapsed().as_secs_f64();
+    let frames = speed
+        .output_frame_count(range.duration_us(), FPS)
+        .map_err(anyhow::Error::msg)?;
     println!(
-        "width,height,case,hardware_requested,hardware_used,threads,encoder,elapsed_ms,slots_per_second,plan_ms,decode_ms,compose_ms,encode_ms,finalize_ms,output_bytes,duration_ms,speed_percent"
+        "width,height,overlay,prefer_hardware,threads,elapsed_ms,fps,bytes,speed_percent,codec"
     );
     println!(
-        "{},{},{case},{hardware},{},{threads},{},{elapsed_ms:.3},{:.3},{},{},{},{},{},{},{duration_ms:.3},{}",
-        config.width,
-        config.height,
-        result.runtime_report.used_hardware_encode,
-        result.runtime_report.video_encoder.unwrap_or_default(),
-        speed
-            .output_frame_count(DURATION_MS * 1000, FPS)
-            .map_err(anyhow::Error::msg)? as f64
-            * 1000.0
-            / elapsed_ms,
-        stages.plan,
-        stages.decode,
-        stages.compose,
-        stages.video_encode,
-        stages.finalize,
+        "{width},{height},{case},{hardware},{threads},{:.3},{:.3},{},{},{codec:?}",
+        elapsed * 1000.0,
+        frames as f64 / elapsed,
         fs::metadata(output)?.len(),
         speed.percent()
     );
@@ -379,7 +180,7 @@ fn main() -> Result<()> {
             args[3].parse()?,
             &args[4],
         ),
-        Some("render") if matches!(args.len(), 6 | 7) => {
+        Some("render") if matches!(args.len(), 6..=9) => {
             let hardware = match args[4].as_str() {
                 "0" => false,
                 "1" => true,
@@ -391,12 +192,112 @@ fn main() -> Result<()> {
                 &args[3],
                 hardware,
                 args[5].parse()?,
-                PlaybackSpeed::from_percent(args.get(6).map_or(Ok(100), |value| value.parse())?)
-                    .map_err(anyhow::Error::msg)?,
+                &args[6..],
             )
         }
         _ => bail!(
-            "usage: prepare DIR WIDTH HEIGHT static|moving|cursor|stationary|hdr; render DIR OUTPUT none|bar|time|trail|combined 0|1 THREADS [SPEED_PERCENT]"
+            "usage: prepare DIR WIDTH HEIGHT static|moving; render DIR OUTPUT none|bar|time 0|1 THREADS [SPEED_PERCENT [h264|h265 [MAX_WIDTHxMAX_HEIGHT]]]"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ffmpeg_next as ffmpeg;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn changing_the_output_codec_preserves_the_recording_srgb_transfer() -> Result<()> {
+        use ffmpeg::{codec, color::TransferCharacteristic};
+
+        for (recorded, requested, expected) in [
+            (VideoCodec::H264, "h265", codec::Id::HEVC),
+            (VideoCodec::H265, "h264", codec::Id::H264),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path();
+            let mut config = capture_profile(&root.join("source.mp4"), 128, 96);
+            config.codec = recorded;
+            let mut encoder = StreamingEncoder::builder(config).srgb_input().create()?;
+            encoder.push_rgba_frame_at_pts(0, &[120, 80, 40, 255].repeat(128 * 96))?;
+            encoder.finish_at_pts(2)?;
+
+            let output = root.join("export.mp4");
+            render(
+                root,
+                &output,
+                "bar",
+                false,
+                1,
+                &["100".into(), requested.into()],
+            )?;
+            let video = mp4::video_parameters(&output)?;
+            assert_eq!(video.id(), expected);
+            let decoder = codec::Context::from_parameters(video)?.decoder().video()?;
+            assert_eq!(
+                decoder.color_transfer_characteristic(),
+                TransferCharacteristic::IEC61966_2_1,
+                "{recorded:?} to {requested}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn render_honors_the_requested_codec_and_size_limit() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("fixture");
+        prepare(&root, 320, 256, "static")?;
+        let output = directory.path().join("scaled.mp4");
+        render(
+            &root,
+            &output,
+            "time",
+            false,
+            1,
+            &["100".into(), "h265".into(), "160x160".into()],
+        )?;
+        let video = mp4::video_parameters(&output)?;
+        assert_eq!(video.id(), ffmpeg::codec::Id::HEVC);
+        let decoder = ffmpeg::codec::Context::from_parameters(video)?
+            .decoder()
+            .video()?;
+        assert_eq!((decoder.width(), decoder.height()), (160, 128));
+        Ok(())
+    }
+
+    #[test]
+    fn baseline_and_overlays_encode_at_the_same_target_quality() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("fixture");
+        prepare(&root, 256, 256, "static")?;
+        let input = root.join("source.mp4");
+        let source = mp4::open_source(capture_profile(&input, 0, 0))?;
+        let range = source.range(0, source.frame_count())?;
+        assert_eq!(
+            source.config.video.quality,
+            reencode_source_quality(QUALITY)
+        );
+        for hardware in [false, true] {
+            for case in ["none", "bar", "time"] {
+                let options = export_options(
+                    &source,
+                    case,
+                    hardware,
+                    PlaybackSpeed::default(),
+                    VideoCodec::H264,
+                )?;
+                let target = options.target.as_ref().unwrap();
+                assert_eq!(target.video.quality, QUALITY);
+                assert_eq!(
+                    target.execution_mode,
+                    ExportFormat::Mp4.encoder_mode(hardware)
+                );
+                let plan = ClipExportPlan::new(Arc::new(source.clone()), range, &options)?;
+                assert!(!plan.reuses_source(), "{case} should encode");
+            }
+        }
+        Ok(())
     }
 }

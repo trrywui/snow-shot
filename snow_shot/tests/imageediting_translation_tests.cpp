@@ -235,6 +235,18 @@ void editCachedTranslation(const ImageEditingSource& source) {
     session->setTextDraft(QStringLiteral("Edited translation"));
     require(text->toPlainText() == QStringLiteral("Edited translation"),
             "the captured translation document accepts independent edits");
+    editor.palette()->textEditRequested();
+    require(!text && session->originalImageTranslationActive() && editor.dirty(),
+            "closing the editor restores the image and keeps the draft unsaved");
+    editor.palette()->copyRequested();
+    require(QApplication::clipboard()->text() == QStringLiteral("Translated text") &&
+                editor.dirty(),
+            "copying the translated image view keeps the edit unsaved");
+    editor.palette()->textEditRequested();
+    text = editor.canvas()->parentWidget()->findChild<QTextEdit*>();
+    require(text && session->translating() && session->editing() &&
+                text->toPlainText() == QStringLiteral("Edited translation"),
+            "Edit reopens the independent draft");
     editor.palette()->copyRequested();
     require(QApplication::clipboard()->text() == text->toPlainText(),
             "Copy publishes the translation currently displayed in its editor");
@@ -276,8 +288,6 @@ void liveAndPersistedTranslationImports() {
     config.screen = QGuiApplication::primaryScreen();
     require(config.screen, "translation import fixture needs an offscreen screen");
     config.canvasSourceRect = QRectF(0, 0, 100, 60);
-    config.contentCanvasRect = config.canvasSourceRect;
-    config.surfaceCanvasRect = config.canvasSourceRect;
     config.imageSource = ScreenshotImageSource::fromImage(image, config.canvasSourceRect);
     config.initialWindowSize = image.size();
     config.nativeGeometry = QRect(QPoint(40, 40), image.size());
@@ -484,7 +494,7 @@ void quickServicePickerDiscoversModelsWithoutATranslationJob(bool imageMode) {
         if (imageMode) {
             auto* presentation = ScreenshotRecognitionWindowTestAccess::ocrPresentation(*view);
             require(presentation && presentation->lines[0].text == QStringLiteral("Server") &&
-                        presentation->lines[0].translationStreaming,
+                        presentation->lines[0].translationStreaming(),
                     "the shared OCR layer displays incremental translated text");
         }
         if (imageMode && rejectFirst) {

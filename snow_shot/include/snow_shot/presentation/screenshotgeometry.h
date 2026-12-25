@@ -183,6 +183,8 @@ class ScreenshotGeometryMapper final {
     displayPlacementGeometry(const CapturedDisplayModel* display,
                              const QRect& fallbackLogicalBounds = QRect());
     [[nodiscard]] static CapturedDisplayModel preCaptureDisplayModel(QScreen& screen);
+    // Session-local HMONITOR on Windows or CGDirectDisplayID on macOS.
+    [[nodiscard]] static quint64 nativeDisplayIdForScreen(const QScreen& screen);
     [[nodiscard]] static QRect physicalRectForScreen(const QScreen& screen);
     [[nodiscard]] static QRectF logicalRectFForPhysicalRect(const QRect& rect,
                                                             const QScreen* screen);
@@ -211,7 +213,7 @@ class ScreenshotGeometryMapper final {
     anchoredToolbarPlacement(const QPoint& bottomRightAnchor, const QPoint& topRightAnchor,
                              const ScreenshotToolbarPlacementGeometry& bottomPlacement,
                              const ScreenshotToolbarPlacementGeometry& topPlacement,
-                             const QRect& bounds, int gap);
+                             const QRect& bounds, int gap, int fallbackRightAndBottomMargin = 0);
     [[nodiscard]] static QPointF logicalDragPositionForPhysicalPoint(
         const QPointF& globalLogicalPosition, const QPointF& physicalPosition,
         const QRect& ownerLogicalBounds, const QRect& ownerPhysicalBounds);
@@ -220,7 +222,7 @@ class ScreenshotGeometryMapper final {
     [[nodiscard]] ScreenshotPinnedImagePlacement
     pinnedImagePlacement(const ScreenshotDisplaySession& displaySession,
                          const QRect& canvasSelection, const QSize& imagePixelSize,
-                         int shadowPadding) const;
+                         QPoint contentOffset) const;
     [[nodiscard]] static QScreen* screenForCaptureDisplay(const QString& name,
                                                           const QRect& physicalRect);
     [[nodiscard]] static QScreen* screenForPhysicalRect(const QRect& rect);

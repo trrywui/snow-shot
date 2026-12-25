@@ -9,7 +9,7 @@
 #include "snow_shot/presentation/screenshotwheelinput.h"
 
 #include "snow_shot/image/screenshotregiongeometry.h"
-#include "snow_draw_engine_qt/snow_canvas_path_geometry.h"
+#include "snow_draw_qt/snow_canvas_path_geometry.h"
 #include <QCursor>
 #include <QPoint>
 #include <QPointF>
@@ -26,6 +26,7 @@ class ScreenshotInteractionState;
 class ScreenshotIntelligentSelectionModel;
 class ScreenshotOverlayWindow;
 class ScreenshotSelectionModel;
+class QKeyEvent;
 class QWidget;
 class SnowCanvasWidget;
 struct ScreenshotCaptureState;
@@ -70,7 +71,7 @@ struct ScreenshotOverlayInputActions {
     };
     std::function<bool()> navigateHistoryPrevious = []() { return false; };
     std::function<bool()> navigateHistoryNext = []() { return false; };
-    std::function<bool()> returnToCurrentScreenshot = []() { return false; };
+    std::function<bool()> reselectHistoricalScreenshot = []() { return false; };
 
     std::function<void(ScreenshotOverlayWindow* overlay, const QPointF& localPosition)>
         updateColorPickerForOverlay = [](ScreenshotOverlayWindow*, const QPointF&) {};
@@ -101,12 +102,6 @@ struct ScreenshotOverlayInputActions {
     std::function<void()> cancelCanvasColorSampling = []() {};
     std::function<bool(ScreenshotOverlayWindow* overlay, const QPointF& localPosition)>
         sampleCanvasColor = [](ScreenshotOverlayWindow*, const QPointF&) { return false; };
-
-    // Scrolling capture uses a pass-through hole over the selected area. A border
-    // resize temporarily removes that hole and starts the capture again once the
-    // gesture has committed.
-    std::function<void()> pauseScrollingCapture = []() {};
-    std::function<void()> resumeScrollingCapture = []() {};
 
     // Confirmed-session tool shortcuts follow toolbar visibility. Selection-stage
     // shortcuts prepare the current region before using the same toolbar commands.
@@ -148,6 +143,8 @@ struct ScreenshotOverlayInputActions {
         [](int, int, int, int) {};
     std::function<bool()> selectNextPreviousSelection = [] { return false; };
     std::function<bool()> canNavigateHistoryPrevious = [] { return true; };
+    std::function<bool()> regionOperationAvailable = [] { return true; };
+    std::function<bool(const QKeyEvent&)> recognitionCopyInputAllowed = {};
 };
 
 struct ScreenshotOverlayInputHandlerContext {
@@ -164,6 +161,8 @@ class ScreenshotOverlayInputHandler final {
   public:
     explicit ScreenshotOverlayInputHandler(ScreenshotOverlayInputHandlerContext context);
     ~ScreenshotOverlayInputHandler();
+    // Overlay selection can own a pen stroke without a Qt mouse grab or pressed mouse buttons.
+    [[nodiscard]] bool selectionPointerActive() const;
     // Selection replacement must wait for the current input owner, including the gaps
     // between draft clicks and an external gesture whose first frame has not arrived yet.
     [[nodiscard]] bool selectionTransactionActive() const;
@@ -249,9 +248,8 @@ class ScreenshotOverlayInputHandler final {
                             ScreenshotSelectionDragMode dragMode,
                             const std::optional<QPointF>& latestEnd = std::nullopt);
     void handleIntelligentSelectionPress(const QPointF& virtualPosition);
-    void handleIntelligentSelectionMove(ScreenshotOverlayWindow* overlay,
-                                        const QPointF& localPosition,
-                                        const QPointF& virtualPosition);
+    void updateIntelligentSelectionPress(ScreenshotOverlayWindow* overlay,
+                                         const QPointF& virtualPosition);
     void handleHoverMove(ScreenshotOverlayWindow* overlay, const QPointF& localPosition);
     void updateGuideLines(ScreenshotOverlayWindow* overlay, const QPointF& localPosition) const;
     void updateSelectionDrag(const QPointF& virtualPosition);
@@ -276,6 +274,7 @@ class ScreenshotOverlayInputHandler final {
     // Commit the region, activate the command, then present its resulting tool.
     [[nodiscard]] bool activateToolbarShortcutForSelection(const std::function<bool()>& activate);
     void discardReselectionTool();
+    [[nodiscard]] bool canActivateRegionOperationShortcut() const;
     void beginRegionOperation(bool subtract);
     bool cancelRegionOperation();
     [[nodiscard]] bool regionOperationActive() const;
@@ -302,7 +301,6 @@ class ScreenshotOverlayInputHandler final {
                                               const QPointF& position);
     void restoreToolAfterSelectionResize();
     void restoreToolAfterReselection();
-    void restoreScrollingCaptureAfterFailedResize();
     void finishTransientDrag();
 
     void flushFreehandPoints(bool finish = false);
@@ -326,7 +324,6 @@ class ScreenshotOverlayInputHandler final {
     std::optional<ScreenshotActiveTool> m_toolBeforeSelectionResize;
     // Retained across selection gestures until confirmation or an explicit tool command.
     std::optional<ScreenshotActiveTool> m_toolBeforeReselection;
-    bool m_scrollingCaptureSelectionResize = false;
     bool m_moveEntireSelectionShortcut = false;
     bool m_keepSelectionAspectRatioShortcut = false;
     AspectRatioSnapShortcutState m_selectionAspectRatioSnapShortcut =

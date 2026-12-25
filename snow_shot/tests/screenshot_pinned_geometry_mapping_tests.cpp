@@ -75,6 +75,16 @@ void coveringExtentIsMinimalAtSupportedScales() {
     }
 }
 
+void physicalBorderWidthRespectsTheMargin() {
+    using Mapping = ScreenshotPinnedGeometryMapping;
+    require(Mapping::physicalBorderWidth(1, 1.25, 16) == 2 &&
+                Mapping::physicalBorderWidth(3, 1.5, 16) == 5 &&
+                Mapping::physicalBorderWidth(6, 2.0, 24) == 12,
+            "scale the logical width before rounding to physical pixels");
+    require(Mapping::physicalBorderWidth(6, 3.0, 16) == 16,
+            "the reserved physical margin caps the scaled border width");
+}
+
 void edgesRoundIndependently() {
     const ScreenshotPinnedGeometryMapping mapping(QRect(-100, -100, 321, 181), QSizeF(257, 145),
                                                   1.25);
@@ -82,6 +92,15 @@ void edgesRoundIndependently() {
             "edge rounding must not round width independently of the origin");
     require(mapping.clippedDeviceRect(QRectF(-2, -2, 325, 185)) == QRect(0, 0, 321, 181),
             "clipping must exclude every pixel outside the native client");
+
+    using Mapping = ScreenshotPinnedGeometryMapping;
+    constexpr qreal noise = 1e-12;
+    require(Mapping::roundedDeviceRect(QRectF(46.5 - noise, 46.5 + noise, 183, 183)) ==
+                QRect(47, 47, 183, 183),
+            "round-off at half pixels must preserve the same native anchor on both axes");
+    require(Mapping::innerWidgetRect(QRectF(16 + noise, 16.01, 183 - 2 * noise, 182.98)) ==
+                QRect(16, 17, 183, 181),
+            "inward alignment must ignore numerical noise and retain real fractional edges");
 }
 
 void reservedPhysicalMarginSurvivesFractionalDpi() {
@@ -141,6 +160,7 @@ int main() {
         physicalAndLogicalExtentsRemainDistinct();
         fractionalWidthDoesNotGrowPastTheClient();
         coveringExtentIsMinimalAtSupportedScales();
+        physicalBorderWidthRespectsTheMargin();
         edgesRoundIndependently();
         reservedPhysicalMarginSurvivesFractionalDpi();
         invalidSnapshotsStayInvalid();

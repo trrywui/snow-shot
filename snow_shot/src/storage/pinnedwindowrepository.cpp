@@ -7,7 +7,8 @@
 #include "snow_shot/storage/storagelogging.h"
 #include "snow_shot/storage/settingsadapters.h"
 #include "pinnedwindowstorageconstants_p.h"
-#include "snow_draw_engine_qt/snow_canvas_image.h"
+#include "legacypinnedstyle_p.h"
+#include "snow_draw_qt/snow_canvas_image.h"
 
 #include <QBuffer>
 #include <QCache>
@@ -31,6 +32,7 @@
 #include <limits>
 #include <mutex>
 #include <shared_mutex>
+#include <span>
 #include <thread>
 #include <utility>
 
@@ -280,7 +282,6 @@ struct PayloadSignature final {
     qsizetype animationBytes = 0;
     size_t originalHtmlHash = 0;
     size_t originalTextHash = 0;
-    size_t resultStyleHash = 0;
     size_t canvasSessionHash = 0;
     size_t recognitionResultsHash = 0;
     size_t textAnnotationsHash = 0;
@@ -292,7 +293,6 @@ bool operator==(const PayloadSignature& first, const PayloadSignature& second) {
            first.animationBytes == second.animationBytes &&
            first.originalHtmlHash == second.originalHtmlHash &&
            first.originalTextHash == second.originalTextHash &&
-           first.resultStyleHash == second.resultStyleHash &&
            first.canvasSessionHash == second.canvasSessionHash &&
            first.recognitionResultsHash == second.recognitionResultsHash &&
            first.textAnnotationsHash == second.textAnnotationsHash;
@@ -315,7 +315,6 @@ PayloadSignature payloadSignature(const PinnedWindowRecord& record,
     }
     signature.originalHtmlHash = qHash(record.originalHtml);
     signature.originalTextHash = qHash(record.originalText);
-    signature.resultStyleHash = payloadHash(record.resultStyle);
     signature.canvasSessionHash = payloadHash(record.canvasSession);
     signature.recognitionResultsHash = payloadHash(record.recognitionResults);
     signature.textAnnotationsHash = payloadHash(record.textAnnotations);
@@ -365,7 +364,7 @@ QImage decodeImageBytes(const QByteArray& bytes, snow::image::Format format,
             return {};
         if (!targetSize.isEmpty())
             return image_codec::decodeThumbnail(bytes, format, targetSize, naturalSize, cancelled);
-        auto image = firstFrameOnly ? image_codec::decodeFirstFrame(bytes, format)
+        auto image = firstFrameOnly ? image_codec::decodeFirstFrame(bytes, format, cancelled)
                                     : image_codec::decode(bytes, format, nullptr);
         return cancelled && cancelled() ? QImage{} : std::move(image);
     }
@@ -412,6 +411,18 @@ struct StoredRecord final {
     // A live pin retains the immutable source after the repository demotes its
     // payload. Remember its identity without retaining any encoded/pixel bytes.
     std::weak_ptr<const ScreenshotAnimationSource> animationOwner = {};
+    // Use a separate file until the index no longer references the unmasked image.
+    QString migrationStem{};
+
+    bool needsFileMigration() const {
+        return payloads.contains(QStringLiteral("result_style")) || !migrationStem.isEmpty();
+    }
+
+    QString replacementStem() const {
+        if (payloads.contains(QStringLiteral("result_style")))
+            return QUuid::createUuid().toString(QUuid::WithoutBraces);
+        return migrationStem;
+    }
 };
 
 bool samePayload(const StoredRecord& stored, const PinnedWindowRecord& incoming,
@@ -487,9 +498,6 @@ QJsonObject payloadsToJson(const PinnedWindowRecord& record) {
     }
     if (!record.originalText.isEmpty()) {
         payloads.insert(QStringLiteral("text"), QStringLiteral("original.txt"));
-    }
-    if (!record.resultStyle.isEmpty()) {
-        payloads.insert(QStringLiteral("result_style"), QStringLiteral("result_style.bin"));
     }
     if (!record.canvasSession.isEmpty()) {
         payloads.insert(QStringLiteral("canvas_session"), QStringLiteral("canvas_session.bin"));
@@ -749,7 +757,17 @@ QJsonObject recordToJson(const PinnedWindowRecord& record, const QJsonObject& pa
 // once the record has been demoted, otherwise one derived from the resident
 // payload fields.
 QJsonObject payloadsDescriptor(const StoredRecord& stored) {
-    return stored.payloads.isEmpty() ? payloadsToJson(stored.record) : stored.payloads;
+    if (!stored.payloads.isEmpty())
+        return stored.payloads;
+    auto payloads = payloadsToJson(stored.record);
+    if (!stored.migrationStem.isEmpty()) {
+        payloads.insert(QStringLiteral("image"), stored.migrationStem + QStringLiteral(".png"));
+        if (stored.record.animationSource)
+            payloads.insert(QStringLiteral("animation"), stored.migrationStem +
+                                                             QStringLiteral("_animation.") +
+                                                             stored.record.animationSource->format);
+    }
+    return payloads;
 }
 
 void clearResidentPayload(PinnedWindowRecord* record) {
@@ -758,7 +776,6 @@ void clearResidentPayload(PinnedWindowRecord* record) {
     record->originalFileBytes.clear();
     record->originalHtml.clear();
     record->originalText.clear();
-    record->resultStyle.clear();
     record->canvasSession.clear();
     record->recognitionResults.clear();
     record->textAnnotations.clear();
@@ -766,8 +783,12 @@ void clearResidentPayload(PinnedWindowRecord* record) {
 
 // Demotes a fully written record to its lazy form: the on-disk descriptor and the
 // payload signature replace the resident payload data.
-void demoteWrittenRecord(StoredRecord& stored) {
+void demoteWrittenRecord(StoredRecord& stored, bool committed) {
     stored.payloads = payloadsDescriptor(stored);
+    // The replacement may be readable while the old manifest still references
+    // the unmasked source in the same directory. Keep file actions gated until commit.
+    if (committed)
+        stored.migrationStem.clear();
     clearResidentPayload(&stored.record);
     stored.preparedSource.reset();
 }
@@ -789,9 +810,8 @@ qint64 residentPayloadBytes(const StoredRecord& stored) {
     const auto& record = stored.record;
     return record.image.sizeInBytes() + record.originalFileBytes.size() +
            2 * record.originalHtml.size() + 2 * record.originalText.size() +
-           record.resultStyle.size() + record.canvasSession.size() +
-           record.recognitionResults.size() + record.textAnnotations.size() +
-           retainedAnimationBytes(record) +
+           record.canvasSession.size() + record.recognitionResults.size() +
+           record.textAnnotations.size() + retainedAnimationBytes(record) +
            (stored.preparedSource ? stored.preparedSource->bytes().size() : 0);
 }
 
@@ -808,7 +828,6 @@ void clearResidentImmutableSource(PinnedWindowRecord* record) {
     record->originalFileBytes.clear();
     record->originalHtml.clear();
     record->originalText.clear();
-    record->resultStyle.clear();
 }
 
 QByteArray jsonBytes(const QJsonObject& object) {
@@ -837,11 +856,14 @@ bool writePayload(const QString& root, const StoredRecord& stored, const QString
     if (record.animationSource) {
         if (!validAnimationSource(record.animationSource))
             return false;
+        const auto payloads = payloadsDescriptor(stored);
+        const auto previewName = payloads.value(QStringLiteral("image")).toString();
+        const auto animationName = payloads.value(QStringLiteral("animation")).toString();
         const auto preview = encodeImage(record.animationSource->firstFrame, compression);
-        if (preview.isEmpty() || preview.size() > kMaximumImageBytes ||
-            !writeBytes(QDir(directory).filePath(QStringLiteral("source.png")), preview) ||
-            !writeBytes(QDir(directory).filePath(animationFileName(*record.animationSource)),
-                        record.animationSource->encoded))
+        if (!safeFileName(previewName) || !safeFileName(animationName) || preview.isEmpty() ||
+            preview.size() > kMaximumImageBytes ||
+            !writeBytes(QDir(directory).filePath(previewName), preview) ||
+            !writeBytes(QDir(directory).filePath(animationName), record.animationSource->encoded))
             return false;
     } else if (stored.payloads.contains(QStringLiteral("animation"))) {
         // Metadata and mutable-document updates retain the committed immutable
@@ -852,12 +874,17 @@ bool writePayload(const QString& root, const StoredRecord& stored, const QString
                 return false;
         }
     } else if (record.sourceKind == PinnedWindowSourceKind::ImageData) {
-        const QString sourcePath = QDir(directory).filePath(QStringLiteral("source.png"));
+        const auto name = payloadsDescriptor(stored).value(QStringLiteral("image")).toString();
+        if (!safeFileName(name))
+            return false;
+        const QString sourcePath = QDir(directory).filePath(name);
         QByteArray encoded;
         if (stored.preparedSource.has_value()) {
             encoded = stored.preparedSource->bytes();
         } else if (!record.image.isNull()) {
             encoded = encodeImage(record.image, compression);
+            if (encoded.isEmpty())
+                return false;
         }
         if ((!encoded.isEmpty() &&
              (encoded.size() > kMaximumImageBytes || !writeBytes(sourcePath, encoded))) ||
@@ -910,7 +937,6 @@ bool writePayload(const QString& root, const StoredRecord& stored, const QString
         return false;
     }
     const std::pair<const char*, const QByteArray*> blobs[] = {
-        {"result_style.bin", &record.resultStyle},
         {"canvas_session.bin", &record.canvasSession},
         {"recognition_results.bin", &record.recognitionResults},
         {"text_annotations.bin", &record.textAnnotations},
@@ -968,16 +994,17 @@ bool validatePayloads(const QJsonObject& payloads, const QString& root, const QS
     }
     const QString directory = payloadDirectory(root, id);
     for (auto it = payloads.begin(); it != payloads.end(); ++it) {
-        if (it.key() == QStringLiteral("directory")) {
+        const auto key = it.key();
+        if (key == u"directory")
             continue;
-        }
-        if (!it.value().isString()) {
+        // An unknown payload may be required to interpret the image safely.
+        if (key != u"image" && key != u"animation" && key != u"html" && key != u"text" &&
+            key != u"canvas_session" && key != u"recognition_results" &&
+            key != u"text_annotations" && key != u"result_style")
             return false;
-        }
         const QString fileName = it.value().toString();
-        if (!safeFileName(fileName) ||
-            ((it.key() == QStringLiteral("image") || it.key() == QStringLiteral("animation")) &&
-             !QFileInfo(QDir(directory).filePath(fileName)).isFile())) {
+        if (!safeFileName(fileName) || ((key == u"image" || key == u"animation") &&
+                                        !QFileInfo(QDir(directory).filePath(fileName)).isFile())) {
             return false;
         }
     }
@@ -1042,8 +1069,83 @@ bool decodeOriginalFile(const QByteArray& encoded, PinnedWindowRecord& record, b
     return !record.image.isNull() && record.image.sizeInBytes() <= kMaximumImageBytes;
 }
 
-bool loadPayloads(const QString& root, const QJsonObject& payloads, PinnedWindowRecord* record,
-                  bool sourceOnly = false, const std::function<bool(qint64)>& allocationCheck = {},
+std::optional<ScreenshotResultStyle> legacyStyle(const QString& directory,
+                                                 const QJsonObject& payloads) {
+    const auto name = payloads.value(QStringLiteral("result_style")).toString();
+    QByteArray bytes;
+    if (!safeFileName(name) || !readBlob(QDir(directory).filePath(name), &bytes))
+        return std::nullopt;
+    return pinned_window_storage::decodeLegacyPinnedStyle(bytes);
+}
+
+bool composeLegacyPin(PinnedWindowRecord& record, const ScreenshotResultStyle& style,
+                      bool hasAnimationPayload, const std::function<bool(qint64)>& allocationCheck,
+                      const std::function<bool()>& cancelled) {
+    if (record.image.isNull())
+        return false;
+    // Explicit animation payloads already apply their stored crop in the decoder
+    // and preview. Older file-only sources and text retain the full original.
+    QRect crop;
+    if (!hasAnimationPayload && record.sourceKind != PinnedWindowSourceKind::ImageData &&
+        record.image.size() != record.canvasSourceRect.size().toSize()) {
+        crop = record.canvasSourceRect.toAlignedRect();
+        if (crop.isEmpty() || !record.image.rect().contains(crop))
+            return false;
+    }
+    // The legacy mask and effects are in canvas units. The crop and raster are
+    // in source pixels, even when the window has since been zoomed or rotated.
+    const auto contentSize = crop.isEmpty() ? record.image.size() : crop.size();
+    const qreal scale = contentSize.width() / record.canvasSourceRect.width();
+    if (!std::isfinite(scale) || scale <= 0 || scale > 256)
+        return false;
+    const auto pixelStyle = ScreenshotResultCompositor::scaledStyle(style, scale);
+    const auto layout = ScreenshotResultCompositor::layoutForContent(contentSize, pixelStyle);
+    const auto size = layout.outputRect.size();
+    if (!layout.isValid() || size.width() > kMaximumImageBytes / 4 / size.height() ||
+        (allocationCheck &&
+         !allocationCheck(record.image.sizeInBytes() + 12LL * size.width() * size.height())))
+        return false;
+    const auto compose = [&](const QImage& frame) {
+        if (frame.isNull() || (cancelled && cancelled()))
+            return QImage{};
+        return ScreenshotResultCompositor::composeOnce(
+            crop.isEmpty() ? frame : snowCanvasCopyImage(frame, crop), pixelStyle);
+    };
+    if (record.animationSource) {
+        const auto retained = record.image.sizeInBytes() + retainedAnimationBytes(record);
+        auto animation = image_codec::transformAnimationToApng(
+            record.animationSource, size, compose, kMaximumImageBytes,
+            [&](qint64 bytes) { return !allocationCheck || allocationCheck(retained + bytes); },
+            cancelled);
+        if (!validAnimationSource(animation))
+            return false;
+        record.animationSource = std::move(animation);
+        record.animationCropRect = {};
+        record.image = record.animationSource->firstFrame;
+    } else {
+        record.image = compose(record.image);
+    }
+    if (record.image.isNull() || record.image.size() != size)
+        return false;
+    record.sourceKind = PinnedWindowSourceKind::ImageData;
+    record.originalFilePath.clear();
+    record.originalFileName.clear();
+    record.originalHtml.clear();
+    record.originalText.clear();
+    record.textStyle.reset();
+    record.textFormat = PinnedTextFormat::PlainText;
+    record.canvasSourceRect = record.canvasSourceRect.marginsAdded(
+        screenshotSelectionEffectInsets(style.effectWidth(), style.effectOffset()));
+    record.contentCanvasRect = record.surfaceCanvasRect;
+    if (record.cropRect)
+        record.cropRect->translate(layout.contentRect.topLeft());
+    record.imageTransform = QImage::trueMatrix(record.imageTransform, size.width(), size.height());
+    return true;
+}
+
+bool loadPayloads(const QString& root, QJsonObject& payloads, PinnedWindowRecord* record,
+                  PinnedWindowRepository::LegacyTextRenderer renderText, bool sourceOnly,
+                  const std::function<bool(qint64)>& allocationCheck,
                   const std::function<bool()>& cancelled = {}, QSize targetSize = {},
                   QSize* naturalSize = nullptr) {
     if ((cancelled && cancelled()) || record == nullptr ||
@@ -1052,6 +1154,21 @@ bool loadPayloads(const QString& root, const QJsonObject& payloads, PinnedWindow
         return false;
     }
     const QString directory = payloadDirectory(root, record->id);
+    std::optional<ScreenshotResultStyle> style;
+    // Apply legacy masks at source resolution, before even a thumbnail can see the pixels.
+    if (payloads.contains(QStringLiteral("result_style"))) {
+        style = legacyStyle(directory, payloads);
+        if (!style)
+            return false;
+        if (style->requiresComposition()) {
+            targetSize = {};
+        } else {
+            // The file may have been unavailable when the manifest was parsed.
+            // A verified plain source still uses its original decoder and file.
+            payloads.remove(QStringLiteral("result_style"));
+            style.reset();
+        }
+    }
     if ((!sourceOnly || record->sourceKind != PinnedWindowSourceKind::ClipboardText) &&
         payloads.contains(QStringLiteral("animation"))) {
         if (sourceOnly) {
@@ -1072,13 +1189,14 @@ bool loadPayloads(const QString& root, const QJsonObject& payloads, PinnedWindow
             QFile file(sourcePath);
             const auto bytes = file.size();
             if (bytes <= 0 || bytes > kMaximumImageBytes ||
-                (allocationCheck && !allocationCheck(bytes)) || !file.open(QIODevice::ReadOnly))
+                (allocationCheck && !allocationCheck(bytes)) || (cancelled && cancelled()) ||
+                !file.open(QIODevice::ReadOnly))
                 return false;
             const auto encoded = file.read(bytes + 1);
-            if (encoded.size() != bytes)
+            if (encoded.size() != bytes || (cancelled && cancelled()))
                 return false;
             record->animationSource =
-                image_codec::decodeAnimationSource(encoded, nullptr, {}, allocationCheck);
+                image_codec::decodeAnimationSource(encoded, nullptr, cancelled, allocationCheck);
             if (!validAnimationSource(record->animationSource))
                 return false;
             if (!record->animationCropRect.isEmpty() &&
@@ -1133,9 +1251,6 @@ bool loadPayloads(const QString& root, const QJsonObject& payloads, PinnedWindow
         if (record->image.isNull() || record->image.sizeInBytes() > kMaximumImageBytes)
             return false;
     }
-    if (sourceOnly && record->sourceKind != PinnedWindowSourceKind::ClipboardText) {
-        return true;
-    }
     const auto readText = [&directory, &payloads, &cancelled](const QString& key, QString* target) {
         if (cancelled && cancelled())
             return false;
@@ -1157,15 +1272,26 @@ bool loadPayloads(const QString& root, const QJsonObject& payloads, PinnedWindow
         *target = QString::fromUtf8(bytes);
         return !cancelled || !cancelled();
     };
-    if (!readText(QStringLiteral("html"), &record->originalHtml) ||
-        !readText(QStringLiteral("text"), &record->originalText)) {
+    if ((!sourceOnly || record->sourceKind == PinnedWindowSourceKind::ClipboardText) &&
+        (!readText(QStringLiteral("html"), &record->originalHtml) ||
+         !readText(QStringLiteral("text"), &record->originalText))) {
         return false;
+    }
+    if (style) {
+        if (cancelled && cancelled())
+            return false;
+        if (record->sourceKind == PinnedWindowSourceKind::ClipboardText && renderText)
+            record->image = renderText(*record, allocationCheck, cancelled);
+        if (!composeLegacyPin(*record, *style, payloads.contains(QStringLiteral("animation")),
+                              allocationCheck, cancelled))
+            return false;
+        if (naturalSize)
+            *naturalSize = record->image.size();
     }
     if (sourceOnly) {
         return true;
     }
     const std::pair<const char*, QByteArray*> blobs[] = {
-        {"result_style", &record->resultStyle},
         {"canvas_session", &record->canvasSession},
         {"recognition_results", &record->recognitionResults},
         {"text_annotations", &record->textAnnotations},
@@ -1352,8 +1478,16 @@ bool parseRecord(const QJsonObject& object, const QString& root, PinnedWindowRec
         return false;
     }
     const QString directory = payloadDirectory(root, record.id);
+    if (payloads.contains(QStringLiteral("result_style"))) {
+        const auto style = legacyStyle(directory, payloads);
+        // Only a verified empty style can be discarded. Keep unresolved descriptors
+        // across index rewrites so a later read can retry without exposing raw pixels.
+        if (style && !style->requiresComposition())
+            payloads.remove(QStringLiteral("result_style"));
+    }
     for (auto it = payloads.begin(); it != payloads.end();) {
         if (it.key() != QStringLiteral("directory") && it.key() != QStringLiteral("image") &&
+            it.key() != QStringLiteral("result_style") &&
             !QFileInfo(QDir(directory).filePath(it.value().toString())).isFile()) {
             it = payloads.erase(it);
         } else {
@@ -1609,6 +1743,48 @@ struct PinnedWindowRepository::Impl final {
         return true;
     }
 
+    std::optional<PinnedWindowSummary> summaryLocked(const QString& id) const {
+        const auto record = records.constFind(id);
+        if (record != records.cend())
+            return summarizeRecord(record->record);
+        const auto pending = pendingCreations.constFind(id);
+        if (pending != pendingCreations.cend())
+            return summarizePendingLocked(id, pending.value());
+        return std::nullopt;
+    }
+
+    bool markClosedLocked(const QString& id, const QDateTime& closedUtc) {
+        bool membershipChanged = false;
+        if (!policy.enabled) {
+            membershipChanged = true;
+            pendingCloses.remove(id);
+            pendingCreations.remove(id);
+            removeRecordLocked(id);
+        } else {
+            const quint64 sequence = ++nextActivitySequence;
+            auto it = records.find(id);
+            if (it == records.end() && pendingCreations.contains(id)) {
+                membershipChanged = !pendingCloses.contains(id);
+                pendingCloses.insert(id, {closedUtc, sequence});
+                auto& creation = pendingCreations[id];
+                if (creation.desiredHidden) {
+                    creation.desiredHidden = false;
+                    ++visibilityRevision;
+                }
+            } else if (it != records.end()) {
+                membershipChanged = !it->record.ignored;
+                it->record.ignored = true;
+                if (it->record.hidden) {
+                    it->record.hidden = false;
+                    ++visibilityRevision;
+                }
+                it->record.lastClosedUtc = closedUtc;
+                it->record.activitySequence = sequence;
+            }
+        }
+        return membershipChanged;
+    }
+
     bool revealHiddenGroupsLocked(const QSet<QString>& affectedGroups) {
         bool changedVisibility = false;
         for (auto& stored : records) {
@@ -1629,6 +1805,50 @@ struct PinnedWindowRepository::Impl final {
             ++visibilityRevision;
         return changedVisibility;
     }
+
+    // The access lock keeps UI mutations serialized during preparation. Hold the
+    // metadata lock only to identify deferred migrations, never to hash an animation.
+    using MigrationSignatures = QHash<QString, PayloadSignature>;
+    MigrationSignatures prepareMigrations(std::span<const PinnedWindowRecord> updates) const {
+        QVector<const PinnedWindowRecord*> deferred;
+        {
+            std::lock_guard lock(mutex);
+            for (const auto& record : updates) {
+                const auto existing = records.constFind(record.id);
+                if (existing != records.cend() &&
+                    existing->payloads.contains(QStringLiteral("result_style")))
+                    deferred.append(&record);
+            }
+        }
+        MigrationSignatures signatures;
+        for (const auto* record : std::as_const(deferred))
+            signatures.insert(record->id, payloadSignature(*record));
+        return signatures;
+    }
+
+    // A composed image replaces the old pixels and mask together. The caller
+    // publishes only after all other metadata in its operation is consistent.
+    StorageResult admitComposedSourceLocked(const StoredRecord& current, PinnedWindowRecord record,
+                                            const PayloadSignature& signature) {
+        if (record.sourceKind != PinnedWindowSourceKind::ImageData || record.image.isNull() ||
+            (record.animationSource && !validAnimationSource(record.animationSource)))
+            return StorageResult::failure(
+                QStringLiteral("Pinned-window composed source is invalid"));
+        record.groupId = current.record.groupId;
+        preserveLifecycle(record, current.record);
+        const QString id = record.id;
+        StoredRecord migrated{std::move(record), 0, {}, signature};
+        migrated.migrationStem = current.replacementStem();
+        migrated.previewSourceRevision = current.previewSourceRevision;
+        if (!canRetainPayloadLocked(migrated))
+            return pendingPayloadLimitReached();
+        migrated.payloadRevision = ++nextPayloadRevision;
+        insertRecordLocked(id, std::move(migrated));
+        return StorageResult::ok();
+    }
+
+    StorageResult updateStateLocked(PinnedWindowRecord record,
+                                    const MigrationSignatures& migrations);
 
     Snapshot snapshotLocked() const {
         Snapshot snapshot;
@@ -1749,7 +1969,12 @@ PinnedWindowRepository::PinnedWindowRepository(
                         recordObject.value(QStringLiteral("preview_source_revision"))
                             .toString()
                             .toULongLong(&validPreviewRevision);
-                    if (!validPreviewRevision || previewRevision == 0)
+                    const bool needsComposition = payloads.contains(QStringLiteral("result_style"));
+                    const bool removedStyle =
+                        !needsComposition && recordObject.value(QStringLiteral("payloads"))
+                                                 .toObject()
+                                                 .contains(QStringLiteral("result_style"));
+                    if (!validPreviewRevision || previewRevision == 0 || needsComposition)
                         previewRevision = ++m_impl->nextPreviewSourceRevision;
                     m_impl->nextPreviewSourceRevision =
                         std::max(m_impl->nextPreviewSourceRevision, previewRevision);
@@ -1759,8 +1984,12 @@ PinnedWindowRepository::PinnedWindowRepository(
                                                                 signature,
                                                                 {},
                                                                 previewRevision});
-                    m_impl->committedPayloadRevisions.insert(id, 1);
+                    // The plain image already exists. Only commit its cleaned descriptor
+                    // and let the normal post-commit pruning remove the obsolete style.
+                    m_impl->committedPayloadRevisions.insert(id, removedStyle ? 0 : 1);
                     m_impl->writtenPayloadRevisions.insert(id, 1);
+                    if (removedStyle && m_impl->writeAvailable)
+                        m_impl->markDirtyLocked(false, false);
                 }
                 // Old manifests restored oldest saves first and raised each window. Keep
                 // that deterministic fallback, independently of all future state saves.
@@ -1831,7 +2060,7 @@ PinnedWindowRepository::PinnedWindowRepository(
                 for (auto it = impl->records.begin(); it != impl->records.end(); ++it) {
                     if (impl->writtenPayloadRevisions.value(it.key(), 0) == it->payloadRevision) {
                         impl->pendingPayloadBytes -= residentPayloadBytes(*it);
-                        demoteWrittenRecord(*it);
+                        demoteWrittenRecord(*it, success);
                     }
                 }
                 // Snapshots share the original buffers. Release those references
@@ -1895,9 +2124,16 @@ PinnedWindowRepository::~PinnedWindowRepository() {
     }
 }
 
+void PinnedWindowRepository::setLegacyTextRenderer(LegacyTextRenderer renderer) {
+    std::lock_guard access(m_accessMutex);
+    m_legacyTextRenderer = renderer;
+}
+
 std::optional<PinnedWindowRecord>
-PinnedWindowRepository::loadRecord(const QString& id,
-                                   std::function<bool(qint64)> allocationCheck) const {
+PinnedWindowRepository::loadRecord(const QString& id, std::function<bool(qint64)> allocationCheck,
+                                   std::function<bool()> cancelled) const {
+    if (cancelled && cancelled())
+        return std::nullopt;
     std::shared_ptr<Impl> impl;
     {
         std::lock_guard access(m_accessMutex);
@@ -1911,10 +2147,12 @@ PinnedWindowRepository::loadRecord(const QString& id,
     impl->observe(PinnedWindowOperation::PayloadReadAdmission);
     std::shared_lock payloadLease(impl->payloadMutex);
     StoredRecord stored;
+    LegacyTextRenderer renderText;
     {
         std::lock_guard access(m_accessMutex);
         if (m_suspended || m_impl != impl)
             return std::nullopt;
+        renderText = m_legacyTextRenderer;
         std::lock_guard locker(impl->mutex);
         const auto found = impl->records.constFind(id);
         if (found == impl->records.cend()) {
@@ -1923,6 +2161,8 @@ PinnedWindowRepository::loadRecord(const QString& id,
         stored = found.value();
     }
     impl->observe(PinnedWindowOperation::PayloadRead);
+    if (cancelled && cancelled())
+        return std::nullopt;
     qint64 payloadBytes =
         8LL * (stored.record.canvasSession.size() + stored.record.recognitionResults.size() +
                stored.record.textAnnotations.size() + stored.record.originalHtml.size() +
@@ -1952,19 +2192,50 @@ PinnedWindowRepository::loadRecord(const QString& id,
                   return allocationCheck(payloadBytes + bytes);
               })
             : std::function<bool(qint64)>();
-    if (!stored.payloads.isEmpty() &&
-        !loadPayloads(impl->root, stored.payloads, &stored.record, false, imageBudget)) {
+    const bool hadLegacyStyle = stored.payloads.contains(QStringLiteral("result_style"));
+    if (!stored.payloads.isEmpty() && !loadPayloads(impl->root, stored.payloads, &stored.record,
+                                                    renderText, false, imageBudget, cancelled)) {
         return std::nullopt;
     }
     if (stored.preparedSource) {
-        stored.record.image = decodeImageBytes(stored.preparedSource->bytes(),
-                                               snow::image::Format::png, imageBudget, {}, false);
+        stored.record.image =
+            decodeImageBytes(stored.preparedSource->bytes(), snow::image::Format::png, imageBudget,
+                             cancelled, false);
         if (stored.record.image.isNull() || stored.record.image.sizeInBytes() > kMaximumImageBytes)
             return std::nullopt;
     } else if (!stored.record.originalFileBytes.isEmpty()) {
-        if (!decodeOriginalFile(stored.record.originalFileBytes, stored.record, false, imageBudget))
+        if (!decodeOriginalFile(stored.record.originalFileBytes, stored.record, false, imageBudget,
+                                cancelled))
             return std::nullopt;
         stored.record.originalFileBytes.clear();
+    }
+    if (cancelled && cancelled())
+        return std::nullopt;
+    if (hadLegacyStyle) {
+        // Only a composed source needs admission through the bounded payload writer.
+        const bool composed = stored.payloads.contains(QStringLiteral("result_style"));
+        const auto signature =
+            composed && impl->writeAvailable ? payloadSignature(stored.record) : PayloadSignature{};
+        std::lock_guard access(m_accessMutex);
+        if (m_suspended || m_impl != impl)
+            return std::nullopt;
+        std::lock_guard locker(impl->mutex);
+        auto current = impl->records.find(id);
+        if (current != impl->records.end() && current->payloadRevision == stored.payloadRevision) {
+            if (!composed) {
+                // Retain the original lazy files. A new revision lets the writer prune
+                // just the obsolete style after the cleaned index has committed.
+                current->payloads.remove(QStringLiteral("result_style"));
+                if (impl->writeAvailable) {
+                    current->payloadRevision = ++impl->nextPayloadRevision;
+                    impl->markDirtyLocked(false, false);
+                }
+            } else if (impl->writeAvailable &&
+                       impl->admitComposedSourceLocked(*current, stored.record, signature)
+                           .success) {
+                impl->markDirtyLocked(false, false);
+            }
+        }
     }
     return std::move(stored.record);
 }
@@ -2002,10 +2273,12 @@ std::optional<PinnedWindowPreviewSource> PinnedWindowRepository::loadPreviewSour
     impl->observe(PinnedWindowOperation::PayloadReadAdmission);
     std::shared_lock payloadLease(impl->payloadMutex);
     StoredRecord stored;
+    LegacyTextRenderer renderText;
     {
         std::lock_guard access(m_accessMutex);
         if (m_suspended || m_impl != impl)
             return std::nullopt;
+        renderText = m_legacyTextRenderer;
         std::lock_guard locker(impl->mutex);
         const auto found = impl->records.constFind(id);
         if (found == impl->records.cend()) {
@@ -2016,6 +2289,7 @@ std::optional<PinnedWindowPreviewSource> PinnedWindowRepository::loadPreviewSour
         stored.preparedSource = found->preparedSource;
         stored.record.id = source.id;
         stored.record.sourceKind = source.sourceKind;
+        stored.record.canvasSourceRect = source.canvasSourceRect;
         stored.record.firstCreationTextDpi = source.firstCreationTextDpi;
         stored.record.originalFileName = source.originalFileName;
         stored.record.createdUtc = source.createdUtc;
@@ -2060,8 +2334,8 @@ std::optional<PinnedWindowPreviewSource> PinnedWindowRepository::loadPreviewSour
             : std::function<bool(qint64)>();
     QSize naturalSize = stored.record.image.size();
     if (!stored.payloads.isEmpty() &&
-        !loadPayloads(impl->root, stored.payloads, &stored.record, true, imageBudget, cancelled,
-                      targetSize, &naturalSize)) {
+        !loadPayloads(impl->root, stored.payloads, &stored.record, renderText, true, imageBudget,
+                      cancelled, targetSize, &naturalSize)) {
         return std::nullopt;
     }
     if (stored.preparedSource) {
@@ -2115,6 +2389,15 @@ std::optional<quint64> PinnedWindowRepository::previewSourceRevision(const QStri
                                            : std::optional<quint64>(found->previewSourceRevision);
 }
 
+bool PinnedWindowRepository::needsFileMigration(const QString& id) const {
+    std::lock_guard access(m_accessMutex);
+    if (m_suspended || !m_impl || !m_impl->writeAvailable || !safeId(id))
+        return false;
+    std::lock_guard locker(m_impl->mutex);
+    const auto found = m_impl->records.constFind(id);
+    return found != m_impl->records.cend() && found->needsFileMigration();
+}
+
 std::optional<QString> PinnedWindowRepository::revealPath(const QString& id) const {
     std::lock_guard access(m_accessMutex);
     if (m_suspended || !m_impl || !safeId(id))
@@ -2127,6 +2410,8 @@ std::optional<QString> PinnedWindowRepository::revealPath(const QString& id) con
     if (!directory.exists())
         return std::nullopt;
     const auto& payloads = found->payloads;
+    if (found->needsFileMigration())
+        return std::nullopt;
     QStringList keys;
     if (payloads.contains(QStringLiteral("animation")))
         keys = {QStringLiteral("animation")};
@@ -2154,6 +2439,8 @@ std::optional<QString> PinnedWindowRepository::imagePath(const QString& id) cons
     if (found == m_impl->records.cend())
         return std::nullopt;
     const auto& payloads = found->payloads;
+    if (found->needsFileMigration())
+        return std::nullopt;
     const QString name =
         payloads
             .value(payloads.contains(QStringLiteral("animation")) ? QStringLiteral("animation")
@@ -2256,18 +2543,36 @@ QVector<PinnedWindowSummary> PinnedWindowRepository::summariesImpl(bool includeP
     return result;
 }
 
+UnpresentedPins
+PinnedWindowRepository::unpresentedGroupPins(const QString& groupId,
+                                             const QSet<QString>& presentedIds) const {
+    std::lock_guard access(m_accessMutex);
+    UnpresentedPins pins;
+    if (!m_impl)
+        return pins;
+    std::lock_guard lock(m_impl->mutex);
+    for (const auto& stored : std::as_const(m_impl->records)) {
+        const auto& record = stored.record;
+        if (record.groupId == groupId && !presentedIds.contains(record.id) &&
+            (!record.ignored || m_impl->restoringIds.contains(record.id)))
+            pins.insert(record.id, record.hidden ? UnpresentedPinState::Hidden
+                                                 : UnpresentedPinState::AwaitingPresentation);
+    }
+    for (auto it = m_impl->pendingCreations.cbegin(); it != m_impl->pendingCreations.cend(); ++it) {
+        if (it->groupId == groupId && !presentedIds.contains(it.key()) &&
+            !m_impl->pendingCloses.contains(it.key()))
+            pins.insert(it.key(), it->desiredHidden ? UnpresentedPinState::Hidden
+                                                    : UnpresentedPinState::AwaitingPresentation);
+    }
+    return pins;
+}
+
 std::optional<PinnedWindowSummary> PinnedWindowRepository::summary(const QString& id) const {
     std::lock_guard access(m_accessMutex);
     if (m_impl == nullptr || !safeId(id))
         return std::nullopt;
     std::lock_guard locker(m_impl->mutex);
-    const auto record = m_impl->records.constFind(id);
-    if (record != m_impl->records.cend())
-        return summarizeRecord(record->record);
-    const auto pending = m_impl->pendingCreations.constFind(id);
-    if (pending != m_impl->pendingCreations.cend())
-        return m_impl->summarizePendingLocked(id, pending.value());
-    return std::nullopt;
+    return m_impl->summaryLocked(id);
 }
 
 QVector<PinnedWindowSummary> PinnedWindowRepository::pendingSummaries() const {
@@ -2651,7 +2956,6 @@ StorageResult PinnedWindowRepository::createImpl(PinnedWindowRecord record,
         !isValidPinnedTextFormat(record.textFormat) ||
         record.originalHtml.toUtf8().size() > kMaximumPayloadBytes ||
         record.originalText.toUtf8().size() > kMaximumPayloadBytes ||
-        record.resultStyle.size() > kMaximumPayloadBytes ||
         record.canvasSession.size() > kMaximumPayloadBytes ||
         record.recognitionResults.size() > kMaximumPayloadBytes ||
         record.textAnnotations.size() > kMaximumPayloadBytes) {
@@ -2752,7 +3056,6 @@ StorageResult PinnedWindowRepository::createImpl(PinnedWindowRecord record,
         record.originalFileBytes.size() > kMaximumImageBytes ||
         record.originalHtml.toUtf8().size() > kMaximumPayloadBytes ||
         record.originalText.toUtf8().size() > kMaximumPayloadBytes ||
-        record.resultStyle.size() > kMaximumPayloadBytes ||
         record.canvasSession.size() > kMaximumPayloadBytes ||
         record.recognitionResults.size() > kMaximumPayloadBytes ||
         record.textAnnotations.size() > kMaximumPayloadBytes) {
@@ -2797,10 +3100,21 @@ StorageResult PinnedWindowRepository::updateState(PinnedWindowRecord record) {
     if (m_suspended)
         return StorageResult::failure(QCoreApplication::translate(
             "StorageDirectoryChange", "Storage migration is in progress"));
-    normalizePlacement(record);
     if (m_impl == nullptr || !m_impl->writeAvailable) {
         return StorageResult::failure(QStringLiteral("Pinned-window storage is not writable"));
     }
+    const auto migrations = m_impl->prepareMigrations({&record, 1});
+    std::lock_guard locker(m_impl->mutex);
+    auto result = m_impl->updateStateLocked(std::move(record), migrations);
+    if (result.success)
+        m_impl->markDirtyLocked();
+    return result;
+}
+
+StorageResult
+PinnedWindowRepository::Impl::updateStateLocked(PinnedWindowRecord record,
+                                                const MigrationSignatures& migrations) {
+    normalizePlacement(record);
     if (!safeId(record.id) || !record.nativeGeometry.isValid() || record.nativeGeometry.isEmpty() ||
         !record.canvasSourceRect.isValid() || record.canvasSourceRect.isEmpty() ||
         !record.contentCanvasRect.isValid() || record.contentCanvasRect.isEmpty() ||
@@ -2815,10 +3129,16 @@ StorageResult PinnedWindowRepository::updateState(PinnedWindowRecord record) {
         record.updatedUtc = QDateTime::currentDateTimeUtc();
     }
 
-    std::lock_guard locker(m_impl->mutex);
-    auto existing = m_impl->records.find(record.id);
-    if (existing == m_impl->records.end()) {
+    auto existing = records.find(record.id);
+    if (existing == records.end()) {
         return StorageResult::failure(QStringLiteral("Pinned-window record does not exist"));
+    }
+    if (existing->payloads.contains(QStringLiteral("result_style"))) {
+        const auto signature = migrations.constFind(record.id);
+        if (signature == migrations.cend())
+            return StorageResult::failure(
+                QStringLiteral("Pinned-window migration was not prepared"));
+        return admitComposedSourceLocked(*existing, std::move(record), *signature);
     }
     record.groupId = existing->record.groupId;
     preserveLifecycle(record, existing->record);
@@ -2864,7 +3184,6 @@ StorageResult PinnedWindowRepository::updateState(PinnedWindowRecord record) {
     if (!record.checkerboardEnabled) {
         record.checkerboardEnabled = existing->record.checkerboardEnabled;
     }
-    record.resultStyle = existing->record.resultStyle;
 
     QJsonObject payloads = existing->payloads;
     // An empty descriptor denotes a resident source awaiting its first commit.
@@ -2895,6 +3214,7 @@ StorageResult PinnedWindowRepository::updateState(PinnedWindowRecord record) {
                          {},
                          existing->preparedSource};
     updated.previewSourceRevision = existing->previewSourceRevision;
+    updated.migrationStem = existing->migrationStem;
     updated.animationOwner = existing->animationOwner;
     updated.signature = existing->signature;
     updated.signature.canvasSessionHash = canvasSessionHash;
@@ -2908,13 +3228,12 @@ StorageResult PinnedWindowRepository::updateState(PinnedWindowRecord record) {
             updated.record.textAnnotations = existing->record.textAnnotations;
         }
     }
-    if (!m_impl->canRetainPayloadLocked(updated))
+    if (!canRetainPayloadLocked(updated))
         return pendingPayloadLimitReached();
     if (statePayloadChanged)
-        updated.payloadRevision = ++m_impl->nextPayloadRevision;
+        updated.payloadRevision = ++nextPayloadRevision;
     const QString id = updated.record.id;
-    m_impl->insertRecordLocked(id, std::move(updated));
-    m_impl->markDirtyLocked();
+    insertRecordLocked(id, std::move(updated));
     return StorageResult::ok();
 }
 
@@ -2980,7 +3299,6 @@ StorageResult PinnedWindowRepository::upsertImpl(PinnedWindowRecord record, bool
         record.originalFileBytes.size() > kMaximumImageBytes ||
         record.originalHtml.toUtf8().size() > kMaximumPayloadBytes ||
         record.originalText.toUtf8().size() > kMaximumPayloadBytes ||
-        record.resultStyle.size() > kMaximumPayloadBytes ||
         record.canvasSession.size() > kMaximumPayloadBytes ||
         record.recognitionResults.size() > kMaximumPayloadBytes ||
         record.textAnnotations.size() > kMaximumPayloadBytes) {
@@ -3010,6 +3328,9 @@ StorageResult PinnedWindowRepository::upsertImpl(PinnedWindowRecord record, bool
     const bool previewChanged = isNew || !samePreviewSource(*existing, record, signature);
     const QString id = record.id;
     StoredRecord stored{std::move(record), 0, {}, signature};
+    if (!isNew && stored.record.sourceKind == PinnedWindowSourceKind::ImageData) {
+        stored.migrationStem = existing->replacementStem();
+    }
     if (!payloadChanged && !existing->payloads.isEmpty()) {
         // Keep the current lazy source and any uncommitted state update.
         stored.payloads = existing->payloads;
@@ -3178,7 +3499,6 @@ StorageResult PinnedWindowRepository::markClosedImpl(const QString& id, QDateTim
         std::lock_guard lock(m_impl->mutex);
         if (!m_impl->records.contains(id) && !m_impl->pendingCreations.contains(id))
             return StorageResult::ok();
-        bool membershipChanged = false;
         QSet<QString> affectedGroups;
         const auto existing = m_impl->records.constFind(id);
         if (existing != m_impl->records.cend())
@@ -3186,39 +3506,88 @@ StorageResult PinnedWindowRepository::markClosedImpl(const QString& id, QDateTim
         const auto pending = m_impl->pendingCreations.constFind(id);
         if (pending != m_impl->pendingCreations.cend())
             affectedGroups.insert(pending->groupId);
-        if (!m_impl->policy.enabled) {
-            membershipChanged =
-                m_impl->records.contains(id) || m_impl->pendingCreations.contains(id);
-            m_impl->pendingCloses.remove(id);
-            m_impl->pendingCreations.remove(id);
-            m_impl->removeRecordLocked(id);
-        } else {
-            const quint64 sequence = ++m_impl->nextActivitySequence;
-            auto it = m_impl->records.find(id);
-            if (it == m_impl->records.end() && m_impl->pendingCreations.contains(id)) {
-                membershipChanged = !m_impl->pendingCloses.contains(id);
-                m_impl->pendingCloses.insert(id, {when.toUTC(), sequence});
-                auto& creation = m_impl->pendingCreations[id];
-                if (creation.desiredHidden) {
-                    creation.desiredHidden = false;
-                    ++m_impl->visibilityRevision;
-                }
-            } else if (it != m_impl->records.end()) {
-                membershipChanged = !it->record.ignored;
-                it->record.ignored = true;
-                if (it->record.hidden) {
-                    it->record.hidden = false;
-                    ++m_impl->visibilityRevision;
-                }
-                it->record.lastClosedUtc = when.toUTC();
-                it->record.activitySequence = sequence;
-            }
-        }
+        const bool membershipChanged = m_impl->markClosedLocked(id, when.toUTC());
         if (membershipChanged)
             static_cast<void>(m_impl->revealHiddenGroupsLocked(affectedGroups));
         m_impl->markDirtyLocked(membershipChanged);
     }
     return enforceImmediately ? enforcePolicy(when) : StorageResult::ok();
+}
+
+StorageResult
+PinnedWindowRepository::closeWindowsDeferred(const QVector<PinnedWindowRecord>& records) {
+    if (records.isEmpty())
+        return StorageResult::ok();
+    std::lock_guard access(m_accessMutex);
+    if (m_suspended)
+        return StorageResult::failure(QCoreApplication::translate(
+            "StorageDirectoryChange", "Storage migration is in progress"));
+    if (!m_impl || !m_impl->writeAvailable)
+        return StorageResult::failure(QStringLiteral("Pinned-window storage is not writable"));
+
+    const auto when = QDateTime::currentDateTimeUtc();
+    auto result = StorageResult::ok();
+    QSet<QString> affectedGroups;
+    bool changed = false;
+    const auto migrations = m_impl->prepareMigrations(records);
+    std::lock_guard lock(m_impl->mutex);
+    for (const auto& record : records) {
+        QString group;
+        const auto existing = m_impl->records.constFind(record.id);
+        if (existing != m_impl->records.cend()) {
+            group = existing->record.groupId;
+            if (m_impl->policy.enabled) {
+                // A failed state update must not reopen a window that has already
+                // disappeared. Keep its last good snapshot and report the failure.
+                auto saved = m_impl->updateStateLocked(record, migrations);
+                if (!saved.success && result.success)
+                    result = std::move(saved);
+            }
+        } else {
+            const auto pending = m_impl->pendingCreations.constFind(record.id);
+            if (pending == m_impl->pendingCreations.cend())
+                continue;
+            group = pending->groupId;
+        }
+        changed = true;
+        if (m_impl->markClosedLocked(record.id, when))
+            affectedGroups.insert(group);
+    }
+    if (!affectedGroups.isEmpty())
+        static_cast<void>(m_impl->revealHiddenGroupsLocked(affectedGroups));
+    if (changed)
+        m_impl->markDirtyLocked(!affectedGroups.isEmpty());
+    return result;
+}
+
+StorageResult PinnedWindowRepository::closeUnpresentedDeferred(const QString& groupId,
+                                                               const UnpresentedPins& pins) {
+    if (pins.isEmpty())
+        return StorageResult::ok();
+    std::lock_guard access(m_accessMutex);
+    if (m_suspended)
+        return StorageResult::failure(QCoreApplication::translate(
+            "StorageDirectoryChange", "Storage migration is in progress"));
+    if (!m_impl || !m_impl->writeAvailable)
+        return StorageResult::failure(QStringLiteral("Pinned-window storage is not writable"));
+    std::lock_guard lock(m_impl->mutex);
+    for (auto it = pins.cbegin(); it != pins.cend(); ++it) {
+        const auto record = m_impl->summaryLocked(it.key());
+        if (!record || record->groupId != groupId ||
+            record->hidden != (it.value() == UnpresentedPinState::Hidden) ||
+            (record->ignored && !m_impl->restoringIds.contains(it.key())))
+            return StorageResult::failure(QStringLiteral("Pinned-window close targets changed"));
+    }
+    const auto closedUtc = QDateTime::currentDateTimeUtc();
+    bool membershipChanged = false;
+    for (auto it = pins.keyBegin(); it != pins.keyEnd(); ++it) {
+        membershipChanged |= m_impl->markClosedLocked(*it, closedUtc);
+        m_impl->restoringIds.remove(*it);
+    }
+    if (membershipChanged)
+        static_cast<void>(m_impl->revealHiddenGroupsLocked({groupId}));
+    m_impl->markDirtyLocked(membershipChanged);
+    return StorageResult::ok();
 }
 
 StorageResult PinnedWindowRepository::beginRestore(const QString& id) {
@@ -3377,11 +3746,11 @@ StorageResult PinnedWindowRepository::enforcePolicy(QDateTime now) {
                 candidate.fileBytes = candidate.bytes;
             // Pending payloads are accounted for before their first disk commit as well.
             if (!hasCommittedFiles) {
-                candidate.bytes =
-                    stored.record.canvasSession.size() + stored.record.recognitionResults.size() +
-                    stored.record.textAnnotations.size() + stored.record.resultStyle.size() +
-                    stored.record.originalHtml.toUtf8().size() +
-                    stored.record.originalText.toUtf8().size();
+                candidate.bytes = stored.record.canvasSession.size() +
+                                  stored.record.recognitionResults.size() +
+                                  stored.record.textAnnotations.size() +
+                                  stored.record.originalHtml.toUtf8().size() +
+                                  stored.record.originalText.toUtf8().size();
                 if (stored.preparedSource.has_value())
                     candidate.bytes += stored.preparedSource->bytes().size();
                 else if (stored.record.sourceKind == PinnedWindowSourceKind::ClipboardImageFile)
@@ -3417,15 +3786,11 @@ StorageResult PinnedWindowRepository::enforcePolicy(QDateTime now) {
                                                                candidate.fileBytes});
             }
         }
-        qsizetype count = candidates.size();
-        bool changed = false;
-        QSet<QString> affectedGroups;
+        qsizetype remaining = candidates.size();
         const auto removeCandidate = [&](const Candidate& candidate) {
-            affectedGroups.insert(candidate.stored.record.groupId);
             impl->removeRecordLocked(candidate.id);
             bytes -= candidate.bytes;
-            --count;
-            changed = true;
+            --remaining;
         };
         const auto cutoff = now.addDays(-policy.retentionDays);
         // Expiration precedes quotas even when the wall clock moved between closures.
@@ -3434,16 +3799,15 @@ StorageResult PinnedWindowRepository::enforcePolicy(QDateTime now) {
                 removeCandidate(candidate);
         }
         for (const auto& candidate : candidates) {
-            if (count <= policy.maxEntries &&
+            if (remaining <= policy.maxEntries &&
                 bytes <= static_cast<qint64>(policy.maxDiskMiB) * 1024 * 1024)
                 break;
             if (impl->records.contains(candidate.id))
                 removeCandidate(candidate);
         }
-        if (changed) {
-            static_cast<void>(impl->revealHiddenGroupsLocked(affectedGroups));
+        // Pruning closed history changes group totals without changing open pin visibility.
+        if (remaining < candidates.size())
             impl->markDirtyLocked(true);
-        }
         return StorageResult::ok();
     }
 }

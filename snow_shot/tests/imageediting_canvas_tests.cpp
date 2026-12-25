@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "snow_shot/presentation/imageeditingcanvas.h"
 #include "canvas_text_editing_preferences_test_support.h"
+#include "physical_key_test_support.h"
 
 #include <QApplication>
 #include <QEnterEvent>
@@ -165,6 +166,61 @@ ImageEditingSource patternedSource() {
         }
     }
     return source;
+}
+
+class PaintRegions final : public QObject {
+  public:
+    QRegion painted;
+    bool eventFilter(QObject*, QEvent* event) override {
+        if (event->type() == QEvent::Paint)
+            painted += static_cast<QPaintEvent*>(event)->region();
+        return false;
+    }
+};
+
+void firstAndLastFilterRepaintTheImageNearActualSize() {
+    Fixture fixture;
+    auto source = patternedSource();
+    source.image = source.image.copy(0, 0, 448, 320);
+    source.canvasRect = source.image.rect();
+    require(fixture.document.load(source), "load the patterned image");
+    auto& canvas = fixture.canvas;
+    // At 100.1% both device dimensions still round to the native pixel counts.
+    require(canvas.setViewportCamera(224, 160, 1.001), "use a nearly pixel-aligned zoom");
+    QApplication::processEvents();
+    auto before = renderWidget(canvas, 1);
+    PaintRegions events;
+    canvas.installEventFilter(&events);
+    const auto check = [&] {
+        QApplication::processEvents();
+        const auto damage = events.painted;
+        const auto cached = renderWidget(canvas, 1);
+        canvas.SnowCanvasWidget::clearRenderState();
+        const auto fresh = renderWidget(canvas, 1);
+        events.painted = {};
+        require(cached == fresh, "the retained scene must match a fresh render");
+        require(before != fresh, "the filter transition must change the image");
+        require(!damage.contains(canvas.rect().topLeft()) &&
+                    !damage.contains(canvas.rect().bottomRight()),
+                "changing the image sampling grid must leave the editor margins alone");
+        for (int y = 0; y < fresh.height(); ++y)
+            for (int x = 0; x < fresh.width(); ++x)
+                if (before.pixel(x, y) != fresh.pixel(x, y))
+                    require(damage.contains(QPoint(x, y)),
+                            "a presentation change must repaint the resampled background");
+        before = fresh;
+    };
+    require(
+        !fixture.document.runtime()
+             .applyAnnotationTransaction(QByteArrayLiteral(
+                 R"({"version":1,"operations":[{"type":"rectangle_filter","bounds":[210,120,30,20],"style":{"filter":"inversion"}}]})"))
+             .isEmpty(),
+        "create the first filter");
+    check();
+    require(canvas.undo(), "remove the last filter");
+    check();
+    require(canvas.redo(), "restore the first filter");
+    check();
 }
 
 void backgroundCallbacksPreserveTileProjection() {
@@ -536,7 +592,7 @@ void blankOutsideGesturesCannotCreateAnnotations() {
 
     fixture.canvas.setMode(ImageEditingCanvas::Mode::CropRows);
     int crops = 0;
-    fixture.canvas.cropRequested = [&](ImageEditingDocument::CropAxis, int, int) { ++crops; };
+    fixture.canvas.stripRequested = [&](ImageEditingStrip, QPoint) { ++crops; };
     drag(fixture.canvas, fixture.view({-30, 80}), fixture.view({100, 120}));
     require(crops == 0, "crop gestures still require an image starting point");
     drag(fixture.canvas, fixture.view({100, 80}), fixture.view({100, 120}));
@@ -552,7 +608,7 @@ QRect changedPixels(const QImage& before, const QImage& after) {
     return changed;
 }
 
-void requireCropGuide(const QImage& image, QRectF guide) {
+void requireBlueStripGuide(const QImage& image, QRectF guide) {
     const qreal dpr = image.devicePixelRatio();
     const auto pixels = QTransform::fromScale(dpr, dpr)
                             .mapRect(guide.adjusted(-2, -2, 2, 2))
@@ -565,7 +621,7 @@ void requireCropGuide(const QImage& image, QRectF guide) {
             blue += color.blue() > color.green() + 25 && color.green() > color.red() + 10;
         }
     const auto minimum = std::max(guide.width(), guide.height()) * dpr / 8;
-    require(blue > minimum, "crop boundaries have image-splitting blue markers across the image");
+    require(blue > minimum, "strip boundaries have the shared blue dashed guides");
 }
 
 void cropGuidesTrackRoundedImagePixels() {
@@ -597,7 +653,7 @@ void cropGuidesTrackRoundedImagePixels() {
                      : QRectF(snapped.x(), bounds.y(), 0, bounds.height()));
             for (size_t i = 0; i < dprs.size(); ++i) {
                 const auto after = renderWidget(fixture.canvas, dprs[i]);
-                requireCropGuide(after, guide);
+                requireBlueStripGuide(after, guide);
                 const auto expected = QTransform::fromScale(dprs[i], dprs[i])
                                           .mapRect(guide.adjusted(-2, -2, 2, 2))
                                           .toAlignedRect();
@@ -679,9 +735,9 @@ void cropGuidesFollowPointerAndModeChanges() {
         const auto pixel = fixture.document.imagePixelAt(canvasPoint);
         const qreal x =
             bounds.x() + qRound(pixel.x()) * bounds.width() / fixture.document.image().width();
-        requireCropGuide(renderWidget(fixture.canvas, 1),
-                         fixture.canvas.canvasToViewTransform().mapRect(
-                             QRectF(x, bounds.y(), 0, bounds.height())));
+        requireBlueStripGuide(renderWidget(fixture.canvas, 1),
+                              fixture.canvas.canvasToViewTransform().mapRect(
+                                  QRectF(x, bounds.y(), 0, bounds.height())));
     };
     verifyAtPointer();
     QWheelEvent wheel(moved, fixture.canvas.mapToGlobal(moved), {}, {0, 120}, Qt::NoButton,
@@ -692,6 +748,23 @@ void cropGuidesFollowPointerAndModeChanges() {
     verifyAtPointer();
 }
 
+void panReleasesTheCursorWhenMouseCaptureEnds() {
+    Fixture fixture;
+    auto& canvas = fixture.canvas;
+    const auto point = fixture.view({120, 80});
+    mouse(canvas, QEvent::MouseButtonPress, point, Qt::MiddleButton, Qt::MiddleButton);
+    canvas.setCursorForLayer(SnowCanvasCursorLayer::CanvasTool, Qt::IBeamCursor);
+    require(canvas.cursor().shape() == Qt::ClosedHandCursor,
+            "tool cursor updates cannot displace the active pan cursor");
+    QEvent ungrab(QEvent::UngrabMouse);
+    QApplication::sendEvent(&canvas, &ungrab);
+    require(canvas.cursor().shape() == Qt::IBeamCursor,
+            "losing mouse capture returns cursor control to the active drawing tool");
+    const auto center = canvas.center();
+    mouse(canvas, QEvent::MouseMove, point + QPointF(30, 16));
+    require(canvas.center() == center, "hovering after a lost mouse grab cannot pan the image");
+}
+
 void cropPreviewsRepaintOnlyTheirDamageAndCancelCleanly() {
     for (const auto mode :
          {ImageEditingCanvas::Mode::CropRows, ImageEditingCanvas::Mode::CropColumns}) {
@@ -700,15 +773,7 @@ void cropPreviewsRepaintOnlyTheirDamageAndCancelCleanly() {
         mouse(fixture.canvas, QEvent::MouseMove, fixture.view({26, 26}));
         QApplication::processEvents();
         const auto before = fixture.canvas.grab().toImage();
-        class PaintRegions final : public QObject {
-          public:
-            QRegion painted;
-            bool eventFilter(QObject*, QEvent* event) override {
-                if (event->type() == QEvent::Paint)
-                    painted += static_cast<QPaintEvent*>(event)->region();
-                return false;
-            }
-        } events;
+        PaintRegions events;
         fixture.canvas.installEventFilter(&events);
         mouse(fixture.canvas, QEvent::MouseButtonPress, fixture.view({20, 20}), Qt::LeftButton,
               Qt::LeftButton);
@@ -719,7 +784,7 @@ void cropPreviewsRepaintOnlyTheirDamageAndCancelCleanly() {
                 rows ? QRectF(bounds.x(), position, bounds.width(), 0)
                      : QRectF(position, bounds.y(), 0, bounds.height()));
         };
-        requireCropGuide(renderWidget(fixture.canvas, 1), guideAt(20));
+        requireBlueStripGuide(renderWidget(fixture.canvas, 1), guideAt(20));
         events.painted = {};
         mouse(fixture.canvas, QEvent::MouseMove, fixture.view({26, 26}), Qt::NoButton,
               Qt::LeftButton);
@@ -729,19 +794,17 @@ void cropPreviewsRepaintOnlyTheirDamageAndCancelCleanly() {
                                           : damage.width() < fixture.canvas.width() / 2),
                 "crop motion repaints the preview strip without repainting the full canvas");
         const auto dragging = renderWidget(fixture.canvas, 1);
-        requireCropGuide(dragging, guideAt(20));
-        requireCropGuide(dragging, guideAt(26));
-        QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        requireBlueStripGuide(dragging, guideAt(20));
+        requireBlueStripGuide(dragging, guideAt(26));
+        PhysicalKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
         QApplication::sendEvent(&fixture.canvas, &escape);
         QApplication::processEvents();
         require(fixture.canvas.grab().toImage() == before && !fixture.document.dirty(),
                 "cancelling the preview restores the hover guide without editing the document");
         int crops = 0;
-        fixture.canvas.cropRequested = [&](ImageEditingDocument::CropAxis axis, int first,
-                                           int last) {
-            require(axis == (rows ? ImageEditingDocument::CropAxis::Rows
-                                  : ImageEditingDocument::CropAxis::Columns) &&
-                        first == 80 && last == 26,
+        fixture.canvas.stripRequested = [&](ImageEditingStrip strip, QPoint sample) {
+            require(strip.axis == stripAxis(mode) && strip.start == 26 && strip.length() == 54 &&
+                        sample == QPoint(80, 80),
                     "guides preserve the reverse drag's requested crop pixels");
             ++crops;
         };
@@ -749,17 +812,110 @@ void cropPreviewsRepaintOnlyTheirDamageAndCancelCleanly() {
               Qt::LeftButton);
         mouse(fixture.canvas, QEvent::MouseMove, fixture.view({26, 26}), Qt::NoButton,
               Qt::LeftButton);
-        requireCropGuide(renderWidget(fixture.canvas, 1), guideAt(80));
-        requireCropGuide(renderWidget(fixture.canvas, 1), guideAt(26));
+        requireBlueStripGuide(renderWidget(fixture.canvas, 1), guideAt(80));
+        requireBlueStripGuide(renderWidget(fixture.canvas, 1), guideAt(26));
         mouse(fixture.canvas, QEvent::MouseButtonRelease, fixture.view({26, 26}), Qt::LeftButton);
         require(
             crops == 1 && fixture.canvas.grab().toImage() == before,
             "releasing a reverse crop drag removes both boundaries and restores the hover guide");
     }
 }
+
+void expansionPreviewFollowsTheDrag() {
+    for (const auto mode : {ImageEditingMode::ExpandRows, ImageEditingMode::ExpandColumns}) {
+        Fixture fixture;
+        fixture.canvas.setMode(mode);
+        const bool rows = mode == ImageEditingMode::ExpandRows;
+        const auto bounds = fixture.document.bounds();
+        const int extent =
+            rows ? fixture.document.image().height() : fixture.document.image().width();
+        const int start = extent - 20;
+        constexpr int length = 50;
+        const auto position = [rows](qreal along, qreal across) {
+            return rows ? QPointF(across, along) : QPointF(along, across);
+        };
+        const auto viewPoint = [&](qreal coordinate) {
+            return fixture.view(position(coordinate - 0.3, 80.7));
+        };
+        const auto previewPixel = [&](int coordinate) {
+            return fixture.view(position(coordinate, 12)).toPoint();
+        };
+        const auto before = renderWidget(fixture.canvas, 1);
+        const auto requireFillAt = [&](const QImage& picture, QPoint point) {
+            QImage color(QSize(1, 1), QImage::Format_RGB32);
+            color.fill(before.pixelColor(point));
+            {
+                QPainter painter(&color);
+                painter.fillRect(color.rect(), QColor(0x52, 0xc4, 0x1a, 0x33));
+            }
+            require(picture.pixel(point) == color.pixel(0, 0),
+                    "the selected strip uses the exact translucent Auto Filter green");
+        };
+        const auto requireGuide = [&](const QImage& picture, int coordinate) {
+            const QRectF guide = rows ? QRectF(bounds.left(), coordinate, bounds.width(), 0)
+                                      : QRectF(coordinate, bounds.top(), 0, bounds.height());
+            requireBlueStripGuide(picture, fixture.canvas.canvasToViewTransform().mapRect(guide));
+        };
+        const QPointF last = viewPoint(start - length);
+        const auto reversePixel = previewPixel(start - length / 2);
+        const auto forwardPixel = previewPixel(start + 5);
+        mouse(fixture.canvas, QEvent::MouseButtonPress, viewPoint(start), Qt::LeftButton,
+              Qt::LeftButton);
+        mouse(fixture.canvas, QEvent::MouseMove, last, Qt::NoButton, Qt::LeftButton);
+        const auto reverse = renderWidget(fixture.canvas, 1);
+        requireFillAt(reverse, reversePixel);
+        require(reverse.pixel(forwardPixel) == before.pixel(forwardPixel),
+                "reverse drag shades the side of the anchor under the pointer");
+        requireGuide(reverse, start - length);
+        requireGuide(reverse, start);
+
+        mouse(fixture.canvas, QEvent::MouseMove, viewPoint(start + 10), Qt::NoButton,
+              Qt::LeftButton);
+        const auto forward = renderWidget(fixture.canvas, 1);
+        requireFillAt(forward, forwardPixel);
+        require(forward.pixel(reversePixel) == before.pixel(reversePixel),
+                "crossing the anchor clears the former strip and follows the pointer");
+        requireGuide(forward, start);
+        requireGuide(forward, start + 10);
+
+        mouse(fixture.canvas, QEvent::MouseMove, last, Qt::NoButton, Qt::LeftButton);
+        require(!fixture.document.dirty(), "green preview leaves pixels and history untouched");
+        int releases = 0;
+        fixture.canvas.stripRequested = [&](ImageEditingStrip strip, QPoint sample) {
+            require(strip.axis == stripAxis(mode) && strip.start == start &&
+                        strip.length() == length && sample == position(start - 1, 80).toPoint(),
+                    "reverse expansion inserts the selected length at the mouse-down boundary");
+            ++releases;
+        };
+        mouse(fixture.canvas, QEvent::MouseButtonRelease, last, Qt::LeftButton);
+        require(releases == 1, "one release commits the expansion");
+
+        // A one-pixel band still shows white readout text outside the thin fill.
+        const QPointF thinFirst = fixture.view({60, 60});
+        const QPointF thinLast = fixture.view({61, 61});
+        mouse(fixture.canvas, QEvent::MouseButtonPress, thinFirst, Qt::LeftButton, Qt::LeftButton);
+        mouse(fixture.canvas, QEvent::MouseMove, thinLast, Qt::NoButton, Qt::LeftButton);
+        const auto thin = renderWidget(fixture.canvas, 1);
+        const auto center = fixture.view(rows ? QPointF(120, 60.5) : QPointF(60.5, 80)).toPoint();
+        int white = 0;
+        for (int y = center.y() - 12; y <= center.y() + 12; ++y) {
+            for (int x = center.x() - 28; x <= center.x() + 28; ++x) {
+                const auto pixel = thin.pixelColor(x, y);
+                white += pixel.red() > 235 && pixel.green() > 235 && pixel.blue() > 235;
+            }
+        }
+        require(white > 10, "a thin expansion preview keeps the pixel distance visible");
+        PhysicalKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QApplication::sendEvent(&fixture.canvas, &escape);
+        mouse(fixture.canvas, QEvent::MouseButtonRelease, thinLast, Qt::LeftButton);
+        require(releases == 1 && !fixture.canvas.stripDragActive() && !fixture.document.dirty(),
+                "Escape cancels the expansion without committing on release");
+    }
+}
 } // namespace
 
 void runImageEditingCanvasTests() {
+    firstAndLastFilterRepaintTheImageNearActualSize();
     effectsCompositeOverTheHostBackground();
     filtersAndErasersMatchExportedImage();
     backgroundCallbacksPreserveTileProjection();
@@ -770,7 +926,9 @@ void runImageEditingCanvasTests() {
     cropGuidesTrackRoundedImagePixels();
     cropGuidesRemainVisibleAtImageEdges();
     cropGuidesFollowPointerAndModeChanges();
+    panReleasesTheCursorWhenMouseCaptureEnds();
     cropPreviewsRepaintOnlyTheirDamageAndCancelCleanly();
+    expansionPreviewFollowsTheDrag();
 }
 
 void runImageEditingTextPreferencesTests() {

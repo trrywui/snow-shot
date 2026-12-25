@@ -3,7 +3,7 @@
 
 #include "../capture/screenshotcaptureperfinstrumentation.h"
 #include "snow_shot/platform/screenshotnative.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 #include "snow_shot/presentation/components/icons/iconrenderutils.h"
 #include "snow_shot/presentation/components/icons/snowshoticons.h"
 #include "snow_shot/presentation/screenshotcolorpickerwindow.h"
@@ -578,11 +578,10 @@ ScreenshotColorPickerWindow* ScreenshotOverlayUiHost::colorPicker() const {
 
 void ScreenshotOverlayUiHost::sampleColorPicker(const QImage& image, const QRect& physicalRect,
                                                 const QPoint& physicalPoint,
-                                                const QImage& cursorPatch,
-                                                const QRect& cursorPixelRect) {
+                                                const ScreenshotCursorPatch& cursor) {
     if (ScreenshotColorPickerWindow* picker = colorPicker()) {
         picker->hidePicker();
-        picker->setCaptureImage(image, physicalRect, cursorPatch, cursorPixelRect);
+        picker->setCaptureImage(image, physicalRect, cursor);
         static_cast<void>(picker->updateColorSample(physicalPoint));
     }
 }
@@ -590,8 +589,7 @@ void ScreenshotOverlayUiHost::sampleColorPicker(const QImage& image, const QRect
 void ScreenshotOverlayUiHost::updateColorPicker(
     ScreenshotOverlayWindow* overlay, const QImage& image, const QRect& physicalRect,
     const QPoint& physicalPoint, const QPointF& localPosition,
-    const ScreenshotCoordinateDisplayValues& displayValues, const QImage& cursorPatch,
-    const QRect& cursorPixelRect) {
+    const ScreenshotCoordinateDisplayValues& displayValues, const ScreenshotCursorPatch& cursor) {
     if (overlay == nullptr) {
         hideColorPicker();
         return;
@@ -605,7 +603,7 @@ void ScreenshotOverlayUiHost::updateColorPicker(
         picker->setOwnerWindow(overlay);
     }
 
-    picker->setCaptureImage(image, physicalRect, cursorPatch, cursorPixelRect);
+    picker->setCaptureImage(image, physicalRect, cursor);
     picker->updatePicker(physicalPoint, localPosition, true, displayValues);
 }
 
@@ -622,12 +620,6 @@ void ScreenshotOverlayUiHost::setColorPickerCenterGuideLineColor(const QColor& c
     if (m_colorPicker != nullptr) {
         m_colorPicker->setCenterGuideLineColor(m_colorPickerCenterGuideLineColor,
                                                m_adaptiveGuideColors);
-    }
-}
-
-void ScreenshotOverlayUiHost::resetColorPickerForNewCapture() {
-    if (m_colorPicker != nullptr) {
-        m_colorPicker->resetForNewCapture();
     }
 }
 
@@ -768,6 +760,22 @@ void ScreenshotOverlayUiHost::resetToolbarForNewCapture() {
     }
 }
 
+void ScreenshotOverlayUiHost::hideForCaptureEnd() {
+    hideColorPicker();
+    if (auto* palette = m_toolbar ? m_toolbar->palette() : nullptr) {
+        palette->releaseCapturePopups();
+    }
+    if (m_selectionToolbar) {
+        m_selectionToolbar->releaseCapturePopups();
+    }
+    // The maintenance pass resets both controls together after concealment.
+    if (m_toolbar)
+        m_toolbar->hideForSurfaceRelease();
+    if (m_selectionToolbar)
+        m_selectionToolbar->hide();
+    hideShortcutHints();
+}
+
 void ScreenshotOverlayUiHost::hideToolbar() {
     if (m_toolbar != nullptr) {
         m_toolbar->hide();
@@ -775,9 +783,9 @@ void ScreenshotOverlayUiHost::hideToolbar() {
     hideSelectionToolbar();
 }
 
-void ScreenshotOverlayUiHost::releaseToolbarNativeSurface() {
+void ScreenshotOverlayUiHost::releaseToolbarPresentationBuffers() {
     if (m_toolbar != nullptr) {
-        m_toolbar->releaseNativeSurface();
+        m_toolbar->releasePresentationBuffers();
     }
 }
 

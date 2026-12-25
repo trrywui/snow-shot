@@ -1,12 +1,14 @@
 // Adapted from STranslate OcrLayoutAnalyzer.cs, Copyright (c) 2022 zggsong.
 // MIT license: see snow_shot/THIRD_PARTY_NOTICES.md.
 #include "snow_shot/presentation/screenshotocrlayout.h"
+#include "screenshotocrsourcepartition.h"
 
 #include <QRegularExpression>
 #include <QTransform>
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numbers>
 
 namespace snow_shot::presentation {
 namespace {
@@ -78,6 +80,78 @@ bool sameRow(const QRectF& a, const QRectF& b, qreal height = 0) {
 QPolygonF quad(const QRectF& bounds) {
     return {bounds.topLeft(), bounds.topRight(), bounds.bottomRight(), bounds.bottomLeft()};
 }
+
+bool hasFiniteQuad(const QPolygonF& quad) {
+    return quad.size() == 4 && std::ranges::all_of(quad, [](const QPointF& point) {
+               return std::isfinite(point.x()) && std::isfinite(point.y());
+           });
+}
+
+struct ParagraphBaseline {
+    qreal angle;
+    qreal extent;
+};
+
+struct ParagraphBaselines {
+    QVector<ParagraphBaseline> samples;
+    qreal totalExtent = 0;
+
+    qreal medianAngle() {
+        if (samples.isEmpty())
+            return 0;
+        // Sort around the strongest sample so angles on either side of 180° stay adjacent.
+        const qreal reference =
+            std::ranges::max_element(samples, {}, &ParagraphBaseline::extent)->angle;
+        std::ranges::sort(samples, {}, [reference](const ParagraphBaseline& sample) {
+            return std::remainder(sample.angle - reference, 2 * std::numbers::pi_v<qreal>);
+        });
+        qreal remaining = totalExtent / 2;
+        for (const auto& sample : samples) {
+            remaining -= sample.extent;
+            if (remaining <= 0)
+                return sample.angle;
+        }
+        return samples.constLast().angle;
+    }
+};
+
+void fitParagraphGeometry(ScreenshotOcrLine& paragraph, const QVector<ScreenshotOcrLine>& lines) {
+    ParagraphBaselines horizontal, vertical;
+    for (const int index : paragraph.sourceLineIndices) {
+        const auto& source = lines[index];
+        const auto& q = source.quad;
+        if (!hasFiniteQuad(q))
+            return;
+        const bool isVertical = source.direction == ScreenshotOcrTextDirection::Vertical;
+        // Average both advance edges. Use the down axis for a vertical writing baseline.
+        const QPointF advance =
+            isVertical ? ((q[3] - q[0]) + (q[2] - q[1])) / 2 : ((q[1] - q[0]) + (q[2] - q[3])) / 2;
+        const qreal extent = std::hypot(advance.x(), advance.y());
+        if (!std::isfinite(extent) || extent <= 0)
+            continue;
+        auto& baselines = isVertical ? vertical : horizontal;
+        const qreal angle = isVertical ? std::atan2(-advance.x(), advance.y())
+                                       : std::atan2(advance.y(), advance.x());
+        baselines.samples.push_back({angle, extent});
+        baselines.totalExtent += extent;
+    }
+    // Reading order can start with an icon or punctuation. Estimate orientation by
+    // occupied text length so such fragments contribute without steering the paragraph.
+    if (horizontal.totalExtent != vertical.totalExtent) {
+        paragraph.direction = horizontal.totalExtent > vertical.totalExtent
+                                  ? ScreenshotOcrTextDirection::Horizontal
+                                  : ScreenshotOcrTextDirection::Vertical;
+    }
+    auto& baselines =
+        paragraph.direction == ScreenshotOcrTextDirection::Vertical ? vertical : horizontal;
+    QTransform toLocal;
+    toLocal.rotateRadians(-baselines.medianAngle());
+    QRectF bounds;
+    for (const auto& sourceQuad : paragraph.sourceLineQuads)
+        bounds = bounds.united(toLocal.map(sourceQuad).boundingRect());
+    paragraph.quad = toLocal.inverted().map(quad(bounds));
+}
+
 bool latin(QChar c) {
     return (c >= QLatin1Char('a') && c <= QLatin1Char('z')) ||
            (c >= QLatin1Char('A') && c <= QLatin1Char('Z'));
@@ -671,11 +745,8 @@ mergeOcrParagraphs(const QVector<ScreenshotOcrLine>& lines, const QVector<QVecto
     tops.reserve(lines.size());
     for (int index = 0; index < lines.size(); ++index) {
         const auto& line = lines[index];
-        if (line.quad.size() != 4)
+        if (!hasFiniteQuad(line.quad))
             return std::nullopt;
-        for (const auto& point : line.quad)
-            if (!std::isfinite(point.x()) || !std::isfinite(point.y()))
-                return std::nullopt;
         const auto bounds = line.quad.boundingRect();
         tops.push_back(bounds.top());
         if (line.direction == ScreenshotOcrTextDirection::Vertical) {
@@ -744,20 +815,8 @@ mergeOcrParagraphs(const QVector<ScreenshotOcrLine>& lines, const QVector<QVecto
             sources.add({source, source.quad.boundingRect(), 1, {group[i]}});
         }
         output.sourceTextColor = representativeSourceColor(sources);
-        if (group.size() > 1) {
-            // Preserve the first spatial line's orientation while enclosing every source quad.
-            const QPointF edge = output.quad[1] - output.quad[0];
-            QTransform rotation;
-            rotation.rotateRadians(-std::atan2(edge.y(), edge.x()));
-            QRectF bounds;
-            bool first = true;
-            for (const auto& sourceQuad : output.sourceLineQuads) {
-                const auto local = rotation.map(sourceQuad).boundingRect();
-                bounds = first ? local : bounds.united(local);
-                first = false;
-            }
-            output.quad = rotation.inverted().map(quad(bounds));
-        }
+        if (group.size() > 1)
+            fitParagraphGeometry(output, lines);
         result.push_back(std::move(output));
     }
     if (sourceIndices)
@@ -783,23 +842,14 @@ ocrTranslationSourceIndices(const ScreenshotOcrPresentation& translation,
         return std::nullopt;
     if (std::any_of(translation.lines.cbegin(), translation.lines.cend(),
                     [](const auto& line) { return !line.sourceLineIndices.isEmpty(); })) {
-        QVector<QVector<int>> indices;
-        QVector<bool> seen(source.lines.size(), false);
-        for (const auto& line : translation.lines) {
-            if (line.sourceLineIndices.isEmpty() ||
-                line.sourceLineIndices.size() != line.sourceLineQuads.size())
-                return std::nullopt;
-            for (int i = 0; i < line.sourceLineIndices.size(); ++i) {
-                const int index = line.sourceLineIndices[i];
-                if (index < 0 || index >= source.lines.size() || seen[index] ||
-                    source.lines[index].quad != line.sourceLineQuads[i])
-                    return std::nullopt;
-                seen[index] = true;
-            }
-            indices.push_back(line.sourceLineIndices);
-        }
-        if (!std::all_of(seen.cbegin(), seen.cend(), [](bool value) { return value; }))
+        if (!matchesOcrSourcePartition(
+                translation.lines, source.lines.size(),
+                [&](int index) -> const auto& { return source.lines.at(index).quad; }))
             return std::nullopt;
+        QVector<QVector<int>> indices;
+        indices.reserve(translation.lines.size());
+        for (const auto& line : translation.lines)
+            indices.push_back(line.sourceLineIndices);
         if (smartMerge)
             *smartMerge = true;
         return indices;
@@ -839,6 +889,23 @@ ocrTranslationSourceIndices(const ScreenshotOcrPresentation& translation,
         return std::nullopt;
     if (smartMerge)
         *smartMerge = true;
+    return indices;
+}
+
+std::optional<QVector<QVector<int>>>
+restoreOcrTranslationLayout(ScreenshotOcrPresentation& translation,
+                            const ScreenshotOcrPresentation& source, bool* smartMerge) {
+    QVector<int> paragraphsToRestore;
+    auto indices =
+        ocrTranslationSourceIndices(translation, source, &paragraphsToRestore, smartMerge);
+    if (!indices)
+        return std::nullopt;
+    for (const int index : paragraphsToRestore)
+        translation.lines[index].paragraph = true;
+    for (qsizetype i = 0; i < translation.lines.size(); ++i) {
+        if (translation.lines.at(i).sourceLineIndices.size() > 1)
+            fitParagraphGeometry(translation.lines[i], source.lines);
+    }
     return indices;
 }
 } // namespace snow_shot::presentation

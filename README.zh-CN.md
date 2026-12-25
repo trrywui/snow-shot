@@ -4,7 +4,7 @@
   </a>
 
   <p>
-  适用于 Windows 和 macOS 的免费开源截图与录屏工具。集成截图标注、滚动长截图、文本识别与固定任意内容到屏幕等功能
+    Snow Shot 是一款适用于 Windows 和 macOS 的免费开源截图与录屏工具。你可以通过滚动截图截取长页内容，将标注好的截图固定在屏幕上随时对照，也可以用本地 OCR 提取图片中的文字。录屏支持保存为视频或 GIF 动图。
   </p>
 
   <p>
@@ -110,11 +110,11 @@ Mini 支持 Windows 和 Apple Silicon Mac。其文字识别工具栏按钮默认
 Snow Shot 使用 **C++ / Qt 和 Rust** 构建。
 
 ```sh
-git clone --recurse-submodules https://github.com/mg-chao/snow-shot.git
-cd snow-shot
+git clone --recurse-submodules https://github.com/mg-chao/snow-apps.git
+cd snow-apps
 ```
 
-[开发指南](docs/development.md)介绍环境准备、构建命令、相关测试和 OCR 子模块维护。
+[开发指南](docs/development.md)介绍环境准备、构建命令、相关测试，以及绘图、OCR 和更新器子模块的维护方法。
 另可参阅 [macOS 构建指南](docs-macos-build.md)及 [Windows ARM64 构建指南](docs-windows-arm64-build.md)。
 
 ## 🤝 参与贡献
@@ -125,6 +125,10 @@ cd snow-shot
 提交修改前，请阅读[贡献指南](CONTRIBUTING.md)和[开发规范](AGENTS.md)。
 
 [![LINUX DO 社区](https://img.shields.io/badge/LINUX%20DO-Community-1677FF?style=flat-square)](https://linux.do)
+
+## 🙏 致谢
+
+感谢哔哩哔哩提供免费的翻译 API，[Index Translate](https://index-translate.bilibili.com/)
 
 ## 📄 许可证
 

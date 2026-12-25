@@ -310,6 +310,20 @@ and macOS authentication dialogs use the system's own language. Missing uploads,
 invalid packages, and release API limits produce a nonzero exit without replacing
 the installed application.
 
+If an existing application was installed by dragging its DMG and macOS still shows
+a Gatekeeper warning, repair that installation without replacing or re-signing it:
+
+```sh
+bash install-snow-shot-macos.sh --repair
+```
+
+The repair command verifies the installed bundle and project signature, removes the
+download quarantine attribute, and leaves every sealed application byte and privacy
+identity unchanged. Releases from Snow Shot 1.5.9 onward include Sparkle automatic
+updates. Use the installer or Homebrew for the first installation, then let the app
+update itself. Opening a newly downloaded DMG by drag-and-drop can still trigger a
+Gatekeeper warning because the project-signed distribution is not Apple-notarized.
+
 ### 中文安装说明
 
 无需安装 Homebrew、Python、Xcode 或购买 Apple 开发者会员。使用上面的 `curl`
@@ -322,6 +336,10 @@ bash install-snow-shot-macos.sh --lang zh-CN
 脚本会自动识别芯片架构，并行检查 GitHub 和 Gitee Releases，优先使用先完成验证的渠道，
 验证后安装到 `/Applications/Snow Shot.app`（已有旧路径安装会迁移到新名称）。仅在替换应用需要管理员权限时请求密码，
 无需在命令前添加 `sudo`。1.5.8 之后采用项目统一签名的发布版本不再创建本地证书或访问用户钥匙串。
+如果曾直接拖拽 DMG 安装并仍出现安全警告，可运行
+`bash install-snow-shot-macos.sh --repair`。该命令只验证现有项目签名并清除下载隔离标记，
+不会替换或重签应用，因此不会主动改变 macOS 已记录的隐私授权。1.5.9 及之后版本包含 Sparkle
+自动更新，后续升级由应用自行完成。
 DMG 拖拽、安装脚本和 Homebrew 均保留发布者签名。请使用新版安装脚本，旧脚本仍会重新签名。
 首次安装或从旧签名迁移后，仍需按系统提示授予屏幕录制和辅助功能权限。
 跨 macOS 版本的权限保留仍需实机验证。脚本不会重置隐私权限，也不会关闭系统安全机制。
@@ -728,6 +746,10 @@ Memory pressure notifications shorten the idle wait after the initial startup
 grace. Logs report macOS physical footprint (including compressed memory) and
 allocator-reported released bytes separately.
 
+Windows and macOS also release raster buffers when a capture ends or a reusable
+window closes. The [native window reclamation benchmark](snow_shot/tests/macos_window_reclamation_benchmark.md)
+compares Cocoa teardown and reuse separately from idle heap trimming.
+
 Focused checks:
 
 ```sh
@@ -832,13 +854,17 @@ macOS diagnostics use the shared rotating JSON log service and a bundled Crashpa
 handler. The handler captures native faults, stack overflow, fatal Qt errors,
 C++ termination, and Rust panics. The OCR worker inherits the Mach exception
 handler and adds its own role, session, and operation breadcrumbs. Reports stay
-local; automatic uploads are disabled. Daily log export includes crash summaries,
-while binary dumps remain in the `crashes` database under the selected log directory.
+local and automatic uploads are disabled. Daily log export includes the crashed
+process role and originating session when present in the dump. Binary dumps live
+in the `crashes` database under the selected log directory.
 Permission transitions and display geometry/scaling changes are recorded without
 hardware serial numbers or captured content.
-Fatal/terminate/panic paths also write bounded emergency evidence independently
-of the asynchronous log queue. Forced termination and power loss may leave only
-the prior logs and an unexpected-session-termination marker.
+Fatal errors and panics write emergency records independently of the asynchronous
+log queue. The main process also records `SIGTERM`, `SIGINT`, and `SIGHUP`, as well
+as common fault signals when Crashpad fails to initialize. OCR exit logs retain the
+native signal and distinguish unrequested termination from cancellation. For a
+main-process `SIGKILL` or power loss, the next launch can recover the interrupted
+session and its last persisted event.
 
 Packaging builds `snow-shot-diagnostics-symbols`, placing UUID-matched application
 and OCR worker dSYMs under `build/<preset>/symbols/`. Archive these beside each
@@ -887,36 +913,12 @@ python3 scripts/test-snow-shot-macos-ocr.py
 scripts/check-rust.sh snow-ocr-process
 ```
 
-Build the recognition test target and fetch all verified models for the opt-in
-native checks. Use only the performance preset when passing `--measure`:
+Build the recognition test target for the native runtime checks:
 
 ```sh
 scripts/build.sh snow-shot-macos-arm64-performance --target snow-shot-ocr-recognition-service-tests
 ctest --preset test-snow-shot-macos-arm64-performance \
   -R '^snow-shot-ocr-(cpu-recognition-service|process-lifecycle|managed-runtime)-tests$'
-python3 scripts/snow-shot-macos-ocr.py fetch-models --model-root build/ocr-versioned-models
-export SNOW_TEST_OCR_TEXT_FIXTURE="$PWD/snow_shot/tests/baselines/ocr-model-versions.png"
-# Use the recognition test executable emitted by this build:
-OCR_TEST="$PWD/build/snow-shot-macos-arm64-performance/snow_shot/test-bin/snow-shot-ocr-recognition-service-tests"
-"$OCR_TEST" --model-root="$PWD/build/ocr-versioned-models" --measure
-"$OCR_TEST" --resident-text-fixture
-"$OCR_TEST" --model-root="$PWD/build/ocr-versioned-models" --resident-models
-```
-
-The three-model run checks bilingual text, geometry, FIFO callbacks and repeated
-inference. Measurements report the first cold request, the following request using
-the same session, and the worker's resident bytes sampled after each result (not
-peak RSS). Cold means a new worker/model session, without flushing the operating
-system's file cache. They are hardware-dependent observations, not a latency guarantee.
-
-For a shared performance deployment, relocate the app to a path containing
-spaces or Unicode and test the exact bundle with the matching shared-runtime
-recognition helper, without modifying its signature:
-
-```sh
-"$OCR_TEST" --bundle="/path/to/Relocated Snow Shot.app" --offline
-"$OCR_TEST" --bundle="/path/to/Relocated Snow Shot.app" --model=extra_small --cache="/tmp/snow-ocr-cache"
-"$OCR_TEST" --bundle="/path/to/Relocated Snow Shot.app" --model=extra_small --cache="/tmp/snow-ocr-cache" --offline
 ```
 
 For a static Release package, verify its finalized runtime and startup separately:
@@ -929,9 +931,6 @@ python3 scripts/snow-shot-macos-ocr.py verify \
 "/path/to/Relocated Snow Shot.app/Contents/MacOS/snow_shot" --startup-probe
 ```
 
-The recognition helper's first run uses a fresh temporary cache and an unreachable
-download proxy. The second acquires another model; the third proves cache reuse
-without network access.
 Run with `DYLD_LIBRARY_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`, and `ORT_DYLIB_PATH` unset.
 Also launch the packaged app through Finder and check its screenshot-to-OCR flow.
 

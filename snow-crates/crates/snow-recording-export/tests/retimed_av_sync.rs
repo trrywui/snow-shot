@@ -5,17 +5,12 @@ use std::path::{Path, PathBuf};
 use ffmpeg::Rescale;
 use ffmpeg_next as ffmpeg;
 use snow_core::cancellation::CancellationToken;
-use snow_recording_export::clip::{AudioReader, ClipSource};
+use snow_recording_export::clip::{AudioReader, ClipExportOptions, ClipSource};
 use snow_recording_export::{
-    ExportExecutionMode, ExportFormat, PlaybackSpeed, SoftwareH264Priority, StreamingAudioConfig,
-    StreamingEncoder, StreamingEncoderConfig, VideoCodec, write_deferred_output_settings,
+    ExportExecutionMode, ExportFormat, PlaybackSpeed, StreamingAudioConfig, StreamingEncoder,
+    StreamingEncoderConfig, VideoCodec,
 };
-use snow_recording_model::{
-    AudioSampleFormat, AudioTrackManifest, AudioTrackRole, BundleAssetKind, EffectsConfig,
-    FinalizedTimeline, InputStoreWriter, IntermediateRecordingProfile, MouseStore, PlaybackOverlay,
-    RecordingBundleAsset, RenderConfig, RenderMetadata, SessionManifest, VideoEncodeConfig,
-    VideoEncodingSpeed, write_mouse_records, write_recording_bundle, write_render_metadata,
-};
+use snow_recording_model::{PlaybackOverlay, VideoEncodeConfig, VideoEncodingSpeed};
 
 const FPS: u32 = 60;
 const SAMPLE_RATE: usize = 48_000;
@@ -35,20 +30,18 @@ const COLORS: [[u8; 4]; 5] = [
 struct Fixture {
     _directory: tempfile::TempDir,
     finalized: ClipSource,
-    deferred: ClipSource,
 }
 
 fn config(path: &Path) -> StreamingEncoderConfig {
     StreamingEncoderConfig {
         output_path: path.into(),
         format: ExportFormat::Mp4,
-        width: 32,
-        height: 24,
+        // Keep the center marker below the visible playback timer.
+        width: 320,
+        height: 144,
         fps: FPS,
         codec: VideoCodec::H264,
-        prefer_hardware_h264: false,
         execution_mode: ExportExecutionMode::SoftwareOnly,
-        software_h264_priority: SoftwareH264Priority::X264First,
         video: VideoEncodeConfig {
             quality: 100,
             speed: VideoEncodingSpeed::UltraFast,
@@ -108,31 +101,27 @@ fn marker_audio(frequency: f64) -> Vec<i16> {
         .collect()
 }
 
-fn encode_source(path: &Path, audio: Option<&[Vec<i16>]>) -> StreamingEncoderConfig {
-    let mut config = config(path);
-    if audio.is_none() {
-        config.audio.clear();
-    }
+fn encode_source(path: &Path, audio: &[Vec<i16>]) -> StreamingEncoderConfig {
+    let config = config(path);
     let mut encoder = StreamingEncoder::create(config.clone()).unwrap();
+    let pixels = config.width as usize * config.height as usize;
     let frame_count = SOURCE_MS * u64::from(FPS) / 1_000;
     for frame in 0..frame_count {
         let color = marker_at(frame * 1_000 / u64::from(FPS))
             .map_or([16, 16, 16, 255], |marker| COLORS[marker]);
         encoder
-            .push_rgba_frame_at_pts(frame, &color.repeat(32 * 24))
+            .push_rgba_frame_at_pts(frame, &color.repeat(pixels))
             .unwrap();
-        if let Some(audio) = audio {
-            let first = frame as usize * SAMPLE_RATE / FPS as usize;
-            let end = (frame as usize + 1) * SAMPLE_RATE / FPS as usize;
-            for (track, samples) in config.audio.iter().zip(audio) {
-                encoder
-                    .push_audio_track_pcm_i16_at_frame(
-                        &track.track_id,
-                        first as u64,
-                        &samples[first * 2..end * 2],
-                    )
-                    .unwrap();
-            }
+        let first = frame as usize * SAMPLE_RATE / FPS as usize;
+        let end = (frame as usize + 1) * SAMPLE_RATE / FPS as usize;
+        for (track, samples) in config.audio.iter().zip(audio) {
+            encoder
+                .push_audio_track_pcm_i16_at_frame(
+                    &track.track_id,
+                    first as u64,
+                    &samples[first * 2..end * 2],
+                )
+                .unwrap();
         }
     }
     encoder.finish_at_duration_ms(SOURCE_MS).unwrap();
@@ -145,143 +134,18 @@ impl Fixture {
         let root = directory.path();
         let audio = [marker_audio(440.0), marker_audio(880.0)];
         let finalized_path = root.join("finalized.mp4");
-        let finalized_config = encode_source(&finalized_path, Some(&audio));
-        let finalized = ClipSource::open(&finalized_path, Some(finalized_config)).unwrap();
+        let finalized_config = encode_source(&finalized_path, &audio);
+        let finalized = ClipSource::open(&finalized_path, finalized_config).unwrap();
 
-        let source_path = root.join("deferred.mp4");
-        encode_source(&source_path, None);
-        let output_config = config(&root.join("deferred-output.mp4"));
-        let inputs = root.join("inputs.bin");
-        InputStoreWriter::new(&inputs).unwrap().finish().unwrap();
-        let mouse = root.join("mouse.bin");
-        write_mouse_records(&mouse, &MouseStore::new()).unwrap();
-        let metadata = RenderMetadata {
-            render: RenderConfig {
-                output_width: 32,
-                output_height: 24,
-                output_fps: FPS,
-                effects: EffectsConfig {
-                    show_cursor: false,
-                    ..Default::default()
-                },
-                playback_overlay: PlaybackOverlay::None,
-            },
-            timeline: FinalizedTimeline::new(SOURCE_MS, FPS).unwrap(),
-            coded_width: 32,
-            coded_height: 24,
-        };
-        let render = root.join("render.bin");
-        write_render_metadata(&render, &metadata).unwrap();
-        let settings = root.join("settings.bin");
-        write_deferred_output_settings(&settings, &output_config).unwrap();
-        let index = root.join("index.bin");
-        let mut bytes = b"SVIDX\0\0".to_vec();
-        for frame in 0..SOURCE_MS * u64::from(FPS) / 1_000 {
-            let start = frame * 1_000 / u64::from(FPS);
-            let end = (frame + 1) * 1_000 / u64::from(FPS);
-            bytes.extend(frame.to_le_bytes());
-            bytes.extend(start.to_le_bytes());
-            bytes.extend(((end - start) as u32).to_le_bytes());
-        }
-        std::fs::write(&index, bytes).unwrap();
-        let mut tracks = Vec::new();
-        let mut pcm_paths = Vec::new();
-        for ((id, role), samples) in [
-            ("system", AudioTrackRole::SystemOutput),
-            ("microphone", AudioTrackRole::MicrophoneInput),
-        ]
-        .into_iter()
-        .zip(&audio)
-        {
-            let path = root.join(format!("{id}.pcm"));
-            std::fs::write(
-                &path,
-                samples
-                    .iter()
-                    .flat_map(|sample| sample.to_le_bytes())
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap();
-            tracks.push(AudioTrackManifest {
-                track_id: id.into(),
-                role,
-                asset_id: format!("{id}.pcm"),
-                sample_rate_hz: SAMPLE_RATE as u32,
-                channels: 2,
-                sample_format: AudioSampleFormat::PcmS16Le,
-                duration_frames: SOURCE_MS * SAMPLE_RATE as u64 / 1_000,
-                recorded: true,
-            });
-            pcm_paths.push(path);
-        }
-        let manifest = SessionManifest {
-            media: snow_recording_model::media::RecordedMedia::new(
-                snow_media::ColorDescription::SRGB,
-                snow_media::CursorMode::Separate,
-                Vec::new(),
-            ),
-            video_codec: VideoCodec::H264,
-            session_id: "retimed-av-sync".into(),
-            output_dir: root.into(),
-            keep_temp_files: false,
-            fps: FPS,
-            intermediate_profile: IntermediateRecordingProfile::EditFast,
-            recording_video: output_config.video,
-            width: 32,
-            height: 24,
-            capture_origin_x: 0,
-            capture_origin_y: 0,
-            audio_tracks: tracks.clone(),
-            pause_intervals: Vec::new(),
-        };
-        let mut assets = vec![
-            RecordingBundleAsset {
-                kind: BundleAssetKind::VideoIndex,
-                asset_id: None,
-                path: &index,
-            },
-            RecordingBundleAsset {
-                kind: BundleAssetKind::MouseStore,
-                asset_id: None,
-                path: &mouse,
-            },
-            RecordingBundleAsset {
-                kind: BundleAssetKind::InputEvents,
-                asset_id: None,
-                path: &inputs,
-            },
-            RecordingBundleAsset {
-                kind: BundleAssetKind::RenderMetadata,
-                asset_id: None,
-                path: &render,
-            },
-            RecordingBundleAsset {
-                kind: BundleAssetKind::OutputSettings,
-                asset_id: None,
-                path: &settings,
-            },
-        ];
-        for (track, path) in tracks.iter().zip(&pcm_paths) {
-            assets.push(RecordingBundleAsset {
-                kind: BundleAssetKind::AudioTrack,
-                asset_id: Some(&track.asset_id),
-                path,
-            });
-        }
-        write_recording_bundle(&source_path, &manifest, &assets).unwrap();
-        let bundle_path = root.join("deferred.snowrec");
-        std::fs::rename(source_path, &bundle_path).unwrap();
-        let deferred = ClipSource::open(&bundle_path, None).unwrap();
         Self {
             _directory: directory,
             finalized,
-            deferred,
         }
     }
 }
 
 /// Decode encoded video PTS independently of the clip's source-to-output mapping.
-fn video_markers(path: &Path) -> (u64, Vec<(usize, f64)>) {
+fn video_markers(path: &Path, overlay: PlaybackOverlay) -> (u64, Vec<(usize, f64)>) {
     let mut input = ffmpeg::format::input(path).unwrap();
     let stream = input.streams().best(ffmpeg::media::Type::Video).unwrap();
     let index = stream.index();
@@ -308,6 +172,18 @@ fn video_markers(path: &Path) -> (u64, Vec<(usize, f64)>) {
     let mut drain = |decoder: &mut ffmpeg::decoder::Video| {
         while decoder.receive_frame(&mut decoded).is_ok() {
             conversion.run(&decoded, &mut rgba).unwrap();
+            if frames.is_empty() && matches!(overlay, PlaybackOverlay::PlaybackTime { .. }) {
+                // The selection starts on a dark guard interval. White pixels here
+                // verify that this timing check also exercised timer composition.
+                let lit = rgba
+                    .data(0)
+                    .chunks_exact(rgba.stride(0))
+                    .take(rgba.height() as usize / 2)
+                    .flat_map(|row| row[..rgba.width() as usize * 4].chunks_exact(4))
+                    .filter(|pixel| pixel[..3].iter().all(|&c| c > 180))
+                    .count();
+                assert!(lit > 20, "missing timer in {}", path.display());
+            }
             let offset =
                 rgba.height() as usize / 2 * rgba.stride(0) + rgba.width() as usize / 2 * 4;
             let rgb = &rgba.data(0)[offset..offset + 3];
@@ -432,7 +308,7 @@ fn tone_power(samples: &[i16], center: f64, frequency: f64) -> f64 {
 fn every_speed_keeps_selected_audio_and_video_markers_in_sync() {
     let fixture = Fixture::new();
     // Confirm that both guards really exist in the input instead of testing an empty cut.
-    let (_, source_video) = video_markers(&fixture.finalized.path);
+    let (_, source_video) = video_markers(&fixture.finalized.path, PlaybackOverlay::None);
     assert_eq!(
         source_video
             .iter()
@@ -440,15 +316,22 @@ fn every_speed_keeps_selected_audio_and_video_markers_in_sync() {
             .collect::<Vec<_>>(),
         [0, 1, 2, 3, 4]
     );
-    for source in [&fixture.finalized, &fixture.deferred] {
-        for audio in read_audio(source) {
-            assert_eq!(audio_markers(&audio, 100).len(), 5);
-        }
+    let source = &fixture.finalized;
+    for audio in read_audio(source) {
+        assert_eq!(audio_markers(&audio, 100).len(), 5);
     }
 
-    for (kind, source) in [
-        ("finalized", &fixture.finalized),
-        ("deferred", &fixture.deferred),
+    for (kind, playback_overlay) in [
+        ("finalized", PlaybackOverlay::None),
+        #[cfg(any(windows, target_os = "macos"))]
+        ("timer", PlaybackOverlay::PlaybackTime { rgba: [255; 4] }),
+        (
+            "progress",
+            PlaybackOverlay::ProgressBar {
+                rgba: [255; 4],
+                height: 4,
+            },
+        ),
     ] {
         let range = source
             .range(
@@ -465,17 +348,21 @@ fn every_speed_keeps_selected_audio_and_video_markers_in_sync() {
                 .unwrap()
                 .join(format!("{kind}-{percent}.mp4"));
             source
-                .export_with_speed(
+                .export_with_options(
                     range,
-                    speed,
+                    &ClipExportOptions {
+                        speed,
+                        playback_overlay,
+                        ..Default::default()
+                    },
                     &destination,
                     &CancellationToken::default(),
                     |_| {},
                 )
                 .unwrap();
-            let output = ClipSource::open(&destination, Some(source.config.clone())).unwrap();
+            let output = ClipSource::open(&destination, source.config.clone()).unwrap();
             let expected_duration = speed.output_duration_us(range.duration_us()).unwrap();
-            let (video_duration, video) = video_markers(&destination);
+            let (video_duration, video) = video_markers(&destination, playback_overlay);
             assert!(
                 video_duration.abs_diff(expected_duration) <= 2_000,
                 "{kind} {percent}%: video endpoint {video_duration} != {expected_duration}"

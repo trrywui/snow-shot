@@ -18,7 +18,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/SnowQt.cmake")
 snow_find_qt(COMPONENTS Widgets Svg Network LinguistTools)
 if(NOT TARGET snow_image::snow_image)
-    find_package(snow_image CONFIG REQUIRED)
+    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../snow_image"
+        "${CMAKE_CURRENT_BINARY_DIR}/snow_image" EXCLUDE_FROM_ALL)
 endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/SnowTestCliGuard.cmake")
 
@@ -74,6 +75,19 @@ file(GLOB_RECURSE ADQT_WIDGET_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/packages/ant_design_qt/src/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/packages/ant_design_qt/src/*.h"
 )
+# Canvas controls share the widget theme without depending on the widget or image libraries.
+file(GLOB ADQT_THEME_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/packages/ant_design_qt/src/theme/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/packages/ant_design_qt/src/theme/*.h"
+)
+list(REMOVE_ITEM ADQT_WIDGET_SOURCES ${ADQT_THEME_SOURCES})
+add_library(ant_design_qt_theme STATIC ${ADQT_THEME_SOURCES})
+add_library(adqt::theme ALIAS ant_design_qt_theme)
+target_compile_features(ant_design_qt_theme PUBLIC cxx_std_20)
+snow_apply_release_options(ant_design_qt_theme)
+target_include_directories(ant_design_qt_theme SYSTEM PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/packages/ant_design_qt/src")
+target_link_libraries(ant_design_qt_theme PUBLIC Qt6::Widgets)
 # Window DPI support needs only Qt. Keep it usable by passive auxiliary windows without
 # pulling in icon rendering and image codecs, while the widget library shares its implementation.
 set(ADQT_WINDOW_DPI_SOURCES
@@ -97,6 +111,7 @@ target_link_libraries(ant_design_qt_native_window PUBLIC Qt6::Widgets)
 if(APPLE)
     enable_language(OBJCXX)
     target_sources(ant_design_qt_native_window PRIVATE
+        packages/ant_design_qt/src/widgets/detail/window_caption_mac.mm
         packages/ant_design_qt/src/widgets/detail/window_surface_observer_mac.mm
         packages/ant_design_qt/src/widgets/detail/native_window_policy_mac.mm)
     target_link_libraries(ant_design_qt_native_window PRIVATE "-framework AppKit")
@@ -146,8 +161,8 @@ add_library(adqt::widgets ALIAS ant_design_qt)
 target_include_directories(ant_design_qt SYSTEM PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/packages/ant_design_qt/src"
 )
-target_link_libraries(ant_design_qt PUBLIC adqt::dpi_window adqt::icon_core adqt::icons
-    Qt6::Widgets Qt6::Svg Qt6::Network snow_image::snow_image_static)
+target_link_libraries(ant_design_qt PUBLIC adqt::theme adqt::dpi_window adqt::icon_core adqt::icons
+    Qt6::Widgets Qt6::Svg Qt6::Network snow_image::snow_image)
 target_precompile_headers(ant_design_qt PRIVATE
     <algorithm>
     <memory>
@@ -187,6 +202,7 @@ if(WIN32)
     target_link_libraries(ant_design_qt PUBLIC comctl32 dwmapi user32)
 endif()
 if(MSVC)
+    target_compile_options(ant_design_qt_theme PRIVATE /utf-8)
     target_compile_options(adqt_icon_core PRIVATE /utf-8)
     target_compile_options(ant_design_icons_qt PRIVATE /utf-8)
     target_compile_options(ant_design_qt PRIVATE /utf-8)
@@ -212,7 +228,7 @@ if(ADQT_BUILD_TESTS)
     # exit code instead of blocking on modal dialogs.
     snow_link_test_cli_guard(qt)
     set(_adqt_subset_test_roots "${CMAKE_CURRENT_SOURCE_DIR}/packages/ant_design_qt/src")
-    foreach(_adqt_subset_consumer IN ITEMS snow_shot snow_draw_engine_qt)
+    foreach(_adqt_subset_consumer IN ITEMS snow_shot snow_draw_qt)
         foreach(_adqt_subset_tree IN ITEMS src include)
             if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../${_adqt_subset_consumer}/${_adqt_subset_tree}")
                 list(APPEND _adqt_subset_test_roots
@@ -451,6 +467,9 @@ if(ADQT_BUILD_TESTS)
     add_executable(adqt-image-tests packages/ant_design_qt/tests/tst_image.cpp)
     set_target_properties(adqt-image-tests PROPERTIES AUTOMOC ON)
     target_link_libraries(adqt-image-tests PRIVATE adqt::widgets Qt6::Test)
+    if(TARGET Qt6::QOffscreenIntegrationPlugin)
+        qt_import_plugins(adqt-image-tests INCLUDE Qt6::QOffscreenIntegrationPlugin)
+    endif()
     add_test(NAME adqt-image-tests COMMAND adqt-image-tests)
     if(WIN32)
         set_tests_properties(adqt-image-tests PROPERTIES
@@ -548,6 +567,25 @@ if(ADQT_BUILD_TESTS)
     set_tests_properties(adqt-message-clipping-tests PROPERTIES
         LABELS "unit" ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
 
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/message_screens.json" CONTENT [=[
+{"windowFrameMargins":false,"screens":[
+  {"name":"right","x":0,"y":0,"width":1600,"height":1000},
+  {"name":"left","x":-1280,"y":0,"width":1280,"height":800}
+]}
+]=])
+    add_test(NAME adqt-message-cursor-screen-tests COMMAND adqt-message-clipping-tests
+        desktopNoticesFollowTheCursorBetweenScreens -platform offscreen:configfile=message_screens.json)
+    set_tests_properties(adqt-message-cursor-screen-tests PROPERTIES LABELS "unit" TIMEOUT 30)
+
+    add_executable(adqt-notification-tests packages/ant_design_qt/tests/tst_notification.cpp)
+    target_link_libraries(adqt-notification-tests PRIVATE adqt::widgets Qt6::Test)
+    if(TARGET Qt6::QOffscreenIntegrationPlugin)
+        qt_import_plugins(adqt-notification-tests INCLUDE Qt6::QOffscreenIntegrationPlugin)
+    endif()
+    add_test(NAME adqt-notification-tests COMMAND adqt-notification-tests)
+    set_tests_properties(adqt-notification-tests PROPERTIES
+        LABELS "unit" ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
+
     add_executable(adqt-pagination-tests packages/ant_design_qt/tests/tst_pagination.cpp)
     set_target_properties(adqt-pagination-tests PROPERTIES AUTOMOC ON)
     target_link_libraries(adqt-pagination-tests PRIVATE adqt::widgets Qt6::Test)
@@ -580,7 +618,8 @@ if(ADQT_BUILD_TESTS)
     if(APPLE)
         set_source_files_properties(packages/ant_design_qt/tests/tst_modal_window.cpp
             PROPERTIES LANGUAGE OBJCXX)
-        target_link_libraries(adqt-modal-window-tests PRIVATE "-framework AppKit")
+        target_link_libraries(adqt-modal-window-tests PRIVATE
+            "-framework AppKit" "-framework CoreGraphics")
     endif()
     set_target_properties(adqt-modal-window-tests PROPERTIES AUTOMOC ON)
     target_link_libraries(adqt-modal-window-tests PRIVATE adqt::widgets Qt6::Test)
@@ -589,6 +628,7 @@ if(ADQT_BUILD_TESTS)
     endif()
     add_test(NAME adqt-modal-window-tests COMMAND adqt-modal-window-tests)
     if(WIN32)
+        target_link_libraries(adqt-modal-window-tests PRIVATE Qt6::GuiPrivate)
         set_tests_properties(adqt-modal-window-tests PROPERTIES
             ENVIRONMENT
                 "QT_QPA_PLATFORM=windows;QT_QPA_PLATFORM_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::QWindowsIntegrationPlugin>"
@@ -667,6 +707,12 @@ if(ADQT_BUILD_TESTS)
                 customButtonHitAreaIgnoresNativeBevel -platform offscreen)
     add_test(NAME adqt-select-popup-lifetime-tests
         COMMAND adqt-qt-tool-popup-tests selectSurvivesPopupContainerDestructionOrder
+                releaseSelectResourcesBetweenSessions
+                selectCurrentRowChangeCanReleaseSurface
+                selectPaletteChangeCanReleaseSurface
+                selectPopupFactoryCanReleaseSurface
+                selectPopupContentEventsCanReleaseSurface
+                selectEmptyContentEventsCanReleaseSurface
                 -platform offscreen)
     add_test(NAME adqt-date-picker-popup-lifetime-tests
         COMMAND adqt-qt-tool-popup-tests --date-picker-popup-lifetime-only -platform offscreen)
@@ -689,6 +735,10 @@ if(ADQT_BUILD_TESTS)
                 popoverShowEventAllowsOwnerDeletion
                 popoverPropertyObserversAllowOwnerDeletion
                 recreateFactoryContentIsReleasedAfterHide
+                releasePopoverResourcesBetweenSessions
+                popoverContentReparentingCanDeleteOwnerDuringRelease
+                popoverFactoryContentEventsCanReleaseSurface
+                colorPickerCanSetValueAfterCancelingPopup
                 directContentRemainsCompatibleWithFactoryApi
                 colorPickerPrewarmCanBeDisabled -platform offscreen)
     set_tests_properties(adqt-popover-content-lifecycle-tests PROPERTIES LABELS "unit")
@@ -833,6 +883,16 @@ if(ADQT_BUILD_TESTS)
 endif()
 
 if(ADQT_BUILD_BENCHMARKS)
+    add_executable(adqt-interaction-overlay-benchmark
+        tests/interaction_overlay_performance_benchmark.cpp)
+    target_link_libraries(adqt-interaction-overlay-benchmark PRIVATE adqt::widgets Qt6::Widgets)
+    if(TARGET Qt6::QOffscreenIntegrationPlugin)
+        qt_import_plugins(adqt-interaction-overlay-benchmark INCLUDE Qt6::QOffscreenIntegrationPlugin)
+    endif()
+    add_test(NAME adqt-interaction-overlay-benchmark COMMAND adqt-interaction-overlay-benchmark
+        CONFIGURATIONS Release)
+    set_tests_properties(adqt-interaction-overlay-benchmark PROPERTIES
+        LABELS "benchmark" ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
     add_executable(adqt-context-menu-performance-benchmark
         tests/context_menu_performance_benchmark.cpp)
     target_link_libraries(adqt-context-menu-performance-benchmark PRIVATE adqt::widgets Qt6::Widgets)

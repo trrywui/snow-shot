@@ -4,7 +4,7 @@
 #include "snow_shot/presentation/screenshotselectiondisplayunit.h"
 #include "snow_shot/presentation/screenshotselectionaspectratio.h"
 #include "snow_shot/presentation/screenshotselectionparams.h"
-#include "snow_draw_engine_qt/snow_canvas_style_edit.h"
+#include "snow_draw_qt/snow_canvas_style_edit.h"
 #include "snow_shot/presentation/screenshotscrollingtypes.h"
 
 #include <QString>
@@ -35,6 +35,9 @@ class ScreenshotToolbarCommandSink {
     virtual void setScreenshotRegionType(int) {}
     virtual void setLayoutCompaction(bool, int) {}
     virtual void setSelectionBackgroundOpacityPercent(int) {}
+    virtual void previewSelectionBackgroundOpacity(std::optional<int>) {}
+    virtual void setSelectionBackgroundBlurPercent(int) {}
+    virtual void previewSelectionBackgroundBlur(std::optional<int>) {}
     virtual void adjustSelectionBackgroundOpacityFromWheel(int) {}
     virtual void setSelectionBackgroundPreviewVisible(bool) {}
     virtual void addScreenshotRegion() {}
@@ -62,6 +65,7 @@ class ScreenshotToolbarCommandSink {
                                            quint32 properties) = 0;
     virtual void setOcrTool() = 0;
     virtual void recognizeTextAndCopy() {}
+    virtual void enableCopyAfterRecognitionFromToolbar() {}
     virtual void setTextTranslationTool() {
         setOcrTool();
     }
@@ -91,24 +95,25 @@ class ScreenshotToolbarCommandSink {
     virtual void openTextTranslationSettings() {}
     virtual void applyTextFormatting(const QString&) {}
     virtual void applyTextPunctuation(const QString&) {}
+    virtual void applyTextRecognitionModel(const QString&, bool) {}
     virtual void applyTextTargetLanguage(const QString&) {}
     virtual void requestTextTranslationServices() {}
     virtual void applyTextTranslationService(const QString&) {}
     virtual void startScrollingScreenshot() = 0;
-    virtual void restartScrollingScreenshot() {}
     virtual void splitScrollingScreenshot() {}
-    virtual void editScrollingScreenshot() {}
     virtual void setScrollingScreenshotRecognitionMode(ScreenshotScrollingRecognitionMode) {}
     virtual void setScrollingScreenshotAutoScroll(bool) {}
+    virtual void setScrollingScreenshotAutoScrollReversed(bool) {}
     virtual void setScrollingScreenshotAutoScrollIntervalMs(int) {}
-    virtual void beginScrollingSelectionMove(ScreenshotScrollingRecognitionMode, QPoint) {}
-    virtual void updateScrollingSelectionMove(QPoint) {}
+    virtual void beginScrollingSelectionMove(ScreenshotScrollingRecognitionMode, QPointF) {}
+    virtual void updateScrollingSelectionMove(QPointF) {}
     virtual void endScrollingSelectionMove() {}
     virtual void pinSelectionToScreen() = 0;
     virtual void pinWindowSelectionToScreen() {}
     virtual void printSelection() {}
     virtual void airDropSelection() {}
     virtual void saveSelectionToFile() {}
+    virtual void openSelectionInImageEditor() {}
     virtual void quickSaveSelection() {}
     virtual void uploadSelectionToCloud() {}
     virtual void cancelCapture() = 0;

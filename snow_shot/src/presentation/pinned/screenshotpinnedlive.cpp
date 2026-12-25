@@ -2,6 +2,7 @@
 #include "snow_shot/presentation/screenshotpinnedwindow.h"
 
 #include "snow_shot/presentation/livewindowsource.h"
+#include "snow_shot/presentation/automationrevision.h"
 #include "snow_shot/presentation/components/icons/snowshoticons.h"
 #include "snow_shot/presentation/imageeditingdocument.h"
 #include "snow_shot/presentation/pinnedwindowselectioncontroller.h"
@@ -11,8 +12,8 @@
 #include "snow_shot/presentation/screenshotocrrecognitionservice.h"
 #include "snow_shot/presentation/windowshortcutmanager.h"
 #include "snow_shot/storage/settingsadapters.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
-#include "snow_draw_engine_qt/snow_canvas_image.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_image.h"
 #include "widgets/context_menu.h"
 #include "widgets/button.h"
 #include "widgets/message.h"
@@ -181,7 +182,7 @@ class LiveWindowStatusView final : public QWidget {
 
 bool ScreenshotPinnedWindow::liveFrameAvailable() const {
     return m_liveSource && m_liveSource->state() == LiveWindowState::Live &&
-           m_firstContentFramePublished && !m_closing;
+           m_firstContentFramePublished && !isClosing();
 }
 
 bool ScreenshotPinnedWindow::liveCommandAllowed(const QString& command) const {
@@ -218,10 +219,19 @@ QRectF ScreenshotPinnedWindow::liveSourceViewport() const {
 bool ScreenshotPinnedWindow::initializeLivePresentation(QString* error) {
     if (!m_liveSource)
         return true;
+    m_livePresentationConnected = true;
     connect(m_liveSource.get(), &LiveWindowSource::frameChanged, this,
             &ScreenshotPinnedWindow::queueLiveFrame);
     connect(m_liveSource.get(), &LiveWindowSource::stateChanged, this,
-            [this] { updateLiveState(); });
+            [this](LiveWindowState state) {
+                if (!m_firstContentFramePublished && m_completePresentationAfterFirstFrame &&
+                    state != LiveWindowState::Live) {
+                    m_completePresentationAfterFirstFrame = false;
+                    finishPresentation(false);
+                    return;
+                }
+                updateLiveState();
+            });
     connect(m_liveSource.get(), &LiveWindowSource::stopped, this,
             &ScreenshotPinnedWindow::closeLiveWindow);
     connect(m_liveSource.get(), &LiveWindowSource::nativePresentationChanged, this,
@@ -232,28 +242,29 @@ bool ScreenshotPinnedWindow::initializeLivePresentation(QString* error) {
             });
     connect(qApp, &QCoreApplication::aboutToQuit, this, &ScreenshotPinnedWindow::closeLiveWindow);
     reloadPinnedWindowShortcuts();
+    const QPointer<ScreenshotPinnedWindow> window(this);
     const bool result = synchronizeLivePresentation(error);
+    if (!window || isClosing())
+        return false;
     updateLiveState();
-    if (result && m_liveSource && !m_closing)
+    if (result && m_liveSource && !isClosing())
         m_liveSource->releaseInitialFrame();
     return result;
 }
 
 void ScreenshotPinnedWindow::scheduleLivePresentation() {
-    if (!m_liveSource || m_livePresentationUpdatePending || m_closing)
+    if (!m_liveSource || m_livePresentationUpdatePending || isClosing())
         return;
     m_livePresentationUpdatePending = true;
     QTimer::singleShot(0, this, [this] {
         m_livePresentationUpdatePending = false;
-        if (!m_closing)
+        if (!isClosing())
             static_cast<void>(synchronizeLivePresentation());
     });
 }
 
 bool ScreenshotPinnedWindow::synchronizeLivePresentation(QString* error) {
-    // The initial raster must publish before switching the shell to a native content hole.
-    // Geometry events delivered by show() can otherwise hide the canvas before that paint.
-    if (!m_liveSource || !m_presented || !m_firstContentFramePublished || m_closing)
+    if (!m_liveSource || !m_presented || !m_livePresentationConnected || isClosing())
         return true;
     snow_shot::presentation::LiveWindowPresentation presentation;
     presentation.owner = this;
@@ -280,17 +291,26 @@ bool ScreenshotPinnedWindow::synchronizeLivePresentation(QString* error) {
         m_liveNativePresentation = native;
         updateTransparentLayer();
     }
+    if (result && native && !m_firstContentFramePublished &&
+        m_completePresentationAfterFirstFrame) {
+        m_completePresentationAfterFirstFrame = false;
+        m_firstContentFramePublished = true;
+        finishPresentation(true);
+        return true;
+    }
     if (m_canvas)
-        m_canvas->setVisible(liveFrameAvailable() && !m_liveNativePresentation);
+        m_canvas->setVisible((liveFrameAvailable() || m_firstFramePaintPending) &&
+                             !m_liveNativePresentation);
     update();
     return result;
 }
 
 void ScreenshotPinnedWindow::updateLiveState() {
-    if (!m_liveSource || m_closing)
+    if (!m_liveSource || isClosing())
         return;
     const bool available = liveFrameAvailable();
-    if (!available && !m_liveStatusView)
+    const bool showStatus = m_liveSource->state() != LiveWindowState::Live;
+    if (showStatus && !m_liveStatusView)
         m_liveStatusView = new LiveWindowStatusView(this);
     if (m_liveStatusView) {
         QString text;
@@ -318,11 +338,11 @@ void ScreenshotPinnedWindow::updateLiveState() {
                        summary);
         m_liveStatusView->setToolTip(m_liveSource->stateMessage());
         m_liveStatusView->setGeometry(contentViewRect().toAlignedRect());
-        m_liveStatusView->setVisible(!available);
+        m_liveStatusView->setVisible(showStatus);
         m_liveStatusView->raise();
     }
     if (m_canvas)
-        m_canvas->setVisible(available && !m_liveNativePresentation);
+        m_canvas->setVisible((available || m_firstFramePaintPending) && !m_liveNativePresentation);
     reloadPinnedWindowShortcuts();
     refreshContextMenu();
     scheduleLivePresentation();
@@ -330,7 +350,7 @@ void ScreenshotPinnedWindow::updateLiveState() {
 }
 
 void ScreenshotPinnedWindow::queueLiveFrame(QImage frame) {
-    if (!m_liveSource || m_closing || frame.isNull())
+    if (!m_liveSource || isClosing() || frame.isNull())
         return;
     if (!m_liveAppliedCrop.isEmpty()) {
         const QRectF pixels(
@@ -339,11 +359,50 @@ void ScreenshotPinnedWindow::queueLiveFrame(QImage frame) {
         frame = frame.copy(pixels.toAlignedRect().intersected(frame.rect()));
     }
     installLiveFrame(std::move(frame));
+    if (!m_firstContentFramePublished && m_completePresentationAfterFirstFrame) {
+        m_canvas->setCanvasContentVisible(true);
+        m_canvas->show();
+        requestFirstContentFramePaint();
+    }
+}
+
+void ScreenshotPinnedWindow::requestLiveTransformFrame() {
+    const QPointer<ScreenshotPinnedWindow> window(this);
+    m_liveSource->requestFrame([window, generation = m_liveFrameGeneration](
+                                   const QImage& image, const snow_shot::CaptureFailure& failure) {
+        if (!window || window->isClosing() || !window->isLiveWindow() ||
+            generation != window->m_liveFrameGeneration)
+            return;
+        const auto transform = std::exchange(window->m_pendingLiveTransform, {});
+        if (!transform)
+            return;
+        if (!image.isNull() && !failure.failed()) {
+            window->queueLiveFrame(image);
+            if (window->commitLiveTransform(*transform, window->m_pendingLiveQuarterTurns))
+                return;
+        }
+        adqt::widgets::AdMessage::Request request;
+        request.content = tr("The current window content cannot be captured");
+        adqt::widgets::AdMessageService::error(std::move(request), window);
+    });
+}
+
+bool ScreenshotPinnedWindow::commitLiveTransform(const QTransform& transform, int quarterTurns) {
+    if (m_cropJob.isValid() || !commitImageTransformGeometry(transform, quarterTurns))
+        return false;
+    ++m_liveFrameGeneration;
+    m_automationRevision = snow_shot::presentation::nextAutomationRevision();
+    if (!m_originalImage.isNull())
+        installLiveFrame(m_originalImage);
+    static_cast<void>(synchronizeLivePresentation());
+    updateControlsGeometry();
+    return true;
 }
 
 void ScreenshotPinnedWindow::installLiveFrame(QImage original) {
+    if (original.isNull())
+        return;
     const QRectF previousBackground = m_backgroundCanvasRect;
-    const QRectF previousSurface = m_resultSurfaceCanvasRect;
     const bool sourceResized =
         !m_originalPixelSize.isEmpty() && m_originalPixelSize != original.size();
     if (sourceResized) {
@@ -368,18 +427,15 @@ void ScreenshotPinnedWindow::installLiveFrame(QImage original) {
     m_backgroundCanvasRect =
         QRectF(m_canvasSourceRect.topLeft(),
                QSizeF(displayedPixels.width() * scaleX, displayedPixels.height() * scaleY));
-    m_resultSurfaceCanvasRect = m_backgroundCanvasRect;
     m_imageSource = ScreenshotImageSource::fromImage(m_originalImage, m_backgroundCanvasRect);
     m_screenshotRenderer->setPinnedLiveFrame(m_imageSource, m_imageTransform);
-    if (sourceResized || previousBackground != m_backgroundCanvasRect ||
-        previousSurface != m_resultSurfaceCanvasRect) {
-        m_screenshotRenderer->setPinnedResultSurface(m_backgroundCanvasRect,
-                                                     m_resultSurfaceCanvasRect, m_resultStyle);
+    if (sourceResized || previousBackground != m_backgroundCanvasRect) {
+        m_screenshotRenderer->setPinnedResultSurface(m_backgroundCanvasRect);
         updateCanvasViewport();
     }
 }
 
-ScreenshotExportSource ScreenshotPinnedWindow::liveExportSource(ViewportExportMode mode,
+ScreenshotExportSource ScreenshotPinnedWindow::liveExportSource(ExportOptions options,
                                                                 QSize& size) {
     if (!liveFrameAvailable())
         return {};
@@ -387,51 +443,62 @@ ScreenshotExportSource ScreenshotPinnedWindow::liveExportSource(ViewportExportMo
     const bool logical = snow_shot::presentation::kPinnedGeometryUnits ==
                          snow_shot::storage::PinnedGeometryUnits::LogicalPixels;
     const qreal backingScale = logical ? devicePixelRatioF() : 1.0;
-    const QSize windowOutput(std::max(1, qRound(content.width() * backingScale)),
-                             std::max(1, qRound(content.height() * backingScale)));
-    const QTransform transform = m_imageTransform;
+    QSize windowOutput(std::max(1, qRound(content.width() * backingScale)),
+                       std::max(1, qRound(content.height() * backingScale)));
+    QRect clipboardGeometry = content;
+    if (options.ignoreTransform && m_quarterTurns % 2 != 0) {
+        windowOutput.transpose();
+        clipboardGeometry.setSize(content.size().transposed());
+    }
+    const QTransform transform = options.ignoreTransform ? QTransform{} : m_imageTransform;
     const QRectF visible = liveSourceViewport();
-    const qreal opacity = mode == ViewportExportMode::Complete ? m_opacityPercent / 100.0 : 1.0;
-    const bool sourceResolution = mode == ViewportExportMode::SourceResolution;
+    const qreal opacity = options.ignoreOpacity ? 1.0 : m_opacityPercent / 100.0;
+    const bool sourceResolution = options.ignoreScale;
     // Native captures can change size between the last published frame and the request.
     // Let the deferred renderer size and reserve the output from the captured frame.
     size = sourceResolution ? QSize() : windowOutput;
-    const auto placement = screenshotClipboardSelectionPlacement(content, content.size(), screen());
+    const auto placement = screenshotClipboardSelectionPlacement(
+        clipboardGeometry, clipboardGeometry.size(), screen());
     ScreenshotClipboardAppearance appearance;
     appearance.rasterSize = size;
     appearance.checkerboardEnabled = m_checkerboardEnabled.value_or(false);
     appearance.showBorder = m_showBorder;
     appearance.showShadow = m_showShadow;
     struct CapturedFrame {
-        QImage image;
+        ScreenshotExportImageResult result;
         bool ready = false;
         struct Subscriber {
             QPointer<QObject> receiver;
-            std::function<void(QImage)> callback;
+            std::function<void(ScreenshotExportImageResult)> callback;
         };
         std::vector<Subscriber> subscribers;
-        void complete(QImage value) {
+        void complete(ScreenshotExportImageResult value) {
             if (ready)
                 return;
             ready = true;
-            image = std::move(value);
+            result = std::move(value);
             auto waiting = std::move(subscribers);
             for (auto& subscriber : waiting)
                 if (subscriber.receiver)
-                    subscriber.callback(image);
+                    subscriber.callback(result);
         }
     };
     auto captured = std::make_shared<CapturedFrame>();
     // Capture starts at the action, before a dialog or queued renderer can see another frame.
     // A pending native capture owns no export worker or preparation-memory admission.
-    m_liveSource->requestFrame([captured](const QImage& frame, const QString&) {
-        QMetaObject::invokeMethod(
-            qApp, [captured, frame] { captured->complete(frame); }, Qt::AutoConnection);
-    });
-    return ScreenshotExportSource::fromDeferredImage(
-        [captured](QObject* receiver, std::function<void(QImage)> callback) {
+    m_liveSource->requestFrame(
+        [captured](const QImage& frame, const snow_shot::CaptureFailure& failure) {
+            const QString error = frame.isNull() || failure.failed()
+                                      ? tr("The current window content cannot be captured")
+                                      : QString();
+            QMetaObject::invokeMethod(
+                qApp, [captured, frame, error] { captured->complete({frame, error}); },
+                Qt::AutoConnection);
+        });
+    return ScreenshotExportSource::fromDeferredImageResult(
+        [captured](QObject* receiver, std::function<void(ScreenshotExportImageResult)> callback) {
             if (captured->ready)
-                callback(captured->image);
+                callback(captured->result);
             else
                 captured->subscribers.push_back({receiver, std::move(callback)});
             return true;
@@ -518,8 +585,8 @@ ScreenshotPinnedWindow::liveViewportArtifact(bool applyWindowOpacity) {
 }
 
 void ScreenshotPinnedWindow::requestLiveSnapshot(std::function<void(QImage, QString)> completion,
-                                                 ViewportExportMode mode) {
-    auto artifact = viewportArtifact(mode);
+                                                 ViewportExportMode mode, ExportOptions options) {
+    auto artifact = viewportArtifact(mode, options);
     if (!artifact) {
         completion({}, tr("The current window content cannot be captured"));
         return;
@@ -543,16 +610,22 @@ void ScreenshotPinnedWindow::convertLiveToImage() {
     const QSize size = authoritativeContentNativeGeometry().size();
     const QRectF sourceViewport = liveSourceViewport();
     const quint64 generation = m_liveFrameGeneration;
+    const auto options = snow_shot::storage::pinnedImageExportOptions();
+    // Retain source pixels when either source property must survive conversion.
+    // Window opacity is a shell property and is never baked into the new pin.
+    auto capture = options;
+    capture.ignoreScale |= options.ignoreTransform;
     requestLiveSnapshot(
-        [this, transform, size, sourceViewport, generation](QImage image, const QString& error) {
+        [this, transform, size, sourceViewport, generation, options](QImage image,
+                                                                     const QString& error) {
             m_liveSnapshotPending = false;
-            if (m_closing || !m_liveSource)
+            if (isClosing() || !m_liveSource)
                 return;
             if (!image.isNull() && error.isEmpty() && liveFrameAvailable() &&
                 generation == m_liveFrameGeneration && transform == m_imageTransform &&
                 size == authoritativeContentNativeGeometry().size() &&
                 sourceViewport == liveSourceViewport()) {
-                finishLiveConversion(std::move(image));
+                finishLiveConversion(std::move(image), options);
             } else if (liveFrameAvailable()) {
                 adqt::widgets::AdMessage::Request request;
                 request.key = QStringLiteral("live-window-conversion");
@@ -563,11 +636,11 @@ void ScreenshotPinnedWindow::convertLiveToImage() {
                 adqt::widgets::AdMessageService::error(std::move(request), this);
             }
         },
-        ViewportExportMode::RecognitionBackground);
+        ViewportExportMode::RecognitionBackground, capture);
 }
 
-void ScreenshotPinnedWindow::finishLiveConversion(QImage image) {
-    if (image.isNull() || !isLiveWindow() || m_closing)
+void ScreenshotPinnedWindow::finishLiveConversion(QImage image, ExportOptions options) {
+    if (image.isNull() || !isLiveWindow() || isClosing())
         return;
     cancelCropInteraction();
     cancelCropPreparation();
@@ -576,30 +649,44 @@ void ScreenshotPinnedWindow::finishLiveConversion(QImage image) {
     const QRect geometry = authoritativeContentNativeGeometry();
     stopLiveSource();
     m_liveSource.reset();
+    updateImageUpscalingMode();
     ++m_contentReplacementGeneration;
 
-    // The snapshot already contains the viewport crop and orientation. It is a new
-    // static source, not a resized frame from the old live source coordinate system.
+    // The snapshot is a new static source with its viewport crop already applied.
     m_cropRect.reset();
     m_liveAppliedCrop = {};
-    m_exactInitialWindowSize = {};
-    m_imageTransform.reset();
-    m_quarterTurns = 0;
-    m_canvasSourceRect = QRectF(QPointF(), QSizeF(geometry.size()));
-    m_backgroundCanvasRect = m_canvasSourceRect;
-    m_resultSurfaceCanvasRect = m_canvasSourceRect;
-    m_initialWindowSize = geometry.size();
-    m_scalePercent = 100;
+    if (!options.ignoreTransform) {
+        m_imageTransform.reset();
+        m_quarterTurns = 0;
+    } else {
+        // The crop can have a different size than the frame that supplied this transform.
+        m_imageTransform =
+            QImage::trueMatrix(QTransform(m_imageTransform.m11(), m_imageTransform.m12(),
+                                          m_imageTransform.m21(), m_imageTransform.m22(), 0, 0),
+                               image.width(), image.height());
+    }
+    const bool retainNativePixels = options.ignoreScale || options.ignoreTransform;
+    if (!retainNativePixels) {
+        m_scalePercent = 100;
+    } else if constexpr (snow_shot::storage::kPinnedGeometryUnits ==
+                         snow_shot::storage::PinnedGeometryUnits::LogicalPixels) {
+        const auto displayed = m_imageTransform.mapRect(QRectF(image.rect())).size();
+        const qreal density =
+            std::min(displayed.width() / geometry.width(), displayed.height() / geometry.height());
+        m_scalePercent = 100.0 * devicePixelRatioF() / density;
+    }
+    const QSizeF displayedSize = QSizeF(geometry.size()) / (m_scalePercent / 100.0);
+    QSizeF baseline = displayedSize;
+    if (m_quarterTurns % 2)
+        baseline.transpose();
+    m_exactInitialWindowSize = baseline;
+    m_initialWindowSize = baseline.toSize();
+    m_canvasSourceRect = QRectF(QPointF(), baseline);
     m_preserveScaleForSettledGeometry = false;
-    m_resultStyle = {};
     m_borderAppearance.reset();
     m_originalImage = std::move(image);
     m_originalPixelSize = m_originalImage.size();
-    m_transformedImage = m_originalImage;
-    m_imageSource = ScreenshotImageSource::fromImage(m_transformedImage, m_backgroundCanvasRect);
-    m_screenshotRenderer->setImageSource(m_imageSource);
-    m_screenshotRenderer->setPinnedResultSurface(m_backgroundCanvasRect, m_resultSurfaceCanvasRect,
-                                                 m_resultStyle);
+    rebuildTransformedImage(QRectF(QPointF(), displayedSize));
     m_liveNativePresentation = false;
     applyRuntimeBorderColor();
     updateCanvasViewport();
@@ -644,8 +731,14 @@ void ScreenshotPinnedWindow::editLiveImage() {
         return;
     requestLiveSnapshot(
         [this](QImage image, const QString& error) {
-            if (image.isNull() || !error.isEmpty() || m_closing)
+            if (isClosing())
                 return;
+            if (image.isNull() || !error.isEmpty()) {
+                adqt::widgets::AdMessage::Request request;
+                request.content = tr("The current window content cannot be captured");
+                adqt::widgets::AdMessageService::error(std::move(request), this);
+                return;
+            }
             snow_shot::presentation::ImageEditingSource source;
             source.image = std::move(image);
             source.pixelSize = source.image.size();
@@ -653,10 +746,12 @@ void ScreenshotPinnedWindow::editLiveImage() {
             source.flattened = true;
             emit imageEditingSnapshotRequested(source);
         },
-        ViewportExportMode::SourceResolution);
+        ViewportExportMode::SourceResolution, snow_shot::storage::pinnedImageExportOptions());
 }
 
 void ScreenshotPinnedWindow::stopLiveSource() {
+    m_pendingLiveTransform.reset();
+    m_livePresentationConnected = false;
     ++m_liveFrameGeneration;
     if (m_liveSource) {
         disconnect(m_liveSource.get(), nullptr, this, nullptr);
@@ -665,7 +760,7 @@ void ScreenshotPinnedWindow::stopLiveSource() {
 }
 
 void ScreenshotPinnedWindow::closeLiveWindow() {
-    if (!isLiveWindow() || m_closing)
+    if (!isLiveWindow() || isClosing())
         return;
     m_persistenceEnabled = false;
     m_inactiveGroupClosing = true;

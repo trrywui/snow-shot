@@ -30,6 +30,7 @@
 #include <QLineEdit>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QScreen>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QToolButton>
@@ -167,14 +168,22 @@ void windowPinStartsEnabledAndPreservesEdits() {
     require(window.document()->createLine(true, 200), "create a split before toggling the pin");
     flush();
     auto* surface = window.editor()->window();
+    const QSize available = surface->screen()->availableGeometry().size() - QSize(40, 40);
+    require(surface->size() == QSize(1100, 660).boundedTo(available),
+            "image splitting opens at the default size within the available screen");
     auto* pin = surface->findChild<QToolButton*>(QStringLiteral("ad-modal-always-on-top"));
     require(pin && pin->isVisible() && pin->isChecked() && window.modal()->windowAlwaysOnTop() &&
                 surface->windowFlags().testFlag(Qt::WindowStaysOnTopHint),
             "splitting opens pinned with a checked title-bar pin button");
     const auto pinPosition = pin->mapTo(surface, QPoint());
-    require(pinPosition.x() > surface->width() / 2 &&
-                pinPosition.y() < window.editor()->mapTo(surface, QPoint()).y(),
-            "splitting pin is in the top-right window header");
+    require(pinPosition.y() < window.editor()->mapTo(surface, QPoint()).y(),
+            "splitting pin is in the window header");
+#ifdef Q_OS_MACOS
+    require(pinPosition.x() + pin->width() < surface->width() / 2,
+            "splitting pin is on the traffic-light side of the title");
+#else
+    require(pinPosition.x() > surface->width() / 2, "splitting pin is on the right of the title");
+#endif
     const auto geometry = surface->geometry();
     const auto state = window.document()->state();
     for (const bool pinned : {false, true}) {
@@ -547,11 +556,11 @@ void savedPinsOpenIndependentSplitWindows(const QString& directory, bool styledT
     ScreenshotClipboardOriginalContent original;
     original.html = text.originalHtml;
     original.text = text.originalText;
-    const auto legacyRendered =
-        ScreenshotClipboardContentReader::renderOriginalText(original, text.firstCreationTextDpi);
+    const auto legacyRendered = ScreenshotClipboardContentReader::renderOriginalText(
+        original, text.firstCreationTextDpi, {});
     original.textStyle = text.textStyle;
-    const auto rendered =
-        ScreenshotClipboardContentReader::renderOriginalText(original, text.firstCreationTextDpi);
+    const auto rendered = ScreenshotClipboardContentReader::renderOriginalText(
+        original, text.firstCreationTextDpi, {});
     require(rendered.has_value(), "render saved text reference");
     require(!styledText || (legacyRendered && legacyRendered->image != rendered->image),
             "styled split fixture must differ from legacy text rendering");
@@ -625,7 +634,7 @@ void savedPinsPreferCurrentSnapshots() {
     using Completion = std::function<void(std::optional<ScreenshotPinnedImageSnapshot>)>;
     QVector<Completion> pending;
     ImageSplitWindowServices ports;
-    ports.requestPinnedSnapshot = [&](const QString& id, Completion complete) {
+    ports.requestPinnedSnapshot = [&](const QString& id, auto, Completion complete) {
         require(id == record.id, "current split lookup keeps its requested identity");
         pending.append(std::move(complete));
     };
@@ -680,7 +689,7 @@ void currentPinRenderingMemoryIsAdmittedBeforeLoading() {
     const QImage accepted = image({3, 2}, Qt::green);
     {
         ImageSplitWindowServices ports;
-        ports.requestPinnedSnapshot = [&](const QString& id, auto complete) {
+        ports.requestPinnedSnapshot = [&](const QString& id, auto, auto complete) {
             ScreenshotPinnedImageSnapshot snapshot;
             snapshot.outputSize = accepted.size();
             if (id == QStringLiteral("styled crop")) {

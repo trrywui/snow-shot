@@ -14,8 +14,7 @@ struct Segment {
 }
 
 pub(super) struct RecoveryState {
-    config: StreamingEncoderConfig,
-    purpose: VideoEncoderPurpose,
+    capture: StreamingEncoderBuilder,
     directory: PathBuf,
     segments: Vec<Segment>,
     pub(super) current_start: Option<i64>,
@@ -36,11 +35,6 @@ impl Drop for RecoveryState {
 }
 
 pub(super) fn create(builder: StreamingEncoderBuilder) -> Result<StreamingEncoder> {
-    ensure_ffmpeg_initialized()?;
-    builder
-        .config
-        .validate()
-        .map_err(RecordingExportError::InvalidConfig)?;
     if builder.config.format != ExportFormat::Mp4 {
         return Err(error("segmented recovery requires MP4"));
     }
@@ -51,14 +45,15 @@ pub(super) fn create(builder: StreamingEncoderBuilder) -> Result<StreamingEncode
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
+    let _ = cleanup_stale_staging_files(parent);
     let directory = parent.join(format!(
         "{DIRECT_STAGING_PREFIX}{}.recovery",
         Uuid::new_v4().simple()
     ));
     fs::create_dir(&directory)?;
     let mut recovery = RecoveryState {
-        config: builder.config.clone(),
-        purpose: builder.purpose,
+        // Never retain the native device across a failed recording segment.
+        capture: builder.clone().cpu_input(),
         directory,
         segments: Vec::new(),
         audio_path: None,
@@ -67,18 +62,10 @@ pub(super) fn create(builder: StreamingEncoderBuilder) -> Result<StreamingEncode
         previous_frames: 0,
         current_start: None,
     };
-    let mut config = builder.config;
-    config.audio.clear();
-    config.output_path = recovery.directory.join("video-0.mp4");
-    let mut encoder = segment(
-        config,
-        builder.purpose,
-        builder.software_fallback_threads,
-        #[cfg(windows)]
-        builder.gpu_input,
-    )?;
+    let mut encoder = segment(builder, recovery.directory.join("video-0.mp4"))?;
+    let config = &recovery.capture.config;
     let audio_path = recovery.directory.join("audio.mp4");
-    if !recovery.config.audio.is_empty() {
+    if !config.audio.is_empty() {
         let mut output = ffmpeg::format::output(&audio_path).map_err(error)?;
         let global_header = output
             .format()
@@ -89,11 +76,11 @@ pub(super) fn create(builder: StreamingEncoderBuilder) -> Result<StreamingEncode
             &audio_path,
             ExportFormat::Mp4,
             global_header,
-            &recovery.config.audio,
-            recovery.config.encode_threads,
+            &config.audio,
+            config.encode_threads,
             None,
         )?;
-        crate::codec::write_audio_bitrate_metadata(&mut output, &recovery.config.audio);
+        crate::codec::write_audio_bitrate_metadata(&mut output, &config.audio);
         let mut options = ffmpeg::Dictionary::new();
         options.set("movflags", "use_metadata_tags");
         output.write_header_with(options).map_err(error)?;
@@ -112,37 +99,9 @@ pub(super) fn create(builder: StreamingEncoderBuilder) -> Result<StreamingEncode
     Ok(encoder)
 }
 
-fn segment(
-    config: StreamingEncoderConfig,
-    purpose: VideoEncoderPurpose,
-    fallback_threads: Option<u8>,
-    #[cfg(windows)] gpu: Option<crate::gpu::GpuInputConfig>,
-) -> Result<StreamingEncoder> {
-    let path = create_staging_path(&config.output_path)?;
-    match StreamingEncoder::create_at_path(
-        config,
-        path.clone(),
-        false,
-        fallback_threads,
-        purpose,
-        None,
-        None,
-        #[cfg(windows)]
-        gpu,
-        #[cfg(target_os = "macos")]
-        None,
-        false,
-        true,
-    ) {
-        Ok(mut encoder) => {
-            encoder.staging_path = Some(path);
-            Ok(encoder)
-        }
-        Err(error) => {
-            let _ = fs::remove_file(path);
-            Err(error)
-        }
-    }
+fn segment(builder: StreamingEncoderBuilder, path: PathBuf) -> Result<StreamingEncoder> {
+    let staging = StagedOutput::in_directory(&path)?;
+    StreamingEncoder::create_at_path(builder.video_only(path), staging, true)
 }
 
 impl StreamingEncoder {
@@ -155,18 +114,9 @@ impl StreamingEncoder {
         if state.recovered {
             return Err(error("software recording failed after GPU recovery"));
         }
-        let mut config = state.config.clone();
-        config.output_path = state.directory.join("video-1.mp4");
-        config.audio.clear();
-        config.prefer_hardware_h264 = false;
-        config.execution_mode = ExportExecutionMode::SoftwareOnly;
-        config.software_h264_priority = SoftwareH264Priority::X264First;
         let next = segment(
-            config,
-            state.purpose,
-            None,
-            #[cfg(windows)]
-            None,
+            state.capture.clone().software_only(),
+            state.directory.join("video-1.mp4"),
         );
         let mut next = match next {
             Ok(next) => next,
@@ -195,6 +145,7 @@ impl StreamingEncoder {
         {
             next.report.timings = std::mem::take(&mut self.report.timings);
         }
+        next.playback_source = self.playback_source;
         next.recovery = Some(state);
         *self = next;
         Ok(())
@@ -213,13 +164,13 @@ impl StreamingEncoder {
             }
         }
         let path = self
-            .staging_path
+            .staging
             .take()
             .ok_or_else(|| error("missing video segment"))?;
         let state = self.recovery.as_mut().expect("recovery state");
         // Keep the owned staging file directly; it is never published to the user.
         state.segments.push(Segment {
-            path,
+            path: path.into_segment(),
             start: state.current_start.unwrap_or(0),
             packets: self.report.video_packets,
         });
@@ -268,7 +219,7 @@ impl StreamingEncoder {
         endpoint: Option<i64>,
     ) -> Option<RecordingExportError> {
         self.recovery.as_ref()?;
-        if self.staging_path.is_some() {
+        if self.staging.is_some() {
             let _ = self.seal_segment(false);
         }
         if let Some(output) = self.audio_output.as_mut() {
@@ -283,9 +234,9 @@ impl StreamingEncoder {
         state.preserve = true;
         let mut timeline = format!(
             "fps={}\nwidth={}\nheight={}\nendpoint={}\n",
-            state.config.fps,
-            state.config.width,
-            state.config.height,
+            state.capture.config.fps,
+            state.capture.config.width,
+            state.capture.config.height,
             endpoint.map_or_else(|| "unknown".into(), |value| value.to_string())
         );
         if let Some(duration) = self.final_duration_us {
@@ -361,13 +312,14 @@ impl StreamingEncoder {
             normalized = state.directory.join("normalized.mp4");
             self.report.encoded_frames = normalize(
                 &state.segments,
-                &state.config,
+                &state.capture,
                 &normalized,
                 endpoint,
                 self.final_duration_us.map(|us| us / 1000),
             )?;
-            self.report.video_encoder =
-                crate::codec::exact_mp4_encoder(state.config.codec).0.into();
+            self.report.video_encoder = crate::codec::exact_mp4_encoder(state.capture.config.codec)
+                .0
+                .into();
             self.report.used_hardware_video_encoder = false;
             self.report.hardware_fallback = true;
             &normalized
@@ -384,16 +336,30 @@ impl StreamingEncoder {
         } else {
             state.segments[0].start
         };
+        let frame_clock = ffmpeg::Rational(1, state.capture.config.fps as i32);
+        let video_end = self
+            .final_duration_us
+            .map_or((endpoint, frame_clock), |us| {
+                (
+                    us.min(i64::MAX as u64) as i64,
+                    ffmpeg::Rational(1, 1_000_000),
+                )
+            });
         remux(
             video,
             state.audio_path.as_deref(),
             &assembled,
-            video_start,
-            endpoint,
-            state.config.fps,
-            self.final_duration_us.map(|us| us / 1000),
+            (video_start, frame_clock),
+            video_end,
+            None,
+            cancellation,
         )?;
-        publish_unless_canceled(&assembled, &state.config.output_path, cancellation)?;
+        self.report.playback_source = publish_unless_canceled(
+            &assembled,
+            &state.capture.config.output_path,
+            cancellation,
+            self.playback_source,
+        )?;
         Ok(())
     }
 }
@@ -473,14 +439,114 @@ impl RemuxVideoPackets {
     }
 }
 
-fn remux(
+/// Pull one packet per input so muxing long recordings stays interleaved and bounded.
+/// Propagate demux errors: an incomplete audio track must never replace a playable capture.
+struct RemuxInput {
+    input: ffmpeg::format::context::Input,
+    streams: BTreeMap<usize, (ffmpeg::Rational, usize)>,
+    video_offset: Option<i64>,
+    video_clock: Option<RemuxVideoClock>,
+    next: Option<(i64, ffmpeg::Packet)>,
+}
+
+struct RemuxVideoClock {
+    last_pts: i64,
+    end: i64,
+    remaining: i64,
+    initial_composition_offset: Option<i64>,
+    saw_last_picture: bool,
+}
+
+impl RemuxVideoClock {
+    fn retime(&mut self, packet: &mut ffmpeg::Packet) -> Result<()> {
+        let pts = packet.pts().ok_or_else(|| error("missing video PTS"))?;
+        let dts = packet.dts().ok_or_else(|| error("missing video DTS"))?;
+        if self.remaining <= 0 || pts < dts || pts > self.last_pts || self.last_pts >= self.end {
+            return Err(error("unexpected upgraded video packet timing"));
+        }
+        let lead = *self.initial_composition_offset.get_or_insert(pts - dts);
+        self.remaining -= 1;
+        self.saw_last_picture |= pts == self.last_pts;
+
+        // The MP4 media duration counts decode ticks from the first DTS. Reserve
+        // one tick per remaining sample so the final DTS can fit the original span
+        // even when a long hold moves the B-frame reorder delay past the endpoint.
+        let latest_dts = self.last_pts - lead - self.remaining;
+        if self.remaining == 0 {
+            let dts = pts.min(latest_dts);
+            packet.set_dts(Some(dts));
+            packet.set_duration(self.end - lead - dts);
+        } else {
+            packet.set_dts(Some(dts.min(latest_dts)));
+            // The muxer derives nonfinal sample durations from adjacent DTS.
+            // Only the last picture needs to establish the presentation endpoint.
+            packet.set_duration(if pts == self.last_pts {
+                self.end - pts
+            } else {
+                1
+            });
+        }
+        Ok(())
+    }
+}
+
+impl RemuxInput {
+    fn advance(
+        &mut self,
+        output: &ffmpeg::format::context::Output,
+        video_start: (i64, ffmpeg::Rational),
+        cancellation: Option<&snow_core::cancellation::CancellationToken>,
+    ) -> Result<()> {
+        loop {
+            if cancellation.is_some_and(|token| token.is_canceled()) {
+                return Err(RecordingExportError::ExportCanceled);
+            }
+            let mut packet = ffmpeg::Packet::empty();
+            match packet.read(&mut self.input) {
+                Ok(()) => {}
+                Err(ffmpeg::Error::Eof) => {
+                    self.next = None;
+                    return Ok(());
+                }
+                Err(cause) => return Err(error(cause)),
+            }
+            let Some(&(time_base, index)) = self.streams.get(&packet.stream()) else {
+                continue;
+            };
+            let target_base = output
+                .stream(index)
+                .ok_or_else(|| error("missing mux track"))?
+                .time_base();
+            packet.rescale_ts(time_base, target_base);
+            if index == 0 {
+                let offset = *self.video_offset.get_or_insert_with(|| {
+                    video_start.0.rescale(video_start.1, target_base) - packet.pts().unwrap_or(0)
+                });
+                packet.set_pts(packet.pts().map(|pts| pts + offset));
+                packet.set_dts(packet.dts().map(|dts| dts + offset));
+                if let Some(clock) = &mut self.video_clock {
+                    clock.retime(&mut packet)?;
+                }
+            }
+            packet.set_stream(index);
+            packet.set_position(-1);
+            let dts = packet
+                .dts()
+                .ok_or_else(|| error("missing mux packet DTS"))?;
+            self.next = Some((dts.rescale(target_base, (1, 1_000_000)), packet));
+            return Ok(());
+        }
+    }
+}
+
+pub(crate) fn remux(
     video: &Path,
     audio: Option<&Path>,
     destination: &Path,
-    video_start: i64,
-    video_end: i64,
-    fps: u32,
-    duration_ms: Option<u64>,
+    video_start: (i64, ffmpeg::Rational),
+    video_end: (i64, ffmpeg::Rational),
+    last_picture: Option<(i64, ffmpeg::Rational)>,
+    cancellation: Option<&snow_core::cancellation::CancellationToken>,
 ) -> Result<()> {
     let mut inputs = vec![ffmpeg::format::input(video).map_err(error)?];
     if let Some(audio) = audio {
@@ -488,22 +554,30 @@ fn remux(
     }
     let mut output = ffmpeg::format::output(destination).map_err(error)?;
     let mut streams = Vec::new();
-    for (index, input) in inputs.iter().enumerate() {
+    let mut video_frame_count = 0;
+    for (index, input) in inputs.iter_mut().enumerate() {
         let medium = if index == 0 {
             ffmpeg::media::Type::Video
         } else {
             ffmpeg::media::Type::Audio
         };
         let mut mapping = BTreeMap::new();
-        for source in input
-            .streams()
-            .filter(|stream| stream.parameters().medium() == medium)
-        {
+        for mut source in input.streams_mut() {
+            if source.parameters().medium() != medium {
+                // The MP4 demuxer can skip the original video payload while copying its audio.
+                unsafe { (*source.as_mut_ptr()).discard = ffmpeg::ffi::AVDiscard::AVDISCARD_ALL };
+                continue;
+            }
             let mut target = output
                 .add_stream(ffmpeg::encoder::find(ffmpeg::codec::Id::None))
                 .map_err(error)?;
             target.set_parameters(source.parameters());
-            target.set_time_base(source.time_base());
+            if index == 0 && last_picture.is_some() {
+                video_frame_count = source.frames();
+                target.set_time_base(video_start.1);
+            } else {
+                target.set_time_base(source.time_base());
+            }
             target.set_metadata(source.metadata().to_owned());
             unsafe {
                 // These segments were encoded with a global HEVC header. Keep
@@ -521,53 +595,80 @@ fn remux(
         streams.push(mapping);
     }
     let mut options = ffmpeg::Dictionary::new();
+    let mut metadata = ffmpeg::Dictionary::new();
+    for key in [
+        CANVAS_METADATA,
+        crate::presets::METADATA_KEY,
+        crate::presets::EXPORT_PRESET_KEY,
+        crate::presets::EXPORT_BASE_KEY,
+    ] {
+        if let Some(value) = inputs[0].metadata().get(key) {
+            metadata.set(key, value);
+        }
+    }
     if let Some(audio) = inputs.get(1)
         && let Some(rates) = audio.metadata().get(crate::codec::AUDIO_BITRATES_METADATA)
     {
-        let mut metadata = ffmpeg::Dictionary::new();
         metadata.set(crate::codec::AUDIO_BITRATES_METADATA, rates);
+    }
+    if metadata.iter().next().is_some() {
         output.set_metadata(metadata);
         options.set("movflags", "use_metadata_tags");
     }
     output.write_header_with(options).map_err(error)?;
-    for (input, mapping) in inputs.iter_mut().zip(streams) {
-        let mut video_offset = None;
-        let mut video_packets = RemuxVideoPackets::default();
-        for (stream, mut packet) in input.packets() {
-            let Some(&(time_base, target_index)) = mapping.get(&stream.index()) else {
-                continue;
-            };
-            let target_time_base = output
-                .stream(target_index)
-                .ok_or_else(|| error("missing mux track"))?
-                .time_base();
-            if target_index == 0 {
-                let offset = *video_offset.get_or_insert_with(|| {
-                    video_start.rescale((1, fps as i32), time_base) - packet.pts().unwrap_or(0)
-                });
-                packet.set_pts(packet.pts().map(|pts| pts + offset));
-                packet.set_dts(packet.dts().map(|dts| dts + offset));
-            }
-            packet.rescale_ts(time_base, target_time_base);
-            packet.set_stream(target_index);
-            packet.set_position(-1);
-            if target_index == 0 {
-                video_packets.push(packet, &mut output)?;
-            } else {
-                packet.write_interleaved(&mut output).map_err(error)?;
-            }
+    let mut readers = inputs
+        .into_iter()
+        .zip(streams)
+        .map(|(input, streams)| RemuxInput {
+            input,
+            streams,
+            video_offset: None,
+            video_clock: None,
+            next: None,
+        })
+        .collect::<Vec<_>>();
+    let video_time_base = output
+        .stream(0)
+        .ok_or_else(|| error("missing video track"))?
+        .time_base();
+    let end = video_end.0.rescale(video_end.1, video_time_base);
+    readers[0].video_clock = last_picture.map(|(pts, base)| RemuxVideoClock {
+        last_pts: pts.rescale(base, video_time_base),
+        end,
+        remaining: video_frame_count,
+        initial_composition_offset: None,
+        saw_last_picture: false,
+    });
+    for reader in &mut readers {
+        reader.advance(&output, video_start, cancellation)?;
+    }
+    let mut video_packets = last_picture.is_none().then(RemuxVideoPackets::default);
+    while let Some(reader) = readers
+        .iter_mut()
+        .filter(|r| r.next.is_some())
+        .min_by_key(|r| r.next.as_ref().map(|p| p.0))
+    {
+        let (_, packet) = reader.next.take().expect("selected a pending packet");
+        let video = packet.stream() == 0;
+        if video && let Some(packets) = &mut video_packets {
+            packets.push(packet, &mut output)?;
+        } else {
+            packet.write_interleaved(&mut output).map_err(error)?;
         }
-        if let Some(&(_, target_index)) = mapping.values().find(|(_, target)| *target == 0) {
-            let time_base = output
-                .stream(target_index)
-                .ok_or_else(|| error("missing video track"))?
-                .time_base();
-            let end = duration_ms.map_or_else(
-                || video_end.rescale((1, fps as i32), time_base),
-                |ms| (ms.min(i64::MAX as u64) as i64).rescale((1, 1000), time_base),
-            );
-            video_packets.write_ready(&mut output, i64::MAX, Some(end))?;
+        reader.advance(&output, video_start, cancellation)?;
+        if video
+            && reader.next.is_none()
+            && let Some(packets) = &mut video_packets
+        {
+            packets.write_ready(&mut output, i64::MAX, Some(end))?;
         }
+    }
+    if readers[0]
+        .video_clock
+        .as_ref()
+        .is_some_and(|clock| clock.remaining != 0 || !clock.saw_last_picture)
+    {
+        return Err(error("upgraded video is missing frames"));
     }
     output.write_trailer().map_err(error)
 }
@@ -576,19 +677,22 @@ fn remux(
 /// Pending-frame durations hold the last decoded image over the transition gap.
 fn normalize(
     segments: &[Segment],
-    config: &StreamingEncoderConfig,
+    capture: &StreamingEncoderBuilder,
     path: &Path,
     endpoint: i64,
     duration_ms: Option<u64>,
 ) -> Result<u64> {
-    let mut settings = config.clone();
-    settings.output_path = path.to_owned();
-    settings.audio.clear();
-    let mut output = StreamingEncoder::builder(settings)
+    let config = &capture.config;
+    // Decoded pictures are already padded. Submit them as coded frames while
+    // retaining the capture's logical canvas in the normalized file.
+    let mut output = capture
+        .clone()
+        .video_only(path.to_owned())
         .offline_output()
         .software_only()
         .create()?;
     let mut last_pts = None;
+    let mut pixels = RasterBuffer::new();
     for segment in segments {
         // A failed probe/first submission can leave only an empty MP4 header.
         // It has no image to recover, and must not prevent decoding later segments.
@@ -607,7 +711,8 @@ fn normalize(
             .decoder()
             .video()
             .map_err(error)?;
-        let mut scaler = None;
+        let mut scaler = crate::decoder::SdrScaler::new(1)?;
+        let mut rgba = ffmpeg::frame::Video::empty();
         let mut offset = None;
         let mut receive = |decoder: &mut ffmpeg::decoder::Video| -> Result<()> {
             let mut decoded = ffmpeg::frame::Video::empty();
@@ -631,56 +736,24 @@ fn normalize(
                 if pts < 0 || pts >= endpoint || last_pts.is_some_and(|last| pts <= last) {
                     continue;
                 }
-                if scaler.is_none() {
-                    scaler = Some(
-                        ffmpeg::software::scaling::Context::get(
-                            decoded.format(),
-                            decoded.width(),
-                            decoded.height(),
-                            ffmpeg::format::Pixel::RGBA,
-                            config.width,
-                            config.height,
-                            ffmpeg::software::scaling::flag::Flags::BICUBIC,
-                        )
-                        .map_err(error)?,
-                    );
-                }
-                let mut rgba = ffmpeg::frame::Video::empty();
-                // Every segment uses limited-range BT.709; the CPU recovery
-                // intermediate uses the same full-range RGB contract as capture.
-                let matrix =
-                    unsafe { ffmpeg::ffi::sws_getCoefficients(ffmpeg::ffi::SWS_CS_ITU709) };
-                let code = unsafe {
-                    ffmpeg::ffi::sws_setColorspaceDetails(
-                        scaler.as_mut().expect("scaler").as_mut_ptr(),
-                        matrix,
-                        0,
-                        matrix,
-                        1,
-                        0,
-                        1 << 16,
-                        1 << 16,
-                    )
-                };
-                if code < 0 {
-                    return Err(error(ffmpeg::Error::from(code)));
-                }
-                scaler
-                    .as_mut()
-                    .expect("scaler")
-                    .run(&decoded, &mut rgba)
-                    .map_err(error)?;
+                scaler.convert(
+                    &decoded,
+                    &mut rgba,
+                    (config.width, config.height),
+                    ffmpeg::software::scaling::Flags::BICUBIC,
+                )?;
                 let row_bytes = config.width as usize * 4;
-                let mut pixels = RasterBuffer::with_capacity(row_bytes * config.height as usize);
+                pixels.clear();
                 for row in 0..config.height as usize {
                     pixels.extend_from_slice(
                         &rgba.data(0)[row * rgba.stride(0)..row * rgba.stride(0) + row_bytes],
                     );
                 }
                 if last_pts.is_none() && pts > 0 {
-                    output.push_raster_rgba_frame_at_pts(0, pixels.clone())?;
+                    output.push_coded_rgba_frame_at_pts(0, pixels.clone())?;
                 }
-                output.push_raster_rgba_frame_at_pts(pts as u64, pixels)?;
+                pixels =
+                    output.push_coded_rgba_frame_at_pts(pts as u64, std::mem::take(&mut pixels))?;
                 last_pts = Some(pts);
             }
             Ok(())
@@ -725,9 +798,7 @@ mod tests {
             height: 32,
             fps: 10,
             codec: VideoCodec::H264,
-            prefer_hardware_h264: false,
             execution_mode: ExportExecutionMode::SoftwareOnly,
-            software_h264_priority: SoftwareH264Priority::X264First,
             video: VideoEncodeConfig {
                 quality: 80,
                 speed: snow_recording_model::VideoEncodingSpeed::VeryFast,
@@ -749,13 +820,12 @@ mod tests {
         let mut settings = config(path.clone());
         settings.audio.clear();
         let mut encoder = StreamingEncoder::builder(settings)
-            .recording_source()
             .recoverable()
             .software_only()
             .create()?;
-        let pixels = [80, 80, 80, 255].repeat(32 * 32);
+        let pixels: RasterBuffer = [80, 80, 80, 255].repeat(32 * 32).into();
         assert!(encoder.needs_video_frame(false));
-        encoder.push_owned_rgba_frame_at_pts(0, pixels.clone())?;
+        encoder.push_raster_rgba_frame_at_pts(0, pixels.clone())?;
         assert!(encoder.pending.is_some());
         assert_eq!(encoder.report.video_packets, 0);
         assert!(encoder.needs_video_frame(false));
@@ -764,7 +834,7 @@ mod tests {
         // drive the pending image through the real codec to a durable packet.
         let mut pts = 1;
         while pts < 32 && encoder.needs_video_frame(false) {
-            encoder.push_owned_rgba_frame_at_pts(pts, pixels.clone())?;
+            encoder.push_raster_rgba_frame_at_pts(pts, pixels.clone())?;
             pts += 1;
         }
         assert!(!encoder.needs_video_frame(false));
@@ -844,12 +914,11 @@ mod tests {
         let mut settings = config(directory.path().join("ordinary-source.mp4"));
         settings.audio.clear();
         let mut encoder = StreamingEncoder::builder(settings)
-            .recording_source()
             .software_only()
             .create()?;
         assert!(!encoder.needs_video_frame(false));
         assert!(encoder.needs_video_frame(true));
-        encoder.push_owned_rgba_frame_at_pts(0, [80, 80, 80, 255].repeat(32 * 32))?;
+        encoder.push_raster_rgba_frame_at_pts(0, [80, 80, 80, 255].repeat(32 * 32).into())?;
         assert!(encoder.pending.is_some());
         assert_eq!(encoder.report.video_packets, 0);
         assert!(!encoder.needs_video_frame(false));
@@ -858,46 +927,86 @@ mod tests {
     }
 
     #[test]
-    fn recording_source_recovery_keeps_quality_and_bounded_delay_policy() {
+    fn padded_capture_keeps_canvas_through_remux_and_device_loss() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        for recovered in [false, true] {
+            for codec in [VideoCodec::H264, VideoCodec::H265] {
+                let path = directory.path().join(format!("{codec:?}-{recovered}.mp4"));
+                let mut settings = config(path.clone());
+                settings.codec = codec;
+                settings.audio.clear();
+                (settings.width, settings.height) = (33, 13);
+                let mut encoder = StreamingEncoder::builder(settings.clone())
+                    .pad_animation_canvas()
+                    .software_fallback_threads(2)
+                    .recoverable()
+                    .playback_source()
+                    .create()?;
+                for pts in 0..10 {
+                    if recovered && pts == 5 {
+                        encoder.recover_to_software("injected device loss")?;
+                        assert_eq!(encoder.report.effective_encode_threads, 2);
+                    }
+                    encoder.push_rgba_frame_at_pts(pts, &[pts as u8 * 20; 33 * 13 * 4])?;
+                }
+                let report = encoder.finish_at_pts(10)?;
+                assert_eq!(report.recovery_count, u32::from(recovered));
+                let original = report.playback_source.unwrap().original;
+                let source = crate::clip::ClipSource::open_capture(settings, &original)?;
+                assert_eq!(source.canvas(), (33, 13));
+                assert_eq!(source.config.width, 34);
+                assert_eq!(
+                    source.config.height,
+                    if codec == VideoCodec::H264 { 14 } else { 16 }
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_keeps_capture_quality_and_encoding_speed() {
         let directory = tempfile::tempdir().unwrap();
-        let mut settings = config(directory.path().join("source.mp4"));
+        let path = directory.path().join("source.mp4");
+        let mut settings = config(path.clone());
         settings.audio.clear();
         settings.video.speed = snow_recording_model::VideoEncodingSpeed::Slow;
+        settings.video.quality = reencode_source_quality(settings.video.quality);
+        let source_video = settings.video;
         let mut encoder = StreamingEncoder::builder(settings)
-            .recording_source()
+            .playback_source()
             .recoverable()
             .software_only()
             .create()
             .unwrap();
         for recovered in [false, true] {
             let state = encoder.recovery.as_ref().unwrap();
-            assert_eq!(state.purpose, VideoEncoderPurpose::RecordingSource);
-            assert_eq!(state.config.video.quality, 95);
-            assert_eq!(
-                state.config.video.speed,
-                snow_recording_model::VideoEncodingSpeed::VeryFast
+            assert_eq!(state.capture.config.video, source_video);
+            assert!(
+                encoder
+                    .applied_preset
+                    .as_ref()
+                    .unwrap()
+                    .matches_tier(source_video.speed)
             );
             assert_eq!(state.recovered, recovered);
-            // A source encoder must not accumulate reordered B-frames.
-            assert_eq!(
-                unsafe { (*encoder.encoder.ffmpeg().unwrap().as_ptr()).max_b_frames },
-                0
-            );
             for pts in 0..8 {
                 encoder
-                    .push_owned_rgba_frame_at_pts(
+                    .push_raster_rgba_frame_at_pts(
                         pts + u64::from(recovered) * 10,
-                        vec![pts as u8 * 20; 32 * 32 * 4],
+                        vec![pts as u8 * 20; 32 * 32 * 4].into(),
                     )
                     .unwrap();
             }
-            assert!(encoder.report.video_packets > 0);
             if !recovered {
                 encoder.recover_to_software("injected device loss").unwrap();
             }
         }
         let report = encoder.finish_at_pts(20).unwrap();
         assert_eq!(report.recovery_count, 1);
+        let capture = report.playback_source.unwrap();
+        assert_eq!(capture.path, path);
+        capture.original.open_verified(&path).unwrap();
     }
 
     #[test]
@@ -961,7 +1070,6 @@ mod tests {
         settings.height = size.1;
         settings.fps = 30;
         settings.audio.clear();
-        settings.prefer_hardware_h264 = true;
         settings.execution_mode = ExportExecutionMode::HardwarePreferred;
         let mut encoder = StreamingEncoder::builder(settings)
             .gpu_input(crate::gpu::GpuInputConfig { device })
@@ -1048,22 +1156,23 @@ mod tests {
             let mut settings = config(path.clone());
             settings.audio.clear();
             let mut encoder = StreamingEncoder::builder(settings)
-                .recording_source()
                 .recoverable()
                 .software_only()
                 .create()
                 .unwrap();
             encoder.retain_failed_output();
-            for pts in 0..8 {
+            // Exercise the real capture preset, including its lookahead. Only packets
+            // already emitted by the failed encoder can survive a device loss.
+            for pts in 0..64 {
                 encoder
-                    .push_owned_rgba_frame_at_pts(pts, vec![50; 32 * 32 * 4])
+                    .push_raster_rgba_frame_at_pts(pts, vec![50; 32 * 32 * 4].into())
                     .unwrap();
             }
             if recovered {
                 encoder.recover_to_software("injected device loss").unwrap();
-                for pts in 8..16 {
+                for pts in 64..128 {
                     encoder
-                        .push_owned_rgba_frame_at_pts(pts, vec![150; 32 * 32 * 4])
+                        .push_raster_rgba_frame_at_pts(pts, vec![150; 32 * 32 * 4].into())
                         .unwrap();
                 }
             }
@@ -1107,21 +1216,20 @@ mod tests {
             let mut settings = config(path);
             settings.audio.clear();
             let mut encoder = StreamingEncoder::builder(settings)
-                .recording_source()
                 .recoverable()
                 .software_only()
                 .create()
                 .unwrap();
             for pts in 0..8 {
                 encoder
-                    .push_owned_rgba_frame_at_pts(pts, vec![80; 32 * 32 * 4])
+                    .push_raster_rgba_frame_at_pts(pts, vec![80; 32 * 32 * 4].into())
                     .unwrap();
             }
             if recovered {
                 encoder.recover_to_software("injected device loss").unwrap();
                 for pts in 8..16 {
                     encoder
-                        .push_owned_rgba_frame_at_pts(pts, vec![160; 32 * 32 * 4])
+                        .push_raster_rgba_frame_at_pts(pts, vec![160; 32 * 32 * 4].into())
                         .unwrap();
                 }
             }
@@ -1166,20 +1274,19 @@ mod tests {
             let mut settings = config(path.clone());
             settings.audio.clear();
             let mut encoder = StreamingEncoder::builder(settings)
-                .recording_source()
                 .recoverable()
                 .software_only()
                 .create()
                 .unwrap();
             for pts in 0..8 {
                 encoder
-                    .push_owned_rgba_frame_at_pts(pts, vec![50; 32 * 32 * 4])
+                    .push_raster_rgba_frame_at_pts(pts, vec![50; 32 * 32 * 4].into())
                     .unwrap();
             }
             if recovered {
                 encoder.recover_to_software("injected device loss").unwrap();
                 encoder
-                    .push_owned_rgba_frame_at_pts(8, vec![150; 32 * 32 * 4])
+                    .push_raster_rgba_frame_at_pts(8, vec![150; 32 * 32 * 4].into())
                     .unwrap();
             }
             encoder.retain_failed_output();
@@ -1206,7 +1313,7 @@ mod tests {
         // independently of the selected preset's initial buffering delay.
         for pts in 0..48 {
             encoder
-                .push_owned_rgba_frame_at_pts(pts, vec![50; 32 * 32 * 4])
+                .push_raster_rgba_frame_at_pts(pts, vec![50; 32 * 32 * 4].into())
                 .unwrap();
         }
         let emitted = encoder.report.video_packets;
@@ -1235,6 +1342,35 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn srgb_recovery_preserves_transfer_through_normalization() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("recovered.mp4");
+        let mut settings = config(path.clone());
+        settings.audio.clear();
+        let mut encoder = StreamingEncoder::builder(settings)
+            .srgb_input()
+            .recoverable()
+            .software_only()
+            .create()
+            .unwrap();
+        encoder
+            .push_rgba_frame_at_pts(0, &[128; 32 * 32 * 4])
+            .unwrap();
+        encoder.recover_to_software("simulated failure").unwrap();
+        encoder
+            .push_rgba_frame_at_pts(1, &[64; 32 * 32 * 4])
+            .unwrap();
+        assert_eq!(encoder.finish_at_pts(2).unwrap().recovery_count, 1);
+        let media = ffmpeg::format::input(&path).unwrap();
+        let video = media.streams().best(ffmpeg::media::Type::Video).unwrap();
+        assert_eq!(
+            unsafe { (*video.parameters().as_ptr()).color_trc },
+            ffmpeg::ffi::AVColorTransferCharacteristic::AVCOL_TRC_IEC61966_2_1
+        );
+    }
+
     #[test]
     fn recovery_before_first_packet_skips_empty_segment_and_fills_initial_gap() {
         let directory = tempfile::tempdir().unwrap();
@@ -1246,13 +1382,13 @@ mod tests {
             .create()
             .unwrap();
         encoder
-            .push_owned_rgba_frame_at_pts(0, vec![50; 32 * 32 * 4])
+            .push_raster_rgba_frame_at_pts(0, vec![50; 32 * 32 * 4].into())
             .unwrap();
         encoder
             .recover_to_software("failure before first packet")
             .unwrap();
         encoder
-            .push_owned_rgba_frame_at_pts(5, vec![200; 32 * 32 * 4])
+            .push_raster_rgba_frame_at_pts(5, vec![200; 32 * 32 * 4].into())
             .unwrap();
         let report = encoder.finish_at_pts(10).unwrap();
         assert_eq!(report.abandoned_frames, 1);
@@ -1282,7 +1418,7 @@ mod tests {
             .unwrap();
         for pts in [3, 7] {
             encoder
-                .push_owned_rgba_frame_at_pts(pts, vec![50; 32 * 32 * 4])
+                .push_raster_rgba_frame_at_pts(pts, vec![50; 32 * 32 * 4].into())
                 .unwrap();
         }
         let report = encoder.finish_at_pts(10).unwrap();
@@ -1490,7 +1626,7 @@ mod tests {
             .unwrap();
         for pts in [0, 2, 4] {
             encoder
-                .push_owned_rgba_frame_at_pts(pts, vec![50; 32 * 32 * 4])
+                .push_raster_rgba_frame_at_pts(pts, vec![50; 32 * 32 * 4].into())
                 .unwrap();
         }
         encoder.push_audio_pcm_i16(0, &vec![300; 48_000]).unwrap();
@@ -1498,7 +1634,7 @@ mod tests {
         assert!(encoder.recover_to_software("second loss").is_err());
         for pts in [8, 10] {
             encoder
-                .push_owned_rgba_frame_at_pts(pts, vec![200; 32 * 32 * 4])
+                .push_raster_rgba_frame_at_pts(pts, vec![200; 32 * 32 * 4].into())
                 .unwrap();
         }
         encoder.push_audio_pcm_i16(500, &vec![300; 67_200]).unwrap();
@@ -1565,7 +1701,7 @@ mod tests {
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
         let mut encoder = make();
         encoder
-            .push_owned_rgba_frame_at_pts(0, vec![50; 32 * 32 * 4])
+            .push_raster_rgba_frame_at_pts(0, vec![50; 32 * 32 * 4].into())
             .unwrap();
         fs::write(&path, b"existing file").unwrap();
         let failure = encoder.finish_at_pts(2).unwrap_err().to_string();

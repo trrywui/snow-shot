@@ -1,6 +1,6 @@
-#include "snow_draw_engine_qt/snow_canvas_image.h"
+#include "snow_draw_qt/snow_canvas_image.h"
 #include "snow_shot/presentation/screenshotautofiltercontroller.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 #include "snow_visual_region_detector.h"
 #include <QCoreApplication>
 #include <QDebug>
@@ -15,7 +15,7 @@ constexpr const char* kCategories[] = {"text", "text_in_box", "image",     "avat
                                        "icon", "message_box", "text_block"};
 QString detectionError() {
     return QCoreApplication::translate("ScreenshotAutoFilterController",
-                                       "Region identification failed. Try auto filter again");
+                                       "Region identification failed. Try auto mosaic again");
 }
 ScreenshotExportJobHandle detect(QObject* receiver, QImage image,
                                  ScreenshotAutoFilterController::Completion completion) {
@@ -228,6 +228,14 @@ void ScreenshotAutoFilterController::refresh() {
     }
     updateAvailability();
 }
+void ScreenshotAutoFilterController::setSuspended(bool suspended) {
+    if (m_suspended == suspended)
+        return;
+    // Cancellation can emit detectionFinished and synchronously trigger another validation.
+    m_suspended = suspended;
+    if (suspended)
+        resetSession();
+}
 void ScreenshotAutoFilterController::resetSession() {
     const bool wasBusy = m_busy;
     const QPointer<ScreenshotAutoFilterController> lifetime(this);
@@ -243,16 +251,19 @@ void ScreenshotAutoFilterController::resetSession() {
 }
 void ScreenshotAutoFilterController::validate() {
     auto* target = canvas();
-    if (!target || !active()) {
+    if (m_suspended || !target || !active()) {
         return;
     }
     const QRectF bounds = m_bounds();
     if (bounds.isEmpty()) {
         return;
     }
+    const QPointer<ScreenshotAutoFilterController> receiver(this);
     const auto record = target->autoFilterRegions();
     if (record && record->sourceBounds != bounds) {
-        if (!target->setAutoFilterRegions(std::nullopt)) {
+        const auto previousSession = m_session;
+        if (!target->setAutoFilterRegions(std::nullopt) || !receiver ||
+            previousSession != m_session) {
             return;
         }
     } else if (record) {
@@ -267,7 +278,8 @@ void ScreenshotAutoFilterController::validate() {
     const quint64 generation = target->autoFilterGeneration();
     const quint64 session = ++m_session;
     refresh();
-    const QPointer<ScreenshotAutoFilterController> receiver(this);
+    if (!receiver || m_session != session)
+        return;
     m_source([receiver, generation, session, bounds](QImage image) {
         if (!receiver || receiver->m_session != session) {
             return;
@@ -309,8 +321,7 @@ void ScreenshotAutoFilterController::finish(quint64 session, quint64 generation,
         return;
     }
     if (!error.isEmpty() || pixels.isEmpty()) {
-        const QString message =
-            error.isEmpty() ? tr("Region identification failed. Try auto filter again") : error;
+        const QString message = error.isEmpty() ? detectionError() : error;
         if (active()) {
             emit detectionFailed(message);
         } else {
@@ -340,7 +351,7 @@ void ScreenshotAutoFilterController::finish(quint64 session, quint64 generation,
     publishFinished();
 }
 void ScreenshotAutoFilterController::fillCategory(const QString& category) {
-    if (available()) {
+    if (!m_suspended && available()) {
         canvas()->fillAutoFilterCategory(category);
     }
 }

@@ -1,7 +1,8 @@
-//! Clocked input state used by live CPU/GPU adapters, previews and recorded replay.
+//! Clocked input state used by live CPU/GPU adapters and previews.
 use std::collections::VecDeque;
 
-use snow_recording_model::EffectsConfig;
+use snow_recording_model::input::{DesktopPointerSample, PointerViewport};
+use snow_recording_model::{EffectsConfig, PointerSample};
 
 use crate::keyboard_overlay::{KeyEvent, KeyboardOverlay};
 use crate::laser_trail::LaserTrail;
@@ -10,77 +11,14 @@ use crate::surface::Surface;
 
 pub const MAX_PENDING_KEYS: usize = 256;
 
-/// Converts high-rate native observations into one clocked trail observation.
-/// An exit stays visible to the state even when followed by re-entry in one slot.
-#[derive(Default)]
-pub struct CoalescedPointer {
-    position: Option<(i32, i32)>,
-    pending: Option<(Option<(i32, i32)>, u64)>,
-    path_broken: bool,
-}
-
-impl CoalescedPointer {
-    pub fn reproject(&mut self, transform: snow_recording_model::PointerTransform) {
-        self.position = self.position.map(|point| transform.project(point));
-        self.pending = self
-            .pending
-            .map(|(point, at)| (point.map(|p| transform.project(p)), at));
-    }
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn clear(&mut self) {
-        *self = Self::default();
-    }
-
-    pub fn break_path(&mut self) {
-        self.path_broken = true;
-    }
-
-    /// Returns whether the latest admitted position changed. Stationary samples
-    /// still update admission time, but do not renew the trail or its pixels.
-    pub fn observe(&mut self, position: Option<(i32, i32)>, at_ms: u64) -> bool {
-        let changed = self.pending.map_or(self.position, |(pending, _)| pending) != position;
-        self.path_broken |= position.is_none();
-        self.pending = Some((position, at_ms));
-        changed
-    }
-
-    pub(crate) fn has_due_observation(&self, now: u64) -> bool {
-        self.pending.is_some_and(|(position, at_ms)| {
-            at_ms <= now && (position != self.position || (self.path_broken && position.is_some()))
-        })
-    }
-
-    pub fn advance(
-        &mut self,
-        effects: &mut InputEffectsState,
-        source: (u32, u32),
-        output: (u32, u32),
-        now: u64,
-    ) {
-        if let Some((position, at_ms)) = self.pending.filter(|(_, at_ms)| *at_ms <= now) {
-            self.pending = None;
-            if std::mem::take(&mut self.path_broken) {
-                effects.observe_pointer(None, source, output, at_ms);
-            }
-            self.position = position;
-            // Delayed composition and stationary samples must never renew the
-            // original observation age or add extra mouse-polling taper points.
-            effects.observe_pointer(position, source, output, at_ms);
-        }
-        effects.observe_pointer(self.position, source, output, now);
-    }
-}
-
 #[derive(Default)]
 pub struct InputEffectsState {
     pub trail: LaserTrail,
+    desktop_sample: Option<DesktopPointerSample>,
     pub clicks: VecDeque<RenderClick>,
     pub keyboard: Option<KeyboardOverlay>,
     pub pending_keys: VecDeque<KeyEvent>,
-    pub(crate) precise_clicks: PreciseClicks,
+    precise_clicks: PreciseClicks,
 }
 
 #[derive(Clone, Copy)]
@@ -90,7 +28,7 @@ struct PreciseClick {
     rounded: (i32, i32),
     point: (f64, f64),
 }
-pub(crate) struct PreciseClicks([Option<PreciseClick>; CLICK_QUEUE_DEPTH]);
+struct PreciseClicks([Option<PreciseClick>; CLICK_QUEUE_DEPTH]);
 impl Default for PreciseClicks {
     fn default() -> Self {
         Self([None; CLICK_QUEUE_DEPTH])
@@ -98,6 +36,34 @@ impl Default for PreciseClicks {
 }
 
 impl InputEffectsState {
+    pub fn set_desktop_view(
+        &mut self,
+        view: PointerViewport,
+        canvas: (u32, u32),
+        output: (u32, u32),
+    ) {
+        self.trail.set_desktop_view(view, canvas, output);
+    }
+
+    /// Returns whether an accepted observation moved or broke the path.
+    pub fn observe_desktop(&mut self, sample: DesktopPointerSample, trail: bool) -> bool {
+        if self
+            .desktop_sample
+            .is_some_and(|last| sample.at_ms < last.at_ms)
+        {
+            return false;
+        }
+        let previous = self.desktop_sample.replace(sample);
+        if trail {
+            self.trail.observe_desktop(sample);
+        }
+        sample.break_before || previous.and_then(|last| last.position) != sample.position
+    }
+
+    pub fn desktop_sample_in_view(&self) -> Option<PointerSample> {
+        Some(self.desktop_sample?.in_view(self.trail.desktop_viewport()?))
+    }
+
     /// Move spatial history with the desktop; do not renew ages or release held keys.
     pub fn reproject_pointer(
         &mut self,
@@ -160,16 +126,6 @@ impl InputEffectsState {
         self.clicks.push_back(click);
     }
 
-    pub fn observe_pointer(
-        &mut self,
-        position: Option<(i32, i32)>,
-        source: (u32, u32),
-        output: (u32, u32),
-        at_ms: u64,
-    ) {
-        self.trail.observe(position, source, output, at_ms);
-    }
-
     pub fn reset_keyboard(&mut self, now: u64) {
         self.pending_keys.clear();
         if let Some(keyboard) = &mut self.keyboard {
@@ -177,8 +133,13 @@ impl InputEffectsState {
         }
     }
 
-    pub fn reset_inputs(&mut self, now: u64) {
+    pub fn reset_pointer(&mut self) {
+        self.desktop_sample = None;
         self.trail.clear();
+    }
+
+    pub fn reset_inputs(&mut self, now: u64) {
+        self.reset_pointer();
         self.clicks.clear();
         self.precise_clicks.0.fill(None);
         self.reset_keyboard(now);
@@ -279,7 +240,6 @@ impl InputEffectsState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::preview::{EffectsPreview, PreviewConfig};
     use crate::surface::TileSurface;
 
     #[test]
@@ -453,66 +413,40 @@ mod tests {
     }
 
     #[test]
-    fn native_high_rate_coalescing_matches_live_preview_cadence_and_decay() {
-        const SIZE: (u32, u32) = (1024, 128);
-        const COLOR: [u8; 4] = [255, 64, 80, 230];
-        for lifetime in [100, 500, 2000] {
-            for interval in [1, 2, 8] {
-                let mut pointer = CoalescedPointer::new();
-                let mut effects = InputEffectsState::new(lifetime);
-                let mut preview = EffectsPreview::new(
-                    PreviewConfig {
-                        keyboard_filter: Default::default(),
-                        webcam: None,
-                        region: (0, 0, SIZE.0, SIZE.1),
-                        canvas: SIZE,
-                        output: SIZE,
-                        trail: COLOR,
-                        trail_duration_ms: lifetime,
-                        click: [0; 4],
-                        highlight_radius:
-                            snow_recording_model::render::DEFAULT_MOUSE_HIGHLIGHT_RADIUS,
-                        highlight: [0; 4],
-                        record_mouse_clicks: false,
-                        record_mouse_scrolling: false,
-                        show_keyboard: false,
-                        keyboard: None,
-                        generation: 0,
-                    },
-                    None,
-                );
-                for frame in 0..46 {
-                    let now = if frame < 40 {
-                        frame * 17
-                    } else {
-                        39 * 17 + (frame - 39) * lifetime / 3
-                    };
-                    if frame < 40 {
-                        let first = if frame == 0 { 0 } else { now - 16 };
-                        let mut latest = None;
-                        for at in first..=now {
-                            if at % interval == 0 {
-                                let point = Some((20 + at as i32, 64));
-                                pointer.observe(point, at);
-                                latest = Some((point, at));
-                            }
-                        }
-                        if let Some((point, at)) = latest {
-                            preview.observe(point, at);
-                        }
-                    }
-                    let mut surface = TileSurface::new(SIZE);
-                    pointer.advance(&mut effects, SIZE, SIZE, now);
-                    effects.trail.draw_to(&mut surface, now, COLOR);
-                    let actual = surface.snapshot();
-                    let expected = preview.render(now).unwrap().mouse;
-                    assert_eq!(actual.len(), expected.len());
-                    for (actual, expected) in actual.iter().zip(expected) {
-                        assert_eq!((actual.x, actual.y), (expected.x, expected.y));
-                        assert_eq!(actual.pixels, expected.pixels);
-                    }
-                }
-            }
-        }
+    fn desktop_samples_keep_observation_order_across_delayed_frames_and_reset() {
+        use snow_recording_model::input::{DesktopRect, DesktopSpace, PixelRect};
+        let mut state = InputEffectsState::new(100);
+        let size = (200, 100);
+        let view = PointerViewport {
+            desktop: DesktopRect {
+                x: -100.0,
+                y: 0.0,
+                width: 100.0,
+                height: 50.0,
+                space: DesktopSpace::Points,
+            },
+            content: PixelRect::from_size(size),
+        };
+        state.set_desktop_view(view, size, size);
+        let sample = |x, at_ms| DesktopPointerSample {
+            position: Some((x, 10.0)),
+            at_ms,
+            cursor_visible: true,
+            break_before: false,
+        };
+        assert!(state.observe_desktop(sample(-90.0, 10), true));
+        assert!(state.observe_desktop(sample(-70.0, 20), true));
+        assert!(!state.observe_desktop(sample(-80.0, 15), true));
+        let latest = state.desktop_sample_in_view().unwrap();
+        assert_eq!(
+            (latest.highlight_position(), latest.at_ms),
+            (Some((60, 20)), 20)
+        );
+        assert!(state.trail.has_active_animation(119));
+        assert!(!state.trail.has_active_animation(120));
+        state.reset_pointer();
+        assert!(state.desktop_sample_in_view().is_none());
+        assert!(state.observe_desktop(sample(-70.0, 0), true));
+        assert!(!state.trail.has_active_animation(0));
     }
 }

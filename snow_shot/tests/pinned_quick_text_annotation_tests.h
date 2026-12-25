@@ -54,8 +54,6 @@ struct Fixture final {
             require(decoded && decoded->isFormattedText(), "decode quick-annotation formatted pin");
             config.recognitionResults = {};
             config.canvasSourceRect = QRectF(QPointF(), QSizeF(decoded->image.size()));
-            config.contentCanvasRect = config.canvasSourceRect;
-            config.surfaceCanvasRect = config.canvasSourceRect;
             config.imageSource =
                 ScreenshotImageSource::fromImage(decoded->image, config.canvasSourceRect);
             config.initialWindowSize = decoded->image.size();
@@ -68,10 +66,11 @@ struct Fixture final {
         }
         if (masked) {
             const auto size = config.canvasSourceRect.size().toSize();
-            config.resultStyle.cornerRadius = 12;
-            config.resultStyle.region =
-                QRegion(QRect(QPoint(), size))
-                    .subtracted(QRect(0, 0, size.width() / 2, size.height()));
+            ScreenshotResultStyle style;
+            style.cornerRadius = 12;
+            style.region = QRegion(QRect(QPoint(), size))
+                               .subtracted(QRect(0, 0, size.width() / 2, size.height()));
+            composePinBackground(config, style);
         }
         session = Access::hiddenSelectionOffscreen(window, config);
         content = window.findChild<ScreenshotRecognitionWindow*>(
@@ -524,6 +523,39 @@ void geometryUpdatesPreserveStylesAndDraftEditsClearInk() {
     }
 }
 
+void croppedSelectionAnchorsToolbarToVisibleText() {
+    SettingsGuard settings;
+    for (int kind : {0, 1, 2}) {
+        Fixture fixture(kind);
+        const QRectF full = Access::visibleCrop(fixture.window);
+        const QRectF crop = full.adjusted(full.width() / 2, full.height() / 3, 0, 0);
+        require(Access::crop(fixture.window, crop), "crop through selectable text");
+        fixture.drag(17, 20, 1);
+        fixture.selectAll();
+        require(fixture.toolbarVisible(), "selecting text in the crop shows the quick toolbar");
+
+        auto* canvas = fixture.window.findChild<SnowCanvasWidget*>();
+        const QRect selected = canvas->canvasToViewTransform()
+                                   .mapRect(fixture.selection().canvasBounds)
+                                   .toAlignedRect()
+                                   .translated(canvas->pos());
+        const QRect visible = selected.intersected(fixture.content->geometry());
+        require(!visible.isEmpty() && visible != selected,
+                "the selection spans visible and cropped-out text");
+        const auto* anchor = fixture.window.findChild<QWidget*>(
+            QStringLiteral("quickTextAnnotationSelectionAnchor"));
+        require(anchor && anchor->geometry() == visible,
+                "the toolbar anchors to the visible part of the selected text");
+        const QRectF margin(full.topLeft(), fixture.selection().canvasBounds.topLeft());
+        require(Access::crop(fixture.window, margin) && !fixture.selection().empty() &&
+                    !fixture.toolbarVisible(),
+                "cropping all selected text out of view hides the toolbar");
+        require(Access::crop(fixture.window, crop) && fixture.toolbarVisible() &&
+                    anchor->geometry() == visible,
+                "bringing selected text back into view restores its toolbar anchor");
+    }
+}
+
 void transformsAndCommittedCrop() {
     SettingsGuard settings;
     for (int kind : {0, 1, 2}) {
@@ -736,6 +768,7 @@ void run() {
     settingsRenderingAndPersistence();
     onePopoverAcrossPinsAndDisplayedTextScope();
     geometryUpdatesPreserveStylesAndDraftEditsClearInk();
+    croppedSelectionAnchorsToolbarToVisibleText();
     transformsAndCommittedCrop();
     nativeExportsFollowTextAnnotationPolicy();
     croppedMasksSurviveImageEditingTransfer();

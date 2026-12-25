@@ -1,4 +1,4 @@
-#include "snow_draw_engine_qt/snow_canvas_image.h"
+#include "snow_draw_qt/snow_canvas_image.h"
 #include "snow_shot/presentation/screenshotcursorimagesource.h"
 #include "snow_shot/presentation/screenshotsourceimagecomposer.h"
 
@@ -8,13 +8,24 @@
 #include <QPainter>
 #include <QColorSpace>
 
-QImage composeScreenshotSourceSelection(const ScreenshotDisplaySession& displaySession,
-                                        const QRect& selection) {
-    if (selection.width() < 1 || selection.height() < 1) {
-        return {};
+ScreenshotSourceImageSnapshot
+snapshotScreenshotSourceSelection(const ScreenshotDisplaySession& displaySession,
+                                  const QRect& selection) {
+    ScreenshotSourceImageSnapshot snapshot;
+    snapshot.spec = screenshotSelectionRenderSpec(displaySession, selection);
+    if (snapshot.spec.isValid()) {
+        displaySession.forEachImageSource([&](qsizetype, const CapturedDisplayModel& display) {
+            const auto canvasRect = ScreenshotGeometryMapper::displayImageSourceCanvasRect(display);
+            if (!display.image.isNull() && canvasRect.intersects(QRectF(selection)))
+                snapshot.layers.append(
+                    screenshotDisplayImageLayers(display, displaySession.cursorVisible, selection,
+                                                 QSizeF(selection.size()) * snapshot.spec.scale));
+        });
     }
+    return snapshot;
+}
 
-    const auto spec = screenshotSelectionRenderSpec(displaySession, selection);
+QImage ScreenshotSourceImageSnapshot::render() const {
     if (!spec.isValid())
         return {};
     QImage image = snowCanvasAllocateImage(spec.pixelSize, QImage::Format_RGBA8888);
@@ -26,18 +37,21 @@ QImage composeScreenshotSourceSelection(const ScreenshotDisplaySession& displayS
     painter.scale(spec.scale, spec.scale);
     painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
 
-    const QRectF selectionRect(selection);
-    displaySession.forEachImageSource([&](qsizetype, const CapturedDisplayModel& display) {
-        const QRectF canvasRect = ScreenshotGeometryMapper::displayImageSourceCanvasRect(display);
-        if (display.image.isNull() || !canvasRect.intersects(selectionRect)) {
-            return;
+    const QPointF offset = -QPointF(spec.canvasRect.topLeft());
+    for (const auto& layer : layers) {
+        const auto clip = layer.coverage();
+        if (!clip.isEmpty()) {
+            painter.save();
+            painter.setClipRect(clip.translated(offset), Qt::IntersectClip);
         }
-        for (const auto& layer :
-             screenshotDisplayImageLayers(display, displaySession.cursorVisible)) {
-            const QRectF targetRect = layer.destinationCanvasRect.translated(
-                -static_cast<qreal>(selection.left()), -static_cast<qreal>(selection.top()));
-            painter.drawImage(targetRect, layer.image);
-        }
-    });
+        painter.drawImage(layer.imageCanvasRect.translated(offset), layer.image);
+        if (!clip.isEmpty())
+            painter.restore();
+    }
     return image;
+}
+
+QImage composeScreenshotSourceSelection(const ScreenshotDisplaySession& displaySession,
+                                        const QRect& selection) {
+    return snapshotScreenshotSourceSelection(displaySession, selection).render();
 }

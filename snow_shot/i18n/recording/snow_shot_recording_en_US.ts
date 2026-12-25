@@ -81,6 +81,16 @@
             <translation>Keep source files</translation>
         </message>
         <message>
+            <source>Minimize</source>
+            <translation>Minimize</translation>
+        </message>
+        <message>
+            <source>Original recording:
+%1</source>
+            <translation>Original recording:
+%1</translation>
+        </message>
+        <message>
             <source>Preparing recording for export...</source>
             <translation>Preparing recording for export...</translation>
         </message>
@@ -115,6 +125,22 @@
 %1</translation>
         </message>
         <message>
+            <source>The original recording changed or is no longer available</source>
+            <translation>The original recording changed or is no longer available</translation>
+        </message>
+        <message>
+            <source>This file is in use by another export</source>
+            <translation>This file is in use by another export</translation>
+        </message>
+        <message>
+            <source>Unable to discard the source recording</source>
+            <translation>Unable to discard the source recording</translation>
+        </message>
+        <message>
+            <source>Unable to export the recording with the selected preset</source>
+            <translation>Unable to export the recording with the selected preset</translation>
+        </message>
+        <message>
             <source>Unable to read rendering progress</source>
             <translation>Unable to read rendering progress</translation>
         </message>
@@ -122,9 +148,25 @@
             <source>Unable to start rendering</source>
             <translation>Unable to start rendering</translation>
         </message>
+        <message>
+            <source>Use original recording</source>
+            <translation>Use original recording</translation>
+        </message>
+        <message>
+            <source>Waiting to render...</source>
+            <translation>Waiting to render...</translation>
+        </message>
     </context>
     <context>
         <name>RecordingStatusPrompt</name>
+        <message>
+            <source>APNG</source>
+            <translation>APNG</translation>
+        </message>
+        <message>
+            <source>Choose at export</source>
+            <translation>Choose at export</translation>
+        </message>
         <message>
             <source>Format: %1; %2; %3</source>
             <translation>Format: %1; %2; %3</translation>
@@ -132,6 +174,10 @@
         <message>
             <source>GIF</source>
             <translation>GIF</translation>
+        </message>
+        <message>
+            <source>M4A</source>
+            <translation>M4A</translation>
         </message>
         <message>
             <source>MP4</source>
@@ -169,8 +215,12 @@
             <translation>Save to file</translation>
         </message>
         <message>
-            <source>Unable to export recording: %1</source>
-            <translation>Unable to export recording: %1</translation>
+            <source>This file is in use by another export</source>
+            <translation>This file is in use by another export</translation>
+        </message>
+        <message>
+            <source>Unable to create an export file</source>
+            <translation>Unable to create an export file</translation>
         </message>
         <message>
             <source>Unable to preview recording: %1</source>
@@ -180,8 +230,20 @@
     <context>
         <name>RecordingTrimToolbar</name>
         <message>
+            <source>%1%</source>
+            <translation>%1%</translation>
+        </message>
+        <message>
             <source>%1x</source>
             <translation>%1x</translation>
+        </message>
+        <message>
+            <source>Audio volume</source>
+            <translation>Audio volume</translation>
+        </message>
+        <message>
+            <source>Export format</source>
+            <translation>Export format</translation>
         </message>
         <message>
             <source>Pause</source>
@@ -242,32 +304,44 @@
     <context>
         <name>ScreenRecordingController</name>
         <message>
-            <source>A recording was interrupted when Windows ended the session. Recover the saved recording or open its folder</source>
-            <translation>A recording was interrupted when Windows ended the session. Recover the saved recording or open its folder</translation>
+            <source>%1 access was denied.</source>
+            <translation>%1 access was denied.</translation>
+        </message>
+        <message>
+            <source>%1 could not start in time.</source>
+            <translation>%1 could not start in time.</translation>
+        </message>
+        <message>
+            <source>%1 is unavailable.</source>
+            <translation>%1 is unavailable.</translation>
+        </message>
+        <message>
+            <source>Enable the microphone or system audio before starting an M4A recording.</source>
+            <translation>Enable the microphone or system audio before starting an M4A recording.</translation>
         </message>
         <message>
             <source>Keyboard recording failed: %1</source>
             <translation>Keyboard recording failed: %1</translation>
         </message>
         <message>
+            <source>Microphone</source>
+            <translation>Microphone</translation>
+        </message>
+        <message>
             <source>Motion preview unavailable: %1</source>
             <translation>Motion preview unavailable: %1</translation>
         </message>
         <message>
-            <source>Open folder</source>
-            <translation>Open folder</translation>
-        </message>
-        <message>
-            <source>Recover</source>
-            <translation>Recover</translation>
+            <source>Recorded audio was saved to %1.</source>
+            <translation>Recorded audio was saved to %1.</translation>
         </message>
         <message>
             <source>Screen recording</source>
             <translation>Screen recording</translation>
         </message>
         <message>
-            <source>Screen recording recovery</source>
-            <translation>Screen recording recovery</translation>
+            <source>System audio</source>
+            <translation>System audio</translation>
         </message>
         <message>
             <source>The recording could not be finalized. Recoverable media and its timeline were saved in:
@@ -278,6 +352,10 @@ Keep this folder to recover the recording</source>
 %1
 
 Keep this folder to recover the recording</translation>
+        </message>
+        <message>
+            <source>The recording could not be finalized. Recoverable media was saved to %1.</source>
+            <translation>The recording could not be finalized. Recoverable media was saved to %1.</translation>
         </message>
         <message>
             <source>The recording operation failed</source>

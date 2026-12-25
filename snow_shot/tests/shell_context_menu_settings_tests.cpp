@@ -10,7 +10,7 @@
 #include "snow_shot/storage/configurationschema.h"
 #include "snow_shot/storage/settingsadapters.h"
 #include "snow_shot/platform/windows/packagedcontextmenupreference.h"
-#include "widgets/multi_select.h"
+#include "widgets/select.h"
 
 #include <QApplication>
 #include <QDir>
@@ -128,11 +128,16 @@ void settingsTransactions(const QString& directory) {
     const auto& catalog = settings::builtInSettingsRegistry();
     require(catalog.isValid() && catalog.field(kId) &&
                 catalog.field(QStringLiteral("system.context-menu-options")) &&
+                catalog.field(QStringLiteral("system.context-menu-merge")) &&
                 !catalog.field(QStringLiteral("system.annotation-mode-when-opening-for-editing")),
             "catalog exposes options and scope");
     const auto before = config.value(kKey);
     require(config.value(kOptions) == QJsonArray{QStringLiteral("pin_to_screen")},
             "a new profile offers only plain pin");
+    const auto merge = settings::SettingsSwitchBinding::ContextMenuMerge;
+    require(!backend.switchValue(merge) && backend.applySwitchValue(merge, true) &&
+                backend.switchValue(merge) && !shell.preferences(config.snapshot()).grouped(),
+            "enabling merge with one action saves the toggle and shows the action directly");
     using snow_shot::shortcuts::ShortcutBinding;
     const auto edit = QStringLiteral("edit_images");
     const auto split = QStringLiteral("split_images");
@@ -148,7 +153,8 @@ void settingsTransactions(const QString& directory) {
                 backend.applySelectValue(kBinding, QStringLiteral("images_only")),
             "enable image tools");
     const auto prefs = shell.preferences(config.snapshot());
-    require(prefs.actions[0] == '-' && prefs.actions[4] == 'E' && prefs.actions[3] == '.',
+    require(prefs.grouped() && prefs.actions[0] == '-' && prefs.actions[4] == 'E' &&
+                prefs.actions[3] == '.',
             "published menu contains only visible access keys");
     if (snow_shot::app::distribution::isStoreManaged()) {
         require(windows::packaged_context_menu::readPreference(
@@ -200,7 +206,8 @@ void settingsTransactions(const QString& directory) {
                                                 nullptr, &explicitlySupplied) &&
                 origins.value(kOptions) == storage::ConfigurationWriteOrigin::Import &&
                 origins.value(editKey) == storage::ConfigurationWriteOrigin::ImportDefaults &&
-                shell.preferences(config.snapshot()).actions[5] == '.',
+                shell.preferences(config.snapshot()).actions[5] == '.' &&
+                backend.switchValue(merge) && !shell.preferences(config.snapshot()).grouped(),
             "imports publish the selected actions and preserve the origin of omitted shortcuts");
     require(backend.resetSection(settings::SettingsSectionReset::WindowsContextMenuShortcuts) &&
                 origins.value(editKey) == storage::ConfigurationWriteOrigin::Reset,
@@ -214,14 +221,15 @@ void settingsTransactions(const QString& directory) {
     QWidget owner;
     auto* field = settings::SettingsFormField::create(
         *catalog.field(QStringLiteral("system.context-menu-options")), session, {.parent = &owner});
-    auto* select = qobject_cast<adqt::widgets::AdMultiSelect*>(field->editor());
-    require(select != nullptr, "context menu options use a multi-select");
+    auto* select = qobject_cast<adqt::widgets::AdSelect*>(field->editor());
+    require(select != nullptr && select->mode() == adqt::widgets::AdSelect::Mode::Multiple,
+            "context menu options use a multi-select");
     auto* placeholder = select->findChild<QLabel*>(QStringLiteral("adselect-placeholder"));
-    select->setSelectedValues({});
+    select->setCurrentValues({});
     require(placeholder && !placeholder->isHidden() &&
                 placeholder->text() == QStringLiteral("选择操作"),
             "clearing the selection shows the action placeholder");
-    select->setSelectedValues({QStringLiteral("pin_to_screen")});
+    select->setCurrentValues({QStringLiteral("pin_to_screen")});
     require(placeholder->isHidden(), "selecting an action hides the placeholder");
 }
 } // namespace

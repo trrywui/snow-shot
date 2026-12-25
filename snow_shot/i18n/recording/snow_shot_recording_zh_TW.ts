@@ -81,6 +81,16 @@
             <translation>保留來源檔案</translation>
         </message>
         <message>
+            <source>Minimize</source>
+            <translation>最小化</translation>
+        </message>
+        <message>
+            <source>Original recording:
+%1</source>
+            <translation>原始錄製檔案：
+%1</translation>
+        </message>
+        <message>
             <source>Preparing recording for export...</source>
             <translation>正在準備錄製匯出...</translation>
         </message>
@@ -115,6 +125,22 @@
 %1</translation>
         </message>
         <message>
+            <source>The original recording changed or is no longer available</source>
+            <translation>原始錄製檔案已變更或無法存取</translation>
+        </message>
+        <message>
+            <source>This file is in use by another export</source>
+            <translation>另一個匯出工作正在使用此檔案</translation>
+        </message>
+        <message>
+            <source>Unable to discard the source recording</source>
+            <translation>無法捨棄原始錄製檔案</translation>
+        </message>
+        <message>
+            <source>Unable to export the recording with the selected preset</source>
+            <translation>無法使用所選預設匯出錄影</translation>
+        </message>
+        <message>
             <source>Unable to read rendering progress</source>
             <translation>無法讀取算繪進度</translation>
         </message>
@@ -122,9 +148,25 @@
             <source>Unable to start rendering</source>
             <translation>無法開始算繪</translation>
         </message>
+        <message>
+            <source>Use original recording</source>
+            <translation>使用原始錄製檔案</translation>
+        </message>
+        <message>
+            <source>Waiting to render...</source>
+            <translation>等待算繪...</translation>
+        </message>
     </context>
     <context>
         <name>RecordingStatusPrompt</name>
+        <message>
+            <source>APNG</source>
+            <translation>APNG</translation>
+        </message>
+        <message>
+            <source>Choose at export</source>
+            <translation>匯出時選擇</translation>
+        </message>
         <message>
             <source>Format: %1; %2; %3</source>
             <translation>格式：%1；%2；%3</translation>
@@ -132,6 +174,10 @@
         <message>
             <source>GIF</source>
             <translation>GIF</translation>
+        </message>
+        <message>
+            <source>M4A</source>
+            <translation>M4A</translation>
         </message>
         <message>
             <source>MP4</source>
@@ -169,8 +215,12 @@
             <translation>儲存至檔案</translation>
         </message>
         <message>
-            <source>Unable to export recording: %1</source>
-            <translation>無法匯出錄製：%1</translation>
+            <source>This file is in use by another export</source>
+            <translation>另一個匯出工作正在使用此檔案</translation>
+        </message>
+        <message>
+            <source>Unable to create an export file</source>
+            <translation>無法建立匯出檔案</translation>
         </message>
         <message>
             <source>Unable to preview recording: %1</source>
@@ -180,8 +230,20 @@
     <context>
         <name>RecordingTrimToolbar</name>
         <message>
+            <source>%1%</source>
+            <translation>%1%</translation>
+        </message>
+        <message>
             <source>%1x</source>
             <translation>%1x</translation>
+        </message>
+        <message>
+            <source>Audio volume</source>
+            <translation>音量</translation>
+        </message>
+        <message>
+            <source>Export format</source>
+            <translation>匯出格式</translation>
         </message>
         <message>
             <source>Pause</source>
@@ -242,32 +304,44 @@
     <context>
         <name>ScreenRecordingController</name>
         <message>
-            <source>A recording was interrupted when Windows ended the session. Recover the saved recording or open its folder</source>
-            <translation>Windows 結束工作階段時中斷了螢幕錄製。您可以復原已儲存的錄製內容或開啟其資料夾</translation>
+            <source>%1 access was denied.</source>
+            <translation>未獲准存取%1。</translation>
+        </message>
+        <message>
+            <source>%1 could not start in time.</source>
+            <translation>等待%1啟動逾時。</translation>
+        </message>
+        <message>
+            <source>%1 is unavailable.</source>
+            <translation>%1無法使用。</translation>
+        </message>
+        <message>
+            <source>Enable the microphone or system audio before starting an M4A recording.</source>
+            <translation>請先啟用麥克風或系統音訊，再開始錄製 M4A。</translation>
         </message>
         <message>
             <source>Keyboard recording failed: %1</source>
             <translation>鍵盤錄製失敗：%1</translation>
         </message>
         <message>
+            <source>Microphone</source>
+            <translation>麥克風</translation>
+        </message>
+        <message>
             <source>Motion preview unavailable: %1</source>
             <translation>無法預覽動效：%1</translation>
         </message>
         <message>
-            <source>Open folder</source>
-            <translation>開啟資料夾</translation>
-        </message>
-        <message>
-            <source>Recover</source>
-            <translation>復原</translation>
+            <source>Recorded audio was saved to %1.</source>
+            <translation>已將錄製的音訊儲存至 %1。</translation>
         </message>
         <message>
             <source>Screen recording</source>
             <translation>螢幕錄製</translation>
         </message>
         <message>
-            <source>Screen recording recovery</source>
-            <translation>螢幕錄製復原</translation>
+            <source>System audio</source>
+            <translation>系統音訊</translation>
         </message>
         <message>
             <source>The recording could not be finalized. Recoverable media and its timeline were saved in:
@@ -278,6 +352,10 @@ Keep this folder to recover the recording</source>
 %1
 
 請保留此資料夾，以便復原錄製內容</translation>
+        </message>
+        <message>
+            <source>The recording could not be finalized. Recoverable media was saved to %1.</source>
+            <translation>無法完成錄製。可復原的媒體檔案已儲存至 %1。</translation>
         </message>
         <message>
             <source>The recording operation failed</source>

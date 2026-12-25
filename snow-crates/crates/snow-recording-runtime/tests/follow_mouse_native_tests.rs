@@ -1,21 +1,24 @@
 //! Functional native acceptance: immutable desktop pixels through capture,
-//! encoding and deferred replay. Never inject physical mouse/keyboard input.
+//! encoding and playback export. Never inject physical mouse/keyboard input.
 #![cfg(all(windows, feature = "bench-synthetic-input"))]
 
 use anyhow::{Context, Result, bail};
 use ffmpeg_next as ffmpeg;
 use snow_capture::{CaptureSystem, region::MonitorGeometry};
-use snow_recording_export::{ExportFormat, VideoCodec};
-use snow_recording_model::VideoEncodingSpeed;
+use snow_recording_export::{
+    ExportFormat, StreamingEncoderConfig, VideoCodec,
+    clip::{ClipExportOptions, ClipSource},
+};
+use snow_recording_model::{PlaybackOverlay, VideoEncodingSpeed};
 use snow_recording_runtime::{
-    CaptureBackendKind, DeferredRecordingOptions, DeferredRecordingSession, DirectRecordingConfig,
-    DirectRecordingSession, RecordingRegion,
+    CaptureBackendKind, DirectRecordingConfig, DirectRecordingSession, FollowSnapshot,
+    RecordingRegion,
 };
 use std::{
     path::Path,
     sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -191,6 +194,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: L
 fn config(path: &Path, initial: (i32, i32)) -> DirectRecordingConfig {
     DirectRecordingConfig {
         follow_mouse: true,
+        follow_mouse_optimize_full_screen: false,
         follow_mouse_options: snow_media::follow_mouse::FollowMouseOptions {
             smooth_movement: true,
             reduce_jitter: true,
@@ -201,6 +205,7 @@ fn config(path: &Path, initial: (i32, i32)) -> DirectRecordingConfig {
         format: ExportFormat::Mp4,
         capture_fps: 15,
         output_fps: 15,
+        mouse_effects_fps: 60,
         maximum_width: None,
         maximum_height: None,
         codec: VideoCodec::H264,
@@ -210,6 +215,7 @@ fn config(path: &Path, initial: (i32, i32)) -> DirectRecordingConfig {
         enable_microphone: false,
         enable_system_audio: false,
         audio_mode: Default::default(),
+        audio_bitrate_kbps: 160,
         system_audio_gain_db: 0,
         microphone_gain_db: 0,
         show_cursor: false,
@@ -218,6 +224,9 @@ fn config(path: &Path, initial: (i32, i32)) -> DirectRecordingConfig {
         record_mouse_scrolling: false,
         keyboard: None,
         keyboard_filter: Default::default(),
+        playback_source: false,
+        reserve_playback_time: false,
+        animation_source: false,
         mouse_trail_rgba: [0; 4],
         mouse_trail_duration_ms: 500,
         mouse_click_rgba: [0; 4],
@@ -230,18 +239,39 @@ fn config(path: &Path, initial: (i32, i32)) -> DirectRecordingConfig {
     }
 }
 
-fn drive(
-    points: &[(i32, i32)],
-    viewport: impl Fn() -> Option<snow_recording_runtime::CaptureViewport>,
-) {
+fn drive(points: &[(i32, i32)], follow: impl Fn() -> Option<FollowSnapshot>) -> Result<()> {
+    let mut previous_sequence = 0;
     for (index, point) in points.iter().enumerate() {
         snow_capture::set_bench_follow_mouse_position(Some(*point));
-        thread::sleep(Duration::from_millis(if index == 0 { 500 } else { 1000 }));
-        let current = viewport().expect("accepted output must publish its capture viewport");
-        assert!(current.revision > 0);
-        assert!((current.source.x + current.source.width / 2.0 - f64::from(point.0)).abs() <= 1.0);
-        assert!((current.source.y + current.source.height / 2.0 - f64::from(point.1)).abs() <= 1.0);
+        let deadline = Instant::now() + Duration::from_millis(if index == 0 { 500 } else { 1000 });
+        let sample = loop {
+            let observation = follow();
+            if let Some(sample) = observation {
+                let crop = sample.crop;
+                if sample.sequence > previous_sequence
+                    && sample.target == (crop.x, crop.y)
+                    && (crop.x + crop.width / 2.0 - f64::from(point.0)).abs() <= 1.0
+                    && (crop.y + crop.height / 2.0 - f64::from(point.1)).abs() <= 1.0
+                {
+                    break sample;
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                bail!("no settled follow snapshot for {point:?}; last read: {observation:?}");
+            }
+            thread::sleep(remaining.min(Duration::from_millis(10)));
+        };
+        previous_sequence = sample.sequence;
+        assert_ne!(sample.display_id, 0);
+        assert_eq!(
+            sample.display_bounds.intersection(sample.crop).unwrap(),
+            Some(sample.crop)
+        );
+        // Keep each view on the encoded timeline for its scheduled duration.
+        thread::sleep(deadline.saturating_duration_since(Instant::now()));
     }
+    Ok(())
 }
 
 struct Decoded {
@@ -251,6 +281,14 @@ struct Decoded {
     end_ms: i64,
 }
 fn decode(path: &Path, size: (u32, u32)) -> Result<Decoded> {
+    decode_with(path, size, |_| {})
+}
+
+fn decode_with(
+    path: &Path,
+    size: (u32, u32),
+    mut inspect: impl FnMut(&ffmpeg::util::frame::Video),
+) -> Result<Decoded> {
     let mut input = ffmpeg::format::input(path)?;
     let stream = input
         .streams()
@@ -304,6 +342,7 @@ fn decode(path: &Path, size: (u32, u32)) -> Result<Decoded> {
             }
             let mut rgb = ffmpeg::util::frame::Video::empty();
             scaler.run(&frame, &mut rgb)?;
+            inspect(&rgb);
             let offset = (size.1 as usize / 2) * rgb.stride(0) + size.0 as usize / 2 * 3;
             decoded
                 .colors
@@ -370,9 +409,111 @@ fn assert_timeline_and_views(decoded: &Decoded, expected: &[Rgb], label: &str) {
     );
 }
 
+fn verify_full_display_handoff(directory: &Path, monitors: &[MonitorGeometry]) -> Result<()> {
+    use snow_media::geometry::{PixelSize, aspect_fit};
+    let [selected, other] = monitors else {
+        return Ok(());
+    };
+    let pointer = |m: &MonitorGeometry| (m.x + m.width as i32 / 4, m.y + m.height as i32 / 2);
+    let selected_region =
+        RecordingRegion::new(selected.x, selected.y, selected.width, selected.height);
+    let cap = (Some(1280), Some(720));
+    let size = snow_recording_export::scaled_output_dimensions(
+        selected.width,
+        selected.height,
+        cap.0,
+        cap.1,
+        ExportFormat::Mp4,
+    );
+    let make_config = |path: &Path| DirectRecordingConfig {
+        region: selected_region,
+        follow_mouse_optimize_full_screen: true,
+        maximum_width: cap.0,
+        maximum_height: cap.1,
+        ..config(path, pointer(other))
+    };
+    let switch = |snapshot: &dyn Fn() -> Option<FollowSnapshot>| -> Result<()> {
+        for m in [other, selected] {
+            snow_capture::set_bench_follow_mouse_position(Some(pointer(m)));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Some(view) = snapshot()
+                    && view.crop == view.display_bounds
+                    && (view.crop.x, view.crop.y, view.crop.width, view.crop.height)
+                        == (
+                            f64::from(m.x),
+                            f64::from(m.y),
+                            f64::from(m.width),
+                            f64::from(m.height),
+                        )
+                {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    bail!(
+                        "full-display follow never reached {m:?}, last view {:?}",
+                        snapshot()
+                    );
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        Ok(())
+    };
+    let verify_video = |path: &Path| -> Result<()> {
+        let mut observed = Vec::new();
+        let canvas = PixelSize::new(size.0, size.1)?;
+        let fits = [selected, other].map(|m| {
+            aspect_fit(
+                PixelSize {
+                    width: m.width,
+                    height: m.height,
+                },
+                canvas,
+            )
+            .unwrap()
+        });
+        decode_with(path, size, |image| {
+            // Both markers must be present in their expected positions on the same frame.
+            let screen = fits.iter().zip(COLORS).position(|(fit, colors)| {
+                colors.iter().enumerate().all(|(marker, color)| {
+                    let x = fit.x + (2 * marker as u32 + 1) * fit.width / 4;
+                    let y = fit.y + fit.height / 2;
+                    let offset = y as usize * image.stride(0) + 3 * x as usize;
+                    image.data(0)[offset..offset + 3]
+                        .iter()
+                        .zip(color)
+                        .all(|(a, b)| a.abs_diff(*b) <= 25)
+                })
+            });
+            if observed.last() != Some(&screen) {
+                observed.push(screen);
+            }
+        })?;
+        assert_eq!(
+            observed,
+            [Some(1), Some(0)],
+            "decoded monitor order in {path:?}"
+        );
+        Ok(())
+    };
+
+    let direct_path = directory.join("full-display-direct.mp4");
+    snow_capture::set_bench_follow_mouse_position(Some(pointer(other)));
+    let mut direct = DirectRecordingSession::create(make_config(&direct_path))?;
+    direct.start()?;
+    switch(&|| direct.follow_snapshot())?;
+    direct.stop()?;
+    verify_video(&direct_path)?;
+
+    eprintln!("Verified full-display handoff at {size:?}");
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires an unlocked interactive Windows desktop; opens nonactivating test panels"]
-fn native_follow_direct_and_deferred_decode_static_pans_and_monitor_handoff() -> Result<()> {
+fn native_follow_direct_and_playback_decode_static_pans_and_monitor_handoff() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -424,7 +565,7 @@ fn native_follow_direct_and_deferred_decode_static_pans_and_monitor_handoff() ->
         snow_recording_export::scaled_output_dimensions(321, 181, None, None, ExportFormat::Mp4);
     let mut direct = DirectRecordingSession::create(direct_config)?;
     direct.start().context("native direct startup")?;
-    drive(&points, || direct.capture_viewport());
+    drive(&points, || direct.follow_snapshot())?;
     direct.pause()?;
     thread::sleep(Duration::from_millis(100));
     let paused = direct.capture_viewport();
@@ -445,30 +586,26 @@ fn native_follow_direct_and_deferred_decode_static_pans_and_monitor_handoff() ->
     let direct = decode(&direct_path, size)?;
     assert_timeline_and_views(&direct, &expected, "direct");
 
-    snow_capture::set_bench_follow_mouse_position(Some(initial));
-    let deferred_path = directory.join("follow-deferred.mp4");
-    let mut deferred = DeferredRecordingSession::create(
-        config(&deferred_path, initial),
-        DeferredRecordingOptions {
-            working_directory: Some(directory.join("sources")),
-            ..Default::default()
+    let rendered_path = directory.join("follow-playback.mp4");
+    let profile = StreamingEncoderConfig::mp4(direct_path.clone(), size.0, size.1, 15);
+    let source = ClipSource::open(&direct_path, profile)?;
+    let options = ClipExportOptions {
+        playback_overlay: PlaybackOverlay::ProgressBar {
+            rgba: [255; 4],
+            height: 4,
         },
+        ..Default::default()
+    };
+    source.export_with_options(
+        source.range(0, source.frame_count())?,
+        &options,
+        &rendered_path,
+        &Default::default(),
+        |_| {},
     )?;
-    deferred.start().context("native deferred startup")?;
-    drive(&points, || deferred.capture_viewport());
-    let source = deferred.stop()?;
-    if std::env::var_os("SNOW_TEST_KEEP_FOLLOW").is_some() {
-        let retained = directory.join("source-before-render.snowrec");
-        std::fs::copy(source.path(), &retained)?;
-        eprintln!("Retained clean source: {}", retained.display());
-    }
-    source
-        .render_async()?
-        .wait()
-        .context("deferred rendering")?;
-    let rendered = decode(&deferred_path, size)?;
-    assert_timeline_and_views(&rendered, &expected, "deferred");
-    // Both independently encoded paths must reproduce the same desktop colors.
+    let rendered = decode(&rendered_path, size)?;
+    assert_timeline_and_views(&rendered, &expected, "playback");
+    // Both encodes must reproduce the same desktop colors.
     for expected in &expected {
         let best = |frames: &[Rgb]| {
             *frames
@@ -487,12 +624,12 @@ fn native_follow_direct_and_deferred_decode_static_pans_and_monitor_handoff() ->
             .zip(best(&rendered.colors))
             .any(|(a, b)| a.abs_diff(b) > 15)
         {
-            bail!("direct/deferred color parity differs for {expected:?}");
+            bail!("direct/playback color parity differs for {expected:?}");
         }
     }
-    source.discard()?;
+    verify_full_display_handoff(&directory, &monitors)?;
     eprintln!(
-        "Verified direct+deferred {size:?}, {} static views, {} monitors, PTS ends {}/{}ms",
+        "Verified direct+playback {size:?}, {} static views, {} monitors, PTS ends {}/{}ms",
         expected.len(),
         monitors.len(),
         direct.end_ms,

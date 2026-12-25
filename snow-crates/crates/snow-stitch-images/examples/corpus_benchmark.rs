@@ -1,5 +1,6 @@
 //! Release corpus comparison through the production incremental stitcher.
 //! Usage: corpus_benchmark INPUT OUTPUT [SAMPLES] [BASELINE_OUTPUT]
+//!        corpus_benchmark --replay all|straight|alternating|pairs INPUT OUTPUT
 //! Decoding, pixel verification, and output encoding are outside timed stitching.
 
 use std::{
@@ -13,6 +14,12 @@ use std::{
 };
 
 use snow_stitch_images::{Frame, StitchDecision, StitchOptions, Stitcher, perf};
+
+#[path = "corpus_benchmark/replay.rs"]
+mod replay;
+
+// Schema 4 records the reference used for this decision and the actual canvas repaint.
+const REPORT_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, PartialEq, Eq)]
 struct CorpusGroup {
@@ -90,12 +97,38 @@ fn discover_corpus(
     Ok(groups)
 }
 
+fn decode(paths: &[PathBuf]) -> Result<Vec<Frame>, snow_stitch_images::StitchError> {
+    paths
+        .iter()
+        .map(|path| {
+            let frame = Frame::decode(path)?;
+            let geometry = frame.geometry();
+            Frame::from_shared_buffer(
+                geometry.width,
+                geometry.height,
+                geometry.pixel_format,
+                Arc::new(frame.into_buffer()),
+            )
+        })
+        .collect()
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     if cfg!(debug_assertions) {
         return Err("corpus benchmark requires the performance Release profile".into());
     }
     let mut arguments = env::args_os().skip(1);
-    let input = PathBuf::from(arguments.next().ok_or("missing input directory")?);
+    let first = arguments.next().ok_or("missing input directory")?;
+    if first == "--replay" {
+        let mode = arguments.next().ok_or("missing replay mode")?;
+        let input = PathBuf::from(arguments.next().ok_or("missing input directory")?);
+        let output = PathBuf::from(arguments.next().ok_or("missing output directory")?);
+        if arguments.next().is_some() {
+            return Err("too many arguments".into());
+        }
+        return replay::run(mode.to_str().ok_or("invalid replay mode")?, &input, &output);
+    }
+    let input = PathBuf::from(first);
     let output = PathBuf::from(arguments.next().ok_or("missing output directory")?);
     let samples: usize = arguments
         .next()
@@ -115,25 +148,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         .as_ref()
         .map(|directory| {
             let bytes = fs::read(directory.join("results.json"))?;
-            Ok::<_, Box<dyn Error>>(serde_json::from_slice(&bytes)?)
+            let report: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if report["schema_version"] != REPORT_SCHEMA_VERSION {
+                return Err("incompatible motion diagnostics in results.json, regenerate the corpus baseline".into());
+            }
+            Ok::<_, Box<dyn Error>>(report)
         })
         .transpose()?;
     let mut groups = Vec::new();
     for CorpusGroup { name, paths } in corpus {
         let decode_started = Instant::now();
-        let frames: Vec<_> = paths
-            .iter()
-            .map(|path| {
-                let frame = Frame::decode(path)?;
-                let geometry = frame.geometry();
-                Frame::from_shared_buffer(
-                    geometry.width,
-                    geometry.height,
-                    geometry.pixel_format,
-                    Arc::new(frame.into_buffer()),
-                )
-            })
-            .collect::<Result<_, _>>()?;
+        let frames = decode(&paths)?;
         let decode_ns = decode_started.elapsed().as_nanos() as u64;
         let expected = baseline_report.as_ref().and_then(|report| {
             report["groups"]
@@ -152,34 +177,32 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut geometry = None;
         let mut checksum = 0;
         for iteration in 0..=samples {
-            let mut stitcher = Stitcher::new(StitchOptions {
-                record_decisions: true,
-                ..StitchOptions::default()
-            })?;
+            let mut stitcher = Stitcher::new(StitchOptions::default())?;
+            let mut trace = Vec::with_capacity(frames.len().saturating_sub(1));
             perf::reset();
             let started = Instant::now();
             for frame in &frames {
-                stitcher.push(frame.clone())?;
+                trace.extend(stitcher.push(frame.clone())?);
             }
             let push_ns = started.elapsed().as_nanos() as u64;
             let recorded = perf::snapshot();
             let started = Instant::now();
-            let result = stitcher.finish()?;
+            let image = stitcher.finish()?;
             let finish_ns = started.elapsed().as_nanos() as u64;
-            let actual_decisions = serde_json::to_value(&result.decisions)?;
+            let actual_decisions = serde_json::to_value(&trace)?;
             if let Some(expected) = &expected_decisions {
-                if result.decisions != *expected {
+                if trace != *expected {
                     fs::write(
                         output.join(format!("{name}-different-decisions.json")),
                         serde_json::to_vec_pretty(&actual_decisions)?,
                     )?;
-                    result.image.encode(output.join(format!("{name}.png")))?;
+                    image.encode(output.join(format!("{name}.png")))?;
                     return Err(format!("motion decisions differ from baseline for {name}").into());
                 }
                 if iteration == 1 {
                     let pixels =
                         Frame::decode(baseline.as_ref().unwrap().join(format!("{name}.png")))?;
-                    if result.image != pixels {
+                    if image != pixels {
                         return Err(
                             format!("stitched pixels differ from baseline for {name}").into()
                         );
@@ -196,15 +219,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "stage_calls": recorded.calls,
             }));
             if iteration == 1 {
-                checksum = result
-                    .image
+                checksum = image
                     .pixels()
                     .iter()
                     .fold(0xcbf2_9ce4_8422_2325_u64, |hash, value| {
                         (hash ^ u64::from(*value)).wrapping_mul(0x100_0000_01b3)
                     });
-                geometry = Some(result.image.geometry());
-                result.image.encode(output.join(format!("{name}.png")))?;
+                geometry = Some(image.geometry());
+                image.encode(output.join(format!("{name}.png")))?;
                 decisions = Some(actual_decisions);
             }
         }
@@ -228,6 +250,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         fs::write(
             output.join("results.json"),
             serde_json::to_vec_pretty(&serde_json::json!({
+                "schema_version": REPORT_SCHEMA_VERSION,
                 "input": input,
                 "samples": samples,
                 "warmups": 1,
@@ -242,6 +265,27 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corpus_comparison_requires_complete_diagnostics() {
+        let frame = |corner| {
+            let mut pixels = vec![42; 32 * 32];
+            pixels[0] = corner;
+            Frame::new(32, 32, snow_stitch_images::PixelFormat::Gray8, pixels).unwrap()
+        };
+        let mut stitcher = Stitcher::new(StitchOptions::default()).unwrap();
+        stitcher.push(frame(42)).unwrap();
+        let trace = vec![stitcher.push(frame(0)).unwrap().unwrap()];
+        let mut baseline = serde_json::to_value(&trace).unwrap();
+        let original: Vec<StitchDecision> = serde_json::from_value(baseline.clone()).unwrap();
+        assert_eq!(trace, original);
+        baseline[0]["motion_diagnostics"]
+            .as_object_mut()
+            .unwrap()
+            .remove("evidence")
+            .unwrap();
+        assert!(serde_json::from_value::<Vec<StitchDecision>>(baseline).is_err());
+    }
 
     fn directory(parent: &Path, name: &str) -> PathBuf {
         let path = parent.join(name);

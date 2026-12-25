@@ -1,6 +1,6 @@
 #include "snow_shot/presentation/screenshotcolorpickerwindow.h"
-#include "snow_shot/presentation/styles/thememanager.h"
 #include "snow_shot/presentation/screenshotguidelinerendering.h"
+#include "snow_shot/presentation/styles/thememanager.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/settingsadapters.h"
 
@@ -128,15 +128,58 @@ void cursorPatchSamplingIsReversibleAndDoesNotModifyTheDesktop() {
     patch.fill(Qt::blue);
     const QRect rect(7, 7, 3, 3);
     const auto cleanPointer = clean.constBits();
-    picker.setCaptureImage(clean, clean.rect(), patch, rect);
+    picker.setCaptureImage(clean, clean.rect(), {patch, rect});
     picker.updatePicker(QPoint(8, 8), QPointF(8, 8), false);
     require(picker.currentColorText() == QStringLiteral("#0000FF"),
             "shown cursor pixels must be sampled by the magnifier");
+    patch.setPixelColor(1, 1, QColor(0, 0, 255, 128));
+    patch.setPixelColor(2, 1, clean.pixelColor(9, 8));
+    picker.setCaptureImage(clean, clean.rect(), {patch, rect});
+    picker.updatePicker(QPoint(8, 8), QPointF(8, 8), false);
+    require(picker.currentColorText() == QStringLiteral("#0000FF"),
+            "a translucent cursor pixel must be sampled without another blend");
+    picker.updatePicker(QPoint(9, 8), QPointF(9, 8), false);
+    require(picker.currentColorText() == QStringLiteral("#FF0000"),
+            "transparent parts of a window cursor must reveal the underlying pixel");
     picker.setCaptureImage(clean, clean.rect());
     picker.updatePicker(QPoint(8, 8), QPointF(8, 8), false);
     require(picker.currentColorText() == QStringLiteral("#FF0000") &&
                 clean.constBits() == cleanPointer && clean.pixelColor(8, 8) == QColor(Qt::red),
             "hiding the cursor must restore clean sampling without detaching the desktop");
+}
+
+void panelTracksThemeWhileThePreviewTracksThePointer() {
+    ScreenshotColorPickerWindow picker;
+    QImage capture(32, 32, QImage::Format_RGB32);
+    capture.fill(Qt::red);
+    capture.setPixelColor(21, 21, Qt::blue);
+    picker.setCaptureImage(capture, capture.rect());
+    const auto renderAt = [&](int position) {
+        picker.updatePicker(QPoint(position, position), QPointF(position, position), true);
+        QImage image(picker.size(), QImage::Format_ARGB32_Premultiplied);
+        image.fill(Qt::transparent);
+        picker.render(&image);
+        return image;
+    };
+    auto& theme = snow_shot::presentation::styles::ThemeManager::instance();
+    auto scheme = theme.themeColorScheme();
+    scheme.alias.surfaceBg = QColor(30, 50, 70);
+    theme.themeChanged(scheme);
+    const QImage first = renderAt(8);
+    const QImage moved = renderAt(21);
+    // Sample the panel margin outside the preview and the center of the color swatch.
+    const QPoint margin(12, first.height() / 2);
+    const QPoint swatch(24, first.height() - 22);
+    require(first.pixelColor(margin) == scheme.alias.surfaceBg &&
+                moved.pixelColor(margin) == first.pixelColor(margin) &&
+                first.pixelColor(swatch) == QColor(Qt::red) &&
+                moved.pixelColor(swatch) == QColor(Qt::blue),
+            "the static picker panel must not retain the previous sample");
+    scheme.alias.surfaceBg = QColor(230, 210, 190);
+    theme.themeChanged(scheme);
+    require(renderAt(21).pixelColor(margin) == scheme.alias.surfaceBg,
+            "a stationary picker must redraw its panel when the theme changes");
+    theme.themeChanged(theme.themeColorScheme());
 }
 
 void centerGuideUsesThePickerSample() {
@@ -643,6 +686,7 @@ int main(int argc, char** argv) {
 #endif
     cursorPatchSamplingIsReversibleAndDoesNotModifyTheDesktop();
     decorationCacheSurvivesMotionAndTracksTheme();
+    panelTracksThemeWhileThePreviewTracksThePointer();
     centerGuideUsesThePickerSample();
     guideColorSimilarityPreservesOpacity();
     positionTextTracksFontAndLanguage();

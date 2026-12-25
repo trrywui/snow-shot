@@ -1,8 +1,8 @@
 #include "snow_shot/image/screenshotlayoutcompaction.h"
 #include "snow_shot/presentation/screenshotresultcompositor.h"
 #include "snow_shot/presentation/screenshotselectionpin.h"
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 #include <QMouseEvent>
 
 #include <QApplication>
@@ -171,6 +171,24 @@ void contoursRetainHolesAndCurves() {
     require(screenshot_layout_compaction::hasMultipleComponents(
                 ScreenshotRegionGeometry::fromPath(nested, ScreenshotRegionType::Polyline)),
             "an island inside a hole is a distinct component");
+}
+
+void asymmetricFootprintsDefineSpacing() {
+    ScreenshotResultStyle style;
+    style.region = regions({{0, 0, 20, 20}, {60, 50, 20, 20}});
+    style.shadowWidth = 4;
+    style.shadowOffset = QPoint(12, -7);
+    const auto shifted =
+        ScreenshotResultCompositor::layoutCompactionForContent({80, 70}, style, {true, 3});
+    require(shifted && shifted->outputSize == QSize(59, 54) &&
+                screenshotSelectionBorderAppearance({80, 70}, style, {true, 3}).contentRect ==
+                    QRectF(0, 11, 59, 54),
+            "compaction separates each pair of shifted footprints by the requested spacing");
+    style.shadowOffset = QPoint();
+    const auto centered =
+        ScreenshotResultCompositor::layoutCompactionForContent({80, 70}, style, {true, 3});
+    require(centered && centered != shifted && centered->outputSize == QSize(51, 51),
+            "changing only the offset must invalidate the cached footprint");
 }
 
 void shadowFootprintsDefineSpacing() {
@@ -401,6 +419,7 @@ int main(int argc, char** argv) {
     scaledCompactionRetainsLargeEffectFootprints();
     invalidRasterRequestsFailBeforeAllocation();
     contoursRetainHolesAndCurves();
+    asymmetricFootprintsDefineSpacing();
     shadowFootprintsDefineSpacing();
     roundedMasksSurviveJoining();
     nonRectangularMasksFollowSource();

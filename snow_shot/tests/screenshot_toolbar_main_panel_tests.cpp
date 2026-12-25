@@ -54,6 +54,7 @@
 #include <QTemporaryDir>
 #include <QScopeGuard>
 #include <QThread>
+#include <QWheelEvent>
 
 #include <cstdlib>
 #include <iostream>
@@ -141,8 +142,9 @@ QColor renderedCenterColor(QWidget& widget) {
     return image.pixelColor(widget.rect().center());
 }
 
-QImage renderToolbarWidget(QWidget& widget) {
-    QImage image(widget.size(), QImage::Format_ARGB32_Premultiplied);
+QImage renderToolbarWidget(QWidget& widget, qreal dpr = 1.0) {
+    QImage image(widget.size() * dpr, QImage::Format_ARGB32_Premultiplied);
+    image.setDevicePixelRatio(dpr);
     image.fill(Qt::transparent);
     QPainter painter(&image);
     widget.render(&painter, QPoint(), QRegion(), QWidget::DrawChildren);
@@ -227,6 +229,55 @@ void smallToolbarIconStaysVerticallyCentered() {
     require(bottom >= top, "the centering probe must render the toolbar icon");
     require(qAbs(top - (image.height() - bottom - 1)) <= 1,
             "Small toolbar icons must be centered at the rendering device pixel ratio");
+}
+
+void mainToolbarMarksOnlyGroupedTools() {
+    using Button = adqt::widgets::AdButton;
+    auto options = screenshotOptions();
+    options.showLineTool = true;
+    options.actions = ScreenshotToolPalette::CancelAction | ScreenshotToolPalette::CopyAction;
+    const QStringList actions{QStringLiteral("cancel"), QStringLiteral("copy")};
+    options.actionToolsLayout = snow_shot::storage::ScreenshotToolbarLayout{{actions}, {}};
+    ScreenshotToolPalette palette(options);
+    prepare(palette);
+    auto* drawing = palette.findChild<Button*>(QStringLiteral("screenshotArrowLineButton"));
+    auto* single = palette.findChild<Button*>(QStringLiteral("screenshotSpeechBubbleButton"));
+    Button* action = nullptr;
+    for (auto* button : palette.findChildren<Button*>()) {
+        if (button->property("screenshotToolbarPositionItems").toStringList() == actions) {
+            action = button;
+        }
+    }
+    require(drawing && action && single && !single->isHidden(),
+            "toolbar exposes drawing and action groups and a single remaining tool");
+
+    const auto colors = snow_shot::presentation::styles::generateThemeColorScheme().map;
+    const QRgb marker = qPremultiply(colors.colorText.rgba());
+    for (const auto& [toolbarScale, dpr] : {std::pair{1.0, 1.0}, std::pair{1.5, 2.0}}) {
+        palette.setPhysicalScale(toolbarScale);
+        prepare(palette);
+        const QImage image = renderToolbarWidget(*drawing, dpr);
+        const int scale = qRound(toolbarScale * dpr);
+        const QPoint corner = image.rect().bottomRight() - QPoint(3, 3) * scale;
+        require(image.pixel(corner) == marker &&
+                    image.pixel(corner - QPoint(2, 0) * scale) == marker &&
+                    image.pixel(corner - QPoint(0, 2) * scale) == marker &&
+                    image.pixelColor(corner - QPoint(3, 3) * scale).alpha() == 0 &&
+                    image.pixelColor(corner + QPoint(1, 1)).alpha() == 0,
+                "a scaled right triangle marks the lower right corner of a drawing group");
+        require(renderToolbarWidget(*action, dpr).pixel(corner) == marker &&
+                    renderToolbarWidget(*single, dpr).pixelColor(corner).alpha() == 0,
+                "custom action groups have a marker and single tools do not");
+        drawing->setEnabled(false);
+        require(renderToolbarWidget(*drawing, dpr).pixel(corner) ==
+                    qPremultiply(colors.colorTextQuaternary.rgba()),
+                "a disabled group uses the disabled icon color");
+        drawing->setEnabled(true);
+        palette.setActiveTool(ScreenshotToolPalette::Tool::Line);
+        require(renderToolbarWidget(*drawing, dpr).pixelColor(corner) == colors.colorWhite,
+                "the marker stays visible on a selected group after switching tools");
+        palette.setActiveTool(ScreenshotToolPalette::Tool::Select);
+    }
 }
 
 void customToolbarWidgetsKeepCallerMetricsDuringScaling() {
@@ -2406,8 +2457,10 @@ void speechBubbleReusesShapeControlsWithIndependentStyles() {
     options.showLineTool = true;
     options.showTextTool = true;
     options.styleDefaults.speechBubble.strokeWidth = 4;
+    options.styleDefaults.speechBubble.cornerRadii = {12, 12, 12, 12};
     ScreenshotToolPalette palette(options);
     prepare(palette);
+    palette.show();
     int requests = 0;
     int edits = 0;
     SnowCanvasShapeKind editedKind = SnowCanvasShapeKind::Rectangle;
@@ -2466,19 +2519,29 @@ void speechBubbleReusesShapeControlsWithIndependentStyles() {
             "Thought Bubble retranslates on LanguageChange");
     QApplication::removeTranslator(&translator);
     flushEvents();
+    auto* radius = row->findChild<adqt::widgets::AdButton*>(
+        QStringLiteral("screenshotSelectionCornerRadiusButton"));
+    require(radius && radius->isVisible() && radius->isEnabled(),
+            "Diamond bubbles allow corner radius edits");
+    const QRect radiusGeometry = radius->geometry();
     const int beforeThought = edits;
     thought->click();
+    flushEvents();
     require(edits == beforeThought + 1 && palette.creationStyleDefaults().speechBubble.shape ==
                                               SnowCanvasRectangleShape::ThoughtBubble,
             "Thought Bubble updates the independent bubble style exactly once");
-    auto* radius =
-        row->findChild<QWidget*>(QStringLiteral("screenshotSelectionCornerRadiusButton"));
-    require(radius != nullptr && radius->isHidden(),
-            "Thought Bubble hides the inapplicable corner-radius editor");
-    const auto storedRadii = palette.creationStyleDefaults().speechBubble.cornerRadii;
+    require(radius->isVisible() && !radius->isEnabled() && radius->geometry() == radiusGeometry,
+            "Thought Bubble keeps the disabled corner radius editor in place");
+    radius->click();
+    const QPoint radiusCenter = radius->rect().center();
+    QWheelEvent wheel(radiusCenter, radius->mapToGlobal(radiusCenter), {}, {0, 120}, Qt::NoButton,
+                      Qt::NoModifier, Qt::NoScrollPhase, false);
+    require(palette.handleToolbarWheel(&wheel) && edits == beforeThought + 1,
+            "disabled radius input must not change the corner radius or stroke width");
     diamond->click();
-    require(!radius->isHidden() &&
-                palette.creationStyleDefaults().speechBubble.cornerRadii == storedRadii,
+    require(radius->isVisible() && radius->isEnabled() &&
+                palette.creationStyleDefaults().speechBubble.cornerRadii ==
+                    options.styleDefaults.speechBubble.cornerRadii,
             "switching back restores the corner-radius editor and its requested values");
     thought->click();
     const auto shapeBefore = palette.creationStyleDefaults().rectangle;
@@ -2496,6 +2559,10 @@ void speechBubbleReusesShapeControlsWithIndependentStyles() {
         auto* regularGroup = regularSelector->findChild<adqt::widgets::AdRadioButtonGroup*>();
         require(regularGroup != nullptr && regularGroup->button(3) == nullptr,
                 "Thought Bubble never leaks into the regular Shape selector");
+        auto* regularRadius = regularRow->findChild<QWidget*>(
+            QStringLiteral("screenshotSelectionCornerRadiusButton"));
+        require(regularRadius && regularRadius->isEnabled(),
+                "Shape re-enables the shared corner radius editor");
         palette.setActiveTool(Tool::Line);
         palette.setActiveTool(Tool::SpeechBubble);
         flushEvents();
@@ -2620,6 +2687,7 @@ int main(int argc, char** argv) {
     }
     if (application.arguments().contains(QStringLiteral("--icon-centering-only"))) {
         smallToolbarIconStaysVerticallyCentered();
+        mainToolbarMarksOnlyGroupedTools();
         return 0;
     }
     if (application.arguments().contains(QStringLiteral("--spotlight-eviction-only"))) {
@@ -2627,6 +2695,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     smallToolbarIconStaysVerticallyCentered();
+    mainToolbarMarksOnlyGroupedTools();
     actionButtonsRecoverAfterLoading();
     liveWindowPinToolbarGroupAndLayoutMigration();
     customToolbarWidgetsKeepCallerMetricsDuringScaling();

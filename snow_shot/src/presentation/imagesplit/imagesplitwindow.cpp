@@ -278,9 +278,9 @@ struct ImageSplitWindow::Impl final {
 
     Impl(ImageSplitWindow& owner, ImageSplitWindowServices ports)
         : q(owner), services(std::move(ports)), document(new ImageSplitDocument(&q)),
-          editor(new components::ImageSplitEditorWidget(document)), modal(new AdModal(&q)),
-          save(new AdButton), stitch(new AdButton), cancel(new AdButton),
-          progressTimer(new QTimer(&q)) {
+          editor(new components::ImageSplitEditorWidget(document)),
+          modal(new AdModal(&q, AdModal::WindowTitleBar::Platform)), save(new AdButton),
+          stitch(new AdButton), cancel(new AdButton), progressTimer(new QTimer(&q)) {
         splitStatusTimer = new QTimer(&q);
         splitStatusTimer->setSingleShot(true);
         splitStatusTimer->setInterval(150);
@@ -357,10 +357,7 @@ struct ImageSplitWindow::Impl final {
         pasteShortcuts = new WindowShortcutManager(&q);
         WindowShortcutManager::Binding binding;
         binding.id = QStringLiteral("imageSplitPaste");
-        for (const auto& sequence : QKeySequence::keyBindings(QKeySequence::Paste)) {
-            if (sequence.count() == 1)
-                binding.keyCombinations.append(sequence[0]);
-        }
+        binding.shortcuts = snow_shot::shortcuts::standardShortcuts(QKeySequence::Paste);
         binding.priority = WindowShortcutManager::StandardPriority::WindowCommand;
         binding.canActivate = [this](const auto& context) {
             const auto* receiver = qobject_cast<QWidget*>(context.receiver);
@@ -474,7 +471,7 @@ struct ImageSplitWindow::Impl final {
             if (screen) {
                 modal->setWindowScreen(screen);
                 const auto available = screen->availableGeometry().size() - QSize(40, 40);
-                modal->setWindowPreferredSize(QSize(1200, 800).boundedTo(available));
+                modal->setWindowPreferredSize(QSize(1100, 660).boundedTo(available));
                 modal->setWindowMinimumSize(QSize(900, 600).boundedTo(available));
             }
         }
@@ -952,11 +949,13 @@ void ImageSplitWindow::presentPinnedRecord(const QString& recordId) {
     d.present();
     d.beginLoading();
     const auto token = d.generation;
+    const auto preparation = captureScreenshotPinnedRenderPreparation();
     if (d.services.requestPinnedSnapshot) {
         const QPointer<ImageSplitWindow> guard(this);
         d.services.requestPinnedSnapshot(
-            recordId,
-            [guard, recordId, token](std::optional<ScreenshotPinnedImageSnapshot> snapshot) {
+            recordId, preparation.exportOptions,
+            [guard, recordId, token,
+             preparation](std::optional<ScreenshotPinnedImageSnapshot> snapshot) {
                 if (!guard || guard->m_impl->closing || token != guard->m_impl->generation)
                     return;
                 if (snapshot) {
@@ -966,21 +965,21 @@ void ImageSplitWindow::presentPinnedRecord(const QString& recordId) {
                                        std::nullopt, snapshot->renderingBytes},
                                       token);
                 } else {
-                    guard->loadPinnedRecord(recordId, token);
+                    guard->loadPinnedRecord(recordId, token, preparation);
                 }
             });
         return;
     }
-    loadPinnedRecord(recordId, token);
+    loadPinnedRecord(recordId, token, preparation);
 }
 
-void ImageSplitWindow::loadPinnedRecord(const QString& recordId, quint64 token) {
+void ImageSplitWindow::loadPinnedRecord(const QString& recordId, quint64 token,
+                                        const ScreenshotPinnedRenderPreparation& preparation) {
     auto& d = *m_impl;
     auto loaded = std::make_shared<LoadedImage>();
     d.job = ScreenshotExportCoordinator::shared().submit(
         this, ScreenshotExportCoordinator::Priority::Background,
-        [recordId, loaded, preparation = captureScreenshotPinnedRenderPreparation()](
-            const ScreenshotExportCancellation& cancellation) {
+        [recordId, loaded, preparation](const ScreenshotExportCancellation& cancellation) {
             const auto cancelled = [&cancellation] {
                 return cancellation.isCancellationRequested();
             };

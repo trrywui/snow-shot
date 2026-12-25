@@ -1,7 +1,7 @@
 #ifndef SNOW_SHOT_PRESENTATION_WINDOWSHORTCUTMANAGER_H
 #define SNOW_SHOT_PRESENTATION_WINDOWSHORTCUTMANAGER_H
 
-#include "snow_shot/shortcuts/shortcutbinding.h"
+#include "snow_shot/shortcuts/shortcutresolver.h"
 
 #include <QKeyCombination>
 #include <QList>
@@ -41,21 +41,17 @@ class WindowShortcutManager final : public QObject {
         enum class ActivationTrigger { Press, Release, Tap };
 
         QString id;
-        shortcuts::ShortcutBindingList shortcutBindings;
-        // Compatibility input for fixed application commands. Configurable
-        // shortcuts use shortcutBindings so physical metadata survives.
-        QList<QKeyCombination> keyCombinations;
+        shortcuts::ResolvedShortcutList shortcuts;
         int priority = 0;
         bool autoRepeat = false;
-        // Release actions execute on physical release. Tap actions also cancel
-        // when another key or mouse action occurs during the hold.
+        // Release and Tap run on physical key release. A tap can start only when
+        // all mouse buttons are up and no widget in scope has captured the pointer.
+        // Another key press, click, drag, or wheel event cancels a pending tap.
         // Neither can define held-control callbacks.
         ActivationTrigger activationTrigger = ActivationTrigger::Press;
         // Held contextual shortcuts may tolerate a narrowly scoped extra
         // modifier (for example Shift followed by Space during a resize).
         Qt::KeyboardModifiers allowedAdditionalModifiers = Qt::NoModifier;
-        // Fixed commands may opt into a standalone Ctrl/Command hold.
-        bool allowModifierOnlyControl = false;
         std::function<bool(const ActivationContext&)> canActivate = [](const ActivationContext&) {
             return true;
         };
@@ -89,25 +85,18 @@ class WindowShortcutManager final : public QObject {
     [[nodiscard]] BindingHandle addBinding(QObject* owner, Binding binding);
     [[nodiscard]] bool setShortcuts(BindingHandle handle,
                                     const shortcuts::ShortcutBindingList& shortcuts);
-    [[nodiscard]] bool setKeyCombinations(BindingHandle handle,
-                                          const QList<QKeyCombination>& keyCombinations);
     [[nodiscard]] bool removeBinding(BindingHandle handle);
-    using HeldKeyQuery = std::function<bool(const shortcuts::ShortcutBinding&)>;
+    using HeldKeyQuery = std::function<bool(shortcuts::PhysicalKey)>;
     // Adopt only this held action when focus arrives after its physical press.
     void reconcileHeldBinding(BindingHandle handle, QWidget* receiver,
                               Qt::KeyboardModifiers modifiers,
                               Qt::KeyboardModifiers activationModifiers,
                               const HeldKeyQuery& held = {});
 
-    [[nodiscard]] static QList<QKeyCombination>
-    keyCombinationsFromBindings(const shortcuts::ShortcutBindingList& shortcuts);
-    [[nodiscard]] static shortcuts::ShortcutBindingList
-    shortcutBindingsFromKeyCombinations(const QList<QKeyCombination>& keyCombinations,
-                                        bool allowModifierOnlyControl = false);
-
     // Returns whether keyboard focus belongs to an editable text control.
     // Read-only text surfaces remain eligible for window command shortcuts.
     [[nodiscard]] static bool focusAcceptsTextInput(QWidget* focusWidget);
+    [[nodiscard]] static bool shortcutPreservesTextEditing(const QKeyEvent& event);
     [[nodiscard]] static bool inputTargetsPopup(const ActivationContext& context);
 
   protected:

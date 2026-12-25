@@ -554,8 +554,8 @@
             <translation>無法更新應用程式。請再試一次</translation>
         </message>
         <message>
-            <source>This build uses manual updates. Download new versions from https://github.com/trrywui/snow-shot/releases.</source>
-            <translation>此版本採用手動更新，請從 https://github.com/trrywui/snow-shot/releases 下載新版本。</translation>
+            <source>This build uses manual updates. Download new versions from https://github.com/trrywui/snow-shot/releases</source>
+            <translation>此版本採用手動更新，請從 https://github.com/trrywui/snow-shot/releases 下載新版本</translation>
         </message>
     </context>
 </TS>

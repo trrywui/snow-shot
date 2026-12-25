@@ -75,13 +75,16 @@ struct Fixture {
             copied = std::move(done);
             return acceptCopy;
         },
-        [this](const auto&, const auto& result, auto done) {
+        [this](std::shared_ptr<const DirectCaptureHistory> history, auto done) {
+            require(history && workflow.pendingHistory() == history.get(),
+                    "history publication must use the confirmed copy's snapshot");
             events << "history";
-            output = result.image;
+            output = history->frame.image;
             recorded = std::move(done);
             return acceptHistory;
         },
         [this](const QString&, bool warning) {
+            require(!workflow.pendingHistory(), "failed history must be gone before notification");
             events << (warning ? "warning" : "error");
             if (stopOnReport)
                 workflow.shutdown();
@@ -96,7 +99,8 @@ struct Fixture {
 };
 
 void shutterPlaysImmediatelyForEveryRequest() {
-    for (auto target : {DirectCaptureTarget::FocusedWindow, DirectCaptureTarget::CurrentMonitor}) {
+    for (auto target : {DirectCaptureTarget::FocusedWindow, DirectCaptureTarget::CurrentMonitor,
+                        DirectCaptureTarget::PreviousSelection}) {
         Fixture f;
         DirectCaptureRequest request;
         request.target = target;
@@ -119,7 +123,8 @@ void shutterPlaysImmediatelyForEveryRequest() {
 }
 
 void shutterPreferenceAppliesToEachRequest() {
-    for (auto target : {DirectCaptureTarget::FocusedWindow, DirectCaptureTarget::CurrentMonitor}) {
+    for (auto target : {DirectCaptureTarget::FocusedWindow, DirectCaptureTarget::CurrentMonitor,
+                        DirectCaptureTarget::PreviousSelection}) {
         Fixture f;
         DirectCaptureRequest request;
         request.target = target;
@@ -143,6 +148,25 @@ void shutterPreferenceAppliesToEachRequest() {
     }
 }
 
+void blockingFirstFrameTimeoutFinishesSilently() {
+    Fixture f;
+    DirectCaptureRequest request;
+    request.shutterSoundNotification = false;
+    f.workflow.enqueue(request);
+    f.workflow.enqueue(request);
+    DirectCaptureFrame timedOut;
+    timedOut.failure = QStringLiteral("capture timeout");
+    timedOut.failure.kind = snow_shot::CaptureFailure::Kind::BlockingFirstFrameTimeout;
+    f.acquired(timedOut);
+    QCoreApplication::processEvents();
+    require(f.events == QStringList({"acquire", "acquire"}) && f.completed == 1,
+            "a blocking first-frame timeout must finish silently and advance the queue");
+    timedOut.failure.kind = snow_shot::CaptureFailure::Kind::FirstFrameTimeout;
+    f.acquired(timedOut);
+    require(f.events.back() == "error" && f.completed == 2 && f.workflow.pendingCount() == 0,
+            "ordinary timeout must use the usual capture failure path");
+}
+
 void outputsKeepRawPixelsAndProcessEveryRequest() {
     Fixture f;
     DirectCaptureRequest first;
@@ -153,13 +177,13 @@ void outputsKeepRawPixelsAndProcessEveryRequest() {
         f.events << "tasks";
     };
     first.historyMode = snow_shot::storage::CaptureHistoryMode::Full;
-    first.encoding.quality = 35;
-    first.encoding.compressionLevel = ScreenshotCompressionLevel::High;
-    first.filenameFormat = QStringLiteral("first");
+    first.copy.encoding.quality = 35;
+    first.copy.encoding.compressionLevel = ScreenshotCompressionLevel::High;
+    first.copy.filenameFormat = QStringLiteral("first");
     first.apiMode = capture::ScreenshotApiMode::Gdi;
     f.workflow.enqueue(first);
     DirectCaptureRequest second;
-    require(second.encoding.compressionLevel == ScreenshotCompressionLevel::Medium,
+    require(second.copy.encoding.compressionLevel == ScreenshotCompressionLevel::Medium,
             "direct capture requests must default to medium file compression");
     second.monitorName = QStringLiteral("second-monitor");
     second.apiMode = capture::ScreenshotApiMode::Auto;
@@ -173,7 +197,8 @@ void outputsKeepRawPixelsAndProcessEveryRequest() {
     f.acquired(frame());
     require(f.output == frame().image, "capture pixels were styled or resampled");
     require(f.events.back() == "copy", "automatic saving delayed clipboard publication");
-    require(!f.copyRequests.back().copyFile, "auto save incorrectly selected file clipboard mode");
+    require(!f.copyRequests.back().copy.includeFile,
+            "auto save incorrectly selected file clipboard mode");
     f.copied(true, {});
     require(f.workflow.pendingCount() == 2, "next capture began before history completion");
     f.recorded({});
@@ -194,7 +219,8 @@ void outputsKeepRawPixelsAndProcessEveryRequest() {
 
 void tasksRequireAConfirmedCopy() {
     for (const auto target :
-         {DirectCaptureTarget::FocusedWindow, DirectCaptureTarget::CurrentMonitor}) {
+         {DirectCaptureTarget::FocusedWindow, DirectCaptureTarget::CurrentMonitor,
+          DirectCaptureTarget::PreviousSelection}) {
         for (int outcome = 0; outcome < 4; ++outcome) {
             Fixture f;
             DirectCaptureRequest request;
@@ -205,29 +231,67 @@ void tasksRequireAConfirmedCopy() {
             f.workflow.enqueue(request);
             f.workflow.enqueue({});
             f.acquired(frame());
+            require(!f.workflow.pendingHistory(), "an unconfirmed copy became a repeat target");
             const bool published = outcome == 3;
             if (f.acceptCopy)
                 f.copied(published, outcome == 1 ? QStringLiteral("clipboard error") : QString{});
-            require(f.events.count("tasks") == int(published) &&
+            require(bool(f.workflow.pendingHistory()) == published &&
+                        f.events.count("tasks") == int(published) &&
                         f.events.count("history") == int(published),
                     "rejection, failure and supersession must skip post-copy work");
             if (published)
                 f.recorded({});
+            require(!f.workflow.pendingHistory(), "completed history remained pending");
             QCoreApplication::processEvents();
             require(f.requests.size() == 2, "post-copy work stalled the next capture");
         }
     }
 }
 
+void pendingHistoryFollowsTheConfirmedCopy() {
+    using snow_shot::storage::CaptureHistoryMode;
+    for (const auto mode : {CaptureHistoryMode::Disabled, CaptureHistoryMode::ResultsOnly,
+                            CaptureHistoryMode::Full}) {
+        Fixture f;
+        DirectCaptureRequest request;
+        request.historyMode = mode;
+        QString pendingId;
+        request.afterCopy = [&](const DirectCaptureFrame& copied) {
+            const auto* history = f.workflow.pendingHistory();
+            require(bool(history) == (mode != CaptureHistoryMode::Disabled),
+                    "only copies with history enabled should be visible to follow-up tasks");
+            if (history) {
+                pendingId = history->id;
+                require(!pendingId.isEmpty() &&
+                            history->frame.sourceBounds() == copied.sourceBounds(),
+                        "a post-copy task must see the confirmed capture's identity and area");
+            }
+        };
+        f.workflow.enqueue(request);
+        f.acquired(frame());
+        f.copied(true, {});
+        if (mode == CaptureHistoryMode::Disabled) {
+            require(!f.workflow.pendingHistory() && !f.recorded, "disabled history leaked a copy");
+            continue;
+        }
+        f.workflow.enqueue({});
+        require(f.workflow.pendingHistory() && f.workflow.pendingHistory()->id == pendingId,
+                "queueing another request must keep the confirmed copy until publication ends");
+        f.workflow.shutdown();
+        f.recorded({});
+        require(!f.workflow.pendingHistory(), "shutdown retained the pending capture");
+    }
+}
+
 void fileCopyHistoryFailureAndLateCallbacks() {
     Fixture f;
     DirectCaptureRequest request;
-    request.copyFile = true;
+    request.copy.includeFile = true;
     request.historyMode = snow_shot::storage::CaptureHistoryMode::Full;
     f.workflow.enqueue(request);
     auto oldAcquired = f.acquired;
     f.acquired(frame());
-    require(f.copyRequests.back().copyFile,
+    require(f.copyRequests.back().copy.includeFile,
             "file copy must prepare its own temporary file without automatic saving");
     f.copied(true, {});
     auto oldRecorded = f.recorded;
@@ -252,7 +316,7 @@ void rejectedOperationsFinishAndDestroyedReceiversIgnoreResults() {
         f.acceptCopy = stage != 1;
         f.acceptHistory = stage != 2;
         DirectCaptureRequest request;
-        request.copyFile = true;
+        request.copy.includeFile = true;
         request.historyMode = snow_shot::storage::CaptureHistoryMode::Full;
         f.workflow.enqueue(request);
         if (stage > 0)
@@ -276,13 +340,13 @@ void queuedRequestsRetainTargetsAndOutputSettings() {
     request.target = DirectCaptureTarget::FocusedWindow;
     request.window = 8765;
     request.requestedAt = QDateTime::fromMSecsSinceEpoch(123456).toUTC();
-    request.copyFile = true;
+    request.copy.includeFile = true;
     request.historyMode = snow_shot::storage::CaptureHistoryMode::Full;
-    request.imageFormat = QStringLiteral("pdf");
-    request.encoding.quality = 42;
-    request.encoding.compressionLevel = ScreenshotCompressionLevel::High;
-    request.pdf.pageSize = ScreenshotPdfPageSize::LandscapeA4;
-    request.filenameFormat = QStringLiteral("original-filename");
+    request.copy.format = ScreenshotImageFileFormat::Pdf;
+    request.copy.encoding.quality = 42;
+    request.copy.encoding.compressionLevel = ScreenshotCompressionLevel::High;
+    request.copy.pdf.pageSize = ScreenshotPdfPageSize::LandscapeA4;
+    request.copy.filenameFormat = QStringLiteral("original-filename");
     f.workflow.enqueue({});
     for (int i = 0; i < 12; ++i) {
         request.window = static_cast<quintptr>(8765 + i);
@@ -296,14 +360,15 @@ void queuedRequestsRetainTargetsAndOutputSettings() {
         QCoreApplication::processEvents();
         const auto& queued = f.requests.back();
         require(queued.target == DirectCaptureTarget::FocusedWindow &&
-                    queued.window == static_cast<quintptr>(8765 + i) && queued.copyFile &&
+                    queued.window == static_cast<quintptr>(8765 + i) && queued.copy.includeFile &&
                     queued.historyMode == snow_shot::storage::CaptureHistoryMode::Full &&
                     queued.requestedAt.toMSecsSinceEpoch() == 123456 &&
-                    queued.imageFormat == QStringLiteral("pdf") && queued.encoding.quality == 42 &&
-                    queued.encoding.compressionLevel == ScreenshotCompressionLevel::High &&
-                    queued.pdf.pageSize == ScreenshotPdfPageSize::LandscapeA4 &&
-                    queued.pdf.quality == 100 &&
-                    queued.filenameFormat == QStringLiteral("original-filename"),
+                    queued.copy.format == ScreenshotImageFileFormat::Pdf &&
+                    queued.copy.encoding.quality == 42 &&
+                    queued.copy.encoding.compressionLevel == ScreenshotCompressionLevel::High &&
+                    queued.copy.pdf.pageSize == ScreenshotPdfPageSize::LandscapeA4 &&
+                    queued.copy.pdf.quality == 100 &&
+                    queued.copy.filenameFormat == QStringLiteral("original-filename"),
                 "queued target or settings changed after invocation");
         f.acquired(frame());
         f.copied(true, {});
@@ -318,14 +383,14 @@ void windowNamesResolveAfterAcquisitionForTheQueuedTarget() {
     Fixture f;
     DirectCaptureRequest withoutNames;
     withoutNames.monitorName = QStringLiteral("monitor");
-    withoutNames.filenameFormat = QStringLiteral("{YYYY}");
+    withoutNames.copy.filenameFormat = QStringLiteral("{YYYY}");
     f.workflow.enqueue(withoutNames);
 
     const QPointF cursor(-1800, -210);
     DirectCaptureRequest focused;
     focused.target = DirectCaptureTarget::FocusedWindow;
     focused.window = 1234;
-    focused.filenameFormat = QStringLiteral("{WN}");
+    focused.copy.filenameFormat = QStringLiteral("{WN}");
     const QString folder = QStringLiteral("captures/{AN}");
     focused.exportDirectory = folder;
     f.workflow.enqueue(focused);
@@ -333,11 +398,11 @@ void windowNamesResolveAfterAcquisitionForTheQueuedTarget() {
     DirectCaptureRequest monitor;
     monitor.monitorName = QStringLiteral("monitor");
     monitor.monitorCursor = cursor;
-    monitor.filenameFormat = QStringLiteral("{AN}_{WN}");
+    monitor.copy.filenameFormat = QStringLiteral("{AN}_{WN}");
     f.workflow.enqueue(monitor);
 
     focused.window = 4321;
-    focused.filenameFormat = QStringLiteral("{YYYY}");
+    focused.copy.filenameFormat = QStringLiteral("{YYYY}");
     monitor.monitorCursor = QPointF(100, 200);
     require(nameLookup.calls == 0, "queuing a capture must not look up names before acquiring it");
 
@@ -355,7 +420,7 @@ void windowNamesResolveAfterAcquisitionForTheQueuedTarget() {
     const auto& focusedOutput = f.copyRequests.back();
     require(expandScreenshotExportDirectory(folder, {}, focusedOutput.exportContext) ==
                     QStringLiteral("captures/Focused App") &&
-                expandScreenshotExportVariables(focusedOutput.filenameFormat, {},
+                expandScreenshotExportVariables(focusedOutput.copy.filenameFormat, {},
                                                 focusedOutput.exportContext) ==
                     QStringLiteral("Focused Title"),
             "queued focused exports must keep application and window names");
@@ -367,7 +432,7 @@ void windowNamesResolveAfterAcquisitionForTheQueuedTarget() {
                 nameLookup.fields == ScreenshotWindowNameFields{true, true},
             "monitor export must use the cursor position saved with the request");
     const auto& monitorOutput = f.copyRequests.back();
-    require(expandScreenshotExportVariables(monitorOutput.filenameFormat, {},
+    require(expandScreenshotExportVariables(monitorOutput.copy.filenameFormat, {},
                                             monitorOutput.exportContext) ==
                 QStringLiteral("Monitor App_Monitor Title"),
             "queued monitor exports must use names resolved before copying");
@@ -377,6 +442,24 @@ void windowNamesResolveAfterAcquisitionForTheQueuedTarget() {
     f.acquired({});
     require(nameLookup.calls == 2 && f.copyRequests.size() == 3,
             "failed capture must skip export naming and clipboard output");
+
+    DirectCaptureRequest repeat;
+    repeat.target = DirectCaptureTarget::PreviousSelection;
+    repeat.copy.filenameFormat = QStringLiteral("{WN}");
+    repeat.previousSelection.emplace().selection = QRect(-90, 10, 40, 30);
+    f.workflow.enqueue(repeat);
+    repeat.previousSelection.reset();
+    repeat.window = 123;
+    f.workflow.enqueue(repeat);
+    f.acquired(frame());
+    require(nameLookup.calls == 3 && nameLookup.point == QPointF(-70, 25),
+            "repeat export names must use the saved area center");
+    f.copied(true, {});
+    QCoreApplication::processEvents();
+    f.acquired(frame());
+    require(nameLookup.calls == 4 && nameLookup.window == 123,
+            "the fallback must name the window selected when repeat was invoked");
+    f.copied(true, {});
 }
 
 void shutdownDuringNotificationsStopsOutputs() {
@@ -412,10 +495,12 @@ void shutdownDuringNotificationsStopsOutputs() {
 
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
+    blockingFirstFrameTimeoutFinishesSilently();
     shutterPlaysImmediatelyForEveryRequest();
     shutterPreferenceAppliesToEachRequest();
     outputsKeepRawPixelsAndProcessEveryRequest();
     tasksRequireAConfirmedCopy();
+    pendingHistoryFollowsTheConfirmedCopy();
     fileCopyHistoryFailureAndLateCallbacks();
     rejectedOperationsFinishAndDestroyedReceiversIgnoreResults();
     queuedRequestsRetainTargetsAndOutputSettings();

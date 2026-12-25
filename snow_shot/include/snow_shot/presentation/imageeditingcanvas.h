@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "snow_shot/presentation/imageeditingdocument.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
-#include "snow_draw_engine_qt/snow_canvas_custom_renderer.h"
+#include "snow_shot/presentation/imageeditingmode.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_custom_renderer.h"
 #include <optional>
 
 class CanvasStatusReadout;
@@ -10,7 +11,7 @@ class CanvasStatusReadout;
 namespace snow_shot::presentation {
 class ImageEditingCanvas final : public SnowCanvasWidget, private SnowCanvasCustomRenderer {
   public:
-    enum class Mode { Pan, Draw, CropRows, CropColumns };
+    using Mode = ImageEditingMode;
     explicit ImageEditingCanvas(ImageEditingDocument& document, QWidget* parent = nullptr);
     ~ImageEditingCanvas() override;
     void setMode(Mode mode);
@@ -33,12 +34,20 @@ class ImageEditingCanvas final : public SnowCanvasWidget, private SnowCanvasCust
     QPointF center() const {
         return m_center;
     }
-    std::function<void(ImageEditingDocument::CropAxis, int, int)> cropRequested;
-    std::function<bool(QWheelEvent*)> styleWheel;
-    std::function<void(bool)> historyRequested;
+    bool stripDragActive() const {
+        return m_stripDrag.has_value();
+    }
+    bool cancelDrag();
+    void restoreModeCursor();
+    bool undo() override;
+    bool redo() override;
+    std::function<void(ImageEditingStrip, QPoint)> stripRequested;
+    std::function<bool(const QWheelEvent&)> styleWheel;
+    std::function<bool(bool)> historyRequested;
     std::function<void()> viewportChanged;
 
   protected:
+    bool event(QEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
@@ -49,12 +58,20 @@ class ImageEditingCanvas final : public SnowCanvasWidget, private SnowCanvasCust
     void resizeEvent(QResizeEvent* event) override;
 
   private:
-    void syncImage();
+    struct StripDrag {
+        QPointF first;
+        QPointF last;
+        QSize imageSize;
+        QPoint sample;
+    };
+    void syncImage(const QTransform& transform);
     void syncCamera(bool showZoomReadout = false);
     double actualSizeZoom() const;
     QPointF pixelAt(QPointF view) const;
-    QRectF cropStrip(int* pixelCount = nullptr) const;
-    QRect cropPreviewDamage() const;
+    ImageEditingStripSelection dragSelection(const StripDrag& drag) const;
+    std::optional<ImageEditingStrip> previewStrip() const;
+    QRegion stripPreviewDamage() const;
+    QRectF expansionLabelRect(const QRectF& view, const QString& text) const;
     std::uint64_t contentRevision() const override;
     QList<SnowCanvasBaseImageSource> baseImageSources() const override;
     std::optional<SnowCanvasFilterRenderReference> filterRenderReference() const override;
@@ -66,13 +83,12 @@ class ImageEditingCanvas final : public SnowCanvasWidget, private SnowCanvasCust
     Mode m_mode = Mode::Pan;
     QPointF m_center;
     double m_zoom = 1;
-    bool m_fitted = false;
+    enum class ViewMode { Initial, Fit, ActualSize, Manual };
+    ViewMode m_viewMode = ViewMode::Initial;
     bool m_panning = false;
-    bool m_cropping = false;
     std::optional<QPointF> m_pointerView;
+    std::optional<StripDrag> m_stripDrag;
     QPointF m_last;
-    QPointF m_firstPixel;
-    QPointF m_lastPixel;
     QImage m_recognitionBackground;
     QRectF m_recognitionBackgroundRect;
     bool m_recognitionActive = false;

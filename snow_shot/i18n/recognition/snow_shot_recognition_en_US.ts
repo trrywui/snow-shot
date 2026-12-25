@@ -128,6 +128,10 @@
             <source>Unable to read the selected screenshot</source>
             <translation>Unable to read the selected screenshot</translation>
         </message>
+        <message>
+            <source>Update Snow Shot to use this text recognition model</source>
+            <translation>Update Snow Shot to use this text recognition model</translation>
+        </message>
     </context>
     <context>
         <name>ScreenshotRecognitionSessionController</name>
@@ -150,6 +154,14 @@
         <message>
             <source>Converting to Markdown</source>
             <translation>Converting to Markdown</translation>
+        </message>
+        <message>
+            <source>Could not render the translation image</source>
+            <translation>Could not render the translation image</translation>
+        </message>
+        <message>
+            <source>Could not save the text recognition model</source>
+            <translation>Could not save the text recognition model</translation>
         </message>
         <message>
             <source>Document recognition service is unavailable</source>
@@ -194,6 +206,10 @@
         <message>
             <source>Preparing text recognition components (%1%)</source>
             <translation>Preparing text recognition components (%1%)</translation>
+        </message>
+        <message>
+            <source>Preparing text to copy…</source>
+            <translation>Preparing text to copy…</translation>
         </message>
         <message>
             <source>Recognition service changed. Retry to use the updated settings</source>
@@ -266,6 +282,10 @@
         <message>
             <source>The selected recognition model is unavailable. Choose another model or retry</source>
             <translation>The selected recognition model is unavailable. Choose another model or retry</translation>
+        </message>
+        <message>
+            <source>Translating text</source>
+            <translation>Translating text</translation>
         </message>
         <message>
             <source>Translation failed</source>

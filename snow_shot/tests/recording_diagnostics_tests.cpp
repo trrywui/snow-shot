@@ -38,8 +38,6 @@ void ffmpegErrorsAndRecordingMetadataReachExportedLogs() {
     auto& service = DiagnosticsService::instance();
     require(service.initialize(options), "diagnostics initialize");
 #ifdef Q_OS_MACOS
-    // The shipping archive disables legacy-capture; the diagnostic entry point
-    // must still be exported for live meters and the current recording backend.
     snow_recording_macos_set_microphone_diagnostic_callback(recordMicrophoneFailure);
 #endif
     installFfmpegDiagnostics();
@@ -64,7 +62,7 @@ void ffmpegErrorsAndRecordingMetadataReachExportedLogs() {
                              {QStringLiteral("export_attempt"), 2},
                              {QStringLiteral("stage"), QStringLiteral("exporting")},
                              {QStringLiteral("action"), QStringLiteral("save")},
-                             {QStringLiteral("deferred"), true},
+                             {QStringLiteral("post_processing"), true},
                              {QStringLiteral("detached"), false},
                              {QStringLiteral("cache_hit"), false},
                              {QStringLiteral("first_frame"), 15},

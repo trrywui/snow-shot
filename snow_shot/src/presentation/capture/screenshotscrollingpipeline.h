@@ -1,5 +1,6 @@
 #pragma once
 
+#include "snow_shot/capturefailure.h"
 #include "adaptivescrollingcapturecadence.h"
 #include "screenshotscrollingperfinstrumentation.h"
 #include "snow_shot/presentation/screenshotscrollingsnapshot.h"
@@ -12,7 +13,9 @@
 
 #include <chrono>
 #include <functional>
+#include <variant>
 #include <memory>
+#include <optional>
 #include <QVector>
 #include <cstdint>
 
@@ -29,7 +32,7 @@ struct ScrollingSourceEvent {
     enum class Kind { Frame, Timeout, Dropped, Error, Ended };
     Kind kind = Kind::Timeout;
     ScrollingSourceFrame frame;
-    QString error;
+    CaptureFailure failure;
 };
 
 struct ScrollingSourceStats {
@@ -49,7 +52,8 @@ class ScrollingFrameSource {
     virtual void stop() = 0;
 };
 
-using ScrollingSourceFactory = std::function<std::unique_ptr<ScrollingFrameSource>()>;
+using ScrollingSourceOpen = std::variant<std::unique_ptr<ScrollingFrameSource>, CaptureFailure>;
+using ScrollingSourceFactory = std::function<ScrollingSourceOpen()>;
 [[nodiscard]] ScrollingSourceFactory
 nativeScrollingSource(QRect physicalSelection, bool restoreOriginalColors,
                       const QVector<std::uint32_t>& excludedWindowIds, quint64 generation = 0);
@@ -57,27 +61,26 @@ nativeScrollingSource(QRect physicalSelection, bool restoreOriginalColors,
 struct ScrollingPipelineFrame {
     quint64 generation = 0;
     ScrollClock::duration processingDuration{};
-    bool changed = false;
     bool fatalError = false;
+    CaptureFailure::Kind failureKind = CaptureFailure::Kind::Other;
     int event = -1;
-    ScreenshotScrollingStitchChange change = ScreenshotScrollingStitchChange::Replaced;
-    int addedRows = 0;
-    QImage previewImage;
-    QSize sourceSize;
-    int replacedPreviewRows = 0;
-    bool previewReplaced = false;
+    // Pausing retires the source while already dispatched stitches still commit.
+    bool confirmsCurrentSource = false;
+    // No update for duplicate, unmatched or failed frames.
+    std::optional<ScreenshotScrollingPreviewUpdate> preview;
     scrolling_perf::FrameTrace trace;
 };
 
 class ScreenshotScrollingPipeline final : public QObject {
   public:
     using FrameCallback = std::function<void(ScrollingPipelineFrame)>;
-    using ErrorCallback = std::function<void(quint64, QString)>;
+    using ErrorCallback = std::function<void(quint64, CaptureFailure)>;
     using SnapshotCallback = std::function<void(ScreenshotScrollingSnapshot)>;
     using ViewportPreviewCallback = std::function<void(QImage)>;
 
     ScreenshotScrollingPipeline(FrameCallback frameCallback, ErrorCallback errorCallback,
-                                QObject* parent = nullptr);
+                                QObject* parent = nullptr,
+                                std::optional<std::uint64_t> maxOutputPixels = std::nullopt);
     ~ScreenshotScrollingPipeline() override;
     // Terminal, nonblocking teardown. Native source shutdown and accepted snapshot jobs finish
     // off the caller's thread; completion is then queued to receiver. Destroying the pipeline

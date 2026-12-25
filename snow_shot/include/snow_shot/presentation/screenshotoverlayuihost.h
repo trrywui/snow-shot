@@ -2,6 +2,7 @@
 #define SNOW_SHOT_PRESENTATION_SCREENSHOTOVERLAYUIHOST_H
 
 #include "snow_shot/presentation/screenshotselectiondisplayunit.h"
+#include "snow_shot/presentation/screenshotcursorpatch.h"
 #include "snow_shot/presentation/screenshotshortcuthints.h"
 
 #include <QColor>
@@ -43,16 +44,14 @@ class ScreenshotOverlayUiHost final : public QObject {
     void releaseColorPicker();
     ScreenshotColorPickerWindow* colorPicker() const;
     void sampleColorPicker(const QImage& image, const QRect& physicalRect,
-                           const QPoint& physicalPoint, const QImage& cursorPatch = {},
-                           const QRect& cursorPixelRect = {});
+                           const QPoint& physicalPoint, const ScreenshotCursorPatch& cursor = {});
     void updateColorPicker(ScreenshotOverlayWindow* overlay, const QImage& image,
                            const QRect& physicalRect, const QPoint& physicalPoint,
                            const QPointF& localPosition,
                            const ScreenshotCoordinateDisplayValues& displayValues,
-                           const QImage& cursorPatch = {}, const QRect& cursorPixelRect = {});
+                           const ScreenshotCursorPatch& cursor = {});
     void hideColorPicker();
     void setColorPickerCenterGuideLineColor(const QColor& color, bool adaptive = true);
-    void resetColorPickerForNewCapture();
     void hideColorPickerForOverlay(ScreenshotOverlayWindow* overlay) const;
     [[nodiscard]] bool colorPickerBelongsToOverlay(const ScreenshotOverlayWindow* overlay) const;
     [[nodiscard]] bool screenshotUiContainsGlobalPoint(const QPoint& position) const;
@@ -68,8 +67,9 @@ class ScreenshotOverlayUiHost final : public QObject {
     [[nodiscard]] bool stepToolbarBrushFilterStrokeWidth(int direction);
     [[nodiscard]] bool stepToolbarWatermarkFontSize(int direction);
     void resetToolbarForNewCapture();
+    void hideForCaptureEnd();
     void hideToolbar();
-    void releaseToolbarNativeSurface();
+    void releaseToolbarPresentationBuffers();
     void showToolbar();
     void hideSelectionToolbar();
     void setSelectionToolbarHidden(bool hidden);

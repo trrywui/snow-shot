@@ -8,22 +8,29 @@
 #include <QRectF>
 #include <QString>
 #include "snow_shot/presentation/globalmousetypes.h"
+#include "snow_shot/presentation/screenshotclipboardpin.h"
 Q_MOC_INCLUDE("snow_shot/presentation/screenshotpinnedimagesnapshot.h")
 Q_MOC_INCLUDE("snow_shot/presentation/imagesplitwindow.h")
 
 #include <memory>
+#include <optional>
 #include <functional>
 
 namespace snow_shot::platform {
 struct SelectedFileTarget;
 }
+namespace snow_shot::storage {
+struct CaptureHistoryRecord;
+}
 namespace snow_shot::presentation {
+struct GlobalMouseDragKeys;
 class PinnedWindowGroupManager;
+class ScreenshotCopyTracker;
 enum class GlobalShortcutAction;
 struct AppPermissionSnapshot;
 struct ImageSplitSource;
 } // namespace snow_shot::presentation
-class ScreenshotOcrRecognitionService;
+class ScreenshotOcrRecognitionPort;
 class ScreenshotQrRecognitionPort;
 class SnowShotApiClient;
 class ScreenshotExportArtifact;
@@ -35,6 +42,8 @@ struct ScreenshotPinnedImageSnapshot;
 struct ScreenshotClipboardContent;
 struct ScreenshotClipboardContentSnapshot;
 struct ScreenshotHistoryEntry;
+struct ScreenshotSelectionParams;
+struct ScreenshotPinnedSelectionRequest;
 
 class ScreenshotController : public QObject {
     Q_OBJECT
@@ -59,10 +68,13 @@ class ScreenshotController : public QObject {
         PinWindow,
     };
     Q_ENUM(CaptureAction)
-    [[nodiscard]] bool captureForAction(CaptureAction action);
+    enum class CaptureOrigin { Other, GlobalShortcut, GlobalMouse };
+    [[nodiscard]] bool captureForAction(CaptureAction action,
+                                        CaptureOrigin origin = CaptureOrigin::Other);
     // Consumes supported global tool shortcuts in an active capture, including rejected tools.
     [[nodiscard]] bool
-    handleActiveScreenshotShortcut(snow_shot::presentation::GlobalShortcutAction action);
+    handleActiveScreenshotShortcut(snow_shot::presentation::GlobalShortcutAction action,
+                                   CaptureOrigin origin = CaptureOrigin::GlobalShortcut);
     void pinDroppedContent(ScreenshotClipboardContentSnapshot snapshot, QStringList paths);
     // Finishes once the first file is presented, consumed as a duplicate, or fails.
     void pinFilesToScreen(QStringList paths, std::function<void()> firstFileFinished = {},
@@ -70,8 +82,9 @@ class ScreenshotController : public QObject {
     explicit ScreenshotController(
         QObject* parent = nullptr,
         snow_shot::presentation::PinnedWindowGroupManager* groupManager = nullptr,
-        ScreenshotOcrRecognitionService* sharedOcrRecognition = nullptr,
-        SnowShotApiClient* sharedApiClient = nullptr);
+        ScreenshotOcrRecognitionPort* sharedOcrRecognition = nullptr,
+        SnowShotApiClient* sharedApiClient = nullptr,
+        std::shared_ptr<snow_shot::presentation::ScreenshotCopyTracker> copyTracker = {});
     ~ScreenshotController() override;
     void pinSelectedFilesToScreen(snow_shot::platform::SelectedFileTarget target);
     [[nodiscard]] bool captureAvailable() const;
@@ -94,7 +107,7 @@ class ScreenshotController : public QObject {
         const QPointF& position,
         snow_shot::presentation::GlobalMouseCoordinateSpace space =
             snow_shot::presentation::GlobalMouseCoordinateSpace::PhysicalPixels);
-    void setGlobalMouseActivationModifiersQuery(std::function<Qt::KeyboardModifiers()> query);
+    void setGlobalMouseDragKeys(snow_shot::presentation::GlobalMouseDragKeys keys);
     void requestGlobalMouseFrame(quint64 gestureId, const QPointF& position);
     void updateGlobalMouseCapture(quint64 gestureId, const QPointF& position);
     void finishGlobalMouseCapture(quint64 gestureId, const QPointF& position);
@@ -102,13 +115,15 @@ class ScreenshotController : public QObject {
 
     void setPrintService(ScreenshotPrintService* service);
     void setAirDropService(ScreenshotAirDropService* service);
-    void setRecordingPermissionCheck(std::function<bool(bool, bool, bool)> check);
+    // Accepted handoffs report the editor's load result through the completion callback.
+    using ImageEditingPresenter = std::function<bool(QImage, std::function<void(bool)>)>;
+    void setImageEditingPresenter(ImageEditingPresenter presenter);
+    void setRecordingPermissionCheck(std::function<bool(bool, bool, bool, bool)> check);
 #ifdef Q_OS_MACOS
     void setRecordingPreviewPermissionSnapshot(
         const snow_shot::presentation::AppPermissionSnapshot& snapshot);
 #endif
     void prepareForSessionEnd(int timeoutMs);
-    void offerRecordingRecovery();
 
     [[nodiscard]] QJsonObject mcpState() const;
     using McpCompletion = std::function<void(QJsonObject, QString)>;
@@ -129,10 +144,15 @@ class ScreenshotController : public QObject {
     void mcpPinnedImage(const QString& id, std::function<void(QImage, QString)> completion);
     [[nodiscard]] bool mcpPinContent(ScreenshotClipboardContent content,
                                      std::function<void(bool)> completion);
-    [[nodiscard]] bool mcpPinDocument(ScreenshotHistoryEntry entry, QImage background,
+    [[nodiscard]] bool mcpPinDocument(ScreenshotPinnedSelectionRequest pin, QImage image,
                                       std::function<void(bool)> completion);
     [[nodiscard]] bool mcpPresentDocument(ScreenshotHistoryEntry entry,
                                           std::function<void(bool)> completion);
+    [[nodiscard]] std::optional<ScreenshotSelectionParams> selectionForRepeatCapture(
+        const std::optional<snow_shot::storage::CaptureHistoryRecord>& pendingDirectCapture) const;
+    [[nodiscard]] bool pinDirectCapture(const ScreenshotClipboardContent& content,
+                                        const QRect& logicalBounds,
+                                        const ScreenshotPinTarget& target = {});
 
   public slots:
     void prewarmResources();
@@ -153,7 +173,6 @@ class ScreenshotController : public QObject {
     void startOrStopScreenRecordingAndCopy();
     void openScreenRecordingFolder();
     void editHistoryRecord(const QString& recordId);
-    void pinDirectCapture(const QImage& image, const QRect& logicalBounds);
     void pinHistoryRecord(const QString& recordId);
     void pinClipboardContentToScreen();
     void pinSelectedFilesToScreen();
@@ -168,7 +187,7 @@ class ScreenshotController : public QObject {
   signals:
     void imageStitchingRequested(const QVector<ScreenshotPinnedImageSnapshot>& snapshots);
     void imageSplittingRequested(const snow_shot::presentation::ImageSplitSource& source);
-    void scrollingImageEditingRequested(const ScreenshotExportSource& source);
+    void imageEditingSourceRequested(const ScreenshotExportSource& source);
     void imageCompressionRequested(const ScreenshotPinnedImageSnapshot& snapshot);
     void pinnedImageEditingRequested(const QString& recordId);
     void recordingExportNotificationRequested(const QString& path);
@@ -193,7 +212,7 @@ class ScreenshotController : public QObject {
 
     [[nodiscard]] bool
     handleActiveScreenshotShortcut(snow_shot::presentation::GlobalShortcutAction action,
-                                   bool requireActivation);
+                                   bool requireActivation, CaptureOrigin origin);
 };
 
 #endif // SNOW_SHOT_PRESENTATION_SCREENSHOTCONTROLLER_H

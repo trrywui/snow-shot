@@ -16,12 +16,16 @@ use snow_core::cancellation::CancellationToken;
 use snow_core::error::{RecvError, RecvTimeoutError, TryRecvError};
 use snow_core::stream_queue::StreamQueue;
 #[cfg(windows)]
-use snow_media::follow_mouse::FollowMouseOptions;
+use snow_media::follow_mouse::{FollowMouseOptions, FollowViewport};
 
 use crate::backend::CaptureWorkload;
 use crate::capture_session::CaptureSession;
 use crate::error::{CaptureError, CaptureResult, DisplayRefreshRetry};
-use crate::frame::{CaptureEvent, CapturedFrame, Frame, FrameRecycleSender};
+#[cfg(windows)]
+use crate::first_frame::{self, Acquisition, FirstFrameDeadline};
+#[cfg(windows)]
+use crate::frame::FrameRecycleSender;
+use crate::frame::{CaptureEvent, CapturedFrame, Frame, FrameRecyclePool};
 
 /// Configuration for a continuous capture stream.
 #[derive(Clone, Debug)]
@@ -201,7 +205,7 @@ pub struct CaptureStreamStatsSnapshot {
     pub current_fps: f64,
     /// Number of frames currently buffered in the channel.
     pub buffer_fill: u64,
-    /// Exponentially-weighted moving average of per-frame capture latency.
+    /// Mean steady-state capture cost. Zero until the second frame of a CPU stream generation.
     pub capture_latency_avg: Duration,
     /// Exponentially-weighted moving average of per-frame cursor attach latency.
     /// Only present in builds with the `stage-timing` feature.
@@ -266,6 +270,46 @@ impl CaptureStream {
         config: CaptureStreamConfig,
         motion: FollowMouseOptions,
     ) -> CaptureResult<Self> {
+        let deadline =
+            FirstFrameDeadline::continuous(&crate::CaptureTarget::Region(nominal_region));
+        Self::spawn_follow_mouse_with_deadline(
+            nominal_region,
+            preferred_backend,
+            options,
+            config,
+            motion,
+            deadline,
+        )
+    }
+
+    #[cfg(windows)]
+    pub fn spawn_follow_mouse_with_deadline(
+        nominal_region: crate::CaptureRegion,
+        preferred_backend: crate::backend::CaptureBackendKind,
+        options: crate::CaptureOptions,
+        config: CaptureStreamConfig,
+        motion: FollowMouseOptions,
+        deadline: FirstFrameDeadline,
+    ) -> CaptureResult<Self> {
+        Self::spawn_follow_viewport(
+            nominal_region,
+            preferred_backend,
+            options,
+            config,
+            FollowViewport::Region(motion),
+            deadline,
+        )
+    }
+
+    #[cfg(windows)]
+    pub fn spawn_follow_viewport(
+        nominal_region: crate::CaptureRegion,
+        preferred_backend: crate::backend::CaptureBackendKind,
+        options: crate::CaptureOptions,
+        config: CaptureStreamConfig,
+        viewport: FollowViewport,
+        deadline: FirstFrameDeadline,
+    ) -> CaptureResult<Self> {
         if config.target_fps == 0
             || nominal_region.width == 0
             || nominal_region.height == 0
@@ -312,7 +356,7 @@ impl CaptureStream {
                         preferred: preferred_backend,
                         options,
                         config,
-                        motion,
+                        viewport,
                         gpu: false,
                         recycled: Some(recycle_rx),
                     },
@@ -323,6 +367,7 @@ impl CaptureStream {
                     &commands,
                     &worker_stats,
                     ready_tx.clone(),
+                    deadline,
                     |frame| {
                         if let crate::follow_mouse::FollowFrame::Cpu(frame) = frame {
                             let _ = publish_cpu_frame(
@@ -334,6 +379,7 @@ impl CaptureStream {
                     },
                 );
                 if let Err(error) = result {
+                    first_frame::report_timeout(&error);
                     let _ = ready_tx.try_send(Err(error.clone()));
                     worker_queue.push(CaptureEvent::Error(error));
                 }
@@ -390,7 +436,30 @@ impl CaptureStream {
     }
 
     /// Start the streaming capture loop on a background thread.
-    pub fn spawn(mut capture: CaptureSession, config: CaptureStreamConfig) -> CaptureResult<Self> {
+    pub fn spawn(capture: CaptureSession, config: CaptureStreamConfig) -> CaptureResult<Self> {
+        #[cfg(windows)]
+        {
+            let deadline = FirstFrameDeadline::continuous(capture.target());
+            Self::spawn_with_deadline(capture, config, deadline)
+        }
+        #[cfg(not(windows))]
+        Self::spawn_inner(capture, config)
+    }
+
+    #[cfg(windows)]
+    pub fn spawn_with_deadline(
+        capture: CaptureSession,
+        config: CaptureStreamConfig,
+        deadline: FirstFrameDeadline,
+    ) -> CaptureResult<Self> {
+        Self::spawn_inner(capture, config, deadline)
+    }
+
+    fn spawn_inner(
+        mut capture: CaptureSession,
+        config: CaptureStreamConfig,
+        #[cfg(windows)] deadline: FirstFrameDeadline,
+    ) -> CaptureResult<Self> {
         if capture.workload() != CaptureWorkload::Continuous {
             return Err(CaptureError::InvalidConfig(
                 "streaming requires CaptureWorkload::Continuous".into(),
@@ -398,23 +467,35 @@ impl CaptureStream {
         }
         let cancellation = CancellationToken::default();
         capture.set_stream_cancellation(cancellation.clone());
-        capture.prepare_target()?;
+        #[cfg(windows)]
+        let target_info = {
+            deadline.bind_cancellation(cancellation.clone());
+            let acquisition = Acquisition::new(Some(deadline.clone()));
+            capture.set_acquisition(acquisition.clone());
+            capture
+                .prepare_target()
+                .map_err(|error| acquisition.after_error(error))
+                .and_then(|info| deadline.check().map(|()| info))
+                .map_err(|error| {
+                    capture.release_capture_access();
+                    let error = deadline.settle_error(error);
+                    first_frame::report_timeout(&error);
+                    error
+                })?
+        };
+        #[cfg(not(windows))]
+        let target_info = capture.prepare_target()?;
 
         let buffer_depth = config.buffer_depth.max(1);
         let queue = Arc::new(StreamQueue::new(buffer_depth));
-        let recycle_depth = buffer_depth.saturating_add(2);
-        let initial_target_info = capture.target_info().ok();
-        let (recycle_tx, recycle_rx) = mpsc::bounded::<Frame>(recycle_depth);
-        let recycler = FrameRecycleSender::new(recycle_tx.clone());
+        let mut recycle_pool = FrameRecyclePool::new(buffer_depth.saturating_add(2));
 
-        if let Some(target_info) = initial_target_info {
-            let mut frame = Frame::empty();
-            if frame
-                .ensure_rgba_capacity(target_info.width, target_info.height)
-                .is_ok()
-            {
-                let _ = recycle_tx.try_send(frame);
-            }
+        let mut frame = Frame::empty();
+        if frame
+            .ensure_rgba_capacity(target_info.width, target_info.height)
+            .is_ok()
+        {
+            recycle_pool.put_local(frame);
         }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -449,8 +530,7 @@ impl CaptureStream {
                     &mut capture,
                     &config,
                     &worker_queue,
-                    &recycle_rx,
-                    &recycler,
+                    recycle_pool,
                     &stop,
                     &pause,
                     &stats_clone,
@@ -458,6 +538,8 @@ impl CaptureStream {
                     &worker_origin,
                     &worker_cancellation,
                     &wake_rx,
+                    #[cfg(windows)]
+                    deadline,
                 );
                 worker_queue.close();
             })
@@ -649,6 +731,30 @@ impl snow_core::streaming::StreamStats for CaptureStream {
     }
 }
 
+/// A source's first read includes discovery, driver startup and surface allocation.
+/// Keep it in the frame timing trace, outside the capacity estimate used for pacing.
+#[derive(Default)]
+struct CaptureLatency {
+    generation: Option<u64>,
+    average_ns: f64,
+}
+
+const LATENCY_ALPHA: f64 = 0.1;
+
+impl CaptureLatency {
+    fn observe(&mut self, generation: u64, elapsed: Duration) -> f64 {
+        let sample = elapsed.as_nanos() as f64;
+        self.average_ns = if self.generation.replace(generation) != Some(generation) {
+            0.0
+        } else if self.average_ns == 0.0 {
+            sample
+        } else {
+            LATENCY_ALPHA * sample + (1.0 - LATENCY_ALPHA) * self.average_ns
+        };
+        self.average_ns
+    }
+}
+
 #[derive(Default)]
 struct StreamRetryState {
     failures: usize,
@@ -687,8 +793,7 @@ fn stream_loop(
     capture: &mut CaptureSession,
     config: &CaptureStreamConfig,
     queue: &StreamQueue<CaptureEvent>,
-    recycle_rx: &mpsc::Receiver<Frame>,
-    recycler: &FrameRecycleSender,
+    mut recycle_pool: FrameRecyclePool,
     stop: &AtomicBool,
     pause: &AtomicBool,
     stats: &CaptureStreamStats,
@@ -696,6 +801,7 @@ fn stream_loop(
     pacing_origin: &Mutex<Option<Instant>>,
     cancellation: &CancellationToken,
     wake: &mpsc::Receiver<()>,
+    #[cfg(windows)] deadline: FirstFrameDeadline,
 ) {
     let min_interval = if config.adaptive_fps && config.min_fps > 0 {
         Some(Duration::from_secs_f64(1.0 / config.min_fps as f64))
@@ -703,7 +809,6 @@ fn stream_loop(
         None
     };
 
-    let mut reuse_frame: Option<Frame> = None;
     let mut cadence: Option<AlignedCaptureCadence> = None;
     let mut retry_state = StreamRetryState::default();
     let mut last_width: u32 = 0;
@@ -716,8 +821,7 @@ fn stream_loop(
     let mut window_drops: u32 = 0;
     let mut window_total: u32 = 0;
 
-    let mut latency_avg_ns: f64 = 0.0;
-    const LATENCY_ALPHA: f64 = 0.1;
+    let mut latency = CaptureLatency::default();
     #[cfg(feature = "stage-timing")]
     let mut cursor_latency_avg_ns: f64 = 0.0;
 
@@ -728,11 +832,41 @@ fn stream_loop(
     let mut was_paused = false;
     let mut source_fps = None;
     let mut pause_started: Option<Instant> = None;
+    #[cfg(windows)]
+    let mut first_frame = Some(&deadline);
+    let publish_error = |_capture: &mut CaptureSession, error: CaptureError| {
+        #[cfg(windows)]
+        let error = if error.first_frame_timeout_kind().is_some() {
+            _capture.release_capture_access();
+            let error = deadline.settle_error(error);
+            first_frame::report_timeout(&error);
+            error
+        } else {
+            error
+        };
+        store_queue_fill(stats, queue.push(CaptureEvent::Error(error)).data_len);
+    };
 
     loop {
         if stop.load(Ordering::Acquire) {
             break;
         }
+        #[cfg(windows)]
+        if let Some(deadline) = &first_frame
+            && let Err(error) = deadline.check()
+        {
+            publish_error(capture, error);
+            break;
+        }
+        #[cfg(windows)]
+        let pending_deadline = first_frame;
+        let wait_for_wake = |delay: Duration| {
+            #[cfg(windows)]
+            let delay = pending_deadline
+                .as_ref()
+                .map_or(delay, |attempt| delay.min(attempt.remaining()));
+            wait_for_control(delay, cancellation, wake)
+        };
 
         if pause.load(Ordering::Acquire) {
             if !was_paused {
@@ -741,7 +875,7 @@ fn stream_loop(
                 store_queue_fill(stats, queue.push(CaptureEvent::Paused { at: now }).data_len);
                 was_paused = true;
             }
-            wait_for_control(Duration::from_millis(50), cancellation, wake);
+            wait_for_wake(Duration::from_millis(50));
             fps_counter = 0;
             fps_epoch = Instant::now();
             continue;
@@ -766,7 +900,7 @@ fn stream_loop(
         if source_fps != Some(effective_fps) {
             if let Err(error) = capture.set_stream_target_fps(effective_fps) {
                 if !stop.load(Ordering::Acquire) {
-                    store_queue_fill(stats, queue.push(CaptureEvent::Error(error)).data_len);
+                    publish_error(capture, error);
                 }
                 break;
             }
@@ -787,9 +921,7 @@ fn stream_loop(
             if cadence
                 .as_mut()
                 .expect("capture cadence")
-                .wait_interruptibly(Instant::now(), |delay| {
-                    wait_for_control(delay, cancellation, wake)
-                })
+                .wait_interruptibly(Instant::now(), wait_for_wake)
             {
                 continue;
             }
@@ -801,14 +933,19 @@ fn stream_loop(
         }
         let frame_start = Instant::now();
 
-        drain_recycled_frames(recycle_rx, &mut reuse_frame);
-
-        let reuse = reuse_frame.take();
-        let capture_result = if config.include_cursor {
-            capture.capture_with_cursor(reuse)
-        } else {
-            capture.capture_frame(reuse).map(|frame| (frame, None))
-        };
+        let reuse = recycle_pool.take();
+        let capture_result = capture.capture_stream_frame(reuse, config.include_cursor);
+        #[cfg(windows)]
+        let capture_result = capture_result.map_err(|error| {
+            if error.first_frame_timeout_kind().is_some() || matches!(error, CaptureError::Canceled)
+            {
+                error
+            } else {
+                pending_deadline
+                    .and_then(|deadline| deadline.check().err())
+                    .unwrap_or(error)
+            }
+        });
 
         let capture_elapsed = frame_start.elapsed();
         if stop.load(Ordering::Acquire) && capture_result.is_err() {
@@ -816,7 +953,20 @@ fn stream_loop(
         }
 
         match capture_result {
-            Ok((mut frame, cursor_outcome)) => {
+            Ok((mut pending, cursor_outcome)) => {
+                let frame = &mut pending.frame;
+                #[cfg(windows)]
+                if let Some(deadline) = first_frame {
+                    if let Err(error) = deadline.check() {
+                        publish_error(capture, error);
+                        break;
+                    }
+                    if frame.width() == 0 || frame.height() == 0 || frame.as_bytes().is_empty() {
+                        wait_for_wake(Duration::from_millis(2));
+                        continue;
+                    }
+                    pending.startup = Some(deadline.clone());
+                }
                 retry_state = StreamRetryState::default();
 
                 #[cfg(feature = "stage-timing")]
@@ -853,43 +1003,51 @@ fn stream_loop(
                     frame.metadata.capture_duration = Some(capture_elapsed);
                 }
 
-                let sample_ns = capture_elapsed.as_nanos() as f64;
-                latency_avg_ns = LATENCY_ALPHA * sample_ns + (1.0 - LATENCY_ALPHA) * latency_avg_ns;
-                stats
-                    .capture_latency_avg_ns
-                    .store(latency_avg_ns.to_bits(), Ordering::Relaxed);
-
-                let (w, h) = frame.dimensions();
-                if last_width != 0 && last_height != 0 && (w != last_width || h != last_height) {
-                    let event = CaptureEvent::ResolutionChanged {
-                        old_width: last_width,
-                        old_height: last_height,
-                        new_width: w,
-                        new_height: h,
-                    };
-                    store_queue_fill(stats, queue.push(event).data_len);
-
-                    if config.pause_on_resolution_change {
-                        pause.store(true, Ordering::Release);
-                    }
-                }
-                last_width = w;
-                last_height = h;
-
-                stats.frames_captured.fetch_add(1, Ordering::Relaxed);
-                stamp_content_generation(&mut frame, &mut content_generation);
-
-                frame.metadata.queued_at = Some(Instant::now());
+                stamp_content_generation(frame, &mut content_generation);
                 frame.metadata.observation_started_at = Some(frame_start);
 
-                let dropped = publish_cpu_frame(
-                    queue,
-                    stats,
-                    CapturedFrame::from_frame_with_recycler(frame, recycler.clone()),
-                );
+                let publish = |mut frame: Frame| {
+                    let latency_avg_ns =
+                        latency.observe(frame.metadata.configuration_generation, capture_elapsed);
+                    stats
+                        .capture_latency_avg_ns
+                        .store(latency_avg_ns.to_bits(), Ordering::Relaxed);
+                    let (w, h) = frame.dimensions();
+                    if last_width != 0 && last_height != 0 && (w != last_width || h != last_height)
+                    {
+                        let event = CaptureEvent::ResolutionChanged {
+                            old_width: last_width,
+                            old_height: last_height,
+                            new_width: w,
+                            new_height: h,
+                        };
+                        store_queue_fill(stats, queue.push(event).data_len);
+                        if config.pause_on_resolution_change {
+                            pause.store(true, Ordering::Release);
+                        }
+                    }
+                    last_width = w;
+                    last_height = h;
+                    frame.metadata.queued_at = Some(Instant::now());
+                    stats.frames_captured.fetch_add(1, Ordering::Relaxed);
+                    publish_cpu_frame(queue, stats, recycle_pool.lease(frame))
+                };
+                let dropped = match pending.publish(publish) {
+                    Ok(dropped) => dropped,
+                    Err(error) => {
+                        if !stop.load(Ordering::Acquire) {
+                            publish_error(capture, error);
+                        }
+                        break;
+                    }
+                };
+                #[cfg(windows)]
+                if first_frame.take().is_some() {
+                    capture.set_acquisition(Acquisition::streaming(cancellation));
+                }
                 if let Some(dropped) = dropped {
                     if let Ok(frame) = dropped.into_owned() {
-                        reuse_frame = Some(frame);
+                        recycle_pool.put_local(frame);
                     }
                     window_drops += 1;
                 }
@@ -919,18 +1077,14 @@ fn stream_loop(
                     stats.errors_recovered.fetch_add(1, Ordering::Relaxed);
                 }
                 if retry_state.failures >= config.max_consecutive_errors {
-                    store_queue_fill(stats, queue.push(CaptureEvent::Error(e.clone())).data_len);
+                    publish_error(capture, e.clone());
                     break;
                 }
-                wait_for_control(
-                    StreamRetryState::delay(e, Instant::now()),
-                    cancellation,
-                    wake,
-                );
+                wait_for_wake(StreamRetryState::delay(e, Instant::now()));
                 continue;
             }
             Err(e) => {
-                store_queue_fill(stats, queue.push(CaptureEvent::Error(e.clone())).data_len);
+                publish_error(capture, e);
                 break;
             }
         }
@@ -954,7 +1108,7 @@ fn stream_loop(
         if let Some(interval) = interval.filter(|_| !aligned) {
             let elapsed = frame_start.elapsed();
             if elapsed < interval {
-                wait_for_control(interval - elapsed, cancellation, wake);
+                wait_for_wake(interval - elapsed);
             }
         }
     }
@@ -1028,22 +1182,6 @@ fn clamp_target_fps(target_fps: u32, maximum_fps: u32, minimum_fps: u32) -> u32 
     target_fps.clamp(minimum_fps.min(upper), upper)
 }
 
-fn drain_recycled_frames(recycle_rx: &mpsc::Receiver<Frame>, reuse_frame: &mut Option<Frame>) {
-    while let Ok(candidate) = recycle_rx.try_recv() {
-        let keep_candidate = match reuse_frame.as_ref() {
-            Some(current) => recycled_frame_rank(&candidate) >= recycled_frame_rank(current),
-            None => true,
-        };
-        if keep_candidate {
-            *reuse_frame = Some(candidate);
-        }
-    }
-}
-
-fn recycled_frame_rank(frame: &Frame) -> (u64, usize) {
-    (frame.metadata.sequence, frame.as_rgba_bytes().len())
-}
-
 fn store_queue_fill(stats: &CaptureStreamStats, len: usize) {
     stats.buffer_fill.store(len as u64, Ordering::Release);
 }
@@ -1110,7 +1248,8 @@ fn stamp_content_generation(frame: &mut Frame, generation: &mut u64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        CaptureStream, CaptureStreamConfig, CaptureStreamStats, clamp_target_fps, target_interval,
+        CaptureLatency, CaptureStream, CaptureStreamConfig, CaptureStreamStats, clamp_target_fps,
+        target_interval,
     };
     use crossbeam_channel as mpsc;
     use snow_core::cancellation::CancellationToken;
@@ -1118,6 +1257,25 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn capture_latency_excludes_opening_and_reconfiguration() {
+        let mut latency = CaptureLatency::default();
+        for generation in [0, 1, 42] {
+            assert_eq!(
+                latency.observe(generation, Duration::from_millis(4700)),
+                0.0
+            );
+            assert_eq!(
+                latency.observe(generation, Duration::from_millis(5)),
+                5_000_000.0
+            );
+            assert_eq!(
+                latency.observe(generation, Duration::from_millis(15)),
+                6_000_000.0
+            );
+        }
+    }
 
     #[test]
     fn follow_mouse_cpu_queue_reports_every_displaced_frame() {
@@ -1262,6 +1420,7 @@ mod tests {
         ));
     }
 
+    #[derive(Clone)]
     struct NativeStreamProbe {
         observations: mpsc::Sender<u32>,
         changes: mpsc::Sender<u32>,
@@ -1271,6 +1430,15 @@ mod tests {
     }
 
     impl crate::backend::MonitorCapturer for NativeStreamProbe {
+        fn retained_target_info(&self) -> Option<crate::CaptureTargetInfo> {
+            Some(crate::CaptureTargetInfo {
+                origin_x: 0,
+                origin_y: 0,
+                width: 2,
+                height: 2,
+            })
+        }
+
         fn set_cancellation(&mut self, token: CancellationToken) {
             self.cancellation = Some(token);
         }
@@ -1300,25 +1468,17 @@ mod tests {
         }
     }
 
-    struct NativeStreamBackend {
-        observations: mpsc::Sender<u32>,
-        changes: mpsc::Sender<u32>,
-        permits: mpsc::Receiver<()>,
-    }
+    struct NativeStreamBackend<T>(T);
 
-    impl crate::backend::CaptureBackend for NativeStreamBackend {
+    impl<T: crate::backend::MonitorCapturer + Clone + Sync + 'static> crate::backend::CaptureBackend
+        for NativeStreamBackend<T>
+    {
         fn create_target_capturer(
             &self,
             _target: &crate::CaptureTarget,
             _options: crate::CaptureOptions,
         ) -> crate::error::CaptureResult<Option<Box<dyn crate::backend::MonitorCapturer>>> {
-            Ok(Some(Box::new(NativeStreamProbe {
-                observations: self.observations.clone(),
-                changes: self.changes.clone(),
-                permits: self.permits.clone(),
-                cancellation: None,
-                fps: 0,
-            })))
+            Ok(Some(Box::new(self.0.clone())))
         }
 
         fn enumerate_monitors(&self) -> crate::error::CaptureResult<Vec<crate::MonitorId>> {
@@ -1344,12 +1504,7 @@ mod tests {
             &self,
             _window: &crate::WindowId,
         ) -> crate::error::CaptureResult<crate::CaptureTargetInfo> {
-            Ok(crate::CaptureTargetInfo {
-                origin_x: 0,
-                origin_y: 0,
-                width: 2,
-                height: 2,
-            })
+            panic!("stream preparation and buffer sizing must use the native target geometry")
         }
     }
 
@@ -1362,11 +1517,13 @@ mod tests {
             .target(crate::CaptureTarget::Window(
                 crate::WindowId::from_macos_id(1),
             ))
-            .with_backend(Arc::new(NativeStreamBackend {
+            .with_backend(Arc::new(NativeStreamBackend(NativeStreamProbe {
                 observations: observed,
                 changes: changed,
                 permits,
-            }))
+                cancellation: None,
+                fps: 0,
+            })))
             .with_options(crate::CaptureOptions {
                 workload: crate::CaptureWorkload::Continuous,
                 ..Default::default()
@@ -1413,6 +1570,194 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, crate::frame::CaptureEvent::Error(_)))
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cpu_publication_checks_each_open_after_readback() {
+        use crate::backend::{MonitorCapturer, PendingFrame};
+        use crate::error::{CaptureError, CaptureResult};
+        use crate::frame::{CaptureEvent, Frame};
+        use snow_macos::startup::CaptureStartup;
+
+        #[derive(Clone)]
+        struct ReadbackProbe {
+            cancellation: CancellationToken,
+            expire: bool,
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+
+        impl MonitorCapturer for ReadbackProbe {
+            fn retained_target_info(&self) -> Option<crate::CaptureTargetInfo> {
+                Some(crate::CaptureTargetInfo {
+                    origin_x: 0,
+                    origin_y: 0,
+                    width: 2,
+                    height: 2,
+                })
+            }
+
+            fn set_cancellation(&mut self, token: CancellationToken) {
+                self.cancellation = token;
+            }
+
+            fn capture(&mut self, _: Option<Frame>) -> CaptureResult<Frame> {
+                panic!("the stream must own publication")
+            }
+
+            fn capture_pending(&mut self, _: Option<Frame>) -> CaptureResult<PendingFrame> {
+                let budget = if self.expire {
+                    Duration::from_nanos(1)
+                } else {
+                    Duration::from_secs(60)
+                };
+                let startup = CaptureStartup::new(budget, self.cancellation.clone()).unwrap();
+                self.entered.send(()).unwrap();
+                // Readback can finish successfully even when the deadline or
+                // cancellation won while the CPU was copying the pixels.
+                self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+                if self.expire {
+                    assert!(matches!(
+                        startup.wait_to_retry(budget),
+                        Err(snow_macos::MacError::StartupTimeout)
+                    ));
+                }
+                Ok(PendingFrame {
+                    frame: Frame::from_rgba8(2, 2, vec![0; 16])?,
+                    startup: Some(startup),
+                })
+            }
+        }
+
+        // Exercise both the initial publication and a new producer opening
+        // after the worker has already delivered its first frame.
+        for (publish_first, expire) in [(false, false), (false, true), (true, false)] {
+            let (entered, reading) = mpsc::bounded(1);
+            let (finish, release) = mpsc::bounded(1);
+            let session = crate::CaptureSession::builder()
+                .target(crate::CaptureTarget::Region(
+                    crate::CaptureRegion::new(0, 0, 2, 2).unwrap(),
+                ))
+                .with_backend(Arc::new(NativeStreamBackend(ReadbackProbe {
+                    cancellation: Default::default(),
+                    expire,
+                    entered,
+                    release,
+                })))
+                .capture_mode(crate::CaptureWorkload::Continuous)
+                .build()
+                .unwrap();
+            let stream = CaptureStream::spawn(
+                session,
+                CaptureStreamConfig {
+                    include_cursor: expire,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let wait = Duration::from_secs(5);
+            if publish_first {
+                reading.recv_timeout(wait).unwrap();
+                finish.send(()).unwrap();
+                assert!(matches!(
+                    stream.recv_timeout(wait).unwrap(),
+                    CaptureEvent::Frame(_)
+                ));
+            }
+            reading.recv_timeout(wait).unwrap();
+            if !expire {
+                stream.stop();
+            }
+            finish.send(()).unwrap();
+            if expire {
+                assert!(matches!(
+                    stream.recv_timeout(wait).unwrap(),
+                    CaptureEvent::Error(CaptureError::FirstFrameTimeout)
+                ));
+            }
+            assert!(matches!(
+                stream.recv_timeout(wait).unwrap(),
+                CaptureEvent::StreamEnded
+            ));
+            assert_eq!(
+                stream.stats().frames_captured.load(Ordering::Relaxed),
+                u64::from(publish_first)
+            );
+            assert!(stream.stop_and_drain().is_empty());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn first_frame_stream_rejects_late_delivery_and_disarms_after_publication() {
+        use crate::CaptureEvent;
+        use crate::first_frame::FirstFrameDeadline;
+
+        for late in [false, true] {
+            let (observed, observations) = mpsc::unbounded();
+            let (changed, _changes) = mpsc::unbounded();
+            let (permit, permits) = mpsc::bounded(1);
+            let target = crate::CaptureTarget::Window(crate::WindowId::from_windows_handle(1));
+            let (deadline, clock) = FirstFrameDeadline::test_clock(
+                &target,
+                crate::CaptureWorkload::Continuous,
+                Duration::from_secs(3),
+            );
+            let session = crate::CaptureSession::builder()
+                .target(target)
+                .with_backend(Arc::new(NativeStreamBackend(NativeStreamProbe {
+                    observations: observed,
+                    changes: changed,
+                    permits,
+                    cancellation: None,
+                    fps: 0,
+                })))
+                .capture_mode(crate::CaptureWorkload::Continuous)
+                .build()
+                .unwrap();
+            let expires_at = deadline.expires_at();
+            let stream = CaptureStream::spawn_with_deadline(
+                session,
+                CaptureStreamConfig {
+                    include_cursor: false,
+                    ..Default::default()
+                },
+                deadline,
+            )
+            .unwrap();
+            let wait = Duration::from_secs(5);
+            observations.recv_timeout(wait).unwrap();
+            if late {
+                *clock.lock().unwrap() = expires_at;
+                permit.send(()).unwrap();
+                let CaptureEvent::Error(error) = stream.recv_timeout(wait).unwrap() else {
+                    panic!("late first frame must produce a capture error");
+                };
+                assert_eq!(stream.stats().frames_captured.load(Ordering::Relaxed), 0);
+                assert_eq!(
+                    error.first_frame_timeout_kind(),
+                    Some(crate::error::FirstFrameTimeoutKind::Exhausted)
+                );
+                assert!(matches!(
+                    stream.recv_timeout(wait).unwrap(),
+                    CaptureEvent::StreamEnded
+                ));
+            } else {
+                permit.send(()).unwrap();
+                assert!(matches!(
+                    stream.recv_timeout(wait).unwrap(),
+                    CaptureEvent::Frame(_)
+                ));
+                *clock.lock().unwrap() = expires_at;
+                observations.recv_timeout(wait).unwrap();
+                permit.send(()).unwrap();
+                assert!(matches!(
+                    stream.recv_timeout(wait).unwrap(),
+                    CaptureEvent::Frame(_)
+                ));
+            }
+        }
     }
 
     fn test_stream(maximum_fps: u32, minimum_fps: u32) -> CaptureStream {

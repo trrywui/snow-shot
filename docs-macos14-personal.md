@@ -1,7 +1,7 @@
 # Snow Shot Intel macOS 维护分支
 
-正式名称为 **Snow Shot**，版本 **1.1.9+up.1.6.9**，Bundle ID 为 `io.github.trrywui.snowshot`。
-最低系统为 macOS 14.4，架构为 x86_64。由 trrywui 维护，源自 mg-chao/snow-shot 的 `16e874fd8a07`。
+正式名称为 **Snow Shot**，当前源码候选版本为 **1.1.10+up.1.9.6**，Bundle ID 为 `io.github.trrywui.snowshot`。
+最低系统为 macOS 14.4，架构为 x86_64。由 trrywui 维护，源自 mg-chao/snow-apps 的 `7413717f19dd`。
 
 ## 构建隔离
 
@@ -38,21 +38,24 @@ bash scripts/macos14-personal.sh all
 bash scripts/macos14-personal.sh package
 ```
 
-首次构建及同步上游后先执行 `git submodule update --init --recursive`。
+首次构建及同步上游后先执行 `git submodule update --init --recursive`，核对 `git submodule status`。
+`snow-draw-engine` 和 `snow_draw_qt` 现在分别提供 Rust 绘图引擎和 Qt 画布，
+同时需要 `snow_shot/rust/snow-shot-updater` 和 `snow-crates/crates/simd-paddle-ocr-rs`。
+锁定版本见[本次集成记录](reports/upstream-1.9.6-20261225/README.md)。
 可单独重试 `bootstrap`、`qt-dependencies`、`qt`、`dependencies`、`configure`、`build`。
 `macos14-personal-jpeg` feature 使 TurboJPEG 与静态 Qt 的 JPEG v8 ABI 一致，不应删除。
 
 ```text
-.tools/macos14-personal/artifacts/1.1.9+up.1.6.9/Snow Shot.app
-.tools/macos14-personal/artifacts/1.1.9+up.1.6.9/snow-shot-1.1.9+up.1.6.9-intel.dmg
-.tools/macos14-personal/artifacts/1.1.9+up.1.6.9/snow-shot-1.1.9+up.1.6.9-intel.dmg.sha256
+.tools/macos14-personal/artifacts/1.1.10+up.1.9.6/Snow Shot.app
+.tools/macos14-personal/artifacts/1.1.10+up.1.9.6/snow-shot-1.1.10+up.1.9.6-intel.dmg
+.tools/macos14-personal/artifacts/1.1.10+up.1.9.6/snow-shot-1.1.10+up.1.9.6-intel.dmg.sha256
 ```
 
 打包保留 OCR 模型、许可证和第三方声明，并验证签名、Mach-O 系统依赖及最低版本。
 不覆盖已有同版本产物；重打包前先移动对应版本目录保存回退材料。
 
 版本唯一配置为 `snow_shot/packaging/macos/maintained-release.json`。
-应用和 Git 标签使用完整 SemVer；macOS 数字版本为 `1.1.9`，内部构建号为 `11`。
+应用和 Git 标签使用完整 SemVer；macOS 数字版本为 `1.1.10`，内部构建号为 `12`。
 后续发布递增维护版本及构建号，上游版本需与根构建声明一致。
 
 ## 固定签名与覆盖升级权限
@@ -88,6 +91,17 @@ python3 scripts/macos14-signing.py verify --app '/path/to/Snow Shot.app'
 此后的正常覆盖升级须保持 Bundle ID、安装位置和签名身份，不能混用上游包、旧 ad-hoc 包
 或本地另一个签名身份。固定身份改善权限继承，但不保证所有系统版本、策略或签名更换下均免授权。
 
+## 升级与回退
+
+从已发布的 `1.1.9+up.1.6.9` 升级前，正常退出 Snow Shot，备份旧应用及完整数据目录。
+维护版默认数据目录为 `~/Library/Application Support/trrywui.snowshot/snowshot/`。
+使用自定义目录时，同时备份实际存储目录。配置导出只覆盖设置，回退还需要贴图和历史数据。
+
+1.9.6 的绘图引擎可以读取旧版贴图会话（17）和历史（12）。再次保存时版本分别升至
+18 和 13。用新旧引擎对同一组合成数据验证，1.6.9 拒绝两种新格式。
+需要回退时先退出新版并单独保留新数据，再配套恢复旧应用与升级前的数据。
+升级后新建或编辑的内容如需保留，可先在新版导出图片，导出的图片不包含可撤销的编辑历史。
+
 ## 正式运行与开发测试
 
 用户从 GitHub Release 手动下载安装；从旧个人兼容版首次切换时自行处理旧版。
@@ -105,6 +119,9 @@ bash scripts/macos14-personal.sh run --show-main-window
 ```
 
 该命令在子进程设置 `SNOW_SHOT_PERSONAL_DATA_DIR`，配置、历史、缓存和诊断留在 `user-data`。
+开发目录还隔离单实例锁与 IPC 名称，防止开发启动请求被转发给已安装版本。
+此变量仅支持绝对路径。显式指定开发目录时忽略可执行文件旁的 `__data_directory`，
+防止便携标记指向另一实例正在使用的目录。普通启动不设置此变量，保留原有便携行为。
 手动保存和导出由用户选择目录。清理不重置系统隐私权限，也不修改 Snipaste。
 开发隔离目录不是正式安装的数据目录。
 
@@ -212,6 +229,13 @@ worker 现在在初始布局发布和像素获取前，通过 CoreGraphics 读�
 按需刷新来源为 `active_display_refresh`。低占用设置和固定签名策略不变。
 已核对上游 1.7.4 / `931bf192b`，未发现对应处理，本次不完整合并该版本。
 回归与验收见 `reports/capture-layout-20261204/README.md`。
+
+## 上游 1.9.6 集成（1.1.10 候选）
+
+沿用上游窗口准备、已显示窗口释放和多贴图关闭逻辑。保留上节所述的首次截图即时校验与临时日志，
+在新的错误类型中保留后端详情。默认双击贴图切换缩略模式，已保存的鼠标动作优先。
+截图首次外拖采样与后续帧共用 30 Hz 上限，放大镜只保留一份装饰缓存。
+详见[集成与验证记录](reports/upstream-1.9.6-20261225/README.md)。
 
 ## 内存和 CPU 采样
 

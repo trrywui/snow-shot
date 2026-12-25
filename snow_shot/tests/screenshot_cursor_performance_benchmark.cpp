@@ -2,8 +2,8 @@
 #include "snow_shot/presentation/screenshotcanvasrenderer.h"
 #include "snow_shot/presentation/screenshotdisplaysession.h"
 #include "snow_shot/presentation/screenshotsourceimagecomposer.h"
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 
 #include <QApplication>
 #include <QElapsedTimer>
@@ -61,7 +61,8 @@ void runScreenshotCursorBenchmark() {
     QJsonArray scenarios;
     for (const QSize size : {QSize(1920, 1080), QSize(3840, 2160)}) {
         const auto display = cursorDisplay(size);
-        SnowCanvasWidget canvas;
+        SnowCanvasRuntime canvasRuntime;
+        SnowCanvasWidget canvas{canvasRuntime};
         canvas.resize(size);
         canvas.setClearBackgroundEnabled(false);
         static_cast<void>(canvas.setViewportCamera(size.width() / 2.0, size.height() / 2.0, 1.0));

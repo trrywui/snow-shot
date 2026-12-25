@@ -37,6 +37,7 @@ class ScreenRecordingAreaWindow final : public QWidget {
         Drawing,
         RegionEditing,
     };
+    enum class InputActivation { Activate, PreserveFocus };
 
     explicit ScreenRecordingAreaWindow(QWidget* parent = nullptr);
     ~ScreenRecordingAreaWindow() override;
@@ -45,8 +46,8 @@ class ScreenRecordingAreaWindow final : public QWidget {
     void setRecordingRegion(const QRect& region);
     [[nodiscard]] QRect recordingRegion() const;
     // Presentation only: retain the selection and canvas while following capture.
-    void setFollowCaptureActive(bool active);
-    void setFollowPointerTracking(bool enabled);
+    void setFollowCaptureActive(bool active,
+                                InputActivation activation = InputActivation::Activate);
     void setCaptureViewport(const QRectF& viewport, QScreen* screen = nullptr);
     [[nodiscard]] QRectF captureViewport() const;
     [[nodiscard]] bool canRestoreRecordingRegion() const;
@@ -60,6 +61,8 @@ class ScreenRecordingAreaWindow final : public QWidget {
     // Focus the effective input owner; pass-through and blocked areas cannot activate.
     bool activateInput();
     void setDrawingBlocked(bool blocked);
+    void setAudioOnly(bool audioOnly);
+    [[nodiscard]] bool audioOnly() const;
     void setTrimming(bool enabled);
     void setWebcamOverlay(const QRectF& bounds, const QSize& region = {}, int size = 150,
                           const QPoint& offset = {}, const QPoint& fittedOffset = {},
@@ -86,8 +89,8 @@ class ScreenRecordingAreaWindow final : public QWidget {
     void webcamLayoutCommitted(int size, const QPoint& offset);
     void webcamOrientationRequested(int action);
     void recordingRegionChanged(const QRect& region);
+    void selectionLayoutChanged();
     void captureSurfaceChanged();
-    void followPointerMoved(const QPoint& position);
     void regionInteractionStarted();
     void regionInteractionFinished();
     void closeRequested();
@@ -111,8 +114,11 @@ class ScreenRecordingAreaWindow final : public QWidget {
   private:
     friend class ScreenRecordingAreaWindowTestAccess;
 
-    void applyInputMode();
+    void applyInputMode(InputActivation activation = InputActivation::Activate);
     void placeRecordingRegion(const QRect& region, bool restoreFromFollow = false);
+    void placeViewport(const QRectF& viewport, QScreen* screen, bool selectScreen);
+    [[nodiscard]] QRect viewportClientGeometry() const;
+    [[nodiscard]] QRectF localViewport(const QRectF& viewport, const QRect& nativeClient) const;
     void layoutCaptureViewport();
     void synchronizeCaptureViewport();
     void beginRegionDrag(const QPoint& pointer, Qt::Edges edges);
@@ -127,7 +133,7 @@ class ScreenRecordingAreaWindow final : public QWidget {
     [[nodiscard]] Qt::Edges resizeEdgesAt(const QPointF& position) const;
     void cancelRegionInteraction();
     void finishRegionInteraction();
-    void synchronizeWindowGeometry();
+    void synchronizeWindowGeometry(const QEvent* geometryEvent = nullptr);
     void scheduleGeometrySynchronization();
     void layoutSelection();
     void layoutCountdownOverlay();
@@ -141,17 +147,17 @@ class ScreenRecordingAreaWindow final : public QWidget {
     QRect m_recordingRegion;
     QRectF m_captureViewport;
     QPointer<QScreen> m_captureScreen;
-    QRectF m_captureLogicalRegion;
-    QRect m_captureWindowGeometry;
-    qreal m_captureScale = 1.0;
+    QRectF m_logicalViewport;
+    QRect m_viewportWindowGeometry;
+    qreal m_viewportScale = 1.0;
     bool m_followCaptureActive = false;
-    bool m_followPointerTracking = false;
     qreal m_paddingWidth = 0.0;
     ScreenshotToolPalette::RecordingState m_state = ScreenshotToolPalette::RecordingState::Idle;
     InputMode m_inputMode = InputMode::PassThrough;
     bool m_drawingBlocked = false;
     bool m_windowBlocked = false;
     bool m_trimming = false;
+    bool m_audioOnly = false;
     QImage m_previewFrame;
     Qt::MouseButton m_gestureButton = Qt::NoButton;
     bool m_cancellingRegionInteraction = false;

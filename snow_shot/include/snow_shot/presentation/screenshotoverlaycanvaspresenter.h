@@ -1,7 +1,7 @@
 #ifndef SNOW_SHOT_PRESENTATION_SCREENSHOTOVERLAYCANVASPRESENTER_H
 #define SNOW_SHOT_PRESENTATION_SCREENSHOTOVERLAYCANVASPRESENTER_H
 
-#include "snow_draw_engine_qt/snow_canvas_types.h"
+#include "snow_draw_qt/snow_canvas_types.h"
 #include "snow_shot/presentation/screenshotselectioneffectgeometry.h"
 #include "snow_shot/presentation/screenshotselectiongeometry.h"
 #include "snow_shot/presentation/screenshottypes.h"
@@ -57,7 +57,8 @@ class ScreenshotOverlayCanvasPresenter final {
     void setCanvasTool(const ScreenshotDisplaySession& displaySession, SnowCanvasTool tool) const;
     void refreshCanvasCreationStyles(const ScreenshotDisplaySession& displaySession,
                                      const SnowCanvasStyleDefaults& defaults) const;
-    [[nodiscard]] bool resetEditingState(const ScreenshotDisplaySession& displaySession) const;
+    [[nodiscard]] bool resetEditingState(const ScreenshotDisplaySession& displaySession,
+                                         bool preserveTool) const;
     [[nodiscard]] bool tryCurrentRectangleStyle(const ScreenshotDisplaySession& displaySession,
                                                 SnowCanvasShapeStyle* outStyle) const;
     [[nodiscard]] SnowCanvasShapeStyle

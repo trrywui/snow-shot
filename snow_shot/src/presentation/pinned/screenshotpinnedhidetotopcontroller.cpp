@@ -3,6 +3,9 @@
 #include "screenshotpinnedopacity.h"
 #include "screenshotpinnedpointerpresence.h"
 #include "pinnedwindowplatform.h"
+#ifdef Q_OS_MACOS
+#include "snow_shot/platform/screenshotnative.h"
+#endif
 
 #include "snow_shot/presentation/screenshotgeometry.h"
 #include "theme/theme_color_utils.h"
@@ -36,6 +39,9 @@ class Handle final : public QWidget {
                                Qt::WindowDoesNotAcceptFocus),
           m_owner(owner), m_controller(controller) {
         setObjectName(QStringLiteral("screenshotPinnedHideToTopHandle"));
+#ifdef Q_OS_MACOS
+        snow_shot::platform::configureControlledWindowGeometry(this);
+#endif
         setAttribute(Qt::WA_ShowWithoutActivating);
         setAttribute(Qt::WA_TranslucentBackground);
         setFocusPolicy(Qt::NoFocus);
@@ -262,14 +268,14 @@ void ScreenshotPinnedHideToTopController::setAccentIndex(int index) {
 
 QColor ScreenshotPinnedHideToTopController::handleColor() const {
     const auto resolved = adqt::theme::ThemeManager::instance().resolve(m_owner);
-    const auto& accents = resolved.theme.accents;
+    const auto& accents = resolved.values;
     const QColor colors[] = {accents.blue,    accents.purple,  accents.cyan,     accents.green,
                              accents.magenta, accents.pink,    accents.red,      accents.orange,
                              accents.yellow,  accents.volcano, accents.geekblue, accents.gold,
                              accents.lime};
     const auto palette = adqt::theme::generateMappedPalette(
         colors[qBound(0, m_accentIndex, 12)],
-        resolved.theme.scheme == adqt::theme::ThemeScheme::Dark, resolved.values.colorBgContainer);
+        resolved.values.scheme == adqt::theme::ThemeScheme::Dark, resolved.values.colorBgContainer);
     return palette.value(4, colors[qBound(0, m_accentIndex, 12)]);
 }
 
@@ -394,8 +400,10 @@ void ScreenshotPinnedHideToTopController::exit(bool cancelEntry) {
 }
 
 void ScreenshotPinnedHideToTopController::shutdown() {
-    m_pointerPresence->reset();
+    if (m_shutdown)
+        return;
     m_shutdown = true;
+    m_pointerPresence->reset();
     m_animation.stop();
     m_restoring = false;
     m_suppressed = true;

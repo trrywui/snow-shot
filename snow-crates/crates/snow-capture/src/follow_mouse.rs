@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender};
 use snow_cursor::{CursorProjector, CursorSampler, CursorShape, CursorSnapshot, CursorTargetInfo};
 use snow_d3d11::{Rect, SharedDevice, TexturePool, VideoLayer};
-use snow_media::follow_mouse::{FollowMouseMotion, FollowMouseOptions};
+use snow_media::follow_mouse::{FollowMouseMotion, FollowSample, FollowViewport};
 use snow_media::geometry::{DesktopRect, DesktopSpace, DesktopTransform, PixelSize};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -17,6 +17,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use crate::backend::CaptureBackendKind;
 use crate::convert::SurfaceConversionOptions;
 use crate::error::{CaptureError, CaptureResult};
+use crate::first_frame::{Acquisition, FirstFrameDeadline};
 use crate::frame::{Frame, FrameMetadata};
 use crate::gpu::{GpuCaptureSession, GpuCapturedFrame, PreparedMonitor};
 use crate::monitor::MonitorKey;
@@ -45,6 +46,7 @@ fn source_geometry_changed(error: &CaptureError) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Monitor {
+    display_id: u64,
     key: MonitorKey,
     bounds: CaptureRegion,
     topology: u64,
@@ -53,6 +55,7 @@ struct Monitor {
 impl Monitor {
     fn from_geometry(monitor: &MonitorGeometry, topology: u64) -> Self {
         Self {
+            display_id: monitor.monitor.raw_handle() as u64,
             key: monitor.monitor.key(),
             bounds: CaptureRegion {
                 x: monitor.x,
@@ -63,6 +66,19 @@ impl Monitor {
             topology,
         }
     }
+    fn initial_crop(
+        self,
+        viewport: FollowViewport,
+        nominal: CaptureRegion,
+        x: i32,
+        y: i32,
+    ) -> CaptureRegion {
+        match viewport {
+            FollowViewport::Region(_) => crop(nominal, self.bounds, x, y),
+            FollowViewport::FullDisplay => self.bounds,
+        }
+    }
+
     fn contains(&self, x: i32, y: i32) -> bool {
         i64::from(x) >= i64::from(self.bounds.x)
             && i64::from(y) >= i64::from(self.bounds.y)
@@ -97,6 +113,12 @@ fn crop(nominal: CaptureRegion, bounds: CaptureRegion, x: i32, y: i32) -> Captur
         width: width as u32,
         height: height as u32,
     }
+}
+
+#[derive(Clone, Copy)]
+struct FollowView {
+    region: CaptureRegion,
+    sample: FollowSample,
 }
 
 fn desktop_rect(region: CaptureRegion) -> DesktopRect {
@@ -271,7 +293,7 @@ pub(crate) struct Settings {
     pub preferred: CaptureBackendKind,
     pub options: CaptureOptions,
     pub config: CaptureStreamConfig,
-    pub motion: FollowMouseOptions,
+    pub viewport: FollowViewport,
     pub gpu: bool,
     pub recycled: Option<Receiver<Frame>>,
 }
@@ -495,6 +517,7 @@ impl SourceWorker {
         settings: Settings,
         monitor: Monitor,
         output: Option<SharedDevice>,
+        deadline: Option<FirstFrameDeadline>,
     ) -> CaptureResult<Self> {
         let control = Arc::new(SourceControl::new(settings.config.target_fps));
         let (send, frames) = crossbeam_channel::bounded(SOURCE_DEPTH);
@@ -504,8 +527,15 @@ impl SourceWorker {
             .name("snow-follow-source".into())
             .spawn(move || {
                 snow_core::qos::apply_current_thread();
-                let result =
-                    source_loop(&settings, monitor, output, &worker_control, &send, &discard);
+                let result = source_loop(
+                    &settings,
+                    monitor,
+                    output,
+                    &worker_control,
+                    &send,
+                    &discard,
+                    deadline,
+                );
                 if let Err(error) = result {
                     let _ = discard.try_recv();
                     let _ = send.try_send(Err(error));
@@ -527,6 +557,14 @@ impl SourceWorker {
     }
     fn latest(&self) -> Option<CaptureResult<FollowFrame>> {
         self.frames.try_iter().last()
+    }
+
+    fn retire(mut self) -> Option<CaptureError> {
+        self.cancel();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.latest().and_then(Result::err)
     }
 }
 impl Drop for SourceWorker {
@@ -557,17 +595,26 @@ fn prepare_initial(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            if let Some(error) = source.take().and_then(SourceWorker::retire)
+                && error.first_frame_timeout_kind().is_some()
+            {
+                return Err(error);
+            }
             return Err(CaptureError::Timeout);
         }
         let desired = discover(std::mem::take(&mut refresh))?;
         if source
             .as_ref()
             .is_some_and(|worker| Some(worker.monitor) != desired)
+            && let Some(error) = source.take().and_then(SourceWorker::retire)
+            && error.first_frame_timeout_kind().is_some()
         {
-            source.take();
+            return Err(error);
         }
+        let now = Instant::now();
         if source.is_none()
-            && Instant::now() >= retry_at
+            && now < deadline
+            && now >= retry_at
             && let Some(desired) = desired
         {
             stats
@@ -576,7 +623,9 @@ fn prepare_initial(
             stats.follow_peak_sources.fetch_max(1, Ordering::Relaxed);
             source = Some(spawn(desired)?);
         }
-        let wait = remaining.min(Duration::from_millis(10));
+        let wait = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(10));
         let Some(worker) = &source else {
             let _ = wake.recv_timeout(wait);
             continue;
@@ -585,7 +634,7 @@ fn prepare_initial(
             Ok(Ok(frame)) => {
                 // A valid frame can arrive after another display transition.
                 // Revalidate before publishing or selecting the output device.
-                if discover(false)? == Some(worker.monitor) {
+                if discover(false)? == Some(worker.monitor) && Instant::now() < deadline {
                     return Ok((source.take().unwrap(), frame));
                 }
                 source.take();
@@ -618,6 +667,7 @@ pub(crate) fn run(
     wake: &Receiver<()>,
     stats: &CaptureStreamStats,
     ready: Sender<CaptureResult<Option<SharedDevice>>>,
+    deadline: FirstFrameDeadline,
     mut publish: impl FnMut(FollowFrame),
 ) -> CaptureResult<()> {
     if settings.nominal.width == 0
@@ -628,12 +678,13 @@ pub(crate) fn run(
             "following requires nonempty geometry and positive FPS".into(),
         ));
     }
+    deadline.check()?;
     let mut discovery = Discovery::new(CaptureSystem::builder().build()?)?;
     let (mut active, first) = prepare_initial(
         stop,
         wake,
         stats,
-        Instant::now() + PREPARE_TIMEOUT,
+        deadline.expires_at(),
         |refresh| {
             if refresh {
                 discovery.invalidate();
@@ -644,10 +695,10 @@ pub(crate) fn run(
                 None
             })
         },
-        |monitor| SourceWorker::spawn(settings.clone(), monitor, None),
-    )?;
+        |monitor| SourceWorker::spawn(settings.clone(), monitor, None, Some(deadline.clone())),
+    )
+    .map_err(|error| Acquisition::new(Some(deadline.clone())).after_error(error))?;
     let output_device = first.device();
-    let _ = ready.send(Ok(output_device.clone()));
     let mut revisions = Revisions::default();
     let mut emit = |mut frame: FollowFrame, monitor: Monitor| {
         let region = frame.region();
@@ -661,7 +712,8 @@ pub(crate) fn run(
         stats.frames_captured.fetch_add(1, Ordering::Relaxed);
         publish(frame);
     };
-    emit(first, active.monitor);
+    deadline.publish(|| emit(first, active.monitor))?;
+    let _ = ready.send(Ok(output_device.clone()));
     active.control.admitted.store(true, Ordering::Release);
     let mut pending: Option<SourceWorker> = None;
     let mut retiring: Option<SourceWorker> = None;
@@ -748,7 +800,7 @@ pub(crate) fn run(
                 stats
                     .follow_prepare_requests
                     .fetch_add(1, Ordering::Relaxed);
-                match SourceWorker::spawn(settings.clone(), desired, output_device.clone()) {
+                match SourceWorker::spawn(settings.clone(), desired, output_device.clone(), None) {
                     Ok(worker) => {
                         pending = Some(worker);
                         stats.follow_peak_sources.fetch_max(2, Ordering::Relaxed);
@@ -830,10 +882,11 @@ impl NativeSource {
         backend: CaptureBackendKind,
         output: Option<SharedDevice>,
         point: &CursorSnapshot,
+        acquisition: &Acquisition,
     ) -> CaptureResult<Self> {
-        let region = crop(
+        let region = monitor.initial_crop(
+            settings.viewport,
             settings.nominal,
-            monitor.bounds,
             point.absolute_x,
             point.absolute_y,
         );
@@ -850,10 +903,17 @@ impl NativeSource {
                 CaptureTarget::Region(monitor.bounds),
                 settings.options.clone(),
             )?);
-            return Ok(Self::Filtered {
-                capture,
-                canonical: Frame::empty(),
-                upload: output.map(Upload::new),
+            let upload = output.map(Upload::new);
+            // A whole-display source already has exactly the requested filtered
+            // pixels. Hand its recycled frame straight to the consumer.
+            return Ok(if settings.viewport == FollowViewport::FullDisplay {
+                Self::Cpu { capture, upload }
+            } else {
+                Self::Filtered {
+                    capture,
+                    canonical: Frame::empty(),
+                    upload,
+                }
             });
         }
         if backend == CaptureBackendKind::Gdi {
@@ -886,6 +946,7 @@ impl NativeSource {
                     height: monitor.bounds.height,
                 },
             },
+            acquisition,
         )?);
         let cross_adapter = output
             .as_ref()
@@ -901,11 +962,13 @@ impl NativeSource {
     fn capture(
         &mut self,
         settings: &Settings,
-        region: CaptureRegion,
+        view: FollowView,
         point: CursorSnapshot,
         projector: &mut CursorProjector,
         shape: &mut Option<CursorShape>,
+        acquisition: &Acquisition,
     ) -> CaptureResult<Option<FollowFrame>> {
+        let region = view.region;
         let started = Instant::now();
         match self {
             Self::Gpu {
@@ -915,10 +978,10 @@ impl NativeSource {
                 completed,
             } => {
                 capture.set_follow_region(region)?;
-                let mut frame = capture.capture_follow()?;
+                let mut frame = capture.capture_follow(acquisition)?;
                 annotate(
                     Arc::make_mut(&mut frame.metadata),
-                    region,
+                    view,
                     point,
                     projector,
                     shape,
@@ -968,6 +1031,7 @@ impl NativeSource {
                 }
             }
             Self::Cpu { capture, upload } => {
+                capture.set_acquisition(acquisition.clone());
                 capture.set_follow_region(region);
                 let reuse = settings
                     .recycled
@@ -976,7 +1040,7 @@ impl NativeSource {
                 let mut frame = capture.capture_frame(reuse)?;
                 annotate(
                     &mut frame.metadata,
-                    region,
+                    view,
                     point,
                     projector,
                     shape,
@@ -995,6 +1059,7 @@ impl NativeSource {
                 canonical,
                 upload,
             } => {
+                capture.set_acquisition(acquisition.clone());
                 *canonical =
                     capture.capture_frame(Some(std::mem::replace(canonical, Frame::empty())))?;
                 let bounds = capture.target_info()?;
@@ -1021,7 +1086,7 @@ impl NativeSource {
                 frame.metadata = canonical.metadata().clone();
                 annotate(
                     &mut frame.metadata,
-                    region,
+                    view,
                     point,
                     projector,
                     shape,
@@ -1041,13 +1106,15 @@ impl NativeSource {
 
 fn annotate(
     metadata: &mut FrameMetadata,
-    region: CaptureRegion,
+    view: FollowView,
     point: CursorSnapshot,
     projector: &mut CursorProjector,
     shape: &mut Option<CursorShape>,
     include_cursor: bool,
     started: Instant,
 ) -> CaptureResult<()> {
+    let region = view.region;
+    metadata.follow_sample = Some(view.sample);
     let now = Instant::now();
     metadata.capture_transform = Some(
         DesktopTransform::new(
@@ -1086,6 +1153,7 @@ fn source_loop(
     control: &SourceControl,
     send: &Sender<CaptureResult<FollowFrame>>,
     discard: &Receiver<CaptureResult<FollowFrame>>,
+    startup_deadline: Option<FirstFrameDeadline>,
 ) -> CaptureResult<()> {
     let mut cursor = CursorSampler::new().map_err(CaptureError::platform)?;
     let mut projector = CursorProjector::new();
@@ -1100,19 +1168,31 @@ fn source_loop(
         }
         let point = sample_cursor(&mut cursor, settings).unwrap_or_else(|_| last_cursor.clone());
         last_cursor = point.clone();
-        let mut candidate =
-            match NativeSource::open(settings, monitor, backend, output.clone(), &point) {
-                Ok(candidate) => candidate,
-                Err(error @ (CaptureError::ResolutionChanged(..) | CaptureError::MonitorLost)) => {
-                    return Err(error);
-                }
-                Err(error) if error.allows_backend_fallback() => {
-                    last_error = error;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-        let deadline = Instant::now() + BACKEND_TIMEOUT;
+        let acquisition = Acquisition::new(startup_deadline.clone()).source(backend)?;
+        let opened = NativeSource::open(
+            settings,
+            monitor,
+            backend,
+            output.clone(),
+            &point,
+            &acquisition,
+        )
+        .map_err(|error| acquisition.after_error(error));
+        let mut candidate = match opened {
+            Ok(candidate) => candidate,
+            Err(error @ (CaptureError::ResolutionChanged(..) | CaptureError::MonitorLost)) => {
+                return Err(error);
+            }
+            Err(error) if error.allows_backend_fallback() => {
+                last_error = error;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let deadline = startup_deadline.as_ref().map_or_else(
+            || Instant::now() + BACKEND_TIMEOUT,
+            FirstFrameDeadline::expires_at,
+        );
         loop {
             if control.is_canceled() {
                 return Ok(());
@@ -1120,14 +1200,38 @@ fn source_loop(
             let point =
                 sample_cursor(&mut cursor, settings).unwrap_or_else(|_| last_cursor.clone());
             last_cursor = point.clone();
-            let region = crop(
+            let sampled_at = Instant::now();
+            let region = monitor.initial_crop(
+                settings.viewport,
                 settings.nominal,
-                monitor.bounds,
                 point.absolute_x,
                 point.absolute_y,
             );
-            match candidate.capture(settings, region, point, &mut projector, &mut shape) {
+            acquisition.check()?;
+            let view = FollowView {
+                region,
+                sample: FollowSample {
+                    sampled_at,
+                    display_id: monitor.display_id,
+                    display_bounds: desktop_rect(monitor.bounds),
+                    target: (f64::from(region.x), f64::from(region.y)),
+                },
+            };
+            let next = candidate
+                .capture(
+                    settings,
+                    view,
+                    point,
+                    &mut projector,
+                    &mut shape,
+                    &acquisition,
+                )
+                .map_err(|error| acquisition.after_error(error));
+            match next {
                 Ok(Some(frame)) => {
+                    if let Some(deadline) = &startup_deadline {
+                        deadline.check()?;
+                    }
                     let initial_region = frame.region();
                     publish_source_frame(frame, &mut unversioned_content, send, discard);
                     source = Some((candidate, initial_region));
@@ -1139,7 +1243,11 @@ fn source_loop(
                 Ok(None) | Err(CaptureError::Timeout | CaptureError::AccessLost)
                     if Instant::now() < deadline =>
                 {
-                    control.wait(Duration::from_millis(2));
+                    control.wait(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(2)),
+                    );
                 }
                 Ok(None) => {
                     last_error = CaptureError::Timeout;
@@ -1157,12 +1265,16 @@ fn source_loop(
         }
     }
     let (mut source, initial_region) = source.ok_or(last_error)?;
-    let mut motion = FollowMouseMotion::new(
-        desktop_rect(initial_region),
-        desktop_rect(monitor.bounds),
-        settings.motion,
-        Instant::now(),
-    );
+    let display_bounds = desktop_rect(monitor.bounds);
+    let mut motion = match settings.viewport {
+        FollowViewport::Region(options) => Some(FollowMouseMotion::new(
+            desktop_rect(initial_region),
+            display_bounds,
+            options,
+            Instant::now(),
+        )),
+        FollowViewport::FullDisplay => None,
+    };
     let mut cadence = AlignedCaptureCadence {
         origin: Instant::now(),
         fps: settings.config.target_fps,
@@ -1193,23 +1305,40 @@ fn source_loop(
         }
         let point = sample_cursor(&mut cursor, settings).unwrap_or_else(|_| last_cursor.clone());
         last_cursor = point.clone();
-        if pause_revision != last_pause_revision {
-            motion.restart_clock();
-            last_pause_revision = pause_revision;
-        }
         let now = Instant::now();
-        let position = (f64::from(point.absolute_x), f64::from(point.absolute_y));
-        let view = if control.admitted.load(Ordering::Acquire) {
-            motion.advance(position, now)
+        let view = if let Some(motion) = &mut motion {
+            if pause_revision != last_pause_revision {
+                motion.restart_clock();
+                last_pause_revision = pause_revision;
+            }
+            let point = (f64::from(point.absolute_x), f64::from(point.absolute_y));
+            let crop = if control.admitted.load(Ordering::Acquire) {
+                motion.advance(point, now)
+            } else {
+                motion.center(point, now)
+            };
+            FollowView {
+                region: CaptureRegion {
+                    x: crop.x as i32,
+                    y: crop.y as i32,
+                    ..initial_region
+                },
+                sample: motion.sample(monitor.display_id),
+            }
         } else {
-            motion.center(position, now)
+            FollowView {
+                region: monitor.bounds,
+                sample: FollowSample::for_display(monitor.display_id, display_bounds, now),
+            }
         };
-        let region = CaptureRegion {
-            x: view.x as i32,
-            y: view.y as i32,
-            ..initial_region
-        };
-        match source.capture(settings, region, point, &mut projector, &mut shape) {
+        match source.capture(
+            settings,
+            view,
+            point,
+            &mut projector,
+            &mut shape,
+            &Acquisition::default(),
+        ) {
             Ok(Some(frame)) => {
                 failures = 0;
                 publish_source_frame(frame, &mut unversioned_content, send, discard);
@@ -1234,12 +1363,13 @@ struct ReadbackSlot {
     observation: Option<(FrameMetadata, (u32, u32), u32)>,
 }
 struct Readback {
-    device: SharedDevice,
     slots: [ReadbackSlot; 2],
     pending: VecDeque<usize>,
     pixels: Frame,
     oriented: Frame,
     last_rotation: u32,
+    // Staging slots can outlive the capture source on a different adapter.
+    device: SharedDevice,
 }
 impl Readback {
     fn new(device: SharedDevice) -> Self {
@@ -1462,8 +1592,33 @@ mod tests {
     }
 
     #[test]
+    fn full_display_follow_uses_the_entire_cursor_monitor_at_any_pointer_position() {
+        let nominal = region(0, 0, 1920, 1080);
+        let monitor = Monitor {
+            display_id: 2,
+            key: MonitorKey {
+                adapter_luid: 0,
+                output_id: 2,
+            },
+            bounds: region(-1080, -200, 1080, 1920),
+            topology: 1,
+        };
+        for (x, y) in [(-1080, -200), (-500, 800), (-1, 1719)] {
+            assert_eq!(
+                monitor.initial_crop(FollowViewport::FullDisplay, nominal, x, y),
+                monitor.bounds
+            );
+            assert_ne!(
+                monitor.initial_crop(FollowViewport::Region(Default::default()), nominal, x, y),
+                monitor.bounds
+            );
+        }
+    }
+
+    #[test]
     fn startup_geometry_failure_reprepares_a_fitted_source_before_readiness() {
         let initial = Monitor {
+            display_id: 1,
             key: MonitorKey {
                 adapter_luid: 0,
                 output_id: 1,
@@ -1529,6 +1684,7 @@ mod tests {
     #[test]
     fn startup_recovery_respects_original_deadline_and_terminal_errors() {
         let monitor = Monitor {
+            display_id: 1,
             key: MonitorKey {
                 adapter_luid: 0,
                 output_id: 1,
@@ -1646,6 +1802,7 @@ mod tests {
     #[test]
     fn monitor_boundaries_are_half_open() {
         let monitor = Monitor {
+            display_id: 1,
             key: MonitorKey {
                 adapter_luid: 1,
                 output_id: 2,
@@ -1726,6 +1883,7 @@ mod tests {
     #[test]
     fn static_desktop_panning_revises_content_but_duplicates_keep_geometry() {
         let monitor = Monitor {
+            display_id: 1,
             key: MonitorKey {
                 adapter_luid: 0,
                 output_id: 1,
@@ -1772,6 +1930,7 @@ mod tests {
     #[test]
     fn overwritten_changed_observation_still_invalidates_the_admitted_desktop() {
         let monitor = Monitor {
+            display_id: 1,
             key: MonitorKey {
                 adapter_luid: 0,
                 output_id: 1,
@@ -1927,6 +2086,7 @@ mod tests {
     fn ready_destination_older_than_active_is_admitted_in_stream_order() {
         let start = Instant::now();
         let monitor = Monitor {
+            display_id: 1,
             key: MonitorKey {
                 adapter_luid: 0,
                 output_id: 1,
@@ -1976,6 +2136,15 @@ mod tests {
         frame.metadata.content_generation = Some(9);
         let mut projector = CursorProjector::new();
         let mut shape = None;
+        let sampled = |region: CaptureRegion, sampled_at| FollowView {
+            region,
+            sample: FollowSample {
+                sampled_at,
+                display_id: 1,
+                display_bounds: desktop_rect(region),
+                target: (f64::from(region.x), f64::from(region.y)),
+            },
+        };
         let point = |x| CursorSnapshot {
             absolute_x: x,
             absolute_y: 10,
@@ -1984,7 +2153,7 @@ mod tests {
         };
         annotate(
             &mut frame.metadata,
-            view,
+            sampled(view, Instant::now()),
             point(-20),
             &mut projector,
             &mut shape,
@@ -1998,7 +2167,7 @@ mod tests {
         fresh.is_duplicate = true;
         annotate(
             &mut fresh,
-            view,
+            sampled(view, Instant::now()),
             point(-18),
             &mut projector,
             &mut shape,
@@ -2016,9 +2185,10 @@ mod tests {
         ));
         assert_eq!(refreshed.metadata().cursor().unwrap().x, 2);
         assert!(refreshed.metadata().is_duplicate());
+        assert_eq!(refreshed.metadata().follow_sample(), fresh.follow_sample());
         annotate(
             &mut fresh,
-            region(-19, 10, 3, 1),
+            sampled(region(-19, 10, 3, 1), Instant::now()),
             point(-18),
             &mut projector,
             &mut shape,
@@ -2065,6 +2235,21 @@ mod tests {
             } else {
                 (3, 5)
             };
+            let view = desktop_rect(region(-30, 20, size.0, size.1));
+            let sample = FollowSample {
+                sampled_at: Instant::now(),
+                display_id: 3,
+                display_bounds: desktop_rect(region(-80, 0, 80, 60)),
+                target: (-35.0, 15.0),
+            };
+            let metadata = FrameMetadata {
+                capture_transform: Some(DesktopTransform::new(
+                    view,
+                    PixelSize::new(size.0, size.1)?,
+                )?),
+                follow_sample: Some(sample),
+                ..Default::default()
+            };
             let frame = GpuCapturedFrame::from_layers(
                 vec![VideoLayer {
                     texture: texture.clone(),
@@ -2079,7 +2264,7 @@ mod tests {
                     alpha: false,
                 }],
                 size,
-                FrameMetadata::default(),
+                metadata,
             )?;
             let mut download = Readback::new(source_device.clone());
             download.submit(&frame)?;
@@ -2109,6 +2294,11 @@ mod tests {
             verify.submit(&transferred)?;
             let verified = poll(&mut verify)?;
             assert_eq!(verified.as_bytes(), downloaded.as_bytes());
+            assert_eq!(verified.metadata().follow_sample(), Some(sample));
+            assert_eq!(
+                verified.metadata().capture_transform().unwrap().source,
+                view
+            );
             for y in 0..size.1 {
                 for x in 0..size.0 {
                     let (sx, sy) = match quarter_turns {

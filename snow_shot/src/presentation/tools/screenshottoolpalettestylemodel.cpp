@@ -1,4 +1,4 @@
-#include "snow_draw_engine_qt/snow_canvas_style_edit.h"
+#include "snow_draw_qt/snow_canvas_style_edit.h"
 #include "screenshottoolpalettestylemodel.h"
 
 #include "screenshottoolpalettestylepresets.h"
@@ -397,8 +397,7 @@ double ScreenshotToolPaletteRectangleStyleModel::clampedCornerRadius(double corn
 }
 
 ScreenshotToolPaletteTextStyleModel::ScreenshotToolPaletteTextStyleModel()
-    : m_fontSizeValues{style_presets::fontSizes()},
-      m_strokeWidthValues{style_presets::strokePresetWidths()} {
+    : m_fontSizeValues{style_presets::fontSizes()} {
     reset();
 }
 
@@ -432,10 +431,6 @@ void ScreenshotToolPaletteTextStyleModel::setTextStyle(const SnowCanvasTextStyle
 
 const QVector<double>& ScreenshotToolPaletteTextStyleModel::fontSizeValues() const {
     return m_fontSizeValues;
-}
-
-const QVector<double>& ScreenshotToolPaletteTextStyleModel::strokeWidthValues() const {
-    return m_strokeWidthValues;
 }
 
 QVector<QColor> ScreenshotToolPaletteTextStyleModel::colorValues() const {

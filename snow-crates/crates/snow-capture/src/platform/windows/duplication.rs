@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use snow_cursor::{CursorShape, CursorSnapshot, WindowsCrosshairNormalizer};
@@ -23,9 +23,11 @@ use windows::core::Interface;
 use crate::backend::{CaptureBackendKind, CaptureBlitRegion, CaptureMode, CaptureSampleMetadata};
 use crate::convert::{HdrFrameContext, SurfaceConversionOptions};
 use crate::error::{CaptureError, CaptureResult};
+use crate::first_frame::Acquisition;
 use crate::frame::CapturePixelFormat;
 use crate::frame::{DirtyRect, Frame};
 use crate::monitor::MonitorId;
+use crate::snapshot_diagnostics::{self as diagnostics, Stage};
 #[cfg(feature = "stage-timing")]
 use crate::timing::{StageScope, attach_stage_timings, qpc_duration_between, stage_record};
 use crate::timing::{stage_checkpoint, stage_mark, stage_record_since};
@@ -40,7 +42,7 @@ use super::gpu_tonemap::{GpuF16Converter, GpuTonemapper};
 use super::monitor::{MonitorResolver, ResolvedMonitor, hdr_to_sdr_params};
 use super::region_pipeline::{self, RegionPipelineState, RegionSlot, RegionStagingSlotAccess};
 use super::rotation;
-use super::surface::{self, StagingSampleDesc};
+use super::surface::{self, ReadbackConversion, StagingSampleDesc};
 
 #[path = "duplication_gpu.rs"]
 mod gpu;
@@ -99,24 +101,13 @@ impl Drop for AcquiredDxgiFrameGuard {
 
 const PRESENT_ATTEMPTS: usize = 15;
 const PRESENT_TIMEOUT_MS: u32 = 16;
-const STEADY_STATE_ATTEMPTS: usize = 20;
+const STEADY_STATE_BUDGET_MS: u32 = 2_000;
 const STEADY_STATE_TIMEOUT_MS: u32 = 100;
+const STREAM_TIMEOUT_MS: u32 = 20;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AcquireRetryPolicy {
-    attempts: usize,
-    timeout_ms: u32,
-    require_present_time: bool,
-}
-
-const SNAPSHOT_ACQUISITION_POLICY: AcquireRetryPolicy = AcquireRetryPolicy {
-    attempts: 3,
-    timeout_ms: 16,
-    // The first frame after DuplicateOutput may be an initialization or
-    // pointer-only frame with an empty desktop texture. Never publish it as a
-    // screenshot; a timeout here lets the automatic backend fall back to WGC.
-    require_present_time: true,
-};
+#[cfg(test)]
+const TEST_POLL_BUDGET: Duration = Duration::from_millis(48);
+const SNAPSHOT_POLL_INTERVAL: Duration = Duration::from_millis(16);
 const DXGI_DIRTY_COPY_MAX_RECTS: usize = 192;
 const DXGI_DIRTY_COPY_MAX_AREA_PERCENT: u64 = 70;
 const DXGI_DIRTY_GPU_COPY_MAX_RECTS: usize = 64;
@@ -124,7 +115,9 @@ const DXGI_DIRTY_GPU_COPY_MAX_AREA_PERCENT: u64 = 45;
 const DXGI_DIRTY_GPU_COPY_LOW_LATENCY_MAX_RECTS: usize = 8;
 const DXGI_DIRTY_GPU_COPY_LOW_LATENCY_MAX_AREA_PERCENT: u64 = 18;
 const DXGI_WINDOW_LOW_LATENCY_MAX_PIXELS_DEFAULT: u64 = 1_048_576;
-const DXGI_REGION_STAGING_SLOTS: usize = 3;
+// Regional capture submits one copy while the previous slot is mapped and
+// unmapped synchronously. These are the only two slots in use at once.
+const DXGI_REGION_STAGING_SLOTS: usize = 2;
 const DXGI_REGION_DIRTY_TRACK_MAX_RECTS: usize = DXGI_DIRTY_COPY_MAX_RECTS + 1;
 const DXGI_REGION_MOVE_TRACK_MAX_RECTS: usize = DXGI_REGION_DIRTY_TRACK_MAX_RECTS;
 const DXGI_SCREENSHOT_MOVE_RECONSTRUCT_MAX_METADATA_BYTES: usize = DXGI_DIRTY_COPY_MAX_RECTS
@@ -933,13 +926,18 @@ fn can_use_region_dirty_reconstruct(
 }
 
 fn create_duplication(
+    acquisition: &Acquisition,
     output: &IDXGIOutput,
     device: &ID3D11Device,
 ) -> CaptureResult<IDXGIOutputDuplication> {
     if let Ok(output5) = output.cast::<IDXGIOutput5>() {
         let formats = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];
-        if let Ok(duplication) = unsafe { output5.DuplicateOutput1(device, 0, &formats) } {
-            return Ok(duplication);
+        match acquisition.blocking_call(|| {
+            unsafe { output5.DuplicateOutput1(device, 0, &formats) }.map_err(CaptureError::platform)
+        }) {
+            Ok(duplication) => return Ok(duplication),
+            Err(error) if error.allows_backend_fallback() => {}
+            Err(error) => return Err(error),
         }
     }
 
@@ -947,9 +945,11 @@ fn create_duplication(
         .cast()
         .context("failed to query IDXGIOutput1")
         .map_err(CaptureError::platform)?;
-    unsafe { output1.DuplicateOutput(device) }
-        .context("DuplicateOutput failed")
-        .map_err(CaptureError::platform)
+    acquisition.blocking_call(|| {
+        unsafe { output1.DuplicateOutput(device) }
+            .context("DuplicateOutput failed")
+            .map_err(CaptureError::platform)
+    })
 }
 
 #[cfg(test)]
@@ -1047,9 +1047,13 @@ fn try_acquire_frame(
     stage_record_since("dxgi.sys.acquire_next_frame", sys_acquire_begin);
     if let Err(error) = acquired {
         if error.code() == DXGI_ERROR_WAIT_TIMEOUT {
+            if require_present_time {
+                diagnostics::note_hresult(error.code());
+            }
             return Ok(TryAcquireResult::Retry);
         }
         if error.code() == DXGI_ERROR_ACCESS_LOST {
+            diagnostics::note_hresult(error.code());
             return Ok(TryAcquireResult::AccessLost);
         }
         return Err(CaptureError::platform(
@@ -1057,11 +1061,13 @@ fn try_acquire_frame(
         ));
     }
 
-    let frame_guard = AcquiredDxgiFrameGuard::new(duplication);
-
-    if require_present_time && info.LastPresentTime == 0 {
+    let Some(frame_guard) = retain_presented_frame(
+        require_present_time,
+        info.LastPresentTime,
+        AcquiredDxgiFrameGuard::new(duplication),
+    ) else {
         return Ok(TryAcquireResult::Retry);
-    }
+    };
 
     let Some(resource) = resource else {
         return Ok(TryAcquireResult::Retry);
@@ -1074,85 +1080,96 @@ fn try_acquire_frame(
     Ok(TryAcquireResult::Ok(texture, info, frame_guard))
 }
 
-fn acquire_with_retries(
-    duplication: &IDXGIOutputDuplication,
-    attempts: usize,
-    timeout_ms: u32,
+fn retain_presented_frame<T>(
     require_present_time: bool,
-) -> CaptureResult<Option<AcquireResult>> {
-    acquire_with_retries_using(
-        attempts,
-        timeout_ms,
-        require_present_time,
-        &mut |timeout, require| try_acquire_frame(duplication, timeout, require),
-    )
-}
-
-fn acquire_with_retries_using(
-    attempts: usize,
-    timeout_ms: u32,
-    require_present_time: bool,
-    acquire: &mut impl FnMut(u32, bool) -> CaptureResult<TryAcquireResult>,
-) -> CaptureResult<Option<AcquireResult>> {
-    for _ in 0..attempts {
-        match acquire(timeout_ms, require_present_time)? {
-            TryAcquireResult::Ok(texture, info, frame_guard) => {
-                return Ok(Some(AcquireResult::Ok(texture, info, frame_guard)));
-            }
-            TryAcquireResult::AccessLost => return Ok(Some(AcquireResult::AccessLost)),
-            TryAcquireResult::Retry => {}
-        }
+    last_present_time: i64,
+    guard: T,
+) -> Option<T> {
+    if require_present_time && last_present_time == 0 {
+        return None;
     }
-    Ok(None)
-}
-
-fn acquire_frame(
-    duplication: &IDXGIOutputDuplication,
-    require_present_time: bool,
-) -> CaptureResult<AcquireResult> {
-    acquire_continuous_frame_using(require_present_time, |timeout, require| {
-        try_acquire_frame(duplication, timeout, require)
-    })
+    Some(guard)
 }
 
 fn acquire_continuous_frame_using(
+    source: &Acquisition,
     require_present_time: bool,
     mut acquire: impl FnMut(u32, bool) -> CaptureResult<TryAcquireResult>,
 ) -> CaptureResult<AcquireResult> {
-    if require_present_time {
-        if let Some(result) =
-            acquire_with_retries_using(PRESENT_ATTEMPTS, PRESENT_TIMEOUT_MS, true, &mut acquire)?
-        {
-            return Ok(result);
+    // Pointer-only initialization cannot establish a baseline. A quiet desktop
+    // may still need the entire fallback budget until the stream is stopped.
+    let stop = source.stream_stop();
+    let (attempts, timeout) = if require_present_time {
+        (PRESENT_ATTEMPTS, PRESENT_TIMEOUT_MS)
+    } else {
+        // AcquireNextFrame cannot be interrupted. Limit the wait for an
+        // individual attempt only when a stream can request shutdown.
+        let timeout = if stop.is_some() {
+            STREAM_TIMEOUT_MS
+        } else {
+            STEADY_STATE_TIMEOUT_MS
+        };
+        ((STEADY_STATE_BUDGET_MS / timeout) as usize, timeout)
+    };
+    for _ in 0..attempts {
+        match acquire(timeout, require_present_time)? {
+            TryAcquireResult::Ok(texture, info, guard) => {
+                return Ok(AcquireResult::Ok(texture, info, guard));
+            }
+            TryAcquireResult::AccessLost => return Ok(AcquireResult::AccessLost),
+            TryAcquireResult::Retry if stop.is_some_and(|token| token.is_canceled()) => {
+                return Err(CaptureError::Canceled);
+            }
+            TryAcquireResult::Retry => {}
         }
-
-        // A pointer-only initialization texture is not a valid baseline. Auto
-        // can switch backends when no presented frame arrives within the budget.
-        return Err(CaptureError::Timeout);
-    }
-
-    if let Some(result) = acquire_with_retries_using(
-        STEADY_STATE_ATTEMPTS,
-        STEADY_STATE_TIMEOUT_MS,
-        false,
-        &mut acquire,
-    )? {
-        return Ok(result);
     }
     Err(CaptureError::Timeout)
 }
 
-fn acquire_snapshot_frame(duplication: &IDXGIOutputDuplication) -> CaptureResult<AcquireResult> {
-    let policy = SNAPSHOT_ACQUISITION_POLICY;
-    if let Some(result) = acquire_with_retries(
-        duplication,
-        policy.attempts,
-        policy.timeout_ms,
-        policy.require_present_time,
-    )? {
-        return Ok(result);
+fn acquire_first_desktop_frame(
+    acquisition: &Acquisition,
+    duplication: &IDXGIOutputDuplication,
+    deadline: Instant,
+) -> CaptureResult<AcquireResult> {
+    diagnostics::set_stage(Stage::FirstFrame);
+    poll_until_desktop_frame(deadline, Instant::now, |timeout| {
+        acquisition.check()?;
+        match try_acquire_frame(duplication, timeout, true)? {
+            TryAcquireResult::Ok(texture, info, guard) => {
+                Ok(Some(AcquireResult::Ok(texture, info, guard)))
+            }
+            TryAcquireResult::AccessLost => Ok(Some(AcquireResult::AccessLost)),
+            TryAcquireResult::Retry => Ok(None),
+        }
+    })
+}
+
+fn poll_until_desktop_frame<T>(
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+    mut poll: impl FnMut(u32) -> CaptureResult<Option<T>>,
+) -> CaptureResult<T> {
+    let mut observed_at = now();
+    loop {
+        let remaining = deadline.saturating_duration_since(observed_at);
+        if remaining.is_zero() {
+            return Err(CaptureError::Timeout);
+        }
+        // DXGI takes whole milliseconds. A final zero-wait poll stays within
+        // a fractional millisecond of remaining budget.
+        let timeout_ms = remaining.min(SNAPSHOT_POLL_INTERVAL).as_millis() as u32;
+        let result = poll(timeout_ms);
+        observed_at = now();
+        if observed_at >= deadline {
+            if let Err(error) = &result {
+                diagnostics::note_error_hresult(error);
+            }
+            return Err(CaptureError::Timeout);
+        }
+        if let Some(frame) = result? {
+            return Ok(frame);
+        }
     }
-    Err(CaptureError::Timeout)
 }
 
 fn with_monitor_context<T>(
@@ -1160,14 +1177,17 @@ fn with_monitor_context<T>(
     monitor: &MonitorId,
     action: &'static str,
 ) -> CaptureResult<T> {
-    result.map_err(|error| match error {
-        CaptureError::Platform(inner) => {
-            CaptureError::platform(anyhow::anyhow!("{inner:#}").context(format!(
-                "failed to {action} capturer for {}",
-                monitor.name()
-            )))
+    result.map_err(|error| {
+        diagnostics::note_error_hresult(&error);
+        match error {
+            CaptureError::Platform(inner) => {
+                CaptureError::platform(anyhow::anyhow!("{inner:#}").context(format!(
+                    "failed to {action} capturer for {}",
+                    monitor.name()
+                )))
+            }
+            other => other,
         }
-        other => other,
     })
 }
 
@@ -1490,6 +1510,7 @@ impl StagingRing {
     /// nanoseconds of our check.
     fn read_slot_with_strategy(
         &mut self,
+        acquisition: &Acquisition,
         context: &ID3D11DeviceContext,
         slot: usize,
         desc: &D3D11_TEXTURE2D_DESC,
@@ -1555,6 +1576,7 @@ impl StagingRing {
                 total_dirty_pixels: usize::try_from(dirty_total_pixels).ok(),
             };
             match surface::map_staging_dirty_rects_to_frame(
+                acquisition,
                 context,
                 staging,
                 staging_res,
@@ -1576,6 +1598,7 @@ impl StagingRing {
                 }
                 Ok(_) | Err(_) => {
                     surface::map_staging_to_frame(
+                        acquisition,
                         context,
                         staging,
                         staging_res,
@@ -1586,6 +1609,7 @@ impl StagingRing {
                             self.output_pixel_format,
                             self.effective_screen_transform(),
                         ),
+                        ReadbackConversion::Standard,
                         "failed to map staging texture",
                     )?;
                     Ok(())
@@ -1593,6 +1617,7 @@ impl StagingRing {
             }
         } else {
             surface::map_staging_to_frame(
+                acquisition,
                 context,
                 staging,
                 staging_res,
@@ -1603,6 +1628,7 @@ impl StagingRing {
                     self.output_pixel_format,
                     self.effective_screen_transform(),
                 ),
+                ReadbackConversion::Standard,
                 "failed to map staging texture",
             )?;
             Ok(())
@@ -1620,6 +1646,7 @@ impl StagingRing {
     /// only the provided dirty rectangles.
     fn copy_and_read_with_strategy(
         &mut self,
+        acquisition: &Acquisition,
         context: &ID3D11DeviceContext,
         source: &ID3D11Texture2D,
         desc: &D3D11_TEXTURE2D_DESC,
@@ -1634,6 +1661,7 @@ impl StagingRing {
         self.copy_source_to_slot(context, source, slot, dirty_rects, use_dirty_gpu_copy)?;
         unsafe { context.Flush() };
         self.read_slot_with_strategy(
+            acquisition,
             context,
             slot,
             desc,
@@ -1653,6 +1681,7 @@ impl StagingRing {
     /// flush once, then use a blocking map without any query polling.
     fn copy_and_read_blocking(
         &mut self,
+        acquisition: &Acquisition,
         context: &ID3D11DeviceContext,
         source: &ID3D11Texture2D,
         desc: &D3D11_TEXTURE2D_DESC,
@@ -1681,6 +1710,7 @@ impl StagingRing {
         unsafe { context.Flush() };
         stage_record_since("dxgi.gpu_copy", gpu_copy_begin);
         surface::map_staging_to_frame_blocking(
+            acquisition,
             context,
             staging,
             Some(staging_res),
@@ -1914,10 +1944,9 @@ fn dxgi_frame_has_no_metadata(info: &DXGI_OUTDUPL_FRAME_INFO) -> bool {
 }
 
 struct OutputCapturer {
+    acquisition: Acquisition,
     screen_color_transform: Option<crate::color_effect::ScreenColorTransform>,
     pending_screen_color_transform: Option<crate::color_effect::PendingScreenColorTransform>,
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
     /// Active desktop-duplication access. The D3D environment stays warm,
     /// but this interface is opened lazily and dropped after one-shot work.
     duplication: Option<IDXGIOutputDuplication>,
@@ -1989,6 +2018,8 @@ struct OutputCapturer {
     /// Whether per-stage capture timings are recorded onto frame metadata.
     #[cfg(feature = "stage-timing")]
     record_stage_timings: bool,
+    // Release all output interfaces and textures before the last device owner.
+    gpu: d3d11::CaptureDevice,
 }
 
 impl OutputCapturer {
@@ -2016,23 +2047,27 @@ impl OutputCapturer {
         self.region.reset();
         self.last_present_time = 0;
     }
-    fn new(resolved: &ResolvedMonitor) -> CaptureResult<Self> {
-        let (device, context) = d3d11::create_d3d11_device_for_adapter(&resolved.adapter, true)
-            .map_err(CaptureError::platform)?;
+    fn new(resolved: &ResolvedMonitor, acquisition: &Acquisition) -> CaptureResult<Self> {
+        let gpu = d3d11::CaptureDevice::open(
+            acquisition,
+            CaptureBackendKind::DxgiDuplication,
+            resolved.key.adapter_luid,
+            &resolved.adapter,
+        )?;
         let output_desc = unsafe { resolved.output.GetDesc() }
             .context("IDXGIOutput::GetDesc failed")
             .map_err(CaptureError::platform)?;
         let hdr_to_sdr = hdr_to_sdr_params(resolved.hdr_metadata);
         Ok(Self {
             screen_color_transform: None,
+            gpu,
             pending_screen_color_transform: None,
-            device,
-            context,
             duplication: None,
             duplication_format: None,
             output_rotation: DXGI_MODE_ROTATION_IDENTITY,
             rotation_frame: None,
             rotation_region_frame: None,
+            acquisition: acquisition.clone(),
             staging_ring: StagingRing::new(),
             pending_desc: None,
             pending_hdr: None,
@@ -2094,6 +2129,9 @@ impl OutputCapturer {
     }
 
     fn open_capture_access(&mut self) -> CaptureResult<IDXGIOutputDuplication> {
+        self.acquisition.invalidate_native_frame();
+        self.acquisition.check()?;
+        diagnostics::set_stage(Stage::Initialization);
         self.reset_capture_access_state();
         let bounds = unsafe { self.output.GetDesc() }
             .context("IDXGIOutput::GetDesc failed before admission")
@@ -2103,7 +2141,7 @@ impl OutputCapturer {
             (bounds.right - bounds.left).max(0) as u32,
             (bounds.bottom - bounds.top).max(0) as u32,
         )?;
-        let duplication = create_duplication(&self.output, &self.device)?;
+        let duplication = create_duplication(&self.acquisition, &self.output, self.gpu.device())?;
         // DXGI always acquires an unrotated surface. Read the actual duplication
         // rotation on every open, including recovery after a display change.
         // https://learn.microsoft.com/windows/win32/direct3ddxgi/desktop-dup-api#rotating-the-desktop-image
@@ -2127,6 +2165,24 @@ impl OutputCapturer {
         }
         self.open_capture_access()
             .map(|duplication| (duplication, true))
+    }
+
+    fn acquire_next(
+        &self,
+        duplication: &IDXGIOutputDuplication,
+        require_presentation: bool,
+    ) -> CaptureResult<AcquireResult> {
+        let source = &self.acquisition;
+        match source.deadline() {
+            Some(deadline) => {
+                acquire_first_desktop_frame(source, duplication, deadline.expires_at())
+            }
+            None => acquire_continuous_frame_using(
+                source,
+                self.needs_presented_first_frame || require_presentation,
+                |timeout, require| try_acquire_frame(duplication, timeout, require),
+            ),
+        }
     }
 
     fn recreate_duplication(
@@ -2357,13 +2413,13 @@ impl OutputCapturer {
         if self.gpu_hdr_conversion_enabled {
             if let Some(params) = self.hdr_to_sdr {
                 if self.gpu_tonemapper.is_none() {
-                    self.gpu_tonemapper = Some(GpuTonemapper::new(&self.device)?);
+                    self.gpu_tonemapper = Some(GpuTonemapper::for_capture(&self.gpu)?);
                 }
                 if let Some(tonemapper) = self.gpu_tonemapper.as_mut() {
                     tonemapper.set_rotation(self.output_rotation);
                     let output = tonemapper.tonemap(
-                        &self.device,
-                        &self.context,
+                        self.gpu.device(),
+                        self.gpu.context(),
                         desktop_texture,
                         &src_desc,
                         params.sanitized(),
@@ -2378,12 +2434,12 @@ impl OutputCapturer {
             }
 
             if self.gpu_f16_converter.is_none() {
-                self.gpu_f16_converter = GpuF16Converter::new(&self.device).ok();
+                self.gpu_f16_converter = GpuF16Converter::for_capture(&self.gpu).ok();
             }
             if let Some(converter) = self.gpu_f16_converter.as_mut() {
                 let output = converter.convert(
-                    &self.device,
-                    &self.context,
+                    self.gpu.device(),
+                    self.gpu.context(),
                     desktop_texture,
                     &src_desc,
                     self.screen_color_transform,
@@ -2412,7 +2468,7 @@ impl OutputCapturer {
             slot.staging_key = Some(key);
         }
         region_pipeline::ensure_region_slot_texture(
-            &self.device,
+            self.gpu.device(),
             slot,
             region_desc,
             needs_recreate,
@@ -2436,7 +2492,7 @@ impl OutputCapturer {
 
         slot.staging_key = Some(key);
         let staging = surface::ensure_staging_texture(
-            &self.device,
+            self.gpu.device(),
             &mut slot.staging,
             region_desc,
             StagingSampleDesc::SingleSample,
@@ -2452,7 +2508,7 @@ impl OutputCapturer {
 
     fn maybe_flush_region_after_submit(&self, write_slot: usize, read_slot: usize) {
         region_pipeline::maybe_flush_region_after_submit(
-            &self.context,
+            self.gpu.context(),
             write_slot,
             read_slot,
             &self.region.slots[read_slot],
@@ -2462,7 +2518,7 @@ impl OutputCapturer {
 
     fn wait_for_region_slot_copy(&mut self, slot_idx: usize) {
         self.region.adaptive_spin_polls = region_pipeline::wait_for_region_slot_copy(
-            &self.context,
+            self.gpu.context(),
             &self.region.slots[slot_idx],
             self.region.adaptive_spin_polls,
             false,
@@ -2481,7 +2537,7 @@ impl OutputCapturer {
             "failed to cast region source texture to ID3D11Resource",
             |source_resource| {
                 region_pipeline::copy_region_source_to_slot(
-                    &self.context,
+                    self.gpu.context(),
                     &self.region.slots[slot_idx],
                     source_resource,
                     blit,
@@ -2569,10 +2625,18 @@ impl OutputCapturer {
             && blit.dst_y == 0
             && out.width() == source_desc.Width
             && out.height() == source_desc.Height;
+        let conversion = if self.capture_mode == CaptureMode::Continuous
+            && surface::large_recording_surface(&source_desc)
+        {
+            ReadbackConversion::ParallelOpaqueRgba
+        } else {
+            ReadbackConversion::Standard
+        };
         let map_full_slot = |out: &mut Frame| -> CaptureResult<()> {
             if write_full_slot_direct {
                 surface::map_staging_to_frame(
-                    &self.context,
+                    &self.acquisition,
+                    self.gpu.context(),
                     staging,
                     Some(staging_resource),
                     &source_desc,
@@ -2582,11 +2646,13 @@ impl OutputCapturer {
                         self.output_pixel_format,
                         self.effective_screen_transform(),
                     ),
+                    conversion,
                     "failed to map DXGI region staging texture",
                 )?;
             } else {
                 surface::map_staging_rect_to_frame(
-                    &self.context,
+                    &self.acquisition,
+                    self.gpu.context(),
                     staging,
                     Some(staging_resource),
                     &source_desc,
@@ -2611,7 +2677,8 @@ impl OutputCapturer {
             };
             let dirty_map_result = if write_full_slot_direct {
                 surface::map_staging_dirty_rects_to_frame(
-                    &self.context,
+                    &self.acquisition,
+                    self.gpu.context(),
                     staging,
                     Some(staging_resource),
                     &source_desc,
@@ -2628,7 +2695,8 @@ impl OutputCapturer {
                 )
             } else {
                 surface::map_staging_dirty_rects_to_frame_with_offset(
-                    &self.context,
+                    &self.acquisition,
+                    self.gpu.context(),
                     staging,
                     Some(staging_resource),
                     &source_desc,
@@ -2716,7 +2784,8 @@ impl OutputCapturer {
 
         if write_full_slot_direct {
             surface::map_staging_to_frame_blocking(
-                &self.context,
+                &self.acquisition,
+                self.gpu.context(),
                 staging,
                 Some(staging_resource),
                 &source_desc,
@@ -2730,7 +2799,8 @@ impl OutputCapturer {
             )?;
         } else {
             surface::map_staging_rect_to_frame_blocking(
-                &self.context,
+                &self.acquisition,
+                self.gpu.context(),
                 staging,
                 Some(staging_resource),
                 &source_desc,
@@ -2779,6 +2849,7 @@ impl OutputCapturer {
         // native history has not seen.
         self.rotation_frame = None;
         let (duplication, opened_capture_access) = self.ensure_capture_access()?;
+        diagnostics::set_stage(Stage::Capture);
         let rotation = self.output_rotation;
         if !rotation::is_rotated(rotation) {
             return self.capture_native_region_into(
@@ -2941,6 +3012,7 @@ impl OutputCapturer {
                     None
                 }
                 TryAcquireResult::Retry => {
+                    self.acquisition.acquired_native_frame()?;
                     return Ok(CaptureSampleMetadata {
                         capture_time: Some(capture_time),
                         raw_os_ticks: None,
@@ -2959,29 +3031,13 @@ impl OutputCapturer {
             if let Some((texture, info, frame_guard)) = maybe_screenshot_frame {
                 (texture, info, frame_guard)
             } else {
-                let acquired = if self.capture_mode == CaptureMode::Snapshot {
-                    acquire_snapshot_frame(&duplication)
-                } else {
-                    acquire_frame(
-                        &duplication,
-                        self.needs_presented_first_frame || single_shot_screenshot,
-                    )
-                }?;
-                match acquired {
+                match self.acquire_next(&duplication, single_shot_screenshot)? {
                     AcquireResult::Ok(texture, info, frame_guard) => (texture, info, frame_guard),
                     AcquireResult::AccessLost => {
                         duplication = self.recreate_duplication(duplication)?;
                         destination_has_history = false;
                         self.region.ensure_blit(blit);
-                        let retry = if self.capture_mode == CaptureMode::Snapshot {
-                            acquire_snapshot_frame(&duplication)
-                        } else {
-                            acquire_frame(
-                                &duplication,
-                                self.needs_presented_first_frame || single_shot_screenshot,
-                            )
-                        }?;
-                        match retry {
+                        match self.acquire_next(&duplication, single_shot_screenshot)? {
                             AcquireResult::Ok(texture, info, frame_guard) => {
                                 (texture, info, frame_guard)
                             }
@@ -2991,14 +3047,15 @@ impl OutputCapturer {
                 }
             };
 
-        if self.resolve_pending_screen_color_transform() {
-            destination_has_history = false;
-            self.region.ensure_blit(blit);
-        }
         if self.output_rotation != capture_rotation {
             // The crop was computed for the old orientation. Let the existing
             // monitor/window recovery path resolve its desktop coordinates again.
             return Err(CaptureError::AccessLost);
+        }
+        self.acquisition.acquired_native_frame()?;
+        if self.resolve_pending_screen_color_transform() {
+            destination_has_history = false;
+            self.region.ensure_blit(blit);
         }
         let source_present_time_qpc = frame_info.LastPresentTime;
         let source_is_duplicate =
@@ -3020,6 +3077,7 @@ impl OutputCapturer {
                 }
             };
 
+            diagnostics::set_stage(Stage::Conversion);
             let (effective_source, effective_desc, effective_hdr) =
                 self.effective_source(&desktop_texture, src_desc)?;
 
@@ -3051,6 +3109,7 @@ impl OutputCapturer {
 
             if single_shot_screenshot {
                 let write_slot = 0usize;
+                diagnostics::set_stage(Stage::Readback);
                 self.ensure_region_screenshot_slot(write_slot, &region_desc)?;
                 {
                     let slot = &mut self.region.slots[write_slot];
@@ -3070,7 +3129,7 @@ impl OutputCapturer {
                 }
 
                 self.copy_region_source_to_slot(write_slot, &effective_source, blit, false)?;
-                unsafe { self.context.Flush() };
+                unsafe { self.gpu.context().Flush() };
                 let sample =
                     self.read_region_slot_into_output_blocking(write_slot, destination, blit)?;
                 self.region.pending_slot = None;
@@ -3394,6 +3453,7 @@ impl OutputCapturer {
                         None
                     }
                     TryAcquireResult::Retry => {
+                        self.acquisition.acquired_native_frame()?;
                         let previous_present_time_qpc = frame
                             .metadata
                             .stream_timestamp
@@ -3425,28 +3485,12 @@ impl OutputCapturer {
             if let Some((texture, info, frame_guard)) = maybe_screenshot_frame {
                 (texture, info, frame_guard)
             } else {
-                let acquired = if self.capture_mode == CaptureMode::Snapshot {
-                    acquire_snapshot_frame(&duplication)
-                } else {
-                    acquire_frame(
-                        &duplication,
-                        self.needs_presented_first_frame || single_shot_screenshot,
-                    )
-                }?;
-                match acquired {
+                match self.acquire_next(&duplication, single_shot_screenshot)? {
                     AcquireResult::Ok(texture, info, frame_guard) => (texture, info, frame_guard),
                     AcquireResult::AccessLost => {
                         duplication = self.recreate_duplication(duplication)?;
                         has_frame_history = false;
-                        let retry = if self.capture_mode == CaptureMode::Snapshot {
-                            acquire_snapshot_frame(&duplication)
-                        } else {
-                            acquire_frame(
-                                &duplication,
-                                self.needs_presented_first_frame || single_shot_screenshot,
-                            )
-                        }?;
-                        match retry {
+                        match self.acquire_next(&duplication, single_shot_screenshot)? {
                             AcquireResult::Ok(texture, info, frame_guard) => {
                                 (texture, info, frame_guard)
                             }
@@ -3456,6 +3500,7 @@ impl OutputCapturer {
                 }
             };
 
+        self.acquisition.acquired_native_frame()?;
         if self.resolve_pending_screen_color_transform() {
             has_frame_history = false;
         }
@@ -3516,6 +3561,7 @@ impl OutputCapturer {
         };
         stage_mark("dxgi.frame_metadata");
 
+        diagnostics::set_stage(Stage::Conversion);
         let (effective_source, effective_desc, effective_hdr) =
             self.effective_source(&desktop_texture, src_desc)?;
         let gpu_rotation = self.gpu_rotation();
@@ -3702,7 +3748,7 @@ impl OutputCapturer {
                     self.monitor_low_latency_dirty_gpu_active = true;
 
                     self.staging_ring
-                        .ensure_slots(&self.device, &effective_desc, 1)?;
+                        .ensure_slots(self.gpu.device(), &effective_desc, 1)?;
                     let desc_key = (
                         effective_desc.Width,
                         effective_desc.Height,
@@ -3722,7 +3768,8 @@ impl OutputCapturer {
                             && !normalized_dirty_rects.is_empty()
                             && current_dirty_strategy.cpu;
                         self.staging_ring.copy_and_read_with_strategy(
-                            &self.context,
+                            &self.acquisition,
+                            self.gpu.context(),
                             &effective_source,
                             &effective_desc,
                             &mut frame,
@@ -3749,8 +3796,11 @@ impl OutputCapturer {
                         self.staging_ring.reset_pipeline();
                     }
 
-                    self.staging_ring
-                        .ensure_slots(&self.device, &effective_desc, STAGING_SLOTS)?;
+                    self.staging_ring.ensure_slots(
+                        self.gpu.device(),
+                        &effective_desc,
+                        STAGING_SLOTS,
+                    )?;
                     let pending_slot_compatible = self.pending_desc.as_ref().is_some_and(|desc| {
                         desc.Width == effective_desc.Width
                             && desc.Height == effective_desc.Height
@@ -3786,7 +3836,7 @@ impl OutputCapturer {
                     } else {
                         let submitted_read_slot = self
                             .staging_ring
-                            .submit_copy(&self.context, &effective_source)?;
+                            .submit_copy(self.gpu.context(), &effective_source)?;
                         if let (Some(slot), Some(prev_desc)) =
                             (submitted_read_slot, self.pending_desc.as_ref())
                         {
@@ -3816,7 +3866,8 @@ impl OutputCapturer {
                         && !read_dirty_rects.is_empty()
                         && read_dirty_cpu_copy_preferred;
                     self.staging_ring.read_slot_with_strategy(
-                        &self.context,
+                        &self.acquisition,
+                        self.gpu.context(),
                         read_slot,
                         &read_desc,
                         &mut frame,
@@ -3851,6 +3902,7 @@ impl OutputCapturer {
                 }
             } else {
                 // Screenshot mode avoids recording-only buffering.
+                diagnostics::set_stage(Stage::Readback);
                 self.pending_desc = None;
                 self.pending_hdr = None;
                 self.pending_is_duplicate = false;
@@ -3866,9 +3918,10 @@ impl OutputCapturer {
                         self.staging_ring.reset_pipeline();
                     } else {
                         self.staging_ring
-                            .ensure_screenshot_slot(&self.device, &effective_desc)?;
+                            .ensure_screenshot_slot(self.gpu.device(), &effective_desc)?;
                         self.staging_ring.copy_and_read_with_strategy(
-                            &self.context,
+                            &self.acquisition,
+                            self.gpu.context(),
                             &effective_source,
                             &effective_desc,
                             &mut frame,
@@ -3881,9 +3934,10 @@ impl OutputCapturer {
                     }
                 } else {
                     self.staging_ring
-                        .ensure_screenshot_slot(&self.device, &effective_desc)?;
+                        .ensure_screenshot_slot(self.gpu.device(), &effective_desc)?;
                     self.staging_ring.copy_and_read_blocking(
-                        &self.context,
+                        &self.acquisition,
+                        self.gpu.context(),
                         &effective_source,
                         &effective_desc,
                         &mut frame,
@@ -3921,6 +3975,7 @@ impl OutputCapturer {
 }
 
 pub(crate) struct WindowsMonitorCapturer {
+    acquisition: Acquisition,
     screen_color_transform: Option<crate::color_effect::ScreenColorTransform>,
     pending_screen_color_transform: Option<crate::color_effect::PendingScreenColorTransform>,
     monitor: MonitorId,
@@ -3947,6 +4002,7 @@ impl WindowsMonitorCapturer {
         let com = super::com::CoInitGuard::init_multithreaded().map_err(CaptureError::platform)?;
         resolver.resolve_monitor(monitor)?;
         Ok(Self {
+            acquisition: Acquisition::default(),
             screen_color_transform: None,
             pending_screen_color_transform: None,
             monitor: monitor.clone(),
@@ -3963,12 +4019,18 @@ impl WindowsMonitorCapturer {
     }
 
     fn reinitialize_output(&mut self, action: &'static str) -> CaptureResult<()> {
+        self.acquisition.invalidate_native_frame();
+        self.acquisition.check()?;
+        diagnostics::set_stage(Stage::Initialization);
         if let Some(mut output) = self.output.take() {
             output.release_capture_access();
         }
         let resolved = self.resolver.resolve_monitor(&self.monitor)?;
-        let mut output =
-            with_monitor_context(OutputCapturer::new(&resolved), &self.monitor, action)?;
+        let mut output = with_monitor_context(
+            OutputCapturer::new(&resolved, &self.acquisition),
+            &self.monitor,
+            action,
+        )?;
         output.set_capture_mode(self.capture_mode);
         output.output_pixel_format = self.output_pixel_format;
         output.staging_ring.output_pixel_format = self.output_pixel_format;
@@ -3997,6 +4059,13 @@ impl WindowsMonitorCapturer {
 }
 
 impl crate::backend::MonitorCapturer for WindowsMonitorCapturer {
+    fn set_acquisition(&mut self, acquisition: Acquisition) {
+        if let Some(output) = &mut self.output {
+            output.acquisition = acquisition.clone();
+        }
+        self.acquisition = acquisition;
+    }
+
     fn set_pending_screen_color_transform(
         &mut self,
         snapshot: Option<crate::color_effect::PendingScreenColorTransform>,
@@ -4200,6 +4269,7 @@ struct SendHmon(HMONITOR);
 unsafe impl Send for SendHmon {}
 
 pub(crate) struct WindowsDxgiWindowCapturer {
+    acquisition: Acquisition,
     screen_color_transform: Option<crate::color_effect::ScreenColorTransform>,
     pending_screen_color_transform: Option<crate::color_effect::PendingScreenColorTransform>,
     hwnd: SendHwnd,
@@ -4245,6 +4315,7 @@ impl WindowsDxgiWindowCapturer {
         let current_monitor_rect = monitor_rect(hmon)?;
 
         Ok(Self {
+            acquisition: Acquisition::default(),
             screen_color_transform: None,
             pending_screen_color_transform: None,
             hwnd: SendHwnd(hwnd),
@@ -4278,6 +4349,9 @@ impl WindowsDxgiWindowCapturer {
     /// Re-create the DXGI output capturer when the window moves to a
     /// different monitor or after access-lost recovery.
     fn reinit_for_monitor(&mut self, hmon: HMONITOR) -> CaptureResult<()> {
+        self.acquisition.invalidate_native_frame();
+        self.acquisition.check()?;
+        diagnostics::set_stage(Stage::Initialization);
         if let Some(mut output) = self.output.take() {
             output.release_capture_access();
         }
@@ -4287,11 +4361,10 @@ impl WindowsDxgiWindowCapturer {
         let hdr_tonemap_lut_enabled = self.hdr_tonemap_lut_enabled;
         #[cfg(feature = "stage-timing")]
         let record_stage_timings = self.record_stage_timings;
-        self.output = Some(OutputCapturer::new(&resolved).map_err(|error| {
-            CaptureError::BackendUnavailable(format!(
-                "failed to initialize DXGI capture for window's monitor: {error}"
-            ))
-        })?);
+        self.output = Some(
+            OutputCapturer::new(&resolved, &self.acquisition)
+                .inspect_err(diagnostics::note_error_hresult)?,
+        );
         self.output_mut().set_capture_mode(capture_mode);
         self.output_mut().output_pixel_format = self.output_pixel_format;
         self.output_mut().staging_ring.output_pixel_format = self.output_pixel_format;
@@ -4458,6 +4531,13 @@ impl WindowsDxgiWindowCapturer {
 }
 
 impl crate::backend::MonitorCapturer for WindowsDxgiWindowCapturer {
+    fn set_acquisition(&mut self, acquisition: Acquisition) {
+        if let Some(output) = &mut self.output {
+            output.acquisition = acquisition.clone();
+        }
+        self.acquisition = acquisition;
+    }
+
     fn set_pending_screen_color_transform(
         &mut self,
         snapshot: Option<crate::color_effect::PendingScreenColorTransform>,
@@ -4633,31 +4713,247 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_acquisition_is_bounded_and_requires_a_presented_frame() {
-        assert_eq!(SNAPSHOT_ACQUISITION_POLICY.attempts, 3);
-        assert_eq!(SNAPSHOT_ACQUISITION_POLICY.timeout_ms, 16);
-        const _: () = assert!(SNAPSHOT_ACQUISITION_POLICY.require_present_time);
+    fn snapshot_acquisition_releases_pointer_frames_until_the_first_desktop_frame() {
+        use std::cell::Cell;
+
+        struct Release<'a>(&'a Cell<u32>);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let released = Cell::new(0);
+        let mut polls = 0;
+        let frame = poll_until_desktop_frame(
+            start + TEST_POLL_BUDGET,
+            || clock.get(),
+            |wait_ms| {
+                assert_eq!(wait_ms, 16);
+                assert_eq!(released.get(), polls);
+                polls += 1;
+                clock.set(clock.get() + Duration::from_millis(2));
+                Ok(retain_presented_frame(
+                    true,
+                    if polls < 5 { 0 } else { 42 },
+                    Release(&released),
+                ))
+            },
+        )
+        .unwrap();
+        assert_eq!(polls, 5);
+        assert_eq!(released.get(), 4);
+        assert_eq!(clock.get() - start, Duration::from_millis(10));
+        drop(frame);
+        assert_eq!(released.get(), 5);
+    }
+
+    #[test]
+    fn snapshot_acquisition_bounds_every_wait_and_expires() {
+        use std::cell::Cell;
+
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let deadline = start + Duration::from_micros(21_500);
+        let mut waits = Vec::new();
+        let result = poll_until_desktop_frame::<()>(
+            deadline,
+            || clock.get(),
+            |wait_ms| {
+                waits.push(wait_ms);
+                let elapsed = if wait_ms == 0 {
+                    Duration::from_micros(500)
+                } else {
+                    Duration::from_millis(wait_ms.into())
+                };
+                clock.set(clock.get() + elapsed);
+                Ok(None)
+            },
+        );
+        assert_eq!(waits, [16, 5, 0]);
+        assert!(matches!(result, Err(CaptureError::Timeout)));
+        assert!(matches!(
+            poll_until_desktop_frame::<()>(deadline, || clock.get(), |_| panic!("late wait")),
+            Err(CaptureError::Timeout)
+        ));
+    }
+
+    #[test]
+    fn snapshot_acquisition_releases_a_frame_returned_after_deadline() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(1);
+        let clock = Cell::new(start);
+        let frame = Rc::new(());
+        let result = poll_until_desktop_frame(
+            deadline,
+            || clock.get(),
+            |wait_ms| {
+                assert_eq!(wait_ms, 1);
+                clock.set(deadline + Duration::from_micros(1));
+                Ok(Some(Rc::clone(&frame)))
+            },
+        );
+        assert!(matches!(result, Err(CaptureError::Timeout)));
+        assert_eq!(Rc::strong_count(&frame), 1);
+    }
+
+    #[test]
+    fn snapshot_acquisition_preserves_errors_returned_before_deadline() {
+        let now = Instant::now();
+        let result = poll_until_desktop_frame::<()>(
+            now + TEST_POLL_BUDGET,
+            || now,
+            |_| Err(CaptureError::AccessLost),
+        );
+        assert!(matches!(result, Err(CaptureError::AccessLost)));
     }
 
     #[test]
     fn continuous_startup_never_relaxes_presented_frame_requirement() {
         let mut requests = Vec::new();
-        let result = acquire_continuous_frame_using(true, |timeout, require_present| {
-            requests.push((timeout, require_present));
-            Ok(TryAcquireResult::Retry)
-        });
+        let result = acquire_continuous_frame_using(
+            &Acquisition::default(),
+            true,
+            |timeout, require_present| {
+                requests.push((timeout, require_present));
+                Ok(TryAcquireResult::Retry)
+            },
+        );
         assert!(matches!(result, Err(CaptureError::Timeout)));
         assert!(!requests.is_empty());
         assert!(requests.iter().all(|(_, require)| *require));
     }
 
     #[test]
+    fn continuous_wait_observes_stop_between_native_attempts() {
+        for require_present in [true, false] {
+            let stop = snow_core::cancellation::CancellationToken::default();
+            let source = Acquisition::streaming(&stop)
+                .source(CaptureBackendKind::DxgiDuplication)
+                .unwrap();
+            let mut attempts = 0;
+            let response =
+                acquire_continuous_frame_using(&source, require_present, |_, require| {
+                    assert_eq!(require, require_present);
+                    attempts += 1;
+                    stop.cancel();
+                    Ok(TryAcquireResult::Retry)
+                });
+            assert_eq!(attempts, 1);
+            assert!(matches!(response, Err(CaptureError::Canceled)));
+        }
+    }
+
+    #[test]
+    fn continuous_wait_keeps_steady_state_timeout_for_a_running_stream() {
+        let stop = snow_core::cancellation::CancellationToken::default();
+        let source = Acquisition::streaming(&stop);
+        for (session, step) in [
+            (&source, STREAM_TIMEOUT_MS),
+            (&Acquisition::default(), STEADY_STATE_TIMEOUT_MS),
+        ] {
+            let mut budget = 0;
+            let response = acquire_continuous_frame_using(session, false, |timeout, require| {
+                assert!(!require);
+                assert_eq!(timeout, step);
+                budget += timeout;
+                Ok(TryAcquireResult::Retry)
+            });
+            assert_eq!(budget, 2000);
+            assert!(matches!(response, Err(CaptureError::Timeout)));
+        }
+    }
+
+    #[test]
     fn continuous_steady_state_accepts_pointer_updates_and_propagates_access_loss() {
-        let result = acquire_continuous_frame_using(false, |_, require_present| {
-            assert!(!require_present);
-            Ok(TryAcquireResult::AccessLost)
-        });
+        let result =
+            acquire_continuous_frame_using(&Acquisition::default(), false, |_, require_present| {
+                assert!(!require_present);
+                Ok(TryAcquireResult::AccessLost)
+            });
         assert!(matches!(result, Ok(AcquireResult::AccessLost)));
+    }
+
+    #[test]
+    fn two_region_staging_slots_preserve_the_pending_copy() -> anyhow::Result<()> {
+        use snow_d3d11::SharedDevice;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory4};
+
+        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1()? };
+        let adapter = unsafe { factory.EnumWarpAdapter()? };
+        let device = SharedDevice::create_compute(&adapter)?;
+        let source = device.texture(4, 3, DXGI_FORMAT_R8G8B8A8_UNORM, 0)?;
+        let resource = source.raw().cast::<ID3D11Resource>()?;
+        let blit = CaptureBlitRegion {
+            src_x: 1,
+            src_y: 1,
+            width: 2,
+            height: 2,
+            dst_x: 0,
+            dst_y: 0,
+        };
+        let desc = surface::region_desc_for_blit(&source.desc(), blit);
+        let mut region = RegionPipelineState::<RegionStagingSlot, DXGI_REGION_STAGING_SLOTS>::new();
+        assert_eq!(region.slots.len(), 2);
+        let mut frame = Frame::empty();
+        let mut read = |slot: &RegionStagingSlot, expected: u8| -> anyhow::Result<()> {
+            surface::map_staging_to_frame(
+                &Acquisition::default(),
+                device.context(),
+                slot.staging.as_ref().expect("submitted region texture"),
+                slot.staging_resource.as_ref(),
+                &desc,
+                &mut frame,
+                surface_options(None, CapturePixelFormat::Rgba8, None),
+                ReadbackConversion::Standard,
+                "test DXGI region staging map",
+            )?;
+            assert_eq!(frame.as_bytes(), [expected, 53, 109, 255].repeat(4));
+            Ok(())
+        };
+        for id in 1..=6u8 {
+            let write = region.next_write_slot;
+            let pixels = [id, 53, 109, 31].repeat(12);
+            unsafe {
+                device.context().UpdateSubresource(
+                    source.raw(),
+                    0,
+                    None,
+                    pixels.as_ptr().cast(),
+                    16,
+                    0,
+                );
+            }
+            let slot = &mut region.slots[write];
+            let allocate = slot.staging.is_none();
+            region_pipeline::ensure_region_slot_texture(
+                device.device(),
+                slot,
+                &desc,
+                allocate,
+                "test DXGI region staging texture",
+            )?;
+            region_pipeline::copy_region_source_to_slot(
+                device.context(),
+                slot,
+                &resource,
+                blit,
+                false,
+            )?;
+            if let Some(pending) = region.pending_slot {
+                assert_ne!(pending, write);
+                read(&region.slots[pending], id - 1)?;
+            }
+            region.pending_slot = Some(write);
+            region.next_write_slot = (write + 1) % DXGI_REGION_STAGING_SLOTS;
+        }
+        read(&region.slots[region.pending_slot.unwrap()], 6)
     }
 
     #[test]

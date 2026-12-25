@@ -12,11 +12,21 @@ function(snow_shot_add_diagnostics_crash_tests)
         target_link_libraries(snow-shot-diagnostics-crash-tests PRIVATE snow_diagnostics_test)
         target_link_libraries(snow-shot-diagnostics-crash-tests PRIVATE snow_shot_diagnostics snow_shot_crash_bridge)
         if(APPLE)
+            target_link_libraries(snow-shot-diagnostics-crash-tests PRIVATE "-framework CoreVideo")
             set_property(TARGET snow-shot-diagnostics-crash-tests PROPERTY
                 SNOW_RUST_BUNDLE_OVERRIDE snow_diagnostics_test)
         endif()
         target_compile_definitions(snow-shot-diagnostics-crash-tests PRIVATE
             SNOW_TEST_CRASHPAD_HANDLER="${SNOW_CRASHPAD_HANDLER}")
+        if(WIN32 AND TARGET snow-shot-updater-binary)
+            target_compile_definitions(snow-shot-diagnostics-crash-tests PRIVATE
+                SNOW_TEST_UPDATER_EXECUTABLE="$<TARGET_FILE:snow-shot-updater-binary>")
+            if(NOT SNOW_RUST_RELEASE_PROFILE STREQUAL "release-fast")
+                target_compile_definitions(snow-shot-diagnostics-crash-tests PRIVATE
+                    $<$<NOT:$<CONFIG:Debug>>:SNOW_TEST_UPDATER_PANIC_DUMP>)
+            endif()
+            add_dependencies(snow-shot-diagnostics-crash-tests snow-shot-updater-binary_build)
+        endif()
         add_test(NAME snow-shot-diagnostics-crash-tests COMMAND snow-shot-diagnostics-crash-tests)
         set_tests_properties(snow-shot-diagnostics-crash-tests PROPERTIES LABELS "unit;crash" TIMEOUT 180)
         if(APPLE)
@@ -44,17 +54,14 @@ function(snow_shot_add_ocr_runtime_tests)
     )
     target_include_directories(snow-shot-ocr-recognition-service-tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
-        "${SNOW_DRAW_ENGINE_SOURCE_DIR}/include"
+        "${SNOW_DRAW_QT_SOURCE_DIR}/include"
     )
     target_compile_definitions(snow-shot-ocr-recognition-service-tests PRIVATE
         SNOW_TEST_OCR_EXECUTABLE="$<TARGET_FILE:snow_ocr_process>")
-    if(SNOW_SHOT_BUILD_BENCHMARKS AND CMAKE_BUILD_TYPE STREQUAL "Release")
-        target_compile_definitions(snow-shot-ocr-recognition-service-tests PRIVATE SNOW_TEST_OCR_PERFORMANCE=1)
-    endif()
     target_link_libraries(snow-shot-ocr-recognition-service-tests PRIVATE
         snow_shot_diagnostics
         snow_shot_storage
-        snow_draw_engine_qt_canvas
+        snow_draw_qt
         Qt6::Core
         Qt6::Gui
         Qt6::Network

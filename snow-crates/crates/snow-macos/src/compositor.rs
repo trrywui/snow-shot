@@ -13,7 +13,7 @@ use objc2_core_video::*;
 use objc2_foundation::{NSDictionary, NSNumber};
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDevice,
-    MTLPixelFormat, MTLTextureUsage,
+    MTLOrigin, MTLPixelFormat, MTLSize, MTLTextureUsage,
 };
 use snow_media::{
     ColorDescription, PixelFormat, TransferFunction,
@@ -23,9 +23,13 @@ use snow_media::{
 use std::ptr::NonNull;
 
 mod batch;
+mod nv12;
+mod recording;
 use batch::OverlayBatcher;
+pub use nv12::Nv12Writer;
+pub use recording::{RecordingCompositor, RecordingRevisions};
 
-struct MetalCopy {
+struct MetalResources {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     cache: CFRetained<CVMetalTextureCache>,
 }
@@ -53,16 +57,31 @@ pub struct RevisionedRgbaOverlay<'a> {
     pub overlay: RgbaOverlay<'a>,
 }
 
-enum Background<'a, 'b> {
-    Transient(&'a [RgbaOverlay<'b>]),
-    Cached(Option<&'a RevisionedRgbaOverlay<'b>>),
+#[derive(Clone, Copy)]
+enum Blend {
+    Over,
+    Multiply,
 }
-impl Background<'_, '_> {
-    fn overlays(&self) -> &[RgbaOverlay<'_>] {
-        match self {
-            Self::Transient(overlays) => overlays,
-            Self::Cached(Some(overlay)) => std::slice::from_ref(&overlay.overlay),
-            Self::Cached(None) => &[],
+
+struct PreparedOverlay {
+    image: Retained<CIImage>,
+    blend: Blend,
+}
+
+impl PreparedOverlay {
+    fn over(&self, base: &CIImage) -> Retained<CIImage> {
+        match self.blend {
+            Blend::Over => unsafe { self.image.imageByCompositingOverImage(base) },
+            Blend::Multiply => unsafe {
+                let parameters = NSDictionary::from_slices(
+                    &[objc2_foundation::ns_string!("inputBackgroundImage")],
+                    &[base as &AnyObject],
+                );
+                self.image.imageByApplyingFilter_withInputParameters(
+                    objc2_foundation::ns_string!("CIMultiplyBlendMode"),
+                    &parameters,
+                )
+            },
         }
     }
 }
@@ -74,9 +93,8 @@ struct CachedOverlay {
 
 pub struct Compositor {
     context: Retained<CIContext>,
-    pool: CFRetained<CVPixelBufferPool>,
-    threshold: CFRetained<CFDictionary>,
-    metal: Option<MetalCopy>,
+    pool: OutputPool,
+    metal: Option<MetalResources>,
     size: PixelSize,
     format: PixelFormat,
     color: ColorDescription,
@@ -127,18 +145,9 @@ impl Compositor {
                     },
                     kCGColorSpaceExtendedLinearSRGB,
                 ),
-                PixelFormat::P010
-                    if size.width.is_multiple_of(2) && size.height.is_multiple_of(2) =>
-                {
-                    (
-                        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
-                        ColorDescription::HDR10,
-                        kCGColorSpaceITUR_2100_PQ,
-                    )
-                }
                 _ => {
                     return Err(MacError::Unsupported(
-                        "Metal output requires BGRA8, RGBA16Float, or even-sized P010".into(),
+                        "Metal output requires BGRA8 or RGBA16Float".into(),
                     ));
                 }
             };
@@ -154,41 +163,8 @@ impl Compositor {
             } else {
                 CIContext::contextWithMTLDevice_options(&device, Some(&options))
             };
-            let metal = metal_copy(&device);
-            let attrs = CFDictionary::<CFType, CFType>::from_slices(
-                &[
-                    kCVPixelBufferWidthKey.as_ref(),
-                    kCVPixelBufferHeightKey.as_ref(),
-                    kCVPixelBufferPixelFormatTypeKey.as_ref(),
-                    kCVPixelBufferMetalCompatibilityKey.as_ref(),
-                    kCVPixelBufferIOSurfacePropertiesKey.as_ref(),
-                ],
-                &[
-                    CFNumber::new_i64(i64::from(size.width)).as_ref(),
-                    CFNumber::new_i64(i64::from(size.height)).as_ref(),
-                    CFNumber::new_i64(i64::from(fourcc)).as_ref(),
-                    CFBoolean::new(true).as_ref(),
-                    CFDictionary::<CFType, CFType>::empty().as_ref(),
-                ],
-            );
-            let mut pool = std::ptr::null_mut();
-            let status = CVPixelBufferPool::create(
-                None,
-                None,
-                Some(attrs.as_opaque()),
-                NonNull::from(&mut pool),
-            );
-            if status != 0 {
-                return Err(MacError::Unsupported(format!(
-                    "CoreVideo pool creation failed: {status}"
-                )));
-            }
-            let pool = CFRetained::from_raw(NonNull::new(pool).ok_or(MacError::Inactive)?);
-            let threshold = CFDictionary::from_slices(
-                &[kCVPixelBufferPoolAllocationThresholdKey],
-                &[&*CFNumber::new_i64(i64::from(maximum_leases))],
-            );
-            let threshold = CFRetained::retain(NonNull::from(threshold.as_opaque()));
+            let metal = metal_resources(&device);
+            let pool = OutputPool::new(size, fourcc, maximum_leases)?;
             let color_space = CGColorSpace::with_name(Some(space))
                 .ok_or_else(|| MacError::Unsupported("output color space unavailable".into()))?;
             let overlay_color_space =
@@ -196,7 +172,6 @@ impl Compositor {
             Ok(Self {
                 context,
                 pool,
-                threshold,
                 metal,
                 size,
                 format,
@@ -228,7 +203,7 @@ impl Compositor {
             ));
         }
         objc2::rc::autoreleasepool(|_| unsafe {
-            let buffer = self.allocate_output()?;
+            let buffer = self.pool.allocate()?;
             let metal = self
                 .metal
                 .as_ref()
@@ -239,10 +214,11 @@ impl Compositor {
                 &metal.cache,
                 image.native_buffer(),
                 metal_format,
+                0,
                 width,
                 height,
             )?;
-            let destination = metal_texture(&metal.cache, &buffer, metal_format, width, height)?;
+            let destination = metal_texture(&metal.cache, &buffer, metal_format, 0, width, height)?;
             let source_texture = CVMetalTextureGetTexture(&source)
                 .ok_or_else(|| MacError::Unsupported("source has no Metal texture".into()))?;
             let destination_texture = CVMetalTextureGetTexture(&destination)
@@ -254,7 +230,20 @@ impl Compositor {
             let encoder = command
                 .blitCommandEncoder()
                 .ok_or_else(|| MacError::Unsupported("Metal blit encoder unavailable".into()))?;
-            encoder.copyFromTexture_toTexture(&source_texture, &destination_texture);
+            // A whole-texture blit can copy row padding as pixels when IOSurfaces
+            // have matching extents but different strides. Copy only the texels.
+            let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+            encoder.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                &source_texture,
+                0,
+                0,
+                origin,
+                MTLSize { width, height, depth: 1 },
+                &destination_texture,
+                0,
+                0,
+                origin,
+            );
             // Discrete GPUs keep the blit in managed storage until this runs.
             // Apple silicon treats it as a no-op.
             encoder.synchronizeTexture_slice_level(&destination_texture, 0, 0);
@@ -298,7 +287,7 @@ impl Compositor {
             return Err(MacError::InvalidConfig("invalid GPU viewport".into()));
         }
         objc2::rc::autoreleasepool(|_| unsafe {
-            let buffer = self.allocate_output()?;
+            let buffer = self.pool.allocate()?;
             let source_y = (f64::from(input.height) - y - height).max(0.0);
             let sx = f64::from(self.size.width) / width;
             let sy = f64::from(self.size.height) / height;
@@ -358,11 +347,40 @@ impl Compositor {
     ) -> MacResult<PixelBuffer> {
         self.compose_impl(
             layers,
-            Background::Transient(background_overlays),
+            background_overlays,
             overlays,
             highlight,
             opaque,
             true,
+        )
+    }
+
+    fn compose_impl(
+        &mut self,
+        layers: &[Layer<'_>],
+        background: &[RgbaOverlay<'_>],
+        overlays: &[RgbaOverlay<'_>],
+        highlight: &[RgbaOverlay<'_>],
+        opaque: bool,
+        batch: bool,
+    ) -> MacResult<PixelBuffer> {
+        self.clear_cached_background_overlay();
+        self.render(
+            layers,
+            background.iter().chain(highlight).chain(overlays),
+            |renderer, bounds| {
+                let base = renderer.desktop_image(layers, opaque, bounds);
+                renderer.apply_overlays(
+                    base,
+                    [
+                        (background, Blend::Over),
+                        (highlight, Blend::Multiply),
+                        (overlays, Blend::Over),
+                    ],
+                    batch,
+                    |_, _| {},
+                )
+            },
         )
     }
 
@@ -377,14 +395,51 @@ impl Compositor {
         highlight: &[RgbaOverlay<'_>],
         opaque: bool,
     ) -> MacResult<PixelBuffer> {
-        self.compose_impl(
-            layers,
-            Background::Cached(background),
-            overlays,
-            highlight,
-            opaque,
-            true,
-        )
+        if background.is_none() {
+            self.clear_cached_background_overlay();
+        }
+        let tiles = background
+            .iter()
+            .map(|camera| &camera.overlay)
+            .chain(highlight)
+            .chain(overlays);
+        self.render(layers, tiles, |renderer, bounds| {
+            let base = renderer.desktop_image(layers, opaque, bounds);
+            let base = renderer.apply_camera(base, background);
+            renderer.apply_overlays(
+                base,
+                [(highlight, Blend::Multiply), (overlays, Blend::Over)],
+                true,
+                |_, _| {},
+            )
+        })
+    }
+
+    fn apply_camera(
+        &mut self,
+        base: Retained<CIImage>,
+        camera: Option<&RevisionedRgbaOverlay<'_>>,
+    ) -> Retained<CIImage> {
+        let Some(camera) = camera else { return base };
+        let overlay = &camera.overlay;
+        let key = (
+            camera.revision,
+            overlay.width,
+            overlay.height,
+            overlay.stride,
+        );
+        if self
+            .background_overlay
+            .as_ref()
+            .is_none_or(|cached| cached.key != key)
+        {
+            self.background_overlay = Some(CachedOverlay {
+                key,
+                image: bitmap_image(overlay, &self.overlay_color_space),
+            });
+        }
+        let image = &self.background_overlay.as_ref().unwrap().image;
+        unsafe { position_overlay(image, overlay, self.size).imageByCompositingOverImage(&base) }
     }
 
     /// Also release an invisible camera when callers can bypass composition.
@@ -392,42 +447,13 @@ impl Compositor {
         self.background_overlay = None;
     }
 
-    fn compose_impl(
-        &mut self,
+    fn desktop_image(
+        &self,
         layers: &[Layer<'_>],
-        background: Background<'_, '_>,
-        overlays: &[RgbaOverlay<'_>],
-        highlight: &[RgbaOverlay<'_>],
         opaque: bool,
-        batch_overlays: bool,
-    ) -> MacResult<PixelBuffer> {
-        if !matches!(&background, Background::Cached(Some(_))) {
-            self.clear_cached_background_overlay();
-        }
-        for overlay in background
-            .overlays()
-            .iter()
-            .chain(highlight)
-            .chain(overlays)
-        {
-            let needed = overlay.stride.checked_mul(overlay.height as usize);
-            if overlay.width == 0
-                || overlay.height == 0
-                || overlay.stride < overlay.width as usize * 4
-                || needed.is_none_or(|len| len > overlay.bytes.len())
-                || overlay.x >= self.size.width
-                || overlay.y >= self.size.height
-            {
-                return Err(MacError::InvalidConfig("invalid RGBA effect tile".into()));
-            }
-        }
-        for layer in layers {
-            validate_rect(layer.source, layer.image.size())?;
-            validate_rect(layer.destination, self.size)?;
-        }
-        objc2::rc::autoreleasepool(|_| unsafe {
-            let buffer = self.allocate_output()?;
-            let bounds = rect(0.0, 0.0, self.size.width as f64, self.size.height as f64);
+        bounds: CGRect,
+    ) -> Retained<CIImage> {
+        unsafe {
             let background_color = CIColor::colorWithRed_green_blue_alpha(
                 0.0,
                 0.0,
@@ -463,94 +489,68 @@ impl Compositor {
                 );
                 result = transformed.imageByCompositingOverImage(&result);
             }
-            let srgb = &self.overlay_color_space;
-            let background_overlays = match background {
-                Background::Transient(overlays) => overlays,
-                Background::Cached(overlay) => {
-                    if let Some(revisioned) = overlay {
-                        let overlay = &revisioned.overlay;
-                        let key = (
-                            revisioned.revision,
-                            overlay.width,
-                            overlay.height,
-                            overlay.stride,
-                        );
-                        if self
-                            .background_overlay
-                            .as_ref()
-                            .is_none_or(|cached| cached.key != key)
-                        {
-                            self.background_overlay = Some(CachedOverlay {
-                                key,
-                                image: bitmap_image(overlay, srgb),
-                            });
-                        }
-                        let positioned = position_overlay(
-                            &self.background_overlay.as_ref().unwrap().image,
-                            overlay,
-                            self.size,
-                        );
-                        result = positioned.imageByCompositingOverImage(&result);
-                    }
-                    &[]
-                }
-            };
-            for (mut group, multiply) in [
-                (background_overlays, false),
-                (highlight, true),
-                (overlays, false),
-            ] {
-                while !group.is_empty() {
-                    let (packed, count);
-                    let overlay = if batch_overlays {
-                        (packed, count) = self.overlay_batcher.prepare(group, self.size);
-                        &packed
-                    } else {
-                        count = 1;
-                        &group[0]
-                    };
-                    let image = bitmap_image(overlay, srgb);
-                    let positioned = position_overlay(&image, overlay, self.size);
-                    result = if multiply {
-                        let parameters = objc2_foundation::NSDictionary::from_slices(
-                            &[objc2_foundation::ns_string!("inputBackgroundImage")],
-                            &[&*result as &objc2::runtime::AnyObject],
-                        );
-                        positioned.imageByApplyingFilter_withInputParameters(
-                            objc2_foundation::ns_string!("CIMultiplyBlendMode"),
-                            &parameters,
-                        )
-                    } else {
-                        positioned.imageByCompositingOverImage(&result)
-                    };
-                    // NSData copied the packed bytes, so the scratch can be reused
-                    // by the next group while the native image graph retains its data.
-                    group = &group[count..];
-                }
+            result
+        }
+    }
+
+    /// Pack only disjoint tiles within one blend group. The bitmap owns the
+    /// copied rows, so the batch scratch is immediately reusable.
+    fn apply_overlays<const N: usize>(
+        &mut self,
+        mut base: Retained<CIImage>,
+        groups: [(&[RgbaOverlay<'_>], Blend); N],
+        batch: bool,
+        mut uploaded: impl FnMut(PreparedOverlay, usize),
+    ) -> Retained<CIImage> {
+        for (mut group, blend) in groups {
+            while !group.is_empty() {
+                let (packed, count);
+                let overlay = if batch {
+                    (packed, count) = self.overlay_batcher.prepare(group, self.size);
+                    &packed
+                } else {
+                    count = 1;
+                    &group[0]
+                };
+                let bitmap = bitmap_image(overlay, &self.overlay_color_space);
+                let tile = PreparedOverlay {
+                    image: position_overlay(&bitmap, overlay, self.size),
+                    blend,
+                };
+                base = tile.over(&base);
+                uploaded(tile, overlay.stride * overlay.height as usize);
+                group = &group[count..];
             }
-            if self.color == ColorDescription::HDR10 {
-                for (key, value) in [
-                    (
-                        kCVImageBufferColorPrimariesKey,
-                        kCVImageBufferColorPrimaries_ITU_R_2020,
-                    ),
-                    (
-                        kCVImageBufferTransferFunctionKey,
-                        kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
-                    ),
-                    (
-                        kCVImageBufferYCbCrMatrixKey,
-                        kCVImageBufferYCbCrMatrix_ITU_R_2020,
-                    ),
-                ] {
-                    buffer.set_attachment(key, value.as_ref(), CVAttachmentMode::ShouldPropagate);
-                }
+        }
+        base
+    }
+
+    fn render<'a, 'b: 'a>(
+        &mut self,
+        layers: &[Layer<'_>],
+        overlays: impl Iterator<Item = &'a RgbaOverlay<'b>>,
+        build: impl FnOnce(&mut Self, CGRect) -> Retained<CIImage>,
+    ) -> MacResult<PixelBuffer> {
+        for overlay in overlays {
+            let needed = overlay.stride.checked_mul(overlay.height as usize);
+            if overlay.width == 0
+                || overlay.height == 0
+                || overlay.stride < overlay.width as usize * 4
+                || needed.is_none_or(|len| len > overlay.bytes.len())
+                || overlay.x >= self.size.width
+                || overlay.y >= self.size.height
+            {
+                return Err(MacError::InvalidConfig("invalid RGBA effect tile".into()));
             }
-            // Configure the destination YCbCr matrix before rendering. Setting
-            // it afterward labels pixels already converted with the default
-            // matrix and produces incorrect HDR colors on the first pool use.
-            // Core Image converts from each source's color attachments into the
-            // requested output color space (including linear HDR -> BT.2020/PQ).
+        }
+        for layer in layers {
+            validate_rect(layer.source, layer.image.size())?;
+            validate_rect(layer.destination, self.size)?;
+        }
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let buffer = self.pool.allocate()?;
+            let bounds = rect(0.0, 0.0, self.size.width as f64, self.size.height as f64);
+            let result = build(self, bounds);
             self.context.render_toCVPixelBuffer_bounds_colorSpace(
                 &result,
                 &buffer,
@@ -561,8 +561,55 @@ impl Compositor {
                 .map_err(|e| MacError::Unsupported(e.to_string()))
         })
     }
+}
 
-    fn allocate_output(&self) -> MacResult<CFRetained<CVPixelBuffer>> {
+struct OutputPool {
+    pool: CFRetained<CVPixelBufferPool>,
+    threshold: CFRetained<CFDictionary>,
+}
+
+impl OutputPool {
+    fn new(size: PixelSize, fourcc: u32, maximum_leases: u32) -> MacResult<Self> {
+        unsafe {
+            let attrs = CFDictionary::<CFType, CFType>::from_slices(
+                &[
+                    kCVPixelBufferWidthKey.as_ref(),
+                    kCVPixelBufferHeightKey.as_ref(),
+                    kCVPixelBufferPixelFormatTypeKey.as_ref(),
+                    kCVPixelBufferMetalCompatibilityKey.as_ref(),
+                    kCVPixelBufferIOSurfacePropertiesKey.as_ref(),
+                ],
+                &[
+                    CFNumber::new_i64(i64::from(size.width)).as_ref(),
+                    CFNumber::new_i64(i64::from(size.height)).as_ref(),
+                    CFNumber::new_i64(i64::from(fourcc)).as_ref(),
+                    CFBoolean::new(true).as_ref(),
+                    CFDictionary::<CFType, CFType>::empty().as_ref(),
+                ],
+            );
+            let mut pool = std::ptr::null_mut();
+            let status = CVPixelBufferPool::create(
+                None,
+                None,
+                Some(attrs.as_opaque()),
+                NonNull::from(&mut pool),
+            );
+            if status != 0 {
+                return Err(MacError::Unsupported(format!(
+                    "CoreVideo pool creation failed: {status}"
+                )));
+            }
+            let pool = CFRetained::from_raw(NonNull::new(pool).ok_or(MacError::Inactive)?);
+            let threshold = CFDictionary::from_slices(
+                &[kCVPixelBufferPoolAllocationThresholdKey],
+                &[&*CFNumber::new_i64(i64::from(maximum_leases))],
+            );
+            let threshold = CFRetained::retain(NonNull::from(threshold.as_opaque()));
+            Ok(Self { pool, threshold })
+        }
+    }
+
+    fn allocate(&self) -> MacResult<CFRetained<CVPixelBuffer>> {
         unsafe {
             let mut buffer = std::ptr::null_mut();
             let status = CVPixelBufferPool::create_pixel_buffer_with_aux_attributes(
@@ -587,7 +634,9 @@ impl Compositor {
 }
 
 fn bitmap_image(overlay: &RgbaOverlay<'_>, srgb: &CGColorSpace) -> Retained<CIImage> {
-    let data = objc2_foundation::NSData::with_bytes(overlay.bytes);
+    // Cache only the validated rows even if the caller supplied a larger slice.
+    let len = overlay.stride * overlay.height as usize;
+    let data = objc2_foundation::NSData::with_bytes(&overlay.bytes[..len]);
     unsafe {
         CIImage::imageWithBitmapData_bytesPerRow_size_format_colorSpace(
             &data,
@@ -643,7 +692,7 @@ fn validate_rect(rect: PixelRect, size: PixelSize) -> MacResult<()> {
     Ok(())
 }
 
-fn metal_copy(device: &ProtocolObject<dyn MTLDevice>) -> Option<MetalCopy> {
+fn metal_resources(device: &ProtocolObject<dyn MTLDevice>) -> Option<MetalResources> {
     let queue = device.newCommandQueue()?;
     let usage = CFNumber::new_i64(
         (MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite).bits() as i64,
@@ -665,7 +714,7 @@ fn metal_copy(device: &ProtocolObject<dyn MTLDevice>) -> Option<MetalCopy> {
     if status != 0 {
         return None;
     }
-    NonNull::new(cache).map(|cache| MetalCopy {
+    NonNull::new(cache).map(|cache| MetalResources {
         queue,
         cache: unsafe { CFRetained::from_raw(cache) },
     })
@@ -683,6 +732,7 @@ fn metal_texture(
     cache: &CVMetalTextureCache,
     buffer: &CVPixelBuffer,
     format: MTLPixelFormat,
+    plane: usize,
     width: usize,
     height: usize,
 ) -> MacResult<CFRetained<CVMetalTexture>> {
@@ -696,7 +746,7 @@ fn metal_texture(
             format,
             width,
             height,
-            0,
+            plane,
             NonNull::from(&mut texture),
         )
     };
@@ -884,11 +934,7 @@ mod tests {
             0, 0, 20, 10, 240, 255, 10, 5, 120, 128, 0, 0, 0, 0,
         ];
         let foreground = [255; 4 * 4 * 4];
-        for format in [
-            PixelFormat::Bgra8,
-            PixelFormat::Rgba16Float,
-            PixelFormat::P010,
-        ] {
+        for format in [PixelFormat::Bgra8, PixelFormat::Rgba16Float] {
             let mut cached = Compositor::new(size, format, 2).unwrap();
             let mut reference = Compositor::new(size, format, 2).unwrap();
             for (x, y) in [(2, 3), (15, 15), (7, 5)] {
@@ -1003,37 +1049,19 @@ mod tests {
                 bytes,
             })
             .collect();
-        for format in [
-            PixelFormat::Bgra8,
-            PixelFormat::Rgba16Float,
-            PixelFormat::P010,
-        ] {
+        for format in [PixelFormat::Bgra8, PixelFormat::Rgba16Float] {
             let mut compositor = Compositor::new(size, format, 4).unwrap();
             for opaque in [false, true] {
                 for mixed_layers in [false, true] {
                     let background = if mixed_layers { &overlays[..2] } else { &[] };
                     let highlight = if mixed_layers { &overlays[1..4] } else { &[] };
                     let expected = compositor
-                        .compose_impl(
-                            &[],
-                            Background::Transient(background),
-                            &overlays,
-                            highlight,
-                            opaque,
-                            false,
-                        )
+                        .compose_impl(&[], background, &overlays, highlight, opaque, false)
                         .unwrap()
                         .to_cpu()
                         .unwrap();
                     let actual = compositor
-                        .compose_impl(
-                            &[],
-                            Background::Transient(background),
-                            &overlays,
-                            highlight,
-                            opaque,
-                            true,
-                        )
+                        .compose_impl(&[], background, &overlays, highlight, opaque, true)
                         .unwrap()
                         .to_cpu()
                         .unwrap();
@@ -1043,26 +1071,12 @@ mod tests {
                     );
                     // Reusing the batch for a smaller scene cannot retain earlier pixels.
                     let expected = compositor
-                        .compose_impl(
-                            &[],
-                            Background::Transient(&[]),
-                            &overlays[..2],
-                            &[],
-                            opaque,
-                            false,
-                        )
+                        .compose_impl(&[], &[], &overlays[..2], &[], opaque, false)
                         .unwrap()
                         .to_cpu()
                         .unwrap();
                     let actual = compositor
-                        .compose_impl(
-                            &[],
-                            Background::Transient(&[]),
-                            &overlays[..2],
-                            &[],
-                            opaque,
-                            true,
-                        )
+                        .compose_impl(&[], &[], &overlays[..2], &[], opaque, true)
                         .unwrap()
                         .to_cpu()
                         .unwrap();
@@ -1235,41 +1249,94 @@ mod tests {
     }
 
     #[test]
-    fn identical_metal_copy_preserves_packed_bytes() {
-        use objc2_core_video::{
-            CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferLockBaseAddress,
-            CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
-        };
-        let size = PixelSize::new(32, 18).unwrap();
-        let mut compositor =
-            Compositor::new(size, snow_media::PixelFormat::Bgra8, 4).expect("metal compositor");
-        let source = compositor.compose(&[], true).unwrap();
-        unsafe {
-            assert_eq!(
-                CVPixelBufferLockBaseAddress(
-                    source.native_buffer(),
-                    CVPixelBufferLockFlags::empty()
-                ),
-                0
-            );
-            let stride = CVPixelBufferGetBytesPerRow(source.native_buffer());
-            let ptr = CVPixelBufferGetBaseAddress(source.native_buffer()).cast::<u8>();
-            for y in 0..18 {
-                for x in 0..32 {
-                    let pixel = ptr.add(y * stride + x * 4);
-                    pixel.write((x * 3) as u8);
-                    pixel.add(1).write((y * 5) as u8);
-                    pixel.add(2).write(9);
-                    pixel.add(3).write(255);
+    fn identical_metal_copy_preserves_pixels_across_different_strides() {
+        let size = PixelSize::new(1648, 932).unwrap();
+        for (format, fourcc, bytes_per_pixel) in [
+            (PixelFormat::Bgra8, kCVPixelFormatType_32BGRA, 4),
+            (PixelFormat::Rgba16Float, kCVPixelFormatType_64RGBAHalf, 8),
+        ] {
+            let mut compositor = Compositor::new(size, format, 4).unwrap();
+            let width = size.width as usize;
+            let height = size.height as usize;
+            let row_bytes = width * bytes_per_pixel;
+            let output_stride = CVPixelBufferGetBytesPerRow(&compositor.pool.allocate().unwrap());
+            // Reproduce the 64 bytes of BGRA padding on the affected layout. If
+            // this device already pads the output, request a wider input stride.
+            let alignment = if row_bytes.next_multiple_of(256) > output_stride {
+                256
+            } else {
+                (output_stride + 1).next_power_of_two()
+            };
+            let alignment = CFNumber::new_i64(alignment as i64);
+            let metal_compatible = CFBoolean::new(true);
+            let surface_properties = CFDictionary::<CFType, CFType>::empty();
+            let source = unsafe {
+                let attrs = CFDictionary::<CFType, CFType>::from_slices(
+                    &[
+                        kCVPixelBufferBytesPerRowAlignmentKey.as_ref(),
+                        kCVPixelBufferMetalCompatibilityKey.as_ref(),
+                        kCVPixelBufferIOSurfacePropertiesKey.as_ref(),
+                    ],
+                    &[
+                        alignment.as_ref(),
+                        metal_compatible.as_ref(),
+                        surface_properties.as_ref(),
+                    ],
+                );
+                let mut buffer = std::ptr::null_mut();
+                let status = CVPixelBufferCreate(
+                    None,
+                    width,
+                    height,
+                    fourcc,
+                    Some(attrs.as_opaque()),
+                    NonNull::from(&mut buffer),
+                );
+                assert_eq!(status, 0, "padded {format:?} pixel buffer allocation");
+                let buffer = CFRetained::from_raw(NonNull::new(buffer).unwrap());
+                let stride = CVPixelBufferGetBytesPerRow(&buffer);
+                assert!(stride > output_stride && stride > row_bytes);
+                assert_eq!(
+                    CVPixelBufferLockBaseAddress(&buffer, CVPixelBufferLockFlags::empty()),
+                    0
+                );
+                let ptr = CVPixelBufferGetBaseAddress(&buffer).cast::<u8>();
+                assert!(!ptr.is_null());
+                // Distinguish padding, rows, and columns with a pattern that
+                // is also valid component data for the half-float format.
+                ptr.write_bytes(0xa5, (height - 1) * stride + row_bytes);
+                for y in 0..height {
+                    let row = std::slice::from_raw_parts_mut(ptr.add(y * stride), row_bytes);
+                    for (x, component) in row.chunks_exact_mut(2).enumerate() {
+                        let value = 0x3c00 | ((x + 31 * y) % 1024) as u16;
+                        component.copy_from_slice(&value.to_ne_bytes());
+                    }
                 }
+                assert_eq!(
+                    CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags::empty()),
+                    0
+                );
+                PixelBuffer::from_retained(buffer, compositor.color).unwrap()
+            };
+            let copied = compositor.copy_identical(&source).unwrap();
+            assert_eq!(
+                unsafe { CVPixelBufferGetBytesPerRow(copied.native_buffer()) },
+                output_stride
+            );
+            let expected = source.to_cpu().unwrap();
+            let actual = copied.to_cpu().unwrap();
+            for (y, (actual, expected)) in actual
+                .bytes
+                .chunks_exact(row_bytes)
+                .zip(expected.bytes.chunks_exact(row_bytes))
+                .enumerate()
+            {
+                assert!(
+                    actual == expected,
+                    "{format:?} row {y} differs after Metal copy"
+                );
             }
-            CVPixelBufferUnlockBaseAddress(source.native_buffer(), CVPixelBufferLockFlags::empty());
         }
-        let copied = compositor.copy_identical(&source).unwrap();
-        assert_eq!(
-            source.to_cpu().unwrap().bytes.as_ref(),
-            copied.to_cpu().unwrap().bytes.as_ref()
-        );
     }
 
     #[test]
@@ -1281,7 +1348,7 @@ mod tests {
         for value in 0u8..128 {
             let source = unsafe {
                 PixelBuffer::from_retained(
-                    producer.allocate_output().unwrap(),
+                    producer.pool.allocate().unwrap(),
                     ColorDescription::SRGB,
                 )
             }

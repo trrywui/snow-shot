@@ -1,13 +1,12 @@
 #include "snow_shot/presentation/screenshotrecognitionimage.h"
 #include "snow_shot/presentation/screenshotocrtextlayout.h"
 #include "snow_shot/presentation/screenshotocrvisuals.h"
-#include "snow_draw_engine_qt/snow_canvas_image.h"
-#include "snow_shot/presentation/screenshotselectionshadowrenderer.h"
+#include "snow_shot/presentation/screenshotocrtranslationspace.h"
+#include "snow_draw_qt/snow_canvas_image.h"
 #include "../../test-support/virtualmemory.h"
 #include <QGuiApplication>
 #include <QFontDatabase>
 #include <QPainter>
-#include <QThread>
 #include <future>
 #include <iostream>
 #include <stdexcept>
@@ -104,7 +103,7 @@ void streamingTextKeepsItsFirstGlyphInPlace() {
     };
     line.text = QStringLiteral("Hi");
     const auto finalFirst = firstCharacter();
-    line.translationStreaming = true;
+    line.textState = ScreenshotOcrTextState::StreamingTranslation;
     const auto first = firstCharacter();
     require(first == finalFirst, "identical Original text uses the same preview and final fit");
     line.text += QStringLiteral(" there");
@@ -125,7 +124,7 @@ void streamingVerticalTextGrowsDownTheColumn() {
                 "configure the vertical translation layout");
         return transform.mapRect(layout.boundingRect());
     };
-    line.translationStreaming = true;
+    line.textState = ScreenshotOcrTextState::StreamingTranslation;
     line.text = QString(QChar(0x7530));
     const auto first = bounds();
     line.text += line.text;
@@ -133,7 +132,7 @@ void streamingVerticalTextGrowsDownTheColumn() {
     require(std::abs(first.top()) < 0.01 && std::abs(second.top()) < 0.01 &&
                 std::abs(second.height() - 2 * first.height()) < 0.01,
             "vertical streaming adds a natural cell below the first one");
-    line.translationStreaming = false;
+    line.textState = ScreenshotOcrTextState::Translated;
     require(bounds() == second, "the completed Original box keeps the same vertical geometry");
 }
 
@@ -173,9 +172,9 @@ void streamingTypeMatchesTheRenderedOcr() {
         for (const qreal zoom : {1.0, 2.0}) {
             const auto source = measure(original, zoom);
             line.text = original.text.left(3);
-            line.translationStreaming = false;
+            line.textState = ScreenshotOcrTextState::Translated;
             const auto final = measure(line, zoom);
-            line.translationStreaming = true;
+            line.textState = ScreenshotOcrTextState::StreamingTranslation;
             const auto prefix = measure(line, zoom);
             require(std::abs(prefix.fontSize - source.fontSize) < zoom &&
                         std::abs(prefix.advance - final.advance) < 0.01,
@@ -187,7 +186,7 @@ void streamingTypeMatchesTheRenderedOcr() {
                         std::abs(more.fontSize - prefix.fontSize) < 0.01,
                     "another delta retains the source typography and starting edge");
             line.text = original.text.left(3);
-            line.translationStreaming = false;
+            line.textState = ScreenshotOcrTextState::Translated;
             const auto completed = measure(line, zoom);
             require(completed.start == final.start && completed.advance == final.advance &&
                         completed.fontSize == final.fontSize,
@@ -244,7 +243,7 @@ void smartMergeExportSamplesTheSourceBeforeTheLiveFillArrives() {
     };
     auto& line = snapshot.lines[0];
     line.smartMergeTranslation = true;
-    line.translationStreaming = true;
+    line.textState = ScreenshotOcrTextState::StreamingTranslation;
     line.text = QStringLiteral("MMMM\nMMMMMMMM");
     line.quad = canvasQuad(QRectF(20, 20, 260, 80));
     line.sourceLineQuads = {canvasQuad(QRectF(20, 20, 220, 18)),
@@ -293,6 +292,87 @@ void smartMergeExportSamplesTheSourceBeforeTheLiveFillArrives() {
             "an empty recognition view exports the shared base raster directly");
 }
 
+void nativeBlurLuminanceMatchesConvertedPixels() {
+    const QPolygonF quad{{0, 0}, {4, 0}, {4, 4}, {0, 4}};
+    for (const auto format :
+         {QImage::Format_RGB32, QImage::Format_ARGB32, QImage::Format_ARGB32_Premultiplied}) {
+        QImage image(4, 4, format);
+        for (int i = 0; i < 256; ++i) {
+            image.fill(QColor(i, 255 - i, (i * 37) % 256));
+            if (image.hasAlphaChannel())
+                image.setPixelColor(2, 1, QColor(0, 0, 0, 120));
+            const auto native = ScreenshotOcrLuminanceRange::sample(image, image.rect(), quad);
+            const auto converted = image.convertToFormat(QImage::Format_RGBA8888);
+            require(native == ScreenshotOcrLuminanceRange::sample(converted, image.rect(), quad) &&
+                        native.minimum == native.maximum,
+                    "native luminance must match QColor and ignore translucent pixels");
+        }
+    }
+}
+
+void blurContrastUsesTheRenderedTintWithoutChangingSourceInk() {
+    auto snapshot = fixture();
+    snapshot.image = QImage(600, 240, QImage::Format_ARGB32_Premultiplied);
+    snapshot.image.fill(QColor(48, 52, 65));
+    {
+        QPainter painter(&snapshot.image);
+        painter.fillRect(300, 0, 300, 240, QColor(174, 148, 127));
+        for (int x = 124; x < 476; x += 11)
+            painter.fillRect(x, 103, 6, 18, Qt::white);
+    }
+    snapshot.canvasRect = QRectF(-100, 50, 300, 120);
+    snapshot.lines[0].quad = {{-40, 100}, {140, 100}, {140, 112}, {-40, 112}};
+    // A smart-merged row outside the viewport triggers background preparation for the full image.
+    ScreenshotOcrLine merged;
+    merged.smartMergeTranslation = true;
+    merged.text = QStringLiteral("Merged");
+    merged.quad = {{-30, 70}, {30, 70}, {30, 82}, {-30, 82}};
+    snapshot.lines.push_back(merged);
+    ScreenshotOcrPresentation worker;
+    worker.lines = snapshot.lines;
+    prepareScreenshotOcrTextColors(worker, snapshot.image, snapshot.canvasRect);
+    prepareScreenshotOcrFillColors(worker, snapshot.image, snapshot.canvasRect, false);
+    auto early = snapshot;
+    early.colorCache = worker.colorCache;
+    early.visibleCanvasRect = QRectF(-50, 90, 200, 40);
+    auto live = worker;
+    for (const auto tint : {Qt::white, Qt::black}) {
+        const auto renderedBackground =
+            renderScreenshotOcrBackground(snapshot.image, snapshot.canvasRect, worker, tint);
+        require(renderedBackground.applyContrast(worker),
+                "a successful render must supply contrast");
+        snapshot.filteredImage = renderedBackground.image;
+        snapshot.filteredCanvasRect = renderedBackground.canvasRect;
+        const auto cropOrigin =
+            ((snapshot.filteredCanvasRect.topLeft() - snapshot.canvasRect.topLeft()) * 2).toPoint();
+        require(!snapshot.filteredImage.isNull() && cropOrigin != QPoint() &&
+                    snapshot.filteredImage.pixelColor(QPoint(200, 112) - cropOrigin) !=
+                        snapshot.filteredImage.pixelColor(QPoint(400, 112) - cropOrigin),
+                "the cropped background must retain the blur on both sides of the split");
+        require(!ScreenshotOcrBackground{}.applyContrast(worker) &&
+                    worker.lines.at(0).blurredBackground == renderedBackground.luminance.at(0),
+                "failed renders must not clear a previously measured contrast");
+        require(live.applyPreparedColors(worker) && !live.applyPreparedColors(worker),
+                "only a change to the rendered tint must invalidate the live text");
+        snapshot.lines = live.lines;
+        require(snapshot.lines.at(0).sourceTextColor == Qt::white &&
+                    !snapshot.lines.at(0).backgroundFillColor.isValid(),
+                "blur contrast must not overwrite the original ink or enable solid fill");
+        auto reference = snapshot;
+        reference.lines[0].blurredBackground = {};
+        reference.lines[0].sourceTextColor = tint == Qt::white ? Qt::black : Qt::white;
+        const auto rendered = renderScreenshotRecognitionImage(snapshot);
+        require(!rendered.isNull() && rendered == renderScreenshotRecognitionImage(reference),
+                "light blur needs black text and dark blur must restore readable white ink");
+        if (tint == Qt::white)
+            require(renderScreenshotRecognitionImage(early) == rendered.copy(100, 80, 400, 80),
+                    "early export must match the prepared contrast and crop at native resolution");
+        reference.lines[0].sourceTextColor = tint;
+        require(rendered != renderScreenshotRecognitionImage(reference),
+                "the comparison must include visible text");
+    }
+}
+
 void overflowingSingleLineTranslationWrapsInExport() {
     auto snapshot = fixture();
     const QRect footprint(20, 20, 112, 48);
@@ -325,6 +405,159 @@ void overflowingSingleLineTranslationWrapsInExport() {
     require(inkBands >= 2, "overflowing translation must paint on multiple rows in the export");
 }
 
+void exportResolvesInkBeforePlacement() {
+    for (const bool darkPage : {false, true}) {
+        auto snapshot = fixture();
+        snapshot.image = QImage(400, 36, QImage::Format_RGB32);
+        snapshot.image.fill(darkPage ? Qt::black : Qt::white);
+        snapshot.canvasRect = snapshot.image.rect();
+        snapshot.translationBackground.emplace().solidFill = true;
+        QPainter painter(&snapshot.image);
+        const QRect box(16, 6, 64, 24);
+        painter.fillRect(box, Qt::black);
+        painter.setPen(Qt::white);
+        auto font = snapshot.font;
+        font.setPixelSize(20);
+        painter.setFont(font);
+        painter.drawText(box, Qt::AlignCenter, QStringLiteral("Hello"));
+        painter.end();
+        auto& source = snapshot.lines[0];
+        source.text = QStringLiteral("Hello");
+        source.quad = {{16, 6}, {80, 6}, {80, 30}, {16, 30}};
+        ScreenshotOcrPresentation overlay;
+        overlay.lines = snapshot.lines;
+        prepareScreenshotOcrTranslationLayout(overlay.lines, snapshot.lines, {{0}}, snapshot.font,
+                                              true);
+        overlay.setLineText(0, QStringLiteral("Show all information"),
+                            ScreenshotOcrTextState::Translated);
+        overlay.translationSpace = snow_shot::presentation::analyzeTranslationSpace(
+            snapshot.image, snapshot.canvasRect, overlay.lines);
+        (void)overlay.applyTranslationRects(
+            snow_shot::presentation::TranslationFitter(overlay.translationSpace)
+                .fit(overlay.lines, snapshot.font, snapshot.textColor));
+        snapshot.lines = overlay.lines;
+        const auto early = renderScreenshotRecognitionImage(snapshot);
+        const auto previewRect = snapshot.lines.first().translationRect;
+
+        prepareScreenshotOcrTextColors(overlay, snapshot.image, snapshot.canvasRect);
+        prepareScreenshotOcrFillColors(overlay, snapshot.image, snapshot.canvasRect, true);
+        const auto background =
+            renderScreenshotOcrBackground(snapshot.image, snapshot.canvasRect, overlay, {});
+        require(background.applyContrast(overlay), "sample the rendered background");
+        snapshot.filteredImage = background.image;
+        snapshot.filteredCanvasRect = background.canvasRect;
+        snapshot.displayedBackgroundOnly = true;
+        (void)overlay.applyTranslationRects(
+            snow_shot::presentation::TranslationFitter(overlay.translationSpace)
+                .fit(overlay.lines, snapshot.font, snapshot.textColor));
+        require(overlay.lines[0].translationRect.isEmpty() != darkPage,
+                "only the dark page can accommodate extra white lettering");
+        snapshot.lines = overlay.lines;
+        const auto expected = renderScreenshotRecognitionImage(snapshot);
+        require(!early.isNull() && early == expected,
+                "copy before color sampling must match the final contrasting placement");
+        snapshot.lines.first().translationRect = previewRect;
+        require(renderScreenshotRecognitionImage(snapshot) != expected,
+                "the fixture must expose a visible difference with stale placement");
+        snapshot.translationSpace = overlay.translationSpace;
+        snapshot.translationPlacement.emplace(snapshot.image, snapshot.canvasRect, snapshot.lines);
+        require(renderScreenshotRecognitionImage(snapshot) == expected,
+                "a detached copy with a ready background must still fit its latest text and ink");
+    }
+}
+
+void mappedCopiesReserveSpaceForUnfinishedNeighbors() {
+    snow_shot::presentation::TranslationLayoutInput source;
+    source.image = QImage(182, 26, QImage::Format_RGB32);
+    source.image.fill(Qt::white);
+    source.canvas = source.image.rect();
+    source.lines = {{QString(7, u'W'), 1, {{0, 1}, {60, 1}, {60, 25}, {0, 25}}},
+                    {QStringLiteral("It"), 1, {{122, 1}, {182, 1}, {182, 25}, {122, 25}}}};
+    for (auto& line : source.lines) {
+        line.fontSizeCapRatio = 0.8;
+        line.textState = ScreenshotOcrTextState::Translated;
+    }
+    source.pending = {1};
+    auto pin = fixture();
+    pin.image = QImage(26, 182, QImage::Format_RGB32);
+    pin.image.fill(Qt::white);
+    pin.filteredImage = pin.image;
+    pin.filteredCanvasRect = pin.canvasRect = pin.image.rect();
+    pin.lines = source.lines;
+    const QTransform rotate(0, 1, -1, 0, 26, 0);
+    for (auto& line : pin.lines)
+        line.quad = rotate.map(line.quad);
+    pin.translationSpace = source.resolveSpace({});
+    snow_shot::presentation::TranslationFitter fitter(pin.translationSpace);
+    const auto reserved = fitter.fit(source.lines, pin.font, pin.textColor, source.pending);
+    const auto settled = fitter.fit(source.lines, pin.font, pin.textColor);
+    require(reserved.at(0).width() < settled.at(0).width(),
+            "the neighboring translation still has a share of the gap");
+    auto expected = pin;
+    for (int i = 0; i < expected.lines.size(); ++i)
+        expected.lines[i].translationRect = reserved.at(i);
+    pin.translationPlacement = source;
+    const auto immediate = renderScreenshotRecognitionImage(pin);
+    require(!immediate.isNull() && immediate == renderScreenshotRecognitionImage(expected),
+            "a rotated copy maps the original placement with its neighbor reservation");
+    pin.translationPlacement->pending.clear();
+    require(renderScreenshotRecognitionImage(pin) != immediate,
+            "the copy only borrows the rest of the gap after completion");
+}
+
+void expandedExportPreservesOriginalBackground() {
+    for (bool merge : {false, true}) {
+        auto snapshot = fixture();
+        QPainter painter(&snapshot.image);
+        painter.fillRect(230, 0, 1, 180, Qt::darkGray);
+        painter.fillRect(28, 25, 30, 15, Qt::black);
+        painter.end();
+        auto& source = snapshot.lines[0];
+        source.text = QStringLiteral("Test");
+        source.quad = {{660, 380}, {704, 380}, {704, 404}, {660, 404}};
+        ScreenshotOcrPresentation overlay;
+        overlay.lines = snapshot.lines;
+        prepareScreenshotOcrTranslationLayout(overlay.lines, snapshot.lines, {{0}}, snapshot.font,
+                                              merge);
+        overlay.setLineText(0, QStringLiteral("Show more information about this option"),
+                            ScreenshotOcrTextState::Translated);
+        const auto original = overlay;
+        overlay.translationSpace = snow_shot::presentation::analyzeTranslationSpace(
+            snapshot.image, snapshot.canvasRect, overlay.lines);
+        (void)overlay.applyTranslationRects(
+            snow_shot::presentation::TranslationFitter(overlay.translationSpace)
+                .fit(overlay.lines, snapshot.font, snapshot.textColor));
+        const auto& line = overlay.lines.first();
+        require(fittedFontSize(line) > fittedFontSize(original.lines.first()) &&
+                    line.displayQuad().boundingRect().right() < 870,
+                "the export can use the open space up to the rule");
+        require(screenshotOcrFilterRegion(overlay, snapshot.canvasRect, snapshot.image.size()) ==
+                    screenshotOcrFilterRegion(original, snapshot.canvasRect, snapshot.image.size()),
+                "translation placement must preserve the source filter region");
+        for (bool solid : {true, false}) {
+            auto before = original;
+            auto after = overlay;
+            const auto filter = [&](ScreenshotOcrPresentation& presentation) {
+                prepareScreenshotOcrFillColors(presentation, snapshot.image, snapshot.canvasRect,
+                                               solid);
+                return renderScreenshotOcrFilteredImage(snapshot.image, snapshot.canvasRect,
+                                                        presentation, Qt::white);
+            };
+            require(filter(before) == filter(after),
+                    "expanded text must not enlarge the filled or blurred background");
+        }
+        snapshot.lines = overlay.lines;
+        snapshot.displayedBackgroundOnly = true;
+        const auto rendered = renderScreenshotRecognitionImage(snapshot);
+        require(rendered.copy(72, 0, 155, 180) != snapshot.image.copy(72, 0, 155, 180) &&
+                    rendered.copy(229, 0, 91, 180) == snapshot.image.copy(229, 0, 91, 180),
+                "translated glyphs paint outside the OCR box without touching the divider");
+        snapshot.visibleCanvasRect = QRectF(712, 360, 155, 180);
+        require(renderScreenshotRecognitionImage(snapshot) == rendered.copy(72, 0, 155, 180),
+                "a crop outside the source box contains the same expanded text");
+    }
+}
+
 void rendersNativeCoordinatesAndPreservesSource() {
     auto snapshot = fixture();
     snapshot.image.setDevicePixelRatio(2.0);
@@ -350,7 +583,7 @@ void rendersNativeCoordinatesAndPreservesSource() {
                 source.pixelColor(70, 30),
             "pending and empty recognition preserve the currently displayed source");
 }
-void displayedBackgroundAndEffectsAreAppliedOnce() {
+void displayedBackgroundUsesCanvasCoordinates() {
     auto snapshot = fixture();
     snapshot.lines.clear();
     snapshot.filteredImage = QImage(40, 20, QImage::Format_ARGB32_Premultiplied);
@@ -360,140 +593,29 @@ void displayedBackgroundAndEffectsAreAppliedOnce() {
     require(image.pixelColor(45, 25) == QColor(Qt::green) &&
                 image.pixelColor(39, 25) == snapshot.image.pixelColor(39, 25),
             "displayed filtered patch uses canvas coordinates without covering other image pixels");
-    snapshot.resultStyle = {16, 8, Qt::black};
-    image = renderScreenshotRecognitionImage(snapshot);
-    require(image.size() == QSize(336, 196) && image.pixelColor(53, 33) == QColor(Qt::green),
-            "shadow padding is applied exactly once after recognition composition");
-    require(image.pixelColor(8, 8).alpha() < 255, "rounded result corners preserve transparency");
-}
-void effectsScaleOnceForEverySelectionShape() {
-    for (const auto type :
-         {ScreenshotSelectionBorderType::Shadow, ScreenshotSelectionBorderType::Border}) {
-        for (const qreal scale : {0.5, 1.25, 2.0}) {
-            for (const bool shaped : {false, true}) {
-                auto snapshot = fixture();
-                snapshot.lines.clear();
-                snapshot.image = snapshot.image.scaled(qRound(320 * scale), qRound(180 * scale));
-                snapshot.resultStyle = {16, 48, Qt::black};
-                snapshot.resultStyle.borderType = type;
-                snapshot.resultStyle.borderWidth = 48;
-                if (shaped)
-                    snapshot.resultStyle.region =
-                        QRegion(0, 0, 320, 180).subtracted(QRect(100, 40, 120, 100));
-                const auto rendered = renderScreenshotRecognitionImage(snapshot);
-                const int padding = qRound(48 * scale);
-                require(
-                    rendered.size() == snapshot.image.size() + QSize(2 * padding, 2 * padding),
-                    "recognition effects scale from canvas units once for every selection shape");
-                require(rendered == ScreenshotResultCompositor::compose(
-                                        snapshot.image, ScreenshotResultCompositor::scaledStyle(
-                                                            snapshot.resultStyle, scale)),
-                        "recognition and ordinary exports must use the same output style");
-            }
-        }
-    }
 }
 
-void compoundSelectionClipsRecognizedText() {
-    auto snapshot = fixture();
-    snapshot.resultStyle.region = QRegion(0, 0, 320, 180).subtracted(QRegion(80, 0, 80, 100));
-    const auto frozen = snapshot;
-    snapshot.resultStyle.region = QRegion(0, 0, 320, 180);
-    const QImage rendered = renderScreenshotRecognitionImage(frozen);
-    require(rendered.pixelColor(100, 30).alpha() == 0 &&
-                rendered.pixelColor(20, 100).alpha() == 255,
-            "recognition exports clip source and recognized text with frozen geometry");
-    auto scaled = frozen;
-    scaled.image = scaled.image.scaled(640, 360);
-    const QImage large = renderScreenshotRecognitionImage(scaled);
-    require(large.pixelColor(200, 60).alpha() == 0 && large.pixelColor(40, 200).alpha() == 255,
-            "recognition shape follows image backing scale");
-}
-
-void compactionFollowsRecognitionRendering() {
-    for (auto type :
-         {ScreenshotSelectionBorderType::Shadow, ScreenshotSelectionBorderType::Border}) {
-        for (int shadow : {0, 3, 6}) {
-            for (qreal scale : {1.0, 1.5, 2.0}) {
-                auto snapshot = fixture();
-                snapshot.image = snapshot.image.scaled(qRound(320 * scale), qRound(180 * scale));
-                snapshot.resultStyle = {
-                    6, shadow, Qt::black,
-                    ScreenshotRegionGeometry(
-                        QRegion(0, 0, 100, 180).united(QRegion(220, 0, 100, 180)))};
-                snapshot.resultStyle.borderType = type;
-                snapshot.resultStyle.borderWidth = shadow;
-                if (type == ScreenshotSelectionBorderType::Border)
-                    snapshot.resultStyle.shadowWidth = 11;
-                const auto reference = renderScreenshotRecognitionImage(snapshot);
-                snapshot.layoutCompaction = {true, 4};
-                const auto originalQuad = snapshot.lines.first().quad;
-                const auto actual = renderScreenshotRecognitionImage(snapshot);
-                const int padding = qRound(shadow * scale);
-                const QSize footprint(qRound(100 * scale) + 2 * padding,
-                                      qRound(180 * scale) + 2 * padding);
-                const int spacing = qRound(4 * scale);
-                QImage expected(2 * footprint.width() + spacing, footprint.height(),
-                                QImage::Format_ARGB32_Premultiplied);
-                expected.fill(Qt::transparent);
-                QPainter painter(&expected);
-                painter.drawImage(QPoint(), reference, QRect(QPoint(), footprint));
-                painter.drawImage(QPoint(footprint.width() + spacing, 0), reference,
-                                  QRect(QPoint(qRound(220 * scale), 0), footprint));
-                painter.end();
-                require(actual == expected && snapshot.lines.first().quad == originalQuad,
-                        "recognition compaction preserves text, active effect pixels and spacing");
-            }
-        }
-    }
-}
-
-void completedRenderingReleasesCompositorCaches() {
-    auto snapshot = fixture();
-    snapshot.resultStyle = {
-        6, 3, Qt::black,
-        ScreenshotRegionGeometry(QRegion(0, 0, 100, 180).united(QRegion(220, 0, 100, 180)))};
-    snapshot.layoutCompaction = {true, 4};
-    const auto verify = [snapshot] {
-        const auto rendered = renderScreenshotRecognitionImage(snapshot);
-        const auto caches = ScreenshotSelectionShadowRenderer::diagnosticsForCurrentThread();
-        require(!rendered.isNull() && caches.retainedBytes == 0 &&
-                    caches.regionCacheRetainedBytes == 0 && caches.regionPathCacheElements == 0 &&
-                    !screenshotLayoutCompactionCache.plan,
-                "completed recognition rendering releases worker compositor caches");
-        require(renderScreenshotRecognitionImage(snapshot, [] { return true; }).isNull(),
-                "canceled recognition rendering publishes no image");
-        require(!screenshotLayoutCompactionCache.plan,
-                "canceled rendering leaves no worker layout cache");
-    };
-    std::async(std::launch::async, verify).get();
-}
-
-void retainedBackgroundUsesOriginalCapture() {
-    for (bool compact : {false, true}) {
+void viewportCropAndOpacityPreserveSourceCoordinates() {
+    for (const qreal scale : {0.5, 1.25, 2.0}) {
         auto snapshot = fixture();
-        snapshot.resultStyle = {
-            12, 6, Qt::black,
-            ScreenshotRegionGeometry(QRegion(0, 0, 100, 180) + QRect(220, 0, 100, 180))};
-        snapshot.resultStyle.backgroundOpacityPercent = 50;
-        snapshot.layoutCompaction = {compact, 8};
-        QImage capture(360, 220, QImage::Format_ARGB32_Premultiplied);
-        capture.fill(QColor(80, 140, 220));
-        snapshot.backgroundSources = {{capture, snapshot.canvasRect.adjusted(-20, -20, 20, 20)}};
-        snapshot.filteredImage = snapshot.image;
+        snapshot.image = snapshot.image.scaled(qRound(320 * scale), qRound(180 * scale));
+        snapshot.filteredImage = QImage(40, 20, QImage::Format_ARGB32_Premultiplied);
         snapshot.filteredImage.fill(Qt::green);
-        snapshot.filteredCanvasRect = snapshot.canvasRect;
-        const auto result = renderScreenshotRecognitionImage(snapshot);
-        require(!result.isNull(), "recognition result with retained background renders");
-        const int gapX = compact ? 116 : 166;
-        const auto gap = result.pixelColor(gapX, 150);
-        require(
-            gap.blue() > gap.green() && gap.alpha() > 0 && gap.alpha() < 200,
-            "recognition export gaps use capture pixels, not recognized text or filtered patches");
-        require(result.pixelColor(50, 150) == QColor(Qt::green),
-                "recognition result inside selected regions keeps full opacity");
-        require(result.pixelColor(0, 0).alpha() > 0,
-                "recognition exports retain captured pixels beyond the selection bounds");
+        snapshot.filteredCanvasRect = QRectF(680, 440, 40, 20);
+        const auto full = renderScreenshotRecognitionImage(snapshot);
+        snapshot.visibleCanvasRect = QRectF(660, 380, 200, 120);
+        const auto crop = full.copy(qRound(20 * scale), qRound(20 * scale), qRound(200 * scale),
+                                    qRound(120 * scale));
+        require(!crop.isNull() && renderScreenshotRecognitionImage(snapshot) == crop,
+                "a pin crop keeps filtered pixels and text in source coordinates");
+        snapshot.outputOpacity = 0.5;
+        const auto translucent = renderScreenshotRecognitionImage(snapshot);
+        const auto patch = translucent.pixelColor(qRound(32 * scale), qRound(68 * scale));
+        require(translucent.size() == crop.size() && patch == QColor(0, 255, 0, 128) &&
+                    translucent.pixelColor(0, 0).alpha() == 128,
+                "apply pin opacity once to both the image and the recognition overlay");
+        require(renderScreenshotRecognitionImage(snapshot, [] { return true; }).isNull(),
+                "cancelled viewport rendering publishes no image");
     }
 }
 
@@ -615,19 +737,20 @@ int main(int argc, char** argv) {
         overflowingSingleLineTranslationWrapsInExport();
         if (application.arguments().contains(QStringLiteral("--overflow-wrap-only")))
             return 0;
+        exportResolvesInkBeforePlacement();
+        mappedCopiesReserveSpaceForUnfinishedNeighbors();
+        expandedExportPreservesOriginalBackground();
         translationsNeverExceedTheirSourceFontSize();
         streamingTextKeepsItsFirstGlyphInPlace();
         streamingVerticalTextGrowsDownTheColumn();
         streamingTypeMatchesTheRenderedOcr();
         cappedSnapshotsMatchDirectPaintingAtEveryResolution();
         smartMergeExportSamplesTheSourceBeforeTheLiveFillArrives();
+        nativeBlurLuminanceMatchesConvertedPixels();
+        blurContrastUsesTheRenderedTintWithoutChangingSourceInk();
         rendersNativeCoordinatesAndPreservesSource();
-        displayedBackgroundAndEffectsAreAppliedOnce();
-        effectsScaleOnceForEverySelectionShape();
-        compoundSelectionClipsRecognizedText();
-        compactionFollowsRecognitionRendering();
-        completedRenderingReleasesCompositorCaches();
-        retainedBackgroundUsesOriginalCapture();
+        displayedBackgroundUsesCanvasCoordinates();
+        viewportCropAndOpacityPreserveSourceCoordinates();
         layoutModesAndTransformsRenderOnWorkers();
         sourceRowsSurviveImageExportOnWorkers();
         cancellationAndInvalidInputNeverPublishPartialImages();

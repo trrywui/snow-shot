@@ -99,8 +99,7 @@ void borderWidthWheelUsesActiveValuesAndWording() {
     f.select(p.selection.normalizedSelection());
     QLabel* target = nullptr;
     for (auto* label : p.coordinator.selectionToolbar()->findChildren<QLabel*>())
-        if (label->toolTip() == QStringLiteral("Border width") &&
-            label->property("selectionToolbarField").isValid())
+        if (label->accessibleName() == QStringLiteral("Border width"))
             target = label;
     require(target, "border toolbar must describe the active effect");
     QWheelEvent event(target->rect().center(), target->mapToGlobal(target->rect().center()), {},
@@ -121,9 +120,7 @@ void effectWheelBurstsPreserveDeltasAndCoalesceFrames() {
     const auto wheel = [&](const char* source, int direction) {
         QLabel* target = nullptr;
         for (auto* label : toolbar->findChildren<QLabel*>()) {
-            if (label->property("selectionToolbarTranslationSource").toString() ==
-                    QLatin1String(source) &&
-                label->property("selectionToolbarField").isValid())
+            if (label->accessibleName() == QLatin1String(source))
                 target = label;
         }
         require(target != nullptr, "effect wheel label must exist");
@@ -338,10 +335,42 @@ void wheelDoesNotReplaceCustomRegionsOrInterruptSelectionGestures() {
     require(!fixture.scroll(QPoint(0, 120)) && fixture.selection() == original,
             "wheel edits must not interrupt a selection effect drag");
     fixture.presentation.interaction.finishEffectDrag();
+    const auto revision = fixture.presentation.selection.changeRevision();
+    const auto& interaction = fixture.presentation.interaction;
+    const auto checkProperties = [&] {
+        require(!interaction.canEditSelectionProperties() && !interaction.canResizeSelection(),
+                "temporary viewports disallow direct edits");
+        fixture.workflow->adjustSelectionFromToolbar(1, 2, 3, 4);
+        fixture.workflow->setSelectionCornerRadiusFromToolbar(8);
+        fixture.workflow->setSelectionEffectWidthFromToolbar(10);
+        fixture.workflow->adjustSelectionEffectsFromWheel(1, 1);
+        fixture.workflow->previewSelectionEffect(ScreenshotSelectionEffectHandle::Width, 13);
+        fixture.workflow->toggleSelectionAspectRatioLockFromToolbar();
+        require(fixture.selection() == original &&
+                    fixture.presentation.selection.changeRevision() == revision,
+                "temporary rectangular viewports must preserve the editable selection");
+    };
     fixture.presentation.interaction.enterScrollingCapture();
-    require(!fixture.scroll(QPoint(0, 120)) && fixture.selection() == original,
-            "scrolling capture must retain the wheel without resizing the selection");
+    require(!fixture.scroll(QPoint(0, 120)), "scrolling capture passes through wheel input");
+    require(!interaction.canResizeSelectionFromBorder(), "scrolling capture owns its viewport");
+    checkProperties();
+    auto* toolbar = fixture.presentation.coordinator.selectionToolbar();
+    using Tool = ScreenshotActiveTool;
+    for (const auto tool : {Tool::Ocr, Tool::TextTranslation, Tool::Table, Tool::Qr, Tool::Document,
+                            Tool::Markdown, Tool::Html, Tool::Latex}) {
+        fixture.presentation.interaction.setCanvasTool(tool);
+        fixture.presentation.services->updateOverlayState();
+        require(!toolbar->isVisible() && fixture.scroll(QPoint(0, 120)),
+                "recognition hides the selection toolbar and consumes wheel input");
+        require(interaction.canResizeSelectionFromBorder(),
+                "recognition borders still accept a resize through Move");
+        checkProperties();
+    }
     fixture.presentation.interaction.setMoveTool(true, false);
+    fixture.presentation.services->updateOverlayState();
+    require(toolbar->isVisible() && interaction.canResizeSelection() &&
+                interaction.canEditSelectionProperties(),
+            "returning to Move restores the selection toolbar and editing");
     QPainterPath path;
     path.addEllipse(original);
     fixture.presentation.selection.setSelectionRegion(

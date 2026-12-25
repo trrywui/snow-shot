@@ -18,7 +18,17 @@
 #include "snow_shot/storage/applicationstorage.h"
 #include "theme/theme_manager.h"
 #include "widgets/message.h"
+#if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+#include "snow_shot/presentation/components/translationpagewidget.h"
+#include "widgets/detail/native_window_chrome.h"
+#include <QLabel>
+#include <QLineEdit>
+#include <QPlainTextEdit>
+#include <QTextDocumentFragment>
+#include <QTextEdit>
+#endif
 
+#include <QApplication>
 #include <QCloseEvent>
 #include <QEvent>
 #include <QFont>
@@ -288,6 +298,8 @@ void MainWindow::buildUi() {
             &MainWindow::screenshotHistoryStitchImagesRequested);
     connect(m_contentCard, &ContentCardWidget::imageDragRequested, this,
             &MainWindow::imageDragRequested);
+    connect(m_contentCard, &ContentCardWidget::historyBatchExportRequested, this,
+            &MainWindow::historyBatchExportRequested);
     connect(m_contentCard, &ContentCardWidget::screenshotHistorySplitRequested, this,
             &MainWindow::screenshotHistorySplitRequested);
     connect(m_contentCard, &ContentCardWidget::screenshotHistoryImageEditingRequested, this,
@@ -429,12 +441,68 @@ void MainWindow::showTranslation(const QString& text) {
     }
     showAndActivate();
     if (text.trimmed().isEmpty()) {
-        adqt::widgets::AdMessage::Request request;
-        request.key = QStringLiteral("main-translation-empty-selection");
-        request.content = tr("Failed to retrieve selected text");
-        adqt::widgets::AdMessageService::warning(std::move(request), this);
+        showEmptyTranslationWarning();
     }
 }
+
+void MainWindow::showEmptyTranslationWarning() {
+    adqt::widgets::AdMessage::Request request;
+    request.key = QStringLiteral("main-translation-empty-selection");
+    request.content = tr("Failed to retrieve selected text");
+    adqt::widgets::AdMessageService::warning(std::move(request), this);
+}
+
+#if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+std::optional<QString> MainWindow::selectedTextBeforeTranslation() const {
+    const auto* focused = QApplication::focusWidget();
+    if (!isActiveWindow() || !focused || focused->window() != this || !m_contentCard ||
+        m_contentCard->translationPage()) {
+        return std::nullopt;
+    }
+    if (const auto* editor = qobject_cast<const QLineEdit*>(focused)) {
+        return editor->echoMode() == QLineEdit::Normal ? editor->selectedText() : QString();
+    }
+    if (const auto* editor = qobject_cast<const QTextEdit*>(focused)) {
+        return editor->textCursor().selection().toPlainText();
+    }
+    if (const auto* editor = qobject_cast<const QPlainTextEdit*>(focused)) {
+        return editor->textCursor().selection().toPlainText();
+    }
+    if (const auto* label = qobject_cast<const QLabel*>(focused)) {
+        return label->selectedText();
+    }
+    return std::nullopt;
+}
+
+void MainWindow::beginSelectedTextTranslation() {
+    m_contentCard->setCurrentRoute(QStringLiteral("/tools/translation"));
+    if (auto* page = m_contentCard->translationPage()) {
+        page->beginSelectedTextCapture();
+        emit aboutToShowAndActivate();
+#ifdef Q_OS_WIN
+        // Qt's non-activating show uses SW_SHOWNOACTIVATE even for a maximized window.
+        m_geometryMemory.deferInitialMaximizationUntilActivation();
+#endif
+        adqt::widgets::detail::showWindowWithoutActivating(this);
+    }
+}
+
+void MainWindow::finishSelectedTextTranslation(const QString& text) {
+    if (auto* page = m_contentCard->translationPage();
+        page && page->finishSelectedTextCapture(text)) {
+        showAndActivate();
+        if (text.trimmed().isEmpty()) {
+            showEmptyTranslationWarning();
+        }
+    }
+}
+
+void MainWindow::cancelSelectedTextTranslation() {
+    if (auto* page = m_contentCard->translationPage()) {
+        page->cancelSelectedTextCapture();
+    }
+}
+#endif
 
 void MainWindow::openTranslationPage() {
     if (m_contentCard != nullptr)
@@ -454,6 +522,11 @@ void MainWindow::showPinToScreenManagement() {
     if (m_contentCard != nullptr) {
         m_contentCard->navigateTo({QStringLiteral("pin-to-screen-management"), {}, {}});
     }
+}
+
+void MainWindow::trackHistoryBatchExport(QObject& session) {
+    if (m_contentCard)
+        m_contentCard->trackHistoryBatchExport(session);
 }
 
 void MainWindow::showAndActivate() {
@@ -511,6 +584,13 @@ void MainWindow::applyTheme(const snow_shot::presentation::styles::ThemeColorSch
 
     if (m_titleBar != nullptr) {
         m_titleBar->applyTheme(scheme);
+#ifdef Q_OS_MACOS
+        if (m_titleBar->height() != scheme.metricAlias.controlHeight) {
+            m_titleBar->setFixedHeight(scheme.metricAlias.controlHeight);
+            setupNativeTitleBar();
+            syncTitleBarBottomShadowGeometry();
+        }
+#endif
     }
 
     if (m_contentCard != nullptr) {

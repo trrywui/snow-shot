@@ -1,7 +1,7 @@
 use super::*;
 use crate::gpu::{
-    GpuMonitorFrame, acquire_conversion_output, copy_texture_region, follow_native_crop,
-    native_crop,
+    GpuMonitorFrame, OUTPUT_TEXTURE_LEASES, acquire_conversion_output, copy_texture_region,
+    follow_native_crop, native_crop,
 };
 use snow_d3d11::{Rect, SharedDevice, Texture, TexturePool};
 
@@ -24,6 +24,7 @@ impl GpuWgcCapturer {
     pub(crate) fn new(
         monitor: &super::super::monitor::ResolvedMonitor,
         device: SharedDevice,
+        acquisition: &Acquisition,
     ) -> CaptureResult<Self> {
         validate_support()?;
         let target = WorkerTarget::Monitor {
@@ -31,14 +32,12 @@ impl GpuWgcCapturer {
             monitor: monitor.handle.0 as usize,
             hdr_metadata: monitor.hdr_metadata,
         };
-        let mut worker = WgcWorker::new_with_device(target, Some(&device))?;
-        worker.capture_mode = CaptureMode::Continuous;
-        worker.resynchronize()?;
+        let worker = Self::open_worker(target, &device, acquisition)?;
         Ok(Self {
             target,
             worker,
             native: TexturePool::new(device.clone(), 2),
-            pool: TexturePool::new(device.clone(), 6),
+            pool: TexturePool::new(device.clone(), OUTPUT_TEXTURE_LEASES),
             device,
             latest: None,
             delivered: None,
@@ -47,18 +46,37 @@ impl GpuWgcCapturer {
         })
     }
 
+    fn open_worker(
+        target: WorkerTarget,
+        device: &SharedDevice,
+        acquisition: &Acquisition,
+    ) -> CaptureResult<WgcWorker> {
+        let mut worker = WgcWorker::new_with_device(
+            target,
+            WorkerDevice::Shared(device),
+            WgcUpdateMode::default(),
+            WGC_FRAME_POOL_BUFFERS,
+            acquisition,
+        )?;
+        worker.capture_mode = CaptureMode::Continuous;
+        worker.resynchronize()?;
+        Ok(worker)
+    }
+
     pub(crate) fn enable_following(&mut self, size: (u32, u32)) {
         self.follow_size = Some(size);
     }
 
-    pub(crate) fn capture(&mut self, crop: Rect) -> CaptureResult<GpuMonitorFrame> {
+    pub(crate) fn capture(
+        &mut self,
+        crop: Rect,
+        acquisition: &Acquisition,
+    ) -> CaptureResult<GpuMonitorFrame> {
+        self.worker.acquisition = acquisition.clone();
         self.device.check().map_err(CaptureError::platform)?;
         let pumped = self.worker.pump_frames();
         if self.worker.closed || matches!(pumped, Err(CaptureError::AccessLost)) {
-            let mut worker = WgcWorker::new_with_device(self.target, Some(&self.device))?;
-            worker.capture_mode = CaptureMode::Continuous;
-            worker.resynchronize()?;
-            self.worker = worker;
+            self.worker = Self::open_worker(self.target, &self.device, acquisition)?;
             self.latest = None;
             self.delivered = None;
             return Err(CaptureError::AccessLost);
@@ -188,6 +206,7 @@ mod tests {
         unsafe { device.context().CopyResource(staging, texture) };
         let mut frame = Frame::empty();
         surface::map_staging_to_frame_blocking(
+            &Default::default(),
             device.context(),
             staging,
             None,

@@ -138,6 +138,7 @@ struct Options {
     follow_mouse: Option<FollowMouseMode>,
     follow_mouse_options: FollowMouseOptions,
     webcam_size: Option<u32>,
+    webcam_fps: u32,
     webcam_shape: snow_webcam::WebcamShape,
     webcam_orientation: snow_webcam::WebcamOrientation,
     region_size: Option<(u32, u32)>,
@@ -157,7 +158,6 @@ struct Options {
     partial_composition: bool,
     restoration_only: bool,
     skip_unneeded_cursor: bool,
-    half_resize: bool,
     direct_output: bool,
     resize_threads: Option<u8>,
     align_capture: Option<bool>,
@@ -186,7 +186,6 @@ bench-stage-timing,bench-compositor-timing,bench-pipeline-timing \
   --conversion-threads <n>   experimental frame converter: 1, 2, or 4 workers; 0 uses legacy\n\
   --async-encoder            experimental encoder worker with one waiting video frame\n\
   --automatic-policies       opt in to provisional validated-domain policy selection\n\
-  --half-resize              legacy flag; filtered 2:1 specialization is always enabled\n\
   --direct-output            experimental direct resize when overlays are absent\n\
   --partial-composition      experimental conservative damage updates and restoration\n\
   --restoration-only         restore overlays only while the background is unchanged\n\
@@ -207,6 +206,7 @@ bench-stage-timing,bench-compositor-timing,bench-pipeline-timing \
   --workload <name>          continuous, static, or sparse (default: continuous)\n\
   --region-size <WxH>        source region within the leftmost monitor, at least 528x96\n\
   --webcam-size <px>         add a synthetic moving camera, 50..500 pixels\n\
+  --webcam-fps <n>           limit camera processing to 1..30 fps (default: 30)\n\
   --webcam-shape <shape>     square or circle (default: square)\n\
   --webcam-orientation <n>   quarter-turns in bits 0..1, mirror in bit 2 (0..7)\n\
   --audio                    include system audio in the recording\n\
@@ -235,6 +235,7 @@ fn parse_args() -> Result<Options> {
         follow_mouse: None,
         follow_mouse_options: FollowMouseOptions::default(),
         webcam_size: None,
+        webcam_fps: 30,
         webcam_shape: snow_webcam::WebcamShape::Square,
         webcam_orientation: snow_webcam::WebcamOrientation::Identity,
         region_size: None,
@@ -254,7 +255,6 @@ fn parse_args() -> Result<Options> {
         partial_composition: false,
         restoration_only: false,
         skip_unneeded_cursor: false,
-        half_resize: false,
         direct_output: false,
         resize_threads: None,
         align_capture: None,
@@ -290,6 +290,12 @@ fn parse_args() -> Result<Options> {
                     bail!("webcam size must be 50..500");
                 }
                 options.webcam_size = Some(size);
+            }
+            "--webcam-fps" => {
+                options.webcam_fps = next_value("--webcam-fps", &args, &mut index)?.parse()?;
+                if !(1..=30).contains(&options.webcam_fps) {
+                    bail!("webcam frame rate must be 1..30");
+                }
             }
             "--webcam-orientation" => {
                 options.webcam_orientation = snow_webcam::WebcamOrientation::from_raw(
@@ -338,7 +344,6 @@ fn parse_args() -> Result<Options> {
             }
             "--follow-mouse-smooth-movement" => options.follow_mouse_options.smooth_movement = true,
             "--follow-mouse-reduce-jitter" => options.follow_mouse_options.reduce_jitter = true,
-            "--half-resize" => options.half_resize = true,
             "--direct-output" => options.direct_output = true,
             "--skip-unneeded-cursor" => options.skip_unneeded_cursor = true,
             "--partial-composition" => options.partial_composition = true,
@@ -702,7 +707,7 @@ pub(crate) fn run() -> Result<()> {
     fs::write(
         options.output_directory.join("run-metadata.txt"),
         format!(
-            "schema_version=10\nrevision={}\nrelease={}\nbackend={:?}\nworkload={}\naudio={}\nsynthetic_input={}\nfeatures=stage:{},compose:{},pipeline:{}\nencode_threads={}\nencode_threads_override={:?}\nalign_capture_override={:?}\nresize_threads_override={:?}\n",
+            "schema_version=11\nrevision={}\nrelease={}\nbackend={:?}\nworkload={}\naudio={}\nsynthetic_input={}\nfeatures=stage:{},compose:{},pipeline:{}\nencode_threads={}\nencode_threads_override={:?}\nalign_capture_override={:?}\nresize_threads_override={:?}\n",
             option_env!("SNOW_BENCH_REVISION").unwrap_or("unknown"),
             !cfg!(debug_assertions),
             options.backend,
@@ -721,8 +726,11 @@ pub(crate) fn run() -> Result<()> {
     fs::write(
         options.output_directory.join("webcam-metadata.txt"),
         format!(
-            "size={:?}\nshape={:?}\norientation={:?}\n",
-            options.webcam_size, options.webcam_shape, options.webcam_orientation
+            "size={:?}\nshape={:?}\norientation={:?}\nfps={}\n",
+            options.webcam_size,
+            options.webcam_shape,
+            options.webcam_orientation,
+            options.webcam_fps.min(options.fps)
         ),
     )?;
     fs::write(
@@ -1121,15 +1129,19 @@ fn run_sample(
     };
     let config = DirectRecordingConfig {
         follow_mouse: options.follow_mouse.is_some(),
+        follow_mouse_optimize_full_screen: false,
         follow_mouse_options: options.follow_mouse_options,
         keyboard_filter: Default::default(),
+        playback_source: false,
+        reserve_playback_time: false,
+        animation_source: false,
         webcam: options
             .webcam_size
             .map(|size| {
                 let source = snow_webcam::Source::with_backend(
                     snow_webcam::CaptureOptions {
                         size,
-                        fps: options.fps.min(30),
+                        fps: options.webcam_fps,
                     },
                     |options| {
                         Ok(Box::new(BenchmarkCamera {
@@ -1152,6 +1164,7 @@ fn run_sample(
             })
             .transpose()?,
         audio_mode: Default::default(),
+        audio_bitrate_kbps: 160,
         system_audio_gain_db: 0,
         microphone_gain_db: 0,
         mouse_highlight_radius: snow_recording_model::render::DEFAULT_MOUSE_HIGHLIGHT_RADIUS,
@@ -1168,6 +1181,7 @@ fn run_sample(
         format: ExportFormat::Mp4,
         capture_fps: options.fps,
         output_fps: options.fps,
+        mouse_effects_fps: 60,
         maximum_width,
         maximum_height,
         codec: options.codec,
@@ -1204,7 +1218,7 @@ fn run_sample(
     session.set_bench_partial_composition(options.partial_composition)?;
     session.set_bench_restoration_only(options.restoration_only)?;
     session.set_bench_skip_unneeded_cursor(options.skip_unneeded_cursor)?;
-    session.set_bench_pixel_paths(options.half_resize, options.direct_output)?;
+    session.set_bench_direct_output(options.direct_output)?;
     if let Some(threads) = options.resize_threads {
         session.set_resize_threads(threads)?;
     }
@@ -1597,14 +1611,10 @@ fn write_summary_csv(output_directory: &Path, rows: &[SampleResult]) -> Result<P
                     String::new()
                 },
             ),
-            ("schema_version".into(), "10".into()),
+            ("schema_version".into(), "11".into()),
             (
                 "requested_video_encoder".into(),
                 row.report.requested_video_encoder.clone(),
-            ),
-            (
-                "half_resize".into(),
-                u8::from(row.report.half_resize).to_string(),
             ),
             (
                 "direct_output".into(),
@@ -2332,8 +2342,7 @@ mod synthetic_input_tests {
     #[test]
     fn audio_inspection_distinguishes_continuous_aac_signal_from_silence() {
         use snow_recording_export::{
-            ExportExecutionMode, SoftwareH264Priority, StreamingAudioConfig, StreamingEncoder,
-            StreamingEncoderConfig,
+            ExportExecutionMode, StreamingAudioConfig, StreamingEncoder, StreamingEncoderConfig,
         };
         use snow_recording_model::VideoEncodeConfig;
         let directory = tempfile::tempdir().unwrap();
@@ -2347,9 +2356,7 @@ mod synthetic_input_tests {
                 height: 16,
                 fps: 10,
                 codec: VideoCodec::H264,
-                prefer_hardware_h264: false,
                 execution_mode: ExportExecutionMode::SoftwareOnly,
-                software_h264_priority: SoftwareH264Priority::X264First,
                 video: VideoEncodeConfig {
                     quality: 80,
                     speed: VideoEncodingSpeed::VeryFast,
@@ -2364,7 +2371,7 @@ mod synthetic_input_tests {
             })
             .unwrap();
             encoder
-                .push_owned_rgba_frame_at_pts(0, vec![128; 16 * 16 * 4])
+                .push_raster_rgba_frame_at_pts(0, vec![128; 16 * 16 * 4].into())
                 .unwrap();
             for block in 0..100u64 {
                 let samples: Vec<i16> = (0..960)

@@ -19,10 +19,12 @@ pub(crate) fn preserve(
     ) {
         return ScreenRecorderError::ExportCanceled;
     }
-    encoder
+    match encoder
         .preserve_failure_at_duration(&cause.to_string(), clock.active_elapsed_duration(at))
-        .map(ScreenRecorderError::from)
-        .unwrap_or(cause)
+    {
+        Some(recovery) => cause.with_recovery(recovery.into()),
+        None => cause,
+    }
 }
 
 #[cfg(test)]
@@ -30,7 +32,7 @@ mod tests {
     use super::*;
     use ffmpeg_next::{self as ffmpeg, Rescale};
     use snow_recording_export::{
-        ExportExecutionMode, ExportFormat, SoftwareH264Priority, StreamingEncoderConfig, VideoCodec,
+        ExportExecutionMode, ExportFormat, StreamingEncoderConfig, VideoCodec,
     };
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -44,14 +46,11 @@ mod tests {
             height: 16,
             fps,
             codec: VideoCodec::H264,
-            prefer_hardware_h264: false,
             execution_mode: ExportExecutionMode::SoftwareOnly,
-            software_h264_priority: SoftwareH264Priority::X264First,
             video: Default::default(),
             encode_threads: 1,
             audio: Vec::new(),
         })
-        .recording_source()
         .software_only()
         .create()
         .unwrap();
@@ -105,7 +104,10 @@ mod tests {
                         if encoder.needs_video_frame(pts == 0 || (changed && pts == u64::from(fps)))
                         {
                             encoder
-                                .push_owned_rgba_frame_at_pts(pts, vec![pts as u8; 16 * 16 * 4])
+                                .push_raster_rgba_frame_at_pts(
+                                    pts,
+                                    vec![pts as u8; 16 * 16 * 4].into(),
+                                )
                                 .unwrap();
                         }
                     }
@@ -144,7 +146,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let mut encoder = encoder(directory.path().join("source.mp4"), 10);
             encoder
-                .push_owned_rgba_frame_at_pts(0, vec![80; 16 * 16 * 4])
+                .push_raster_rgba_frame_at_pts(0, vec![80; 16 * 16 * 4].into())
                 .unwrap();
             let start = Instant::now();
             let cause = if native {

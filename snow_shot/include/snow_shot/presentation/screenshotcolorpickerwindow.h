@@ -2,6 +2,7 @@
 #define SNOW_SHOT_PRESENTATION_SCREENSHOTCOLORPICKERWINDOW_H
 
 #include "snow_shot/presentation/screenshotselectiondisplayunit.h"
+#include "snow_shot/presentation/screenshotcursorpatch.h"
 
 #include <optional>
 #include <QColor>
@@ -12,7 +13,6 @@
 #include <QWidget>
 
 class QPaintEvent;
-class QPainter;
 
 class ScreenshotColorPickerWindow final : public QWidget {
   public:
@@ -22,11 +22,12 @@ class ScreenshotColorPickerWindow final : public QWidget {
     void prepareNativeSurface();
     void resetForNewCapture();
     void setCaptureImage(const QImage& image, const QRect& physicalRect,
-                         const QImage& cursorPatch = {}, const QRect& cursorPixelRect = {});
+                         const ScreenshotCursorPatch& cursor = {});
     [[nodiscard]] bool updateColorSample(const QPoint& physicalPoint);
     void
     updatePicker(const QPoint& physicalPoint, const QPointF& overlayLocalPosition, bool visible,
                  std::optional<ScreenshotCoordinateDisplayValues> displayValues = std::nullopt);
+    void setDisplayValues(ScreenshotCoordinateDisplayValues values);
     void hidePicker();
     void setCenterGuideLineColor(const QColor& color, bool adaptive = true);
     void cycleColorFormat();
@@ -69,22 +70,20 @@ class ScreenshotColorPickerWindow final : public QWidget {
 
     [[nodiscard]] bool updatePreview(const QPoint& physicalPoint);
     [[nodiscard]] bool updatePosition(const QPointF& overlayLocalPosition);
-    void paintDecoration(QPainter& painter);
+    [[nodiscard]] QPointF displayPosition() const;
     [[nodiscard]] QColor effectiveCenterGuideLineColor() const;
     QString formatColor(const QColor& color) const;
+    const QImage& panelImage();
     QRectF panelRect() const;
     QRectF previewRect() const;
     QRectF positionTextRect() const;
     QRectF colorTextRect() const;
 
     QImage m_captureImage;
-    QImage m_cursorPatch;
-    QRect m_cursorPixelRect;
+    ScreenshotCursorPatch m_cursorPatch;
     QRect m_physicalRect;
+    QImage m_panelImage;
     QImage m_previewImage;
-    QImage m_decorationCache;
-    QSize m_decorationSize;
-    QColor m_decorationBackground;
     QPoint m_currentPhysicalPoint;
     ScreenshotCoordinateDisplayValues m_displayValues;
     mutable std::optional<QString> m_positionText;

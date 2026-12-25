@@ -13,6 +13,41 @@
         </message>
     </context>
     <context>
+        <name>HistoryBatchExport</name>
+        <message>
+            <source>Batch export finished</source>
+            <translation>Batch export finished</translation>
+        </message>
+        <message>
+            <source>Copy files to clipboard</source>
+            <translation>Copy files to clipboard</translation>
+        </message>
+        <message>
+            <source>Exporting selected images…</source>
+            <translation>Exporting selected images…</translation>
+        </message>
+        <message>
+            <source>Save as file</source>
+            <translation>Save as file</translation>
+        </message>
+        <message>
+            <source>Save selected images</source>
+            <translation>Save selected images</translation>
+        </message>
+        <message>
+            <source>Succeeded %1. Failed %2.</source>
+            <translation>Succeeded %1. Failed %2.</translation>
+        </message>
+        <message>
+            <source>The clipboard changed before the files could be copied</source>
+            <translation>The clipboard changed before the files could be copied</translation>
+        </message>
+        <message>
+            <source>The image could not be loaded</source>
+            <translation>The image could not be loaded</translation>
+        </message>
+    </context>
+    <context>
         <name>HistoryEntryWidget</name>
         <message>
             <source>%1 x %2 px</source>
@@ -73,6 +108,10 @@
         <message>
             <source>Image editing</source>
             <translation>Image editing</translation>
+        </message>
+        <message>
+            <source>Last screenshot selection</source>
+            <translation>Last screenshot selection</translation>
         </message>
         <message>
             <source>Loading preview…</source>
@@ -155,38 +194,26 @@
         </message>
     </context>
     <context>
-        <name>ImageEditingWindow</name>
+        <name>HistoryView</name>
         <message>
-            <source>%1 px</source>
-            <translation>%1 px</translation>
+            <source>Grid</source>
+            <translation>Grid</translation>
         </message>
         <message>
-            <source>Allow Snow Shot to access Finder in System Settings &gt; Privacy &amp; Security &gt; Automation, then try again</source>
-            <translation>Allow Snow Shot to access Finder in System Settings &gt; Privacy &amp; Security &gt; Automation, then try again</translation>
+            <source>List</source>
+            <translation>List</translation>
         </message>
         <message>
-            <source>Could not read the selected image files. Please try again</source>
-            <translation>Could not read the selected image files. Please try again</translation>
+            <source>Preview</source>
+            <translation>Preview</translation>
         </message>
         <message>
-            <source>The editing content could not be prepared for export</source>
-            <translation>The editing content could not be prepared for export</translation>
+            <source>Select entry from %1</source>
+            <translation>Select entry from %1</translation>
         </message>
         <message>
-            <source>The file manager is unavailable. Open it and try again</source>
-            <translation>The file manager is unavailable. Open it and try again</translation>
-        </message>
-        <message>
-            <source>The file manager took too long to return the selected files. Please try again</source>
-            <translation>The file manager took too long to return the selected files. Please try again</translation>
-        </message>
-        <message>
-            <source>The image could not be loaded</source>
-            <translation>The image could not be loaded</translation>
-        </message>
-        <message>
-            <source>The image is too large or there is not enough memory to load it</source>
-            <translation>The image is too large or there is not enough memory to load it</translation>
+            <source>View mode</source>
+            <translation>View mode</translation>
         </message>
     </context>
     <context>
@@ -718,6 +745,10 @@
             <translation>Green</translation>
         </message>
         <message>
+            <source>Grid</source>
+            <translation>Grid</translation>
+        </message>
+        <message>
             <source>Horizontal</source>
             <translation>Horizontal</translation>
         </message>
@@ -762,6 +793,18 @@
             <translation>Layout direction</translation>
         </message>
         <message>
+            <source>Layout style</source>
+            <translation>Layout style</translation>
+        </message>
+        <message>
+            <source>Layout type</source>
+            <translation>Layout type</translation>
+        </message>
+        <message>
+            <source>Masonry</source>
+            <translation>Masonry</translation>
+        </message>
+        <message>
             <source>Original size</source>
             <translation>Original size</translation>
         </message>
@@ -790,6 +833,10 @@
             <translation>Percentage</translation>
         </message>
         <message>
+            <source>Percentage of the column width</source>
+            <translation>Percentage of the column width</translation>
+        </message>
+        <message>
             <source>Percentage of the first image’s original height after rotation</source>
             <translation>Percentage of the first image’s original height after rotation</translation>
         </message>
@@ -798,8 +845,8 @@
             <translation>Percentage of the greatest original image height after rotation</translation>
         </message>
         <message>
-            <source>Percentage of the grid cell width</source>
-            <translation>Percentage of the grid cell width</translation>
+            <source>Percentage of the row height</source>
+            <translation>Percentage of the row height</translation>
         </message>
         <message>
             <source>Percentage of the tallest image after sizing</source>
@@ -808,6 +855,10 @@
         <message>
             <source>Percentage of the widest image after sizing</source>
             <translation>Percentage of the widest image after sizing</translation>
+        </message>
+        <message>
+            <source>Pick color from preview</source>
+            <translation>Pick color from preview</translation>
         </message>
         <message>
             <source>Pixels</source>
@@ -1872,6 +1923,14 @@ Files:
             <translation>Focused window</translation>
         </message>
         <message>
+            <source>Image editing</source>
+            <translation>Image editing</translation>
+        </message>
+        <message>
+            <source>Last screenshot selection</source>
+            <translation>Last screenshot selection</translation>
+        </message>
+        <message>
             <source>No matching screenshots</source>
             <translation>No matching screenshots</translation>
         </message>
@@ -1894,6 +1953,10 @@ Files:
         <message>
             <source>Screenshot history</source>
             <translation>Screenshot history</translation>
+        </message>
+        <message>
+            <source>Screenshot preview</source>
+            <translation>Screenshot preview</translation>
         </message>
         <message>
             <source>Select all</source>
@@ -1988,6 +2051,13 @@ Files:
             <source>Close</source>
             <translation>Close</translation>
         </message>
+        <message numerus="yes">
+            <source>Close %n pinned window(s)?</source>
+            <translation>
+            <numerusform>Close %n pinned window?</numerusform>
+            <numerusform>Close %n pinned windows?</numerusform>
+        </translation>
+        </message>
         <message>
             <source>Close all windows</source>
             <translation>Close all windows</translation>
@@ -1999,6 +2069,10 @@ Files:
         <message>
             <source>Close pinned window</source>
             <translation>Close pinned window</translation>
+        </message>
+        <message>
+            <source>Close pinned windows</source>
+            <translation>Close pinned windows</translation>
         </message>
         <message>
             <source>Close this pinned window?</source>
@@ -2039,6 +2113,13 @@ Files:
             <source>Copy to clipboard</source>
             <translation>Copy to clipboard</translation>
         </message>
+        <message numerus="yes">
+            <source>Could not close %n pinned window(s)</source>
+            <translation>
+            <numerusform>Could not close %n pinned window</numerusform>
+            <numerusform>Could not close %n pinned windows</numerusform>
+        </translation>
+        </message>
         <message>
             <source>Current: %1%</source>
             <translation>Current: %1%</translation>
@@ -2071,13 +2152,32 @@ Files:
             <source>Destroy</source>
             <translation>Destroy</translation>
         </message>
+        <message numerus="yes">
+            <source>Destroy %n pinned window(s)? This action cannot be undone</source>
+            <translation>
+            <numerusform>Destroy %n pinned window? This action cannot be undone</numerusform>
+            <numerusform>Destroy %n pinned windows? This action cannot be undone</numerusform>
+        </translation>
+        </message>
+        <message>
+            <source>Destroy displayed windows</source>
+            <translation>Destroy displayed windows</translation>
+        </message>
         <message>
             <source>Destroy pinned window</source>
             <translation>Destroy pinned window</translation>
         </message>
         <message>
+            <source>Destroy selected windows</source>
+            <translation>Destroy selected windows</translation>
+        </message>
+        <message>
             <source>Destroy this pinned window? This action cannot be undone</source>
             <translation>Destroy this pinned window? This action cannot be undone</translation>
+        </message>
+        <message>
+            <source>Disable dragging to select text in a rectangle</source>
+            <translation>Disable dragging to select text in a rectangle</translation>
         </message>
         <message>
             <source>Disable hide at top</source>
@@ -2088,8 +2188,20 @@ Files:
             <translation>Disable lock mode</translation>
         </message>
         <message>
+            <source>Disable rectangular text selection</source>
+            <translation>Disable rectangular text selection</translation>
+        </message>
+        <message>
             <source>Disable thumbnail mode</source>
             <translation>Disable thumbnail mode</translation>
+        </message>
+        <message>
+            <source>Drag to move the window</source>
+            <translation>Drag to move the window</translation>
+        </message>
+        <message>
+            <source>Drag to select text in a rectangle</source>
+            <translation>Drag to select text in a rectangle</translation>
         </message>
         <message>
             <source>Enable annotation mode</source>
@@ -2162,6 +2274,10 @@ Files:
         <message>
             <source>Increase speed</source>
             <translation>Increase speed</translation>
+        </message>
+        <message>
+            <source>Keep rectangular text selection</source>
+            <translation>Keep rectangular text selection</translation>
         </message>
         <message>
             <source>Keep transparent</source>
@@ -2335,12 +2451,12 @@ Files:
             <translation>The current window content cannot be captured</translation>
         </message>
         <message>
-            <source>The new content could not be loaded</source>
-            <translation>The new content could not be loaded</translation>
+            <source>The image could not be loaded</source>
+            <translation>The image could not be loaded</translation>
         </message>
         <message>
-            <source>The output directory could not be created</source>
-            <translation>The output directory could not be created</translation>
+            <source>The new content could not be loaded</source>
+            <translation>The new content could not be loaded</translation>
         </message>
         <message>
             <source>The pinned image copy could not be started</source>
@@ -2361,6 +2477,10 @@ Files:
         <message>
             <source>The pinned window could not be saved to history</source>
             <translation>The pinned window could not be saved to history</translation>
+        </message>
+        <message>
+            <source>The pinned windows could not be destroyed</source>
+            <translation>The pinned windows could not be destroyed</translation>
         </message>
         <message>
             <source>The window changed while preparing the image. Please try again</source>
@@ -2406,6 +2526,22 @@ Files:
             <source>Window management</source>
             <translation>Window management</translation>
         </message>
+        <message>
+            <source>You can use %1 to force the window to move</source>
+            <translation>You can use %1 to force the window to move</translation>
+        </message>
+        <message>
+            <source>“Show text” is active. Turn off rectangular text selection to use your configured mouse actions in blank areas?</source>
+            <translation>“Show text” is active. Turn off rectangular text selection to use your configured mouse actions in blank areas?</translation>
+        </message>
+        <message>
+            <source>“Show text” is currently active. By default, dragging from a blank area selects text within a rectangle. Would you prefer to move the window by dragging from a blank area instead?</source>
+            <translation>“Show text” is currently active. By default, dragging from a blank area selects text within a rectangle. Would you prefer to move the window by dragging from a blank area instead?</translation>
+        </message>
+        <message>
+            <source>“Show text” is currently active. By default, dragging from a blank area selects text within a rectangle. You can use %1 to force the window to move. Would you prefer to move the window by dragging from a blank area instead?</source>
+            <translation>“Show text” is currently active. By default, dragging from a blank area selects text within a rectangle. You can use %1 to force the window to move. Would you prefer to move the window by dragging from a blank area instead?</translation>
+        </message>
     </context>
     <context>
         <name>WindowGroupSwitcher</name>
@@ -2437,6 +2573,10 @@ Files:
     <context>
         <name>snow_shot::presentation::ImageEditingWindow</name>
         <message>
+            <source>%1 px</source>
+            <translation>%1 px</translation>
+        </message>
+        <message>
             <source>Add images</source>
             <translation>Add images</translation>
         </message>
@@ -2445,12 +2585,24 @@ Files:
             <translation>Add images to start image editing</translation>
         </message>
         <message>
+            <source>Allow Snow Shot to access Finder in System Settings &gt; Privacy &amp; Security &gt; Automation, then try again</source>
+            <translation>Allow Snow Shot to access Finder in System Settings &gt; Privacy &amp; Security &gt; Automation, then try again</translation>
+        </message>
+        <message>
+            <source>Choose a strip that does not cross a brush mosaic or a rotated mosaic</source>
+            <translation>Choose a strip that does not cross a brush mosaic or a rotated mosaic</translation>
+        </message>
+        <message>
             <source>Configure cloud upload before uploading an image</source>
             <translation>Configure cloud upload before uploading an image</translation>
         </message>
         <message>
             <source>Continue editing</source>
             <translation>Continue editing</translation>
+        </message>
+        <message>
+            <source>Could not read the selected image files. Please try again</source>
+            <translation>Could not read the selected image files. Please try again</translation>
         </message>
         <message>
             <source>Discard changes</source>
@@ -2485,6 +2637,14 @@ Files:
             <translation>Fit image to window</translation>
         </message>
         <message>
+            <source>Flip horizontally</source>
+            <translation>Flip horizontally</translation>
+        </message>
+        <message>
+            <source>Flip vertically</source>
+            <translation>Flip vertically</translation>
+        </message>
+        <message>
             <source>Image editing</source>
             <translation>Image editing</translation>
         </message>
@@ -2509,12 +2669,40 @@ Files:
             <translation>Printing is unavailable</translation>
         </message>
         <message>
+            <source>Reset transform</source>
+            <translation>Reset transform</translation>
+        </message>
+        <message>
+            <source>Rotate clockwise by 90°</source>
+            <translation>Rotate clockwise by 90°</translation>
+        </message>
+        <message>
+            <source>Rotate counterclockwise by 90°</source>
+            <translation>Rotate counterclockwise by 90°</translation>
+        </message>
+        <message>
             <source>Save as file</source>
             <translation>Save as file</translation>
         </message>
         <message>
+            <source>The editing content could not be prepared for export</source>
+            <translation>The editing content could not be prepared for export</translation>
+        </message>
+        <message>
+            <source>The file manager is unavailable. Open it and try again</source>
+            <translation>The file manager is unavailable. Open it and try again</translation>
+        </message>
+        <message>
+            <source>The file manager took too long to return the selected files. Please try again</source>
+            <translation>The file manager took too long to return the selected files. Please try again</translation>
+        </message>
+        <message>
             <source>The image could not be loaded</source>
             <translation>The image could not be loaded</translation>
+        </message>
+        <message>
+            <source>The image edit could not be applied</source>
+            <translation>The image edit could not be applied</translation>
         </message>
         <message>
             <source>The image is too large or there is not enough memory to load it</source>
@@ -2630,10 +2818,6 @@ Files:
             <translation>Align top</translation>
         </message>
         <message>
-            <source>Cancel</source>
-            <translation>Cancel</translation>
-        </message>
-        <message>
             <source>Center horizontally</source>
             <translation>Center horizontally</translation>
         </message>
@@ -2669,28 +2853,6 @@ Files:
             <source>Destroy</source>
             <translation>Destroy</translation>
         </message>
-        <message numerus="yes">
-            <source>Destroy %n displayed window(s)? This action cannot be undone</source>
-            <translation>
-            <numerusform>Destroy %n displayed window? This action cannot be undone</numerusform>
-            <numerusform>Destroy %n displayed windows? This action cannot be undone</numerusform>
-        </translation>
-        </message>
-        <message numerus="yes">
-            <source>Destroy %n selected window(s)? This action cannot be undone</source>
-            <translation>
-            <numerusform>Destroy %n selected window? This action cannot be undone</numerusform>
-            <numerusform>Destroy %n selected windows? This action cannot be undone</numerusform>
-        </translation>
-        </message>
-        <message>
-            <source>Destroy displayed windows</source>
-            <translation>Destroy displayed windows</translation>
-        </message>
-        <message>
-            <source>Destroy selected windows</source>
-            <translation>Destroy selected windows</translation>
-        </message>
         <message>
             <source>Distribute horizontally</source>
             <translation>Distribute horizontally</translation>
@@ -2708,8 +2870,8 @@ Files:
             <translation>Image stitching</translation>
         </message>
         <message>
-            <source>Lock</source>
-            <translation>Lock</translation>
+            <source>Lock mode</source>
+            <translation>Lock mode</translation>
         </message>
         <message>
             <source>New group</source>
@@ -2718,14 +2880,6 @@ Files:
         <message>
             <source>Save as file</source>
             <translation>Save as file</translation>
-        </message>
-        <message>
-            <source>The displayed windows could not be destroyed</source>
-            <translation>The displayed windows could not be destroyed</translation>
-        </message>
-        <message>
-            <source>The selected windows could not be destroyed</source>
-            <translation>The selected windows could not be destroyed</translation>
         </message>
         <message>
             <source>The selected windows could not be moved to the group</source>

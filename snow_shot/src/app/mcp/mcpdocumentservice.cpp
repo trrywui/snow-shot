@@ -7,17 +7,19 @@
 #include "snow_shot/app/mcp/screenshotmcpsession.h"
 #include "snow_shot/app/mcp/mcpstylepatch.h"
 #include "snow_shot/app/mcp/mcpimageexportoptions.h"
+#include "snow_shot/presentation/screenshotcursorlayers.h"
 #include "snow_shot/presentation/screenshotdefaultstyles.h"
-#include "snow_shot/presentation/screenshotselectionbackground.h"
+#include "snow_shot/presentation/screenshotselectionpin.h"
 #include "snow_shot/presentation/screenshotselectioncomposition.h"
 #include "snow_shot/presentation/screenshotselectionshadowrenderer.h"
 #include "snow_shot/image/screenshotlayoutcompaction.h"
 #include "snow_shot/presentation/screenshotexportartifact.h"
+#include "snow_shot/presentation/screenshotimagefileservice.h"
 #include "snow_shot/presentation/screenshotgeometry.h"
 #include "snow_shot/presentation/screenshotrecognitionsessioncontroller.h"
 #include "snow_shot/presentation/screenshotocrpresentation.h"
 #include "snow_shot/storage/settingsadapters.h"
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
 #include "snowimageqtcodec.h"
 #include <QCryptographicHash>
 #include <QApplication>
@@ -35,6 +37,10 @@
 #include <QThread>
 #include <QTimer>
 #include <QTemporaryDir>
+#ifdef Q_OS_WIN
+#include <filesystem>
+#include "snow_shot/platform/windows/extendedfilepath.h"
+#endif
 #include <QDir>
 #include <QMutex>
 #include <QScopeGuard>
@@ -48,6 +54,35 @@
 
 namespace snow_shot::app::mcp {
 namespace {
+// The directory outlives the reader. Windows can refuse to replace a file whose
+// destination name is open, even when the handle allows delete sharing.
+struct ArtifactInput {
+    std::shared_ptr<QTemporaryDir> aliasDirectory;
+    std::shared_ptr<QFile> reader;
+};
+
+ArtifactInput openArtifactInput(const QFileInfo& source) {
+    ArtifactInput input;
+    auto path = source.absoluteFilePath();
+#ifdef Q_OS_WIN
+    auto directory = std::make_shared<QTemporaryDir>(
+        source.absoluteDir().filePath(QStringLiteral(".snow-shot-artifact-XXXXXX")));
+    if (directory->isValid()) {
+        const auto alias = directory->filePath(QStringLiteral("published"));
+        std::error_code error;
+        std::filesystem::create_hard_link(
+            snow_shot::platform::windows::extendedFilePath(path).toStdWString(),
+            snow_shot::platform::windows::extendedFilePath(alias).toStdWString(), error);
+        if (!error) {
+            input.aliasDirectory = std::move(directory);
+            path = alias;
+        }
+    }
+#endif
+    input.reader = ScreenshotImageFileService::openExportReader(path);
+    return input;
+}
+
 class NativeDocumentClipboard final : public McpDocumentService::Clipboard {
   public:
     Cancel publishImage(QObject* receiver, ScreenshotClipboardPayload payload,
@@ -201,12 +236,52 @@ qint64 sourceAuxiliaryBytes(const McpDocumentService::Source& source) {
                         conversion.modelFingerprint.size());
     return bytes;
 }
+// Validate the same retained data for open, clone and recapture, including hidden overlays.
+std::optional<qint64> validatedSourceBytes(McpDocumentService::Source& source) {
+    if (source.images.isEmpty() && !source.image.isNull()) {
+        if (source.canvasBounds.isEmpty())
+            source.canvasBounds = QRectF(QPointF(), source.image.size());
+        source.images.append({std::move(source.image), source.canvasBounds});
+    }
+    qint64 bytes = sourceAuxiliaryBytes(source);
+    for (const auto& image : std::as_const(source.images)) {
+        if (image.image.isNull() || !validSize(image.image.size()) || image.canvasRect.isEmpty() ||
+            !source.canvasBounds.contains(image.canvasRect))
+            return std::nullopt;
+        if ((!image.cursor.image.isNull() || !image.cursor.pixelRect.isNull()) &&
+            !image.cursor.fits(image.image))
+            return std::nullopt;
+        bytes += image.image.sizeInBytes() + image.cursor.image.sizeInBytes();
+    }
+    return bytes;
+}
+
 struct Document {
     quint64 owner = 0;
     bool presentInImageEditing = false;
     QString id;
     quint64 revision = 1;
-    QList<CanvasExportSource> sources;
+    QList<McpDocumentService::Image> sources;
+    bool cursorVisible = false;
+
+    void setSources(McpDocumentService::Source& source) {
+        sources = std::move(source.images);
+        cursorVisible = source.cursorVisible;
+    }
+
+    // Each request can choose a different crop and scale for the same capture.
+    QList<CanvasExportSource> renderSources(const QRectF& crop, const QSize& pixels) const {
+        QList<CanvasExportSource> result;
+        result.reserve(sources.size());
+        for (const auto& input : sources) {
+            const auto layers = screenshotImageLayers(input.image, input.canvasRect, input.cursor,
+                                                      cursorVisible, crop, pixels);
+            for (const auto& layer : layers)
+                result.append({layer.image, layer.imageCanvasRect, layer.coverage()});
+        }
+        return result;
+    }
+
     QRectF canvasBounds;
     qint64 sourceBytes = 0;
     qint64 historyCharge = 0;
@@ -247,41 +322,19 @@ LayoutPlan documentLayoutPlan(const Document& document, const QSize& size, qreal
 
 QImage renderDocumentResult(Document& document, const QSize& size, qreal scale,
                             const LayoutPlan& plan, bool includeBackground = true) {
-    const auto outputSize = plan ? plan->outputSize : size;
-    if (!validSize(outputSize))
-        return {};
     auto style = document.selection.resultStyle();
     if (!includeBackground)
         style.backgroundOpacityPercent = 0;
-    style = ScreenshotResultCompositor::scaledStyle(style, scale);
-    if (plan && plan->changed)
-        style = compactedScreenshotResultStyle(style, *plan);
-    if (style.region && document.runtime.hasDocumentContent())
-        return renderAnnotatedScreenshotSelection(document.runtime,
-                                                  document.selection.pixelSelection(), size,
-                                                  document.sources, style, plan.get());
-    QImage image;
-    if (plan && plan->changed) {
-        QList<CanvasExportTile> tiles;
-        for (const auto& tile : plan->tiles)
-            tiles.append({tile.source, tile.destination});
-        image = document.runtime.renderTilesToImage(document.selection.pixelSelection(), size,
-                                                    outputSize, tiles, document.sources);
-    } else {
-        image = document.runtime.renderToImage(document.selection.pixelSelection(), size,
-                                               document.sources);
-    }
-    const auto background = renderScreenshotSelectionBackground(
-        document.sources, document.selection.pixelSelection(), size, style, plan.get());
-    if (style.backgroundOpacityPercent > 0 && background.isNull())
-        return {};
-    return ScreenshotResultCompositor::compose(image, style, 1.0, 1.0, background);
+    const auto selection = document.selection.pixelSelection();
+    return renderScreenshotSelection(&document.runtime, selection, size, scale, style,
+                                     document.renderSources(selection, size), plan.get());
 }
 
 struct WorkerResult {
     ScreenshotMcpResponse response;
     QImage image;
     std::optional<McpDocumentService::Source> source;
+    std::unique_ptr<ScreenshotPinnedSelectionRequest> pin;
     WorkerResult(ScreenshotMcpResponse response, QImage image = {},
                  std::optional<McpDocumentService::Source> source = {})
         : response(std::move(response)), image(std::move(image)), source(std::move(source)) {}
@@ -376,18 +429,10 @@ class DocumentWorker final : public QObject {
     WorkerResult create(const ScreenshotMcpRequest& request, McpDocumentService::Source source,
                         std::shared_ptr<DocumentReservation> reservation = {}) {
         QMutexLocker reservationLock(reservation ? &reservation->mutex : nullptr);
-        if (source.images.isEmpty() && !source.image.isNull()) {
-            if (source.canvasBounds.isEmpty())
-                source.canvasBounds = QRectF(QPointF(), source.image.size());
-            source.images.append({std::move(source.image), source.canvasBounds});
-        }
-        qint64 bytes = sourceAuxiliaryBytes(source);
-        for (const auto& image : source.images) {
-            if (image.image.isNull() || !validSize(image.image.size()) ||
-                image.canvasRect.isEmpty() || !source.canvasBounds.contains(image.canvasRect))
-                return {failure(request, QStringLiteral("invalid_source")), {}};
-            bytes += image.image.sizeInBytes();
-        }
+        const auto validated = validatedSourceBytes(source);
+        if (!validated)
+            return {failure(request, QStringLiteral("invalid_source")), {}};
+        const qint64 bytes = *validated;
         const qint64 inputCharge =
             4 * (source.documentSession.size() + source.documentHistory.size());
         if (source.images.isEmpty() || !validSize(source.canvasBounds.size().toSize()))
@@ -413,7 +458,7 @@ class DocumentWorker final : public QObject {
             return {failure(request, QStringLiteral("unavailable")), {}};
         document->owner = request.connectionId;
         document->id = identifier();
-        document->sources = std::move(source.images);
+        document->setSources(source);
         document->canvasBounds = source.canvasBounds;
         document->sourceBytes = bytes;
         document->historyCharge = inputCharge;
@@ -468,19 +513,11 @@ class DocumentWorker final : public QObject {
         auto& document = **found;
         if (!request.expectedRevision || *request.expectedRevision != document.revision)
             return {failure(request, QStringLiteral("stale_revision")), {}};
-        if (source.images.isEmpty() && !source.image.isNull()) {
-            if (source.canvasBounds.isEmpty())
-                source.canvasBounds = QRectF(QPointF(), source.image.size());
-            source.images.append({std::move(source.image), source.canvasBounds});
-        }
         source.recognitionResults = {};
-        qint64 bytes = sourceAuxiliaryBytes(source);
-        for (const auto& image : source.images) {
-            if (image.image.isNull() || !validSize(image.image.size()) ||
-                image.canvasRect.isEmpty() || !source.canvasBounds.contains(image.canvasRect))
-                return {failure(request, QStringLiteral("invalid_source")), {}};
-            bytes += image.image.sizeInBytes();
-        }
+        const auto validated = validatedSourceBytes(source);
+        if (!validated)
+            return {failure(request, QStringLiteral("invalid_source")), {}};
+        const qint64 bytes = *validated;
         if (source.images.isEmpty() || !validSize(source.canvasBounds.size().toSize()))
             return {failure(request, QStringLiteral("resource_limit")), {}};
         if (source.canvasBounds != document.canvasBounds)
@@ -491,7 +528,7 @@ class DocumentWorker final : public QObject {
         if (reservation)
             reservation->consumed = true;
         document.sourceBytes = bytes;
-        document.sources = std::move(source.images);
+        document.setSources(source);
         document.presentInImageEditing = source.presentInImageEditing;
         document.metadata = std::move(source.metadata);
         document.originalContent = std::move(source.originalContent);
@@ -638,11 +675,61 @@ class DocumentWorker final : public QObject {
             response.errorDetails.insert(QStringLiteral("state"), document.state());
             return {response, {}};
         }
-        if (method == QStringLiteral("snow_shot_document_present") ||
-            method == QStringLiteral("snow_shot_document_pin")) {
+        // A headless document has no widget to reconstruct Smart erase regions. Use the
+        // original capture layers for each render, excluding cursor overlays and annotations.
+        bool preparedErase = false;
+        const auto prepareErase = [&](const QRectF& crop) {
+            const auto snapshot = document.runtime.smartEraseSnapshot();
+            if (snapshot.cacheKey().isEmpty())
+                return true;
+            QList<SnowCanvasBaseImageSource> donors;
+            for (const auto& source : std::as_const(document.sources))
+                donors.append({source.image, source.canvasRect});
+            preparedErase = document.runtime.prepareSmartEraseForExport(
+                snapshot, donors, crop, [&] { return canceled && canceled->load(); });
+            return preparedErase;
+        };
+        const auto releaseErase = qScopeGuard([&] {
+            // Resume tracking edits, undo, and redo after rendering the frozen snapshot.
+            if (preparedErase)
+                document.runtime.seedSmartEraseSnapshot({});
+        });
+        if (method == QStringLiteral("snow_shot_document_pin")) {
+            if (workObserved)
+                workObserved(document.id, QStringLiteral("render"));
+            auto pin = screenshotSelectionPinLayout(document.selection.pixelSelection(),
+                                                    document.selection.resultStyle(),
+                                                    document.selection.exportLayoutCompaction());
+            if (!validSize(pin.initialWindowSize))
+                return {failure(request, QStringLiteral("output_too_large")), {}};
+
+            // A compacted layout can move different parts of one annotation independently.
+            // Only that case needs a flattened raster and fresh recognition coordinates.
+            const bool moved = pin.layoutChanged();
+            if (!moved) {
+                pin.canvasSession = document.runtime.serializeDocumentSession();
+                if (pin.canvasSession.isEmpty())
+                    return {failure(request, QStringLiteral("output_failed")), {}};
+                pin.canvasTool = document.tool;
+                pin.recognitionResults = document.recognitionResults;
+            }
+            if (moved && !prepareErase(pin.selection))
+                return {failure(request, QStringLiteral("output_failed")), {}};
+            QImage image = renderScreenshotSelection(
+                moved ? &document.runtime : nullptr, pin.selection, pin.selection.size(), 1.0,
+                pin.resultStyle, document.renderSources(pin.selection, pin.selection.size()),
+                pin.layoutPlan.get());
+            if (image.isNull() || image.size() != pin.initialWindowSize)
+                return {failure(request, QStringLiteral("output_failed")), {}};
+            WorkerResult result{success(request, document.state()), std::move(image)};
+            result.pin = std::make_unique<ScreenshotPinnedSelectionRequest>(std::move(pin));
+            return result;
+        }
+        if (method == QStringLiteral("snow_shot_document_present")) {
             McpDocumentService::Source source;
             source.presentInImageEditing = document.presentInImageEditing;
             source.images = document.sources;
+            source.cursorVisible = document.cursorVisible;
             source.canvasBounds = document.canvasBounds;
             source.documentSession = document.runtime.serializeDocumentSession();
             source.documentHistory = document.runtime.serializeDocumentHistory();
@@ -650,26 +737,6 @@ class DocumentWorker final : public QObject {
             source.originalContent = document.originalContent;
             source.recognitionResults = document.recognitionResults;
             source.tool = document.tool;
-            if (method == QStringLiteral("snow_shot_document_pin")) {
-                SnowCanvasRuntime base;
-                const auto selection = document.selection.pixelSelection();
-                if (workObserved)
-                    workObserved(document.id, QStringLiteral("render"));
-                const auto plan = documentLayoutPlan(document, selection.size(), 1,
-                                                     document.selection.exportLayoutCompaction());
-                if (plan && !validSize(plan->outputSize))
-                    return {failure(request, QStringLiteral("output_too_large")), {}};
-                // A changed layout is handed off as a completed image. The original
-                // document remains available for capture editing and recognition.
-                auto background =
-                    ((plan && plan->changed) || document.selection.backgroundOpacityPercent() > 0)
-                        ? renderDocumentResult(document, selection.size(), 1, plan)
-                        : base.renderToImage(selection, selection.size(), document.sources);
-                if (background.isNull())
-                    return {failure(request, QStringLiteral("output_failed")), {}};
-                return {success(request, document.state()), std::move(background),
-                        std::move(source)};
-            }
             return {success(request, document.state()), {}, std::move(source)};
         }
         if (method == QStringLiteral("snow_shot_document_recognition_state") ||
@@ -778,13 +845,14 @@ class DocumentWorker final : public QObject {
                         return {failure(request, QStringLiteral("invalid_parameters")), {}};
                     points.append(point);
                 }
-                const SnowCanvasTool eraserTool =
-                    document.tool == QStringLiteral("rectangle_eraser")
-                        ? SnowCanvasTool::RectangleEraser
-                    : document.tool == QStringLiteral("brush_eraser") ? SnowCanvasTool::BrushEraser
-                                                                      : SnowCanvasTool::Eraser;
-                if (eraserTool == SnowCanvasTool::RectangleEraser && points.size() != 2)
-                    return {failure(request, QStringLiteral("invalid_parameters")), {}};
+                auto eraserTool = mcpCanvasTools().value(document.tool);
+                if (eraserTool == SnowCanvasTool::RectangleEraser ||
+                    eraserTool == SnowCanvasTool::SmartEraser) {
+                    if (points.size() != 2)
+                        return {failure(request, QStringLiteral("invalid_parameters")), {}};
+                } else if (eraserTool != SnowCanvasTool::BrushEraser) {
+                    eraserTool = SnowCanvasTool::Eraser;
+                }
                 ok = editor.erasePath(points, eraserTool);
             } else if (action == QStringLiteral("delete_all"))
                 ok = editor.deleteAllElements();
@@ -843,8 +911,11 @@ class DocumentWorker final : public QObject {
                     {}};
             if (workObserved)
                 workObserved(document.id, QStringLiteral("render"));
-            const auto image = document.runtime.renderToImage(QRectF(position, QSizeF(1, 1)),
-                                                              QSize(1, 1), document.sources);
+            const QRectF sample(position, QSizeF(1, 1));
+            if (!prepareErase(sample))
+                return {failure(request, QStringLiteral("output_failed")), {}};
+            const auto image = document.runtime.renderToImage(
+                sample, QSize(1, 1), document.renderSources(sample, QSize(1, 1)));
             if (image.isNull())
                 return {failure(request, QStringLiteral("output_failed")), {}};
             const auto color = image.pixelColor(0, 0);
@@ -868,6 +939,7 @@ class DocumentWorker final : public QObject {
             const auto source = *found;
             McpDocumentService::Source input;
             input.images = source->sources;
+            input.cursorVisible = source->cursorVisible;
             input.canvasBounds = source->canvasBounds;
             input.presentInImageEditing = source->presentInImageEditing;
             input.metadata = source->metadata;
@@ -953,11 +1025,11 @@ class DocumentWorker final : public QObject {
             return {success(request, state), {}};
         }
         if (method == QStringLiteral("snow_shot_document_set_selection")) {
-            const auto before = document.selection.selectionRegion().toJson();
+            const auto before = document.selection.changeRevision();
             QString field;
             if (!applySelection(document.selection, document.canvasBounds, params, &field))
                 return {failure(request, QStringLiteral("invalid_parameters"), field), {}};
-            if (before != document.selection.selectionRegion().toJson()) {
+            if (before != document.selection.changeRevision()) {
                 ++document.revision;
                 invalidate(document);
             }
@@ -990,8 +1062,10 @@ class DocumentWorker final : public QObject {
             const auto selection = document.selection.pixelSelection();
             if (workObserved)
                 workObserved(document.id, QStringLiteral("render"));
-            auto image =
-                document.runtime.renderToImage(selection, selection.size(), document.sources);
+            if (!prepareErase(selection))
+                return {failure(request, QStringLiteral("output_failed")), {}};
+            auto image = document.runtime.renderToImage(
+                selection, selection.size(), document.renderSources(selection, selection.size()));
             if (image.isNull())
                 return {failure(request, QStringLiteral("output_failed")), {}};
             auto value = document.state();
@@ -1019,6 +1093,8 @@ class DocumentWorker final : public QObject {
                             document.renderedCompaction == compaction;
         if (!cached && workObserved)
             workObserved(document.id, QStringLiteral("render"));
+        if (!cached && !prepareErase(selection))
+            return {failure(request, QStringLiteral("output_failed")), {}};
         QImage image = cached
                            ? document.rendered
                            : renderDocumentResult(document, size, scale, plan, includeBackground);
@@ -1052,6 +1128,11 @@ class DocumentWorker final : public QObject {
             image};
         if (method == QStringLiteral("snow_shot_document_recognize")) {
             McpDocumentService::Source source;
+            // OCR maps raster pixels into this canvas, also used by editable pins.
+            // Recognition always renders the selection without layout compaction.
+            source.canvasBounds =
+                screenshotSelectionPinLayout(selection, document.selection.resultStyle())
+                    .surfaceCanvasRect;
             source.originalContent = document.originalContent;
             source.recognitionResults = document.recognitionResults;
             output.source = std::move(source);
@@ -1515,20 +1596,20 @@ struct McpDocumentService::Impl {
                             entry.session->deleteLater();
                     }
                 }
-                if (result.response.ok && result.source &&
-                    request.method == QStringLiteral("snow_shot_document_pin")) {
+                if (result.response.ok && result.pin) {
                     if (!ports.pinDocument) {
                         done(failure(request, QStringLiteral("unavailable")));
                         return;
                     }
                     auto completion =
                         std::make_shared<ScreenshotMcpServer::Completion>(std::move(done));
-                    if (const auto entry = retainedRecognition.value(documentId); entry.session)
-                        result.source->recognitionResults =
+                    if (const auto entry = retainedRecognition.value(documentId);
+                        !result.pin->layoutChanged() && entry.session)
+                        result.pin->recognitionResults =
                             entry.session->recognitionResultsSnapshot();
                     const auto response = result.response;
                     if (!ports.pinDocument(
-                            std::move(*result.source), std::move(result.image),
+                            std::move(*result.pin), std::move(result.image),
                             [guard, requestCanceled, request, response,
                              completion](bool ok) mutable {
                                 if (!guard || requestCanceled->load() || !*completion)
@@ -1705,6 +1786,10 @@ struct McpDocumentService::Impl {
     }
     void recognize(const ScreenshotMcpRequest& request, WorkerResult result,
                    ScreenshotMcpServer::Completion done) {
+        if (!result.source || !result.source->canvasBounds.isValid()) {
+            done(failure(request, QStringLiteral("output_failed")));
+            return;
+        }
         QPointer<McpDocumentService> guard(&q);
         const QString kind =
             request.params.value(QStringLiteral("kind")).toString(QStringLiteral("text"));
@@ -1720,7 +1805,7 @@ struct McpDocumentService::Impl {
         const auto retained = retainedRecognition.value(documentId);
         if (retained.session && retained.sourceRevision == sourceRevision)
             cached = retained.session->recognitionResultsSnapshot();
-        else if (result.source)
+        else
             cached = result.source->recognitionResults;
         const bool cachedModelResult =
             (index == 1 && (cached.table.has_value() || !cached.tableEntries.isEmpty())) ||
@@ -1810,7 +1895,7 @@ struct McpDocumentService::Impl {
         QObject::connect(session,
                          &ScreenshotRecognitionSessionController::recognitionResultsChanged,
                          session, settle, Qt::QueuedConnection);
-        session->setTarget({id, result.image, QRectF(QPointF(), result.image.size())});
+        session->setTarget({id, result.image, result.source->canvasBounds});
         if (!guard || !guardedSession)
             return;
         cached.key = id;
@@ -2063,30 +2148,6 @@ struct McpDocumentService::Impl {
             clipboard.remove(outputId);
             done(std::move(response));
         };
-        if (request.method == QStringLiteral("snow_shot_document_pin")) {
-            if (!ports.pin) {
-                finish(failure(request, QStringLiteral("unavailable")));
-                return;
-            }
-            if (!artifact->requestImage(&q, [this, request, canceled, response = result.response,
-                                             finish](ScreenshotExportImageResult image) mutable {
-                    if (canceled->load())
-                        return;
-                    if (!image.succeeded() ||
-                        !ports.pin(std::move(image.image),
-                                   [request, response, finish](bool pinned) mutable {
-                                       if (!pinned) {
-                                           finish(failure(request, QStringLiteral("pin_failed")));
-                                           return;
-                                       }
-                                       response.result.insert(QStringLiteral("pinned"), true);
-                                       finish(std::move(response));
-                                   }))
-                        finish(failure(request, QStringLiteral("pin_failed")));
-                }))
-                finish(failure(request, QStringLiteral("output_failed")));
-            return;
-        }
         if (request.method == QStringLiteral("snow_shot_document_copy")) {
             if (!artifact->requestClipboard(
                     &q, [this, request, documentId, artifact, canceled, response = result.response,
@@ -2454,6 +2515,14 @@ void McpDocumentService::storeFileArtifact(quint64 owner, const QString& sourceP
         completion({}, QStringLiteral("capacity_exceeded"));
         return;
     }
+    // Open the published identity now. A later Save can atomically replace this path
+    // before the background snapshot worker gets a scheduling slot.
+    const auto input = openArtifactInput(source);
+    if (!input.reader || input.reader->size() != size) {
+        completion({}, QStringLiteral("file_unavailable"));
+        return;
+    }
+    const auto modified = input.reader->fileTime(QFileDevice::FileModificationTime);
     const auto canceled = s.token(owner);
     const auto retained = std::make_shared<std::shared_ptr<QTemporaryDir>>();
     const auto hash = std::make_shared<QString>();
@@ -2497,13 +2566,12 @@ void McpDocumentService::storeFileArtifact(quint64 owner, const QString& sourceP
     };
     const auto handle = ScreenshotExportCoordinator::shared().submit(
         this, ScreenshotExportCoordinator::Priority::Background,
-        [source, size, canceled, retained, hash](const ScreenshotExportCancellation& cancellation) {
+        [input, modified, size, canceled, retained,
+         hash](const ScreenshotExportCancellation& cancellation) {
             auto temporary = std::make_shared<QTemporaryDir>(
                 QDir::tempPath() + QStringLiteral("/snow-shot-mcp-artifact-XXXXXX"));
-            QFile input(source.absoluteFilePath());
             QFile output(temporary->filePath(QStringLiteral("content")));
-            if (!temporary->isValid() || !input.open(QIODevice::ReadOnly) || input.size() != size ||
-                !output.open(QIODevice::WriteOnly))
+            if (!temporary->isValid() || !output.open(QIODevice::WriteOnly))
                 return ScreenshotExportTaskResult::failure(ScreenshotExportFailureStage::File,
                                                            QStringLiteral("file_unavailable"));
             QCryptographicHash digest(QCryptographicHash::Sha256);
@@ -2512,15 +2580,15 @@ void McpDocumentService::storeFileArtifact(quint64 owner, const QString& sourceP
                 if (canceled->load() || cancellation.isCancellationRequested())
                     return ScreenshotExportTaskResult::failure(
                         ScreenshotExportFailureStage::Cancelled, QStringLiteral("canceled"));
-                const auto bytes = input.read(std::min<qint64>(1024 * 1024, size - copied));
+                const auto bytes = input.reader->read(std::min<qint64>(1024 * 1024, size - copied));
                 if (bytes.isEmpty() || output.write(bytes) != bytes.size())
                     return ScreenshotExportTaskResult::failure(ScreenshotExportFailureStage::File,
                                                                QStringLiteral("copy_failed"));
                 digest.addData(bytes);
                 copied += bytes.size();
             }
-            if (!output.flush() ||
-                QFileInfo(source.absoluteFilePath()).lastModified() != source.lastModified())
+            if (!output.flush() || input.reader->size() != size ||
+                input.reader->fileTime(QFileDevice::FileModificationTime) != modified)
                 return ScreenshotExportTaskResult::failure(ScreenshotExportFailureStage::File,
                                                            QStringLiteral("source_changed"));
             output.close();

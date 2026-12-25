@@ -1,7 +1,7 @@
 #ifndef SNOW_SHOT_PRESENTATION_SCREENSHOTDEFAULTSTYLES_H
 #define SNOW_SHOT_PRESENTATION_SCREENSHOTDEFAULTSTYLES_H
 
-#include "snow_draw_engine_qt/snow_canvas_types.h"
+#include "snow_draw_qt/snow_canvas_types.h"
 
 #include <QColor>
 #include <QHash>
@@ -142,6 +142,8 @@ inline QSet<SnowCanvasTool> screenshotDrawingTools(const QStringList& toolIds) {
         const auto it = toolsById.constFind(toolId);
         if (it != toolsById.cend()) {
             tools.insert(*it);
+            if (*it == SnowCanvasTool::RectangleFilter)
+                tools.insert(SnowCanvasTool::SmartEraser);
         }
     }
     return tools;

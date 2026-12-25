@@ -15,6 +15,7 @@
 #endif
 
 #include <QJsonValue>
+#include <QPointer>
 #include <QScreen>
 #include <QSignalBlocker>
 
@@ -25,6 +26,7 @@ ScreenshotToolPalette::Options screenshotToolbarOptions() {
     options.showHistoryActions = true;
     // One capture session can have independent top-level overlays on several displays.
     options.dialogModality = Qt::ApplicationModal;
+    options.hostSelectsTool = true;
     options.showMoveTool = true;
     options.enableMoveOptionsToolbar = true;
     options.showSelectTool = true;
@@ -44,6 +46,7 @@ ScreenshotToolPalette::Options screenshotToolbarOptions() {
     options.showTextTool = true;
     options.showSequenceNumberTool = true;
     options.showOcrTool = true;
+    options.showCopyAfterRecognition = true;
     options.showTextTranslationTool = true;
     options.showTableTool = true;
     options.showQrTool = true;
@@ -51,12 +54,22 @@ ScreenshotToolPalette::Options screenshotToolbarOptions() {
     options.showScreenRecordButton = true;
     options.showScrollingScreenshotTool = true;
     options.showSaveButton = true;
+    options.showImageEditingAction = true;
     options.showAirDropButton = true;
     options.separatorBeforeShape = true;
     options.actions = ScreenshotToolPalette::PinAction | ScreenshotToolPalette::CancelAction |
                       ScreenshotToolPalette::CopyAction;
     options.styleDefaults = snow_shot::presentation::screenshotCanvasStyleDefaults();
     return options;
+}
+
+Qt::CheckState copyAfterRecognitionState() {
+    const auto action = snow_shot::storage::ScreenshotSettings().autoExecuteAfterTextRecognition();
+    if (action == QStringLiteral("copy_text_and_end_screenshot"))
+        return Qt::Checked;
+    if (action == QStringLiteral("quick_copy_text_and_end_screenshot"))
+        return Qt::PartiallyChecked;
+    return Qt::Unchecked;
 }
 } // namespace
 ScreenshotToolbarWindow::ScreenshotToolbarWindow(ScreenshotToolbarCommandSink& commands,
@@ -79,9 +92,16 @@ ScreenshotToolbarWindow::ScreenshotToolbarWindow(ScreenshotToolbarCommandSink& c
 
     auto& configuration = snow_shot::storage::ApplicationStorage::instance().configuration();
     connect(&configuration, &snow_shot::storage::ConfigurationStore::valueChanged, this,
-            [this](const QString& key, const QJsonValue&) {
+            [this](const QString& key, const QJsonValue& value) {
                 if (key == QStringLiteral("screenshot_ui/toolbar_size")) {
                     setToolbarSize(snow_shot::storage::ScreenshotUiSettings().toolbarSize());
+                } else if (key ==
+                           QStringLiteral("screenshot/auto_execute_after_text_recognition")) {
+                    if (auto* toolPalette = palette())
+                        toolPalette->setCopyAfterRecognitionState(copyAfterRecognitionState());
+                } else if (key == QStringLiteral("screenshot/capture_ui_in_scrolling_screenshot")) {
+                    if (auto* toolPalette = palette())
+                        toolPalette->setScrollingCaptureInterface(value.toBool());
                 } else if (key == QStringLiteral("screenshot_ui/selection_display_unit")) {
                     setSelectionDisplayUnit(screenshotSelectionDisplayUnitFromId(
                         snow_shot::storage::ScreenshotUiSettings().selectionDisplayUnit()));
@@ -150,7 +170,11 @@ void ScreenshotToolbarWindow::initializePalette() {
 
     toolPalette->setMoveOptionsToolbarVisible(
         snow_shot::storage::ScreenshotUiSettings().showEditSelectionToolbar());
+    toolPalette->setCopyAfterRecognitionState(copyAfterRecognitionState());
     resetForNewCapture();
+    // Pooled toolbars receive current settings alongside the canvases at capture start.
+    // A lazily constructed toolbar missed that refresh.
+    host->setCreationStyleDefaults(snow_shot::presentation::screenshotCanvasToolStyleDefaults());
     synchronizeCursorState();
 
     connect(toolPalette, &ScreenshotToolPalette::undoRequested, this,
@@ -174,6 +198,15 @@ void ScreenshotToolbarWindow::initializePalette() {
         [this](bool enabled, int spacing) { m_commands.setLayoutCompaction(enabled, spacing); });
     connect(toolPalette, &ScreenshotToolPalette::selectionBackgroundOpacityChanged, this,
             [this](int percent) { m_commands.setSelectionBackgroundOpacityPercent(percent); });
+    connect(toolPalette, &ScreenshotToolPalette::selectionBackgroundOpacityPreviewChanged, this,
+            [this](std::optional<int> percent) {
+                m_commands.previewSelectionBackgroundOpacity(percent);
+            });
+    connect(toolPalette, &ScreenshotToolPalette::selectionBackgroundBlurChanged, this,
+            [this](int percent) { m_commands.setSelectionBackgroundBlurPercent(percent); });
+    connect(
+        toolPalette, &ScreenshotToolPalette::selectionBackgroundBlurPreviewChanged, this,
+        [this](std::optional<int> percent) { m_commands.previewSelectionBackgroundBlur(percent); });
     connect(toolPalette, &ScreenshotToolPalette::selectionBackgroundOpacityWheelAdjusted, this,
             [this](int delta) { m_commands.adjustSelectionBackgroundOpacityFromWheel(delta); });
     connect(toolPalette, &ScreenshotToolPalette::selectionBackgroundPreviewVisibleChanged, this,
@@ -201,66 +234,39 @@ void ScreenshotToolbarWindow::initializePalette() {
 }
 
 void ScreenshotToolbarWindow::connectToolCommands(ScreenshotToolPalette& toolPalette) {
+    // Dispatch only. A command may be rejected, deferred or end capture synchronously.
+    using Palette = ScreenshotToolPalette;
+    using Sink = ScreenshotToolbarCommandSink;
     snow_shot::presentation::bindScreenshotCanvasToolRequests(
-        toolPalette, *this, [this](SnowCanvasTool tool) {
-            m_commands.setCanvasTool(tool);
-            setActiveToolAndReposition(*snow_shot::presentation::paletteToolForCanvasTool(tool));
-        });
-    connect(&toolPalette, &ScreenshotToolPalette::filterRequested, this, [this] {
-        m_commands.setCanvasTool(SnowCanvasTool::RectangleFilter);
-        setActiveToolAndReposition(ScreenshotToolPalette::Tool::Filter);
-    });
-    connect(&toolPalette, &ScreenshotToolPalette::moveRequested, this, [this]() {
-        if (m_commands.invoke(&ScreenshotToolbarCommandSink::setMoveTool))
-            setActiveToolAndReposition(ScreenshotToolPalette::Tool::Move);
-    });
-    connect(&toolPalette, &ScreenshotToolPalette::ocrRequested, this, [this]() {
-        if (m_commands.invoke(&ScreenshotToolbarCommandSink::setOcrTool))
-            setActiveToolAndReposition(ScreenshotToolPalette::Tool::Ocr);
-    });
+        toolPalette, *this, [this](SnowCanvasTool tool) { m_commands.setCanvasTool(tool); });
+    connect(&toolPalette, &Palette::filterRequested, this,
+            [this] { m_commands.setCanvasTool(SnowCanvasTool::RectangleFilter); });
+    const auto bindTool = [this, &toolPalette](auto request, Sink::Action action) {
+        connect(&toolPalette, request, this, [this, action] { m_commands.invoke(action); });
+    };
+    bindTool(&Palette::moveRequested, &Sink::setMoveTool);
+    bindTool(&Palette::scrollingScreenshotRequested, &Sink::startScrollingScreenshot);
+    bindTool(&Palette::ocrRequested, &Sink::setOcrTool);
 #if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
-    connect(&toolPalette, &ScreenshotToolPalette::textTranslationRequested, this, [this]() {
-        if (m_commands.invoke(&ScreenshotToolbarCommandSink::setTextTranslationTool))
-            setActiveToolAndReposition(ScreenshotToolPalette::Tool::TextTranslation);
-    });
+    bindTool(&Palette::textTranslationRequested, &Sink::setTextTranslationTool);
 #endif
 #if SNOW_SHOT_ENABLE_DOCUMENT_RECOGNITION
-    connect(&toolPalette, &ScreenshotToolPalette::documentRequested, this, [this]() {
-        if (m_commands.invoke(&ScreenshotToolbarCommandSink::setDocumentTool))
-            setActiveToolAndReposition(ScreenshotToolPalette::Tool::Document);
-    });
+    bindTool(&Palette::documentRequested, &Sink::setDocumentTool);
     connect(&toolPalette, &ScreenshotToolPalette::openDocumentFileRequested, this,
             [this]() { m_commands.openDocumentFile(); });
 #endif
 #if SNOW_SHOT_ENABLE_TABLE_RECOGNITION
-    connect(&toolPalette, &ScreenshotToolPalette::tableRequested, this, [this]() {
-        if (m_commands.invoke(&ScreenshotToolbarCommandSink::setTableTool))
-            setActiveToolAndReposition(ScreenshotToolPalette::Tool::Table);
-    });
+    bindTool(&Palette::tableRequested, &Sink::setTableTool);
 #endif
 #if SNOW_SHOT_ENABLE_LATEX_RECOGNITION
-    connect(&toolPalette, &ScreenshotToolPalette::latexRequested, this, [this]() {
-        if (m_commands.invoke(&ScreenshotToolbarCommandSink::setLatexTool))
-            setActiveToolAndReposition(ScreenshotToolPalette::Tool::Latex);
-    });
+    bindTool(&Palette::latexRequested, &Sink::setLatexTool);
 #endif
 #if SNOW_SHOT_ENABLE_IMAGE_CONVERSION
-    connect(&toolPalette, &ScreenshotToolPalette::markdownRequested, this, [this]() {
-        if (m_commands.invoke(&ScreenshotToolbarCommandSink::setMarkdownTool))
-            setActiveToolAndReposition(ScreenshotToolPalette::Tool::Markdown);
-    });
-#endif
-#if SNOW_SHOT_ENABLE_IMAGE_CONVERSION
-    connect(&toolPalette, &ScreenshotToolPalette::htmlRequested, this, [this]() {
-        if (m_commands.invoke(&ScreenshotToolbarCommandSink::setHtmlTool))
-            setActiveToolAndReposition(ScreenshotToolPalette::Tool::Html);
-    });
+    bindTool(&Palette::markdownRequested, &Sink::setMarkdownTool);
+    bindTool(&Palette::htmlRequested, &Sink::setHtmlTool);
 #endif
 #if SNOW_SHOT_ENABLE_QR_RECOGNITION
-    connect(&toolPalette, &ScreenshotToolPalette::qrRequested, this, [this]() {
-        if (m_commands.invoke(&ScreenshotToolbarCommandSink::setQrTool))
-            setActiveToolAndReposition(ScreenshotToolPalette::Tool::Qr);
-    });
+    bindTool(&Palette::qrRequested, &Sink::setQrTool);
 #endif
     connect(&toolPalette, &ScreenshotToolPalette::showOriginalImageRequested, this,
             [this](bool show) { m_commands.setShowOriginalImage(show); });
@@ -276,6 +282,18 @@ void ScreenshotToolbarWindow::connectToolCommands(ScreenshotToolPalette& toolPal
     connect(&toolPalette, &ScreenshotToolPalette::jumpToTranslationPageRequested, this,
             [this]() { m_commands.jumpToTranslationPage(); });
 #endif
+    connect(&toolPalette, &Palette::copyAfterRecognitionClicked, this,
+            [this, &toolPalette](bool checked) {
+                if (checked) {
+                    // Preserve the saved state, including shortcut-only, until confirmation.
+                    toolPalette.setCopyAfterRecognitionState(copyAfterRecognitionState());
+                    m_commands.enableCopyAfterRecognitionFromToolbar();
+                    return;
+                }
+                const snow_shot::storage::ScreenshotSettings settings;
+                if (!settings.setAutoExecuteAfterTextRecognition(QStringLiteral("no_action")))
+                    toolPalette.setCopyAfterRecognitionState(copyAfterRecognitionState());
+            });
     connect(&toolPalette, &ScreenshotToolPalette::textResetRequested, this,
             [this]() { m_commands.resetTextEditing(); });
 #if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
@@ -286,6 +304,10 @@ void ScreenshotToolbarWindow::connectToolCommands(ScreenshotToolPalette& toolPal
             [this](const QString& value) { m_commands.applyTextFormatting(value); });
     connect(&toolPalette, &ScreenshotToolPalette::textPunctuationRequested, this,
             [this](const QString& value) { m_commands.applyTextPunctuation(value); });
+    connect(&toolPalette, &ScreenshotToolPalette::textRecognitionModelRequested, this,
+            [this](const QString& value, bool translate) {
+                m_commands.applyTextRecognitionModel(value, translate);
+            });
     connect(&toolPalette, &ScreenshotToolPalette::textTargetLanguageRequested, this,
             [this](const QString& language) { m_commands.applyTextTargetLanguage(language); });
     connect(&toolPalette, &ScreenshotToolPalette::textTranslationServicesRequested, this,
@@ -336,6 +358,9 @@ void ScreenshotToolbarWindow::connectActionCommands(ScreenshotToolPalette& toolP
             [this] { m_commands.invoke(&ScreenshotToolbarCommandSink::uploadSelectionToCloud); });
     connect(&toolPalette, &ScreenshotToolPalette::saveRequested, this,
             [this]() { m_commands.invoke(&ScreenshotToolbarCommandSink::saveSelectionToFile); });
+    connect(&toolPalette, &ScreenshotToolPalette::imageEditingRequested, this, [this] {
+        m_commands.invoke(&ScreenshotToolbarCommandSink::openSelectionInImageEditor);
+    });
     connect(&toolPalette, &ScreenshotToolPalette::cancelRequested, this,
             [this]() { m_commands.invoke(&ScreenshotToolbarCommandSink::cancelCapture); });
     connect(&toolPalette, &ScreenshotToolPalette::copyRequested, this, [this]() {
@@ -404,7 +429,6 @@ void ScreenshotToolbarWindow::connectStyleCommands(ScreenshotToolPalette& toolPa
     connect(&toolPalette, &ScreenshotToolPalette::autoFilterCategoryRequested, this,
             [this](const QString& category) { m_commands.fillAutoFilterCategory(category); });
 
-
     connect(&toolPalette, &ScreenshotToolPalette::watermarkPreviewChanged, this,
             [this](const SnowCanvasWatermarkConfig& config) {
                 m_commands.previewWatermarkFromToolbar(config);
@@ -414,18 +438,6 @@ void ScreenshotToolbarWindow::connectStyleCommands(ScreenshotToolPalette& toolPa
             [this](const SnowCanvasSpotlightConfig& config) {
                 m_commands.previewSpotlightFromToolbar(config);
             });
-}
-
-void ScreenshotToolbarWindow::setActiveToolAndReposition(ScreenshotToolPalette::Tool tool) {
-    ScreenshotToolPalette* toolPalette = palette();
-    if (toolPalette == nullptr) {
-        return;
-    }
-
-    toolPalette->setActiveTool(tool);
-    if (!m_manuallyDragged) {
-        m_commands.repositionToolbarForContentChange();
-    }
 }
 
 void ScreenshotToolbarWindow::connectSequenceNumberCommands(ScreenshotToolPalette& toolPalette) {
@@ -441,6 +453,8 @@ void ScreenshotToolbarWindow::connectScrollingScreenshotCommands(
     ScreenshotToolPalette& toolPalette) {
     toolPalette.setScrollingAutoScrollIntervalMs(
         snow_shot::storage::ScreenshotSettings().scrollingAutoScrollIntervalMs());
+    toolPalette.setScrollingCaptureInterface(
+        snow_shot::storage::ScreenshotSettings().captureUiInScrollingScreenshot());
     connect(&toolPalette, &ScreenshotToolPalette::scrollingAutoScrollIntervalMsChanged, this,
             [this, &toolPalette](int milliseconds) {
                 const snow_shot::storage::ScreenshotSettings settings;
@@ -450,25 +464,28 @@ void ScreenshotToolbarWindow::connectScrollingScreenshotCommands(
                 }
                 m_commands.setScrollingScreenshotAutoScrollIntervalMs(milliseconds);
             });
-    connect(&toolPalette, &ScreenshotToolPalette::scrollingScreenshotRequested, this, [this]() {
-        m_commands.invoke(&ScreenshotToolbarCommandSink::startScrollingScreenshot);
-    });
-    connect(&toolPalette, &ScreenshotToolPalette::scrollingCaptureSettingsChanged, this,
-            [this]() { m_commands.restartScrollingScreenshot(); });
+    connect(&toolPalette, &ScreenshotToolPalette::scrollingCaptureInterfaceChanged, this,
+            [&toolPalette](bool enabled) {
+                const snow_shot::storage::ScreenshotSettings settings;
+                if (!settings.setCaptureUiInScrollingScreenshot(enabled))
+                    toolPalette.setScrollingCaptureInterface(
+                        settings.captureUiInScrollingScreenshot());
+            });
     connect(&toolPalette, &ScreenshotToolPalette::scrollingImageSplittingRequested, this,
             [this]() { m_commands.splitScrollingScreenshot(); });
-    connect(&toolPalette, &ScreenshotToolPalette::scrollingImageEditingRequested, this,
-            [this]() { m_commands.editScrollingScreenshot(); });
     connect(&toolPalette, &ScreenshotToolPalette::scrollingSelectionMoveStarted, this,
-            [this](ScreenshotScrollingRecognitionMode axis, QPoint position) {
+            [this](ScreenshotScrollingRecognitionMode axis, QPointF position) {
                 m_commands.beginScrollingSelectionMove(axis, position);
             });
     connect(&toolPalette, &ScreenshotToolPalette::scrollingSelectionMoveUpdated, this,
-            [this](QPoint position) { m_commands.updateScrollingSelectionMove(position); });
+            [this](QPointF position) { m_commands.updateScrollingSelectionMove(position); });
     connect(&toolPalette, &ScreenshotToolPalette::scrollingSelectionMoveFinished, this,
             [this]() { m_commands.endScrollingSelectionMove(); });
     connect(&toolPalette, &ScreenshotToolPalette::scrollingAutoScrollChanged, this,
             [this](bool enabled) { m_commands.setScrollingScreenshotAutoScroll(enabled); });
+    connect(
+        &toolPalette, &ScreenshotToolPalette::scrollingAutoScrollReversedChanged, this,
+        [this](bool reversed) { m_commands.setScrollingScreenshotAutoScrollReversed(reversed); });
     connect(&toolPalette, &ScreenshotToolPalette::scrollingRecognitionModeChanged, this,
             [this](ScreenshotScrollingRecognitionMode mode) {
                 m_commands.setScrollingScreenshotRecognitionMode(mode);
@@ -488,14 +505,15 @@ void ScreenshotToolbarWindow::resetForNewCapture() {
         setStyleToolbarAboveMain(false);
         host->setStyleToolbarVisible(false);
         host->resetStyleState();
-        host->setCreationStyleDefaults(
-            snow_shot::presentation::screenshotCanvasToolStyleDefaults());
         host->setScrollingScreenshotMode(false);
         host->setActiveTool(ScreenshotToolPalette::Tool::Move);
     }
     setHistoryState(SnowCanvasHistoryState{});
     m_rememberedDrawingToolRestorePending = true;
     if (ScreenshotToolPalette* toolPalette = palette()) {
+        // A detached copy or an inactive recognition view can finish without
+        // publishing its final state to this reused toolbar.
+        toolPalette->resetRecognitionState();
         toolPalette->setSelectionToolbarHidden(
             snow_shot::storage::ScreenshotUiSettings().selectionToolbarHidden());
         toolPalette->setQrCodeState(false, true);
@@ -533,6 +551,11 @@ void ScreenshotToolbarWindow::setSelectionBackgroundOpacityState(int percent, bo
         toolPalette->setSelectionBackgroundOpacityState(percent, available);
 }
 
+void ScreenshotToolbarWindow::setSelectionBackgroundBlurPercent(int percent) {
+    if (auto* toolPalette = palette())
+        toolPalette->setSelectionBackgroundBlurPercent(percent);
+}
+
 void ScreenshotToolbarWindow::setLayoutCompactionState(ScreenshotLayoutCompaction options,
                                                        bool available, bool canvasUsesPoints) {
     if (auto* toolPalette = palette())
@@ -542,7 +565,14 @@ void ScreenshotToolbarWindow::setLayoutCompactionState(ScreenshotLayoutCompactio
 void ScreenshotToolbarWindow::setActiveTool(ScreenshotToolPalette::Tool tool) {
     // An explicit tool set supersedes the remembered-tool restore for this capture.
     m_rememberedDrawingToolRestorePending = false;
-    setActiveToolAndReposition(tool);
+    auto* toolPalette = palette();
+    if (!toolPalette || toolPalette->activeTool() == tool)
+        return;
+
+    const QPointer<ScreenshotToolbarWindow> self(this);
+    toolPalette->setActiveTool(tool);
+    if (self && !m_manuallyDragged && palette() && palette()->activeTool() == tool)
+        m_commands.repositionToolbarForContentChange();
 }
 
 void ScreenshotToolbarWindow::setRecaptureBusy(bool busy) {
@@ -601,109 +631,24 @@ void ScreenshotToolbarWindow::setSpotlightConfig(const SnowCanvasSpotlightConfig
     }
 }
 
-void ScreenshotToolbarWindow::setOcrBusy(bool busy) {
-    if (ScreenshotToolPalette* toolPalette = palette()) {
-        toolPalette->setOcrBusy(busy);
-    }
-}
-
-void ScreenshotToolbarWindow::setTableBusy(bool busy) {
-    if (ScreenshotToolPalette* toolPalette = palette()) {
-        toolPalette->setTableBusy(busy);
-    }
-}
-
-void ScreenshotToolbarWindow::setTableEditingState(bool available, bool canUndo, bool canRedo,
-                                                   bool canMerge, bool canSplit, bool canReset) {
-    if (ScreenshotToolPalette* toolPalette = palette()) {
-        toolPalette->setTableEditingState(available, canUndo, canRedo, canMerge, canSplit,
-                                          canReset);
-    }
-}
-
-void ScreenshotToolbarWindow::setShowOriginalImage(bool show) {
-    if (auto* toolPalette = palette()) {
-        toolPalette->setShowOriginalImage(show);
-    }
-}
-
-void ScreenshotToolbarWindow::setTextEditingState(bool available, bool editing, bool canUndo,
-                                                  bool canRedo) {
-    if (ScreenshotToolPalette* toolPalette = palette()) {
-        toolPalette->setTextEditingState(available, editing, canUndo, canRedo);
-    }
-}
-
-void ScreenshotToolbarWindow::setTextTranslationState(bool available, bool translating,
-                                                      bool streaming, bool canUndo, bool canRedo,
-                                                      bool canReset, bool originalImage) {
-    if (ScreenshotToolPalette* toolPalette = palette()) {
-        toolPalette->setTextTranslationState(available, translating, streaming, canUndo, canRedo,
-                                             canReset, originalImage);
-    }
-}
-
-void ScreenshotToolbarWindow::setTextTransformSelections(const QString& formatting,
-                                                         const QString& punctuation) {
-    if (ScreenshotToolPalette* toolPalette = palette()) {
-        toolPalette->setTextTransformSelections(formatting, punctuation);
-    }
-}
-
-void ScreenshotToolbarWindow::setTextTargetLanguage(const QString& language) {
-    if (auto* toolPalette = palette())
-        toolPalette->setTextTargetLanguage(language);
-}
-
-void ScreenshotToolbarWindow::setQrBusy(bool busy) {
-    if (ScreenshotToolPalette* toolPalette = palette()) {
-        toolPalette->setQrBusy(busy);
-    }
-}
-
-void ScreenshotToolbarWindow::setImageConversionBusy(bool markdownBusy, bool htmlBusy) {
-    if (auto* toolPalette = palette()) {
-        toolPalette->setImageConversionBusy(markdownBusy, htmlBusy);
-    }
-}
-
-void ScreenshotToolbarWindow::setRecognitionModelState(
-    ScreenshotToolPalette::Tool tool, const ScreenshotRecognitionModelState& state) {
-    if (auto* toolPalette = palette()) {
-        toolPalette->setRecognitionModelState(tool, state);
-    }
-}
-
 void ScreenshotToolbarWindow::setRecognitionEnabled(bool enabled) {
-    setOcrEnabled(enabled);
-    setTableEnabled(enabled);
-    setQrEnabled(enabled);
-}
-
-void ScreenshotToolbarWindow::setOcrEnabled(bool enabled) {
-    if (ScreenshotToolPalette* toolPalette = palette()) {
-        toolPalette->setOcrEnabled(enabled);
-    }
-}
-
-void ScreenshotToolbarWindow::setTableEnabled(bool enabled) {
-    if (ScreenshotToolPalette* toolPalette = palette()) {
-        toolPalette->setTableEnabled(enabled);
-    }
-}
-
-void ScreenshotToolbarWindow::setQrEnabled(bool enabled) {
-    if (ScreenshotToolPalette* toolPalette = palette()) {
-        toolPalette->setQrEnabled(enabled);
+    if (auto* tools = palette()) {
+        tools->setOcrEnabled(enabled);
+        tools->setTableEnabled(enabled);
+        tools->setQrEnabled(enabled);
     }
 }
 
 void ScreenshotToolbarWindow::setPlacementContext(QScreen* screen, const QRect& logicalBounds,
-                                                  const QRect& physicalBounds) {
+                                                  const QRect& physicalBounds,
+                                                  bool preserveSurface) {
     m_placementScreen = screen;
     m_movementLogicalBounds = logicalBounds;
     m_movementPhysicalBounds = physicalBounds;
-    ScreenshotFloatingToolPaletteWindow::setPlacementContext(screen, logicalBounds, physicalBounds);
+    // The platform moves the window across screens during a grabbed gesture. An explicit
+    // QWindow::setScreen can recreate its surface and interrupt that grab.
+    ScreenshotFloatingToolPaletteWindow::setPlacementContext(
+        preserveSurface ? nullptr : screen, logicalBounds, physicalBounds, preserveSurface);
 }
 
 void ScreenshotToolbarWindow::setMovementBounds(const QRect& logicalBounds,

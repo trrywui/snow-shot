@@ -27,14 +27,17 @@ class ScreenshotOverlayPool final {
                           snow_shot::presentation::WindowShortcutManager& shortcutManager,
                           ScreenshotOverlayPoolCallbacks callbacks);
 
-    void prewarmDisplayPool(ScreenshotDisplaySession& displaySession, int displayCount);
-    void clearOverlayCanvases(const ScreenshotDisplaySession& displaySession) const;
+    void prewarmDisplayPool(ScreenshotDisplaySession& displaySession, int displayCount) const;
+    void prepareDisplayPoolForCapture(ScreenshotDisplaySession& displaySession,
+                                      int displayCount) const;
     void clearDisplays(ScreenshotDisplaySession& displaySession) const;
     void destroyDisplayPool(ScreenshotDisplaySession& displaySession) const;
-    void resetForNewCapture(ScreenshotDisplaySession& displaySession) const;
     [[nodiscard]] ScreenshotOverlayWindow* ensureOverlay(ScreenshotOverlayWindow* overlay) const;
 
   private:
+    enum class Restore { Immediate, LowPriority };
+    void prepareDisplayPool(ScreenshotDisplaySession& displaySession, int displayCount,
+                            Restore restore) const;
     void clearOverlayCanvas(ScreenshotOverlayWindow* overlay) const;
     void detachOverlayUi(ScreenshotOverlayWindow* overlay) const;
     void deleteOverlay(ScreenshotOverlayWindow* overlay) const;

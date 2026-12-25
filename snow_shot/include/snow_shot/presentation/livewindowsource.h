@@ -1,6 +1,7 @@
 #ifndef SNOW_SHOT_PRESENTATION_LIVEWINDOWSOURCE_H
 #define SNOW_SHOT_PRESENTATION_LIVEWINDOWSOURCE_H
 
+#include "snow_shot/capturefailure.h"
 #include <QObject>
 #include <QColor>
 #include <QImage>
@@ -48,12 +49,13 @@ struct LiveWindowPresentation {
 class LiveWindowSource : public QObject {
     Q_OBJECT
   public:
-    using InitializationCompletion = std::function<void(bool, const QString&)>;
-    using FrameCompletion = std::function<void(const QImage&, const QString&)>;
+    using InitializationCompletion = std::function<void(bool, const CaptureFailure&)>;
+    using FrameCompletion = std::function<void(const QImage&, const CaptureFailure&)>;
 
     using QObject::QObject;
     ~LiveWindowSource() override = default;
     virtual void initialize(InitializationCompletion completion) = 0;
+    // A compositor thumbnail can initialize with geometry alone.
     virtual QImage initialFrame() const = 0;
     // The shell owns its first painted image after successful presentation.
     virtual void releaseInitialFrame() = 0;
@@ -65,6 +67,9 @@ class LiveWindowSource : public QObject {
     virtual bool setPresentation(const LiveWindowPresentation& presentation,
                                  QString* error = nullptr) = 0;
     virtual bool usesNativePresentation() const = 0;
+    virtual bool requiresFrameForTransform(const QTransform&) const {
+        return false;
+    }
     virtual void shutdown() = 0;
 
   signals:

@@ -1,7 +1,7 @@
 #ifndef SNOW_SHOT_PRESENTATION_SCREENSHOTPINNEDCONTROLSPRESENCE_H
 #define SNOW_SHOT_PRESENTATION_SCREENSHOTPINNEDCONTROLSPRESENCE_H
 
-#include <QSize>
+#include <QSizeF>
 #include <QTimer>
 
 #include <functional>
@@ -16,14 +16,17 @@ class ScreenshotPinnedControlsPresence final : public QObject {
         bool thumbnail = false;
         bool editing = false;
         bool clickThrough = false;
-        QSize nativeSize;
+        QSizeF logicalSize;
         bool controlsEnabled = true;
 
         [[nodiscard]] bool allowsControls() const {
-            constexpr int minimumNativeDimension = 383;
+            const auto fits = [](qreal extent) {
+                constexpr qreal minimumLogicalDimension = 183;
+                return extent >= minimumLogicalDimension ||
+                       qFuzzyCompare(extent, minimumLogicalDimension);
+            };
             return controlsEnabled && windowVisible && !thumbnail && !editing && !clickThrough &&
-                   nativeSize.width() >= minimumNativeDimension &&
-                   nativeSize.height() >= minimumNativeDimension;
+                   fits(logicalSize.width()) && fits(logicalSize.height());
         }
     };
 

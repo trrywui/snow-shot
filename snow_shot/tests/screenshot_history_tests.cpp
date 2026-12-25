@@ -29,9 +29,9 @@
 #include "snow_shot/storage/configurationstore.h"
 #include "snow_shot/storage/settingsadapters.h"
 
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
-#include "snow_draw_engine_qt/snow_canvas_path_geometry.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_path_geometry.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 #include "widgets/modal.h"
 
 #include <QApplication>
@@ -49,8 +49,10 @@
 #include <QPainterPath>
 #include <QShortcut>
 #include <QScopeGuard>
+#include <QTabletEvent>
 #include <QTranslator>
 #include <QTemporaryDir>
+#include <QTest>
 #include <QThread>
 #include <QVector>
 #include <QWidget>
@@ -493,8 +495,26 @@ void historyNavigationSurvivesIdlePublication(const QString& root, int maximumEn
 
     const QImage liveImage = solidImage(QSize(16, 16), qRgb(40, 50, 60));
     fixture.displays.displayAt(0).image = liveImage;
+    // A contained region leaves the outline unchanged, but is still a separate edit target.
+    auto& selection = fixture.selection;
+    selection.beginRegionOperation(ScreenshotSelectionModel::RegionOperation::Add);
+    selection.setSelectionRect(QRect(4, 4, 8, 8));
+    selection.commitRegionOperation();
+    fixture.interaction.confirmSelection();
+    const auto inner = selection.regionAt(QPoint(8, 8));
+    const auto outer = selection.regionAt(QPoint(1, 1));
+    selection.setLayoutCompaction({true, 2});
+    const auto revision = selection.changeRevision();
+    const QRect viewport(2, 4, 10, 10);
+    const auto scrolling =
+        takeSnapshot(history.snapshotCurrent(true, viewport), "scrolling metadata snapshot failed");
+    require(scrolling.scrolling && scrolling.selection.selection == viewport &&
+                !scrolling.selection.region && !scrolling.selection.layoutCompaction.enabled &&
+                selection.changeRevision() == revision,
+            "full history records a plain scrolling viewport and preserves the live model");
     require(history.navigateToRecord(originalId), "could not browse original history record");
     waitForNavigation(history, "original history record navigation timed out");
+    require(!selection.multiRegionEditing(), "a history record inherited the live regions");
     auto newer = takeSnapshot(history.snapshotCurrent(true), "newer navigation snapshot failed");
     newer.createdUtc = started.addMSecs(1);
     const QImage newerImage = solidImage(QSize(16, 16), qRgb(70, 80, 90));
@@ -512,6 +532,10 @@ void historyNavigationSurvivesIdlePublication(const QString& root, int maximumEn
             "displayed history position referred to a different metadata row");
     require(history.navigateNext() && equalPixels(fixture.displays.displayAt(0).image, liveImage),
             "metadata reconciliation lost the original live endpoint");
+    require(selection.multiRegionEditing() && selection.createdRegionCount() == 2 &&
+                selection.regionAt(QPoint(8, 8)) == inner &&
+                selection.regionAt(QPoint(1, 1)) == outer,
+            "returning from history must restore individually editable live regions");
 }
 
 void storageClearPreservesHistoryLiveEndpoint() {
@@ -570,6 +594,7 @@ void removedHistoryRecordRemainsADetachedSnapshot() {
         QThread::msleep(1);
     }
     require(ScreenshotHistoryServiceTestAccess::records(history).size() == 2 &&
+                history.viewingHistoricalScreenshot() &&
                 equalPixels(fixture.displays.displayAt(0).image, images[1]),
             "external removal changed the displayed snapshot or retained its metadata");
     // A removed snapshot uses the existing virtual position beyond retained history.
@@ -606,7 +631,7 @@ void directImagesPersistWithoutTouchingTheEditor(
     request.historyMode = snow_shot::storage::CaptureHistoryMode::Full;
     request.target = target;
     request.requestedAt = QDateTime::currentDateTimeUtc();
-    request.encoding = {35, ScreenshotCompressionLevel::High};
+    request.copy.encoding = {35, ScreenshotCompressionLevel::High};
     QImage image = solidImage(physicalBounds.size(), qRgb(24, 50, 70));
     image.setPixel(5, 5, qRgb(210, 90, 30));
     DirectCaptureFrame frame{image, physicalBounds, QStringLiteral("target:123"), 2, {}};
@@ -616,7 +641,7 @@ void directImagesPersistWithoutTouchingTheEditor(
     targetRequest.historyMode = storage::CaptureHistoryMode::ResultsOnly;
     auto targetFrame = frame;
     targetFrame.displays.clear();
-    const auto resultOnly = directCaptureHistoryDraft(targetRequest, targetFrame);
+    const auto resultOnly = directCaptureHistoryDraft({targetRequest, targetFrame});
     require(resultOnly.contentKind == storage::CaptureHistoryContentKind::ResultOnly &&
                 resultOnly.displays.isEmpty() && resultOnly.canvasHistory.isEmpty() &&
                 resultOnly.desktopGeometry &&
@@ -627,12 +652,11 @@ void directImagesPersistWithoutTouchingTheEditor(
     {
         auto repository = storage::makeCaptureHistoryRepository(root);
         auto draft = directCaptureHistoryDraft(
-            request, frame, storage::PreparedPngImage::fromBytes(image.size(), png));
+            {request, frame}, storage::PreparedPngImage::fromBytes(image.size(), png));
         const QImage scaled = solidImage(QSize(20, 10), qRgb(24, 50, 70));
         const auto scaledDraft = directCaptureHistoryDraft(
-            request, frame,
-            storage::PreparedPngImage::fromBytes(scaled.size(),
-                                                 snow_shot::image_codec::encodePng(scaled, 9)));
+            {request, frame}, storage::PreparedPngImage::fromBytes(
+                                  scaled.size(), snow_shot::image_codec::encodePng(scaled, 9)));
         require(!scaledDraft.resultImage && scaledDraft.preparedResultImage &&
                     scaledDraft.preparedResultImage->pixelSize() == scaled.size() &&
                     scaledDraft.displays.front().image == image && frame.isValid(),
@@ -650,7 +674,7 @@ void directImagesPersistWithoutTouchingTheEditor(
                                                std::pair{ScreenshotCompressionLevel::Medium, 6},
                                                std::pair{ScreenshotCompressionLevel::High, 9}}) {
             request.historyDisplayCompressionLevel = setting;
-            require(directCaptureHistoryDraft(request, frame).displayPngCompressionLevel ==
+            require(directCaptureHistoryDraft({request, frame}).displayPngCompressionLevel ==
                         expected,
                     "direct capture must map each history display compression setting");
         }
@@ -748,6 +772,53 @@ void editorHistoryUsesConfiguredDisplayCompression(const QString& root) {
             "failed to restore history display compression default");
 }
 
+void legacyHistoryRemainsEditable(const QString& path, const QString& root) {
+    QFile file(path);
+    require(file.open(QIODevice::ReadOnly), "open the 1.6.9 drawing history");
+    storage::CaptureHistoryDraft draft;
+    draft.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    draft.createdUtc = QDateTime::currentDateTimeUtc();
+    draft.canvasBounds = QRect(0, 0, 320, 180);
+    draft.selection.rectangle = draft.canvasBounds;
+    draft.selection.shadowColor = Qt::black;
+    draft.canvasHistory = file.readAll();
+    const auto pixels = solidImage(draft.canvasBounds.size(), qRgb(255, 255, 255));
+    draft.displays.push_back({QStringLiteral("screen"), QStringLiteral("Screen"), pixels, QPoint(),
+                              draft.canvasBounds, true});
+    {
+        auto previous = storage::makeCaptureHistoryRepository(root);
+        require(previous->publish(draft).get().storage.success, "persist the legacy history entry");
+    }
+    auto repository = storage::makeCaptureHistoryRepository(root);
+    SnowCanvasRuntime runtime;
+    ScreenshotDisplaySession displays;
+    displays.appendDisplay(
+        display(QStringLiteral("screen"), QStringLiteral("Screen"), draft.canvasBounds, pixels));
+    ScreenshotSelectionModel selection;
+    ScreenshotInteractionState interaction;
+    interaction.enterOverlayVisible(false);
+    ScreenshotIntelligentSelectionModel intelligent;
+    ScreenshotHistoryService history({displays, runtime, selection, interaction, intelligent},
+                                     *repository);
+    require(history.navigateToRecord(draft.id), "open legacy screenshot history");
+    waitForNavigation(history, "legacy screenshot history did not finish loading");
+    const auto render = [&] {
+        return runtime.renderToImage(draft.canvasBounds, pixels.size(), {}, pixels);
+    };
+    const auto before = render();
+    require(selection.pixelSelection() == draft.canvasBounds && runtime.canUndo() &&
+                runtime.canRedo() && before.pixelColor(24, 32) == QColor(1, 2, 3) &&
+                before.pixelColor(140, 120) == QColor(Qt::white),
+            "the first rectangle and the undone second rectangle must survive migration");
+    require(runtime.redo() && render().pixelColor(140, 120) == QColor(1, 2, 3),
+            "redo must draw the second rectangle from the legacy history");
+    SnowCanvasRuntime reopened;
+    require(reopened.restoreDocumentHistory(runtime.serializeDocumentHistory()) &&
+                reopened.undo() &&
+                reopened.renderToImage(draft.canvasBounds, pixels.size(), {}, pixels) == before,
+            "saving and reopening the upgraded history must preserve undo and pixels");
+}
+
 void pointHistorySurvivesDisplayRemoval() {
     QTemporaryDir temporary;
     SnowCanvasRuntime runtime;
@@ -838,7 +909,8 @@ void snapshotsRetainTheLiveDesktopGeometry() {
         frame.logicalBounds = points ? QRect(-1920, -1080, 100, 60) : QRect();
         frame.displays.push_back({frame.image, frame.physicalBounds, QStringLiteral("A"),
                                   QStringLiteral("Display A"), frame.logicalBounds});
-        const auto draft = snow_shot::presentation::directCaptureHistoryDraft(request, frame);
+        frame.displays.front().backingScale = points ? 2.0 : 1.0;
+        const auto draft = snow_shot::presentation::directCaptureHistoryDraft({request, frame});
         require(draft.desktopGeometry == expected && draft.selection.rectangle.topLeft().isNull() &&
                     draft.selection.rectangle.size() == (points ? QSize(100, 60) : QSize(200, 120)),
                 "direct capture must record the desktop origin in the selection's units");
@@ -888,7 +960,7 @@ void explicitHistoryEditSeesExternalPublications(const QString& root) {
                              {}};
     const QImage desktop = solidImage(QSize(200, 120), qRgb(40, 50, 60));
     frame.displays.push_back({desktop, desktop.rect(), frame.identity, frame.identity});
-    const auto published = repository->publish(directCaptureHistoryDraft(request, frame)).get();
+    const auto published = repository->publish(directCaptureHistoryDraft({request, frame})).get();
     require(published.storage.success, "external history publication failed");
     require(history.navigateToRecord(published.record.id),
             "Edit ignored a direct capture published after the editor was constructed");
@@ -914,6 +986,11 @@ void directCaptureRetainsTheWholeDesktop(const QString& root) {
         request.requestedAt = QDateTime::currentDateTimeUtc();
         DirectCaptureFrame frame;
         frame.displays = capturedDisplays;
+        request.cursorVisible = target == DirectCaptureTarget::FocusedWindow;
+        frame.displays.front().cursor = {solidImage(QSize(2, 2), qRgb(4, 5, 6)), QRect(3, 4, 2, 2)};
+        if (request.cursorVisible) {
+            frame.displays.front().cursor.image.setPixelColor(0, 0, QColor(0, 0, 255, 128));
+        }
         frame.image = target == DirectCaptureTarget::FocusedWindow
                           ? solidImage(QSize(80, 60), qRgb(40, 50, 160))
                           : capturedDisplays.back().image;
@@ -929,7 +1006,7 @@ void directCaptureRetainsTheWholeDesktop(const QString& root) {
         QString id;
         {
             auto repository = storage::makeCaptureHistoryRepository(directory);
-            auto draft = directCaptureHistoryDraft(request, frame);
+            auto draft = directCaptureHistoryDraft({request, frame});
             require(draft.desktopGeometry &&
                         draft.desktopGeometry->canvasOrigin == QPoint(-100, -20) &&
                         !draft.desktopGeometry->canvasUsesPoints,
@@ -966,6 +1043,17 @@ void directCaptureRetainsTheWholeDesktop(const QString& root) {
                                          *repository);
         require(history.navigateToRecord(id), "complete direct history could not be edited");
         waitForNavigation(history, "complete direct history edit timed out");
+        require(displays.cursorAvailable && displays.cursorVisible == request.cursorVisible &&
+                    displays.displayAt(0).cursorPixelRect == QRect(3, 4, 2, 2) &&
+                    equalPixels(displays.displayAt(0).cursorPatch,
+                                frame.displays.front().cursor.image) &&
+                    displays.displayAt(1).cursorPatch.isNull(),
+                "edit must restore a direct cursor outside the selected target at its captured "
+                "location");
+        if (request.cursorVisible)
+            require(displays.displayAt(0).cursorPatch.pixelColor(0, 0) == QColor(0, 0, 255, 128),
+                    "reopened filtered window pixels must retain their alpha");
+        displays.cursorVisible = !displays.cursorVisible;
         require(
             selection.pixelSelection() ==
                 geometry.canvasRectForPhysicalRect(displays, frame.physicalBounds).toAlignedRect(),
@@ -979,7 +1067,9 @@ void directCaptureRetainsTheWholeDesktop(const QString& root) {
         selection.setSelectionRect(displays.displayAt(0).canvasRect);
         const auto expanded = takeSnapshot(history.snapshotCurrent(true),
                                            "could not expand direct history onto another display");
-        require(expanded.displays.size() == 2 &&
+        require(expanded.displays.size() == 2 && expanded.cursorAvailable &&
+                    expanded.cursorVisible != request.cursorVisible &&
+                    expanded.displays[0].cursorPixelRect == QRect(3, 4, 2, 2) &&
                     expanded.selection.selection == displays.displayAt(0).canvasRect,
                 "direct history could not be edited beyond the original capture target");
     }
@@ -988,7 +1078,7 @@ void directCaptureRetainsTheWholeDesktop(const QString& root) {
     DirectCaptureFrame incomplete;
     incomplete.image = capturedDisplays.front().image;
     incomplete.physicalBounds = capturedDisplays.front().physicalBounds;
-    require(directCaptureHistoryDraft(request, incomplete).id.isEmpty(),
+    require(directCaptureHistoryDraft({request, incomplete}).id.isEmpty(),
             "direct history accepted a capture without its desktop images");
 }
 
@@ -1414,8 +1504,8 @@ void multipleValidEntriesCanBeTraversed(const QString& root) {
     waitForNavigation(history, "newer entry navigation timed out");
     require(displays.displayAt(0).image.pixel(0, 0) == newerPixel,
             "newer traversal entry was not applied after direct navigation");
-    require(history.returnToCurrentScreenshot() && displays.displayAt(0).image == liveImage,
-            "direct return did not restore the live endpoint");
+    require(history.navigateNext() && displays.displayAt(0).image == liveImage,
+            "forward navigation did not restore the live endpoint");
 }
 
 void transientMcpDocumentPreservesUndoAndSources(const QString& root) {
@@ -1448,6 +1538,51 @@ void transientMcpDocumentPreservesUndoAndSources(const QString& root) {
     require(runtime.undo() && runtime.redo(), "imported edit history must remain usable");
     require(historyDirectory(root).entryList(QDir::Dirs | QDir::NoDotAndDotDot).isEmpty(),
             "presenting an isolated document must not publish a history record");
+}
+
+void scaledMcpDocumentSurvivesHistory(const QString& root) {
+    ScreenshotDisplaySession displays;
+    const QRect desktop(0, 0, 200, 100);
+    const QRect canvas(0, 0, 100, 50);
+    displays.appendDisplay(display(QStringLiteral("A"), QStringLiteral("Primary"), desktop,
+                                   solidImage(desktop.size(), qRgb(30, 60, 90))));
+    SnowCanvasRuntime runtime;
+    ScreenshotSelectionModel selection;
+    selection.setSelectionRect(canvas);
+    ScreenshotInteractionState interaction;
+    interaction.enterOverlayVisible(false);
+    ScreenshotIntelligentSelectionModel intelligent;
+    ScreenshotHistoryService history({displays, runtime, selection, interaction, intelligent},
+                                     root);
+    auto entry = takeSnapshot(history.snapshotCurrent(false), "create transient MCP document");
+    entry.recordedCanvasBounds = canvas;
+    auto& source = entry.displays.front();
+    source.sourceCanvasOrigin = canvas.topLeft();
+    source.sourceCanvasRect = canvas;
+    source.backingScale = 2.0;
+    source.cursorPixelRect = QRect(120, 50, 4, 4);
+    source.cursorPatch = solidImage(source.cursorPixelRect.size(), qRgb(255, 0, 0));
+    entry.cursorAvailable = entry.cursorVisible = true;
+    require(history.presentTransientEntry(entry) &&
+                displays.displayAt(0).imageSourceCanvasRect == canvas,
+            "present the native source at half scale on a pixel-based desktop");
+    auto saved = takeSnapshot(history.snapshotCurrent(true), "save scaled MCP document");
+    const auto id = saved.id;
+    history.commit(std::move(saved));
+    history.drainPendingWrites();
+    require(history.navigateToRecord(id), "reopen scaled MCP document");
+    waitForNavigation(history, "scaled MCP document restore timed out");
+    const auto& restored = displays.displayAt(0);
+    require(restored.imageSourceCanvasRect == canvas && selection.pixelSelection() == canvas &&
+                restored.image.size() == desktop.size() &&
+                restored.cursorPixelRect == source.cursorPixelRect && displays.cursorVisible,
+            "history must preserve the scaled canvas, native pixels and cursor placement");
+
+    // Older snapshots omitted the anchor when both origins were zero.
+    source.sourceCanvasOrigin.reset();
+    require(history.presentTransientEntry(entry) &&
+                displays.displayAt(0).imageSourceCanvasRect == canvas,
+            "an unanchored record at its original monitor must retain its saved size");
 }
 
 void committedSelectionFollowsHistory(const QString& root) {
@@ -1489,7 +1624,7 @@ void committedSelectionFollowsHistory(const QString& root) {
             "uncommitted exports and invalid history must not replace the previous selection");
     require(history.navigatePrevious(), "history navigation should start");
     waitForNavigation(history, "history navigation timed out");
-    require(history.returnToCurrentScreenshot(), "live screenshot should be restored");
+    require(history.navigateNext(), "live screenshot should be restored");
     require(history.latestSelectionParams(target) == lastExported,
             "browsing history must not replace the previous exported selection");
 }
@@ -1850,7 +1985,31 @@ void selectionHistoryUsesPendingMetadataAndDropsFailedWrites(const QString& root
         require(gateChanged.wait_for(lock, std::chrono::seconds(5), [&]() { return entered; }),
                 "pending selection publication did not reach its gate");
     }
+    ScreenshotGeometryMapper geometry;
+    geometry.rebuild(fixture.displays);
+    auto native = expected;
+    native.translate(target.canvasOrigin);
+    using namespace snow_shot::presentation;
+    DirectCaptureHistory direct;
+    direct.request.historyMode = storage::CaptureHistoryMode::ResultsOnly;
+    direct.request.target = DirectCaptureTarget::FocusedWindow;
+    direct.frame.image = solidImage(QSize(30, 20), qRgb(30, 40, 50));
+    direct.frame.physicalBounds = QRect(QPoint(50, 40), direct.frame.image.size());
+    const auto repeatWithDirectCopy = [&](int order) {
+        direct.request.requestedAt = fixture.started.addMSecs(order);
+        return fixture.history->selectionForRepeatCapture(fixture.displays, geometry,
+                                                          directCaptureHistoryMetadata(direct));
+    };
+    const auto newerCopy = repeatWithDirectCopy(1);
+    require(newerCopy && newerCopy->selection == direct.frame.physicalBounds &&
+                repeatWithDirectCopy(-1) == native,
+            "Repeat must order pending editor and direct captures by capture time");
+    direct.frame.physicalBounds.moveLeft(500);
+    require(!repeatWithDirectCopy(1),
+            "an off-screen pending copy must not expose an older editor selection");
     require(fixture.repository->records().isEmpty() &&
+                fixture.history->selectionForRepeatCapture(fixture.displays, geometry,
+                                                           std::nullopt) == native &&
                 fixture.history->latestSelectionParams(target) == expected &&
                 fixture.history->browsePreviousSelection(target, apply) &&
                 fixture.selection.params(fixture.bounds) == expected,
@@ -1886,8 +2045,68 @@ void selectionHistoryUsesPendingMetadataAndDropsFailedWrites(const QString& root
             "reloaded history must restore the same authoritative region as pending metadata");
 }
 
+void repeatCaptureUsesTheLatestAreaBeforeClamping(const QString& root) {
+    SelectionHistoryFixture fixture(root);
+    ScreenshotDisplaySession screens;
+    screens.appendDisplay(display(QStringLiteral("left"), {}, QRect(-100, 0, 100, 100), {}));
+    screens.appendDisplay(display(QStringLiteral("right"), {}, QRect(50, 0, 100, 100), {}));
+    ScreenshotGeometryMapper geometry;
+    geometry.rebuild(screens);
+    const auto repeat = [&] {
+        return fixture.history->selectionForRepeatCapture(screens, geometry, std::nullopt);
+    };
+    const auto target = ScreenshotSelectionRestoreTarget::fromDisplays(screens, geometry);
+    require(!repeat(), "empty history must select the focused-window fallback");
+
+    auto params = selectionHistoryParams(QRect(10, 15, 40, 25), 4, 6, Qt::black);
+    const auto save = [&](QPoint origin, int order) {
+        auto saved = fixture.entry(params, order);
+        saved.desktopGeometry = storage::CaptureHistoryDesktopGeometry{origin, false};
+        fixture.commit(std::move(saved));
+    };
+    save(QPoint(-120, 0), 0);
+    const auto clamped = repeat();
+    require(clamped && clamped->selection == QRect(-100, 15, 40, 25) && clamped->shadowWidth == 6 &&
+                clamped->radius == 4,
+            "partial rectangles must use restore's size-preserving clamp in desktop coordinates");
+    params.region = QRegion(params.selection).subtracted(QRect(25, 20, 5, 5));
+    save(QPoint(-120, 0), 1);
+    auto clipped = fixture.history->latestSelectionParams(target);
+    require(clipped.has_value(), "a partially visible region must remain restorable");
+    clipped->translate(target.canvasOrigin);
+    require(repeat() == clipped && clipped->selection == QRect(-100, 15, 30, 25) &&
+                !clipped->region->contains(QPoint(-94, 21)),
+            "repeat must preserve the clipped shape and its holes at a negative desktop origin");
+
+    save(QPoint(300, 0), 2);
+    require(!repeat() && fixture.history->latestSelectionParams(target).has_value(),
+            "a disconnected shape must fall back to the window instead of an older selection");
+    params.region.reset();
+    save(QPoint(300, 0), 3);
+    require(!repeat() && fixture.history->latestSelectionParams(target).has_value(),
+            "reject fully off-screen rectangles before the editor can move them into view");
+    save(QPoint(-10, 0), 4);
+    require(!repeat(), "a rectangle in the gap between displays is entirely off-screen");
+    save(QPoint(50, 0), 5);
+    const auto latest = repeat();
+    require(latest && latest->selection == QRect(60, 15, 40, 25),
+            "a newer selection replaces the fallback");
+    auto incompatible = fixture.entry(params, 6);
+    incompatible.desktopGeometry = storage::CaptureHistoryDesktopGeometry{{}, true};
+    fixture.commit(std::move(incompatible));
+    require(!repeat(), "incompatible desktop units must not expose an older repeat target");
+    auto legacy = fixture.entry(params, 7);
+    legacy.desktopGeometry.reset();
+    fixture.commit(std::move(legacy));
+    require(!repeat() && fixture.history->latestSelectionParams(target) == params,
+            "only interactive restore may reuse canvas coordinates without a desktop origin");
+    require(fixture.repository->requestClear().get().success && !repeat(),
+            "clearing history must remove the repeat target");
+}
+
 void selectionHistoryBrowserTests(const QString& root) {
     const QDir directory(root);
+    repeatCaptureUsesTheLatestAreaBeforeClamping(directory.filePath(QStringLiteral("repeat")));
     selectionHistoryBrowsesRegionsAndEffects(directory.filePath(QStringLiteral("regions")));
     selectionHistoryRestartsAfterEditsAndModeChanges(directory.filePath(QStringLiteral("edits")));
     resultsOnlySelectionAndNavigation(directory.filePath(QStringLiteral("results-only")));
@@ -1916,9 +2135,9 @@ void historyKeysOnlyWorkDuringSelectionStates() {
     int pauseCount = 0;
     int showToolbarCount = 0;
     int selectionConfirmedCount = 0;
-    int returnToCurrentCount = 0;
+    int historyReselectionChecks = 0;
     int returnToIntelligentCount = 0;
-    bool hasCurrentScreenshot = false;
+    bool viewingHistory = false;
     ScreenshotOverlayInputActions actions;
     actions.navigateHistoryPrevious = [&previousCount]() {
         ++previousCount;
@@ -1928,9 +2147,13 @@ void historyKeysOnlyWorkDuringSelectionStates() {
         ++nextCount;
         return true;
     };
-    actions.returnToCurrentScreenshot = [&returnToCurrentCount, &hasCurrentScreenshot]() {
-        ++returnToCurrentCount;
-        return hasCurrentScreenshot;
+    actions.reselectHistoricalScreenshot = [&]() {
+        ++historyReselectionChecks;
+        if (!viewingHistory)
+            return false;
+        selection.clearSelection();
+        interaction.returnToSelectionMode(false);
+        return true;
     };
     actions.returnToIntelligentSelection = [&returnToIntelligentCount](const QPoint&) {
         ++returnToIntelligentCount;
@@ -1982,20 +2205,25 @@ void historyKeysOnlyWorkDuringSelectionStates() {
     require((handler.handleRightClick(nullptr, QPointF(4, 4)) ==
              ScreenshotOverlayRightClickResult::Handled),
             "right-click did not handle manual selection");
-    require(returnToCurrentCount == 1,
+    require(historyReselectionChecks == 1,
             "right-click did not check for an active historical screenshot");
     require(returnToIntelligentCount == 1,
             "ordinary right-click did not return to intelligent selection");
 
-    hasCurrentScreenshot = true;
+    viewingHistory = true;
     require((handler.handleRightClick(nullptr, QPointF(4, 4)) ==
-             ScreenshotOverlayRightClickResult::Handled),
+             ScreenshotOverlayRightClickResult::ReselectingHistory),
             "right-click did not handle historical selection");
-    require(returnToCurrentCount == 2,
-            "historical right-click did not return to the current screenshot");
+    require(historyReselectionChecks == 2 && interaction.manualSelecting() &&
+                !selection.hasPixelSelection(),
+            "historical right-click did not clear the selection for manual reselection");
     require(returnToIntelligentCount == 1,
             "historical right-click incorrectly returned to intelligent selection");
 
+    require(dispatchShortcut(shortcutWindow, Qt::Key_Period) && nextCount == 2,
+            "forward history must remain available from an empty historical selection");
+
+    selection.setSelectionRect(QRectF(1, 2, 20, 21));
     static_cast<void>(interaction.enterSelectionDrag(ScreenshotSelectionDragMode::Marquee));
     require(dispatchShortcut(shortcutWindow, Qt::Key_Comma),
             "comma key was not handled during manual box selection");
@@ -2008,8 +2236,8 @@ void historyKeysOnlyWorkDuringSelectionStates() {
     interaction.confirmSelection();
     require(dispatchShortcut(shortcutWindow, Qt::Key_Period),
             "period key was not handled after confirming the selection");
-    require(nextCount == 2, "period key did not navigate history after selection confirmation");
-    require(pauseCount == 4,
+    require(nextCount == 3, "period key did not navigate history after selection confirmation");
+    require(pauseCount == 5,
             "history navigation did not consistently cancel smart selection requests");
 
     interaction.setCanvasTool(ScreenshotActiveTool::Shape);
@@ -2435,7 +2663,7 @@ void nonMoveToolPermanentlySwitchesForSelectionResize() {
             "canceling selection resize must permanently reactivate the previous tool");
 }
 
-void recognitionAndScrollingToolsResizeSelectionBorder() {
+void selectionBorderResizeFollowsToolMode() {
     const ScreenshotActiveTool recognitionTools[] = {
         ScreenshotActiveTool::Ocr,
         ScreenshotActiveTool::TextTranslation,
@@ -2509,36 +2737,30 @@ void recognitionAndScrollingToolsResizeSelectionBorder() {
     ScreenshotIntelligentSelectionModel intelligent;
     ScreenshotInteractionState interaction;
     interaction.enterScrollingCapture();
-    int pauseCount = 0;
-    int resumeCount = 0;
-    ScreenshotOverlayInputActions actions;
-    actions.pauseScrollingCapture = [&pauseCount]() { ++pauseCount; };
-    actions.resumeScrollingCapture = [&resumeCount, &interaction]() {
-        ++resumeCount;
-        interaction.enterScrollingCapture();
-    };
-    actions.showToolbar = [&] {
-        require(interaction.scrollingCapture(),
-                "scrolling must resume before toolbar presentation after a resize");
-    };
-    ScreenshotOverlayInputHandler handler({
-        captureState,
-        interaction,
-        selection,
-        intelligent,
-        geometry,
-        displays,
-        std::move(actions),
-    });
-
-    require(handler.shouldHandleMouseEvent(nullptr, QPointF(30, 20), false),
-            "scrolling capture must reserve selection-border events");
-    handler.handleMousePress(nullptr, QPointF(30, 20));
+    const auto revision = selection.changeRevision();
+    ScreenshotOverlayInputHandler handler(
+        {captureState, interaction, selection, intelligent, geometry, displays, {}});
+    const QPointF edge(30, 20);
+    require(!interaction.canResizeSelection() && !interaction.selectionHandlesVisible() &&
+                !interaction.enterSelectionDrag(ScreenshotSelectionDragMode::All) &&
+                !handler.shouldHandleMouseEvent(nullptr, edge, false) &&
+                !handler.shouldHandleMouseEvent(nullptr, edge, true) &&
+                handler.selectionResizeDragModeAtCanvasPosition(edge) ==
+                    ScreenshotSelectionDragMode::None &&
+                !handler.beginSelectionResizeAtCanvasPosition(edge),
+            "scrolling capture must pass border input through without offering handles");
+    handler.handleMousePress(nullptr, edge);
     handler.handleMouseMove(nullptr, QPointF(40, 20));
     handler.handleMouseRelease(nullptr, QPointF(40, 20));
-    require(selection.normalizedSelection() == QRectF(10, 10, 30, 20) && pauseCount == 1 &&
-                resumeCount == 1 && interaction.scrollingCapture(),
-            "scrolling capture must pause during resize and restart with the new selection");
+    handler.beginRegionOperation(false);
+    handler.beginRegionOperation(true);
+    handler.setRegionType(ScreenshotRegionType::Freehand);
+    handler.confirmSelection();
+    require(!handler.cycleRegionType(false) && !handler.canActivateRegionOperationShortcut() &&
+                !handler.activateMoveEntireSelectionShortcut() &&
+                selection.changeRevision() == revision && interaction.scrollingCapture() &&
+                !handler.selectionTransactionActive(),
+            "direct selection edits and shortcuts must leave scrolling and its selection intact");
 }
 
 void selectionResizeModeAdjustsGrabOffsetAtPress() {
@@ -2620,10 +2842,11 @@ void eraserWheelUsesBrushCreationWidthOnly() {
     require(handler.handleWheel(nullptr, wheelInput({0, 120})) && directions.size() == 2,
             "external drag consumes the wheel without changing brush eraser creation width");
     handler.setExternalDragActive(false);
-    for (const auto tool : {ScreenshotActiveTool::Eraser, ScreenshotActiveTool::RectangleEraser}) {
+    for (const auto tool : {ScreenshotActiveTool::Eraser, ScreenshotActiveTool::RectangleEraser,
+                            ScreenshotActiveTool::SmartEraser}) {
         interaction.setCanvasTool(tool);
         require(!handler.handleWheel(nullptr, wheelInput({0, 120})) && directions.size() == 2,
-                "element and rectangle erasers do not expose a brush width wheel editor");
+                "non-brush erasers do not expose a brush width wheel editor");
     }
     interaction.setCanvasTool(ScreenshotActiveTool::BrushEraser);
     interaction.enterScrollingCapture();
@@ -3312,16 +3535,14 @@ void selectAllShortcutHandsConfirmedRegionToPendingRecording() {
             ++confirmations;
             if (!std::exchange(pendingRecording, false))
                 return;
-            const auto noOp = [] {};
             snow_shot::presentation::recording::startScreenshotRecording(
                 selection.pixelSelection(), geometry.canvasOrigin(),
-                {recordingOwner, [] { return true; }, noOp, noOp, noOp,
+                {recordingOwner, [] { return true; },
                  [&] {
                      interaction.reset();
                      selection.clearSelection();
                      capture.sessionState = ScreenshotSessionState::IdlePrepared;
                  },
-                 noOp,
                  [&](const QRect& region) {
                      ++recordingOpens;
                      recordingRegion = region;
@@ -4056,6 +4277,29 @@ void configuredSelectionShortcutsRouteTabHistoryAndColorActions(bool targetSwitc
             "failed to restore selection shortcuts after route test");
 }
 
+void tapAltDuringPausedTabletStroke(SnowCanvasWidget& canvas) {
+    require(canvas.setCanvasTool(SnowCanvasTool::FreeDraw), "activate the tablet brush");
+    QPointingDevice pen(QStringLiteral("guide shortcut pen"), 95, QInputDevice::DeviceType::Stylus,
+                        QPointingDevice::PointerType::Pen,
+                        QInputDevice::Capability::Position | QInputDevice::Capability::Pressure, 1,
+                        1);
+    const auto tablet = [&](QEvent::Type type, QPointF point, Qt::MouseButton button,
+                            Qt::MouseButtons buttons) {
+        QTabletEvent event(type, &pen, point, canvas.mapToGlobal(point), 0.5, 0, 0, 0, 0, 0,
+                           Qt::NoModifier, button, buttons);
+        event.ignore();
+        QApplication::sendEvent(&canvas, &event);
+        require(event.isAccepted(), "the canvas must accept the tablet stroke");
+    };
+    tablet(QEvent::TabletPress, {20, 20}, Qt::LeftButton, Qt::LeftButton);
+    tablet(QEvent::TabletMove, {30, 30}, Qt::NoButton, Qt::LeftButton);
+    require(QWidget::mouseGrabber() == &canvas && QApplication::mouseButtons() == Qt::NoButton,
+            "the pen must capture the canvas independently of the mouse");
+    dispatchShortcut(canvas, Qt::Key_Alt, Qt::AltModifier);
+    dispatchShortcutRelease(canvas, Qt::Key_Alt);
+    tablet(QEvent::TabletRelease, {30, 30}, Qt::LeftButton, Qt::NoButton);
+}
+
 void guideToggleShortcutFollowsSessionInputAndRemapping() {
     const storage::ScreenshotShortcutSettings settings;
     const auto original = settings.allShortcuts();
@@ -4095,6 +4339,45 @@ void guideToggleShortcutFollowsSessionInputAndRemapping() {
     ScreenshotOverlayShortcutController controller(manager, handler, interaction, intelligent,
                                                    actions);
 
+    SnowCanvasRuntimeConfig config;
+    config.automaticallySelectNewlyCreatedElements = true;
+    SnowCanvasRuntime runtime(config);
+    SnowCanvasWidget canvas(runtime);
+    canvas.resize(320, 240);
+    canvas.show();
+    QApplication::processEvents();
+    manager.addScopeWindow(&canvas);
+    interaction.setCanvasTool(ScreenshotActiveTool::Shape);
+    require(canvas.setCanvasTool(SnowCanvasTool::Shape), "activate the shape tool");
+    auto* surface = canvas.windowHandle();
+    const QPoint corner(200, 150);
+    const QPoint resizedCorner(220, 160);
+    QTest::mousePress(surface, Qt::LeftButton, Qt::NoModifier, {120, 90});
+    QTest::mouseMove(surface, corner);
+    QTest::mouseRelease(surface, Qt::LeftButton, Qt::NoModifier, corner);
+    require(runtime.selectedElementIds().size() == 1, "create a selected rectangle");
+
+    QTest::mousePress(surface, Qt::LeftButton, Qt::NoModifier, corner);
+    dispatchShortcut(canvas, Qt::Key_Alt, Qt::AltModifier);
+    QTest::mouseEvent(QTest::MouseMove, surface, Qt::NoButton, Qt::AltModifier, resizedCorner);
+    QTest::mouseRelease(surface, Qt::LeftButton, Qt::AltModifier, resizedCorner);
+    dispatchShortcutRelease(canvas, Qt::Key_Alt);
+    require(runtime.selectedElementIds().size() == 1 &&
+                canvas.hasQuickSelectionTargetAt({100, 120}, Qt::RightButton),
+            "dragging the right corner with Alt must also move the left edge outward");
+    require(toggles == 0, "releasing Alt after scaling from center must leave guides unchanged");
+
+    QTest::mousePress(surface, Qt::LeftButton, Qt::NoModifier, resizedCorner);
+    dispatchShortcut(canvas, Qt::Key_Alt, Qt::AltModifier);
+    dispatchShortcutRelease(canvas, Qt::Key_Alt);
+    QTest::mouseRelease(surface, Qt::LeftButton, Qt::NoModifier, resizedCorner);
+    require(toggles == 0, "Alt released with the pointer held still must not toggle guides");
+
+    interaction.setCanvasTool(ScreenshotActiveTool::Brush);
+    tapAltDuringPausedTabletStroke(canvas);
+    require(toggles == 0, "Alt tapped during a paused tablet stroke must not toggle guides");
+
+    interaction.enterOverlayVisible(true);
     dispatchShortcut(window, Qt::Key_Alt, Qt::AltModifier);
     require(toggles == 0, "guide shortcut must wait for Alt release");
     dispatchShortcutRelease(window, Qt::Key_Alt);
@@ -4119,19 +4402,56 @@ void guideToggleShortcutFollowsSessionInputAndRemapping() {
     dispatchShortcut(window, Qt::Key_Alt, Qt::AltModifier);
     dispatchShortcutRelease(window, Qt::Key_Alt);
     require(toggles == 1, "remapping guides must retire the old Alt binding");
-    dispatchShortcut(window, Qt::Key_G, Qt::ControlModifier);
-    dispatchShortcutRelease(window, Qt::Key_G, Qt::ControlModifier);
-    require(toggles == 2, "remapped guide shortcut must toggle in the active session");
+    const auto tapRemappedGuides = [&] {
+        dispatchShortcut(window, Qt::Key_G, Qt::ControlModifier);
+        dispatchShortcutRelease(window, Qt::Key_G, Qt::ControlModifier);
+    };
+    for (const auto tool : {ScreenshotActiveTool::Ocr, ScreenshotActiveTool::TextTranslation,
+                            ScreenshotActiveTool::Table, ScreenshotActiveTool::Document,
+                            ScreenshotActiveTool::Qr, ScreenshotActiveTool::Latex,
+                            ScreenshotActiveTool::Markdown, ScreenshotActiveTool::Html}) {
+        interaction.setCanvasTool(tool);
+        tapRemappedGuides();
+        require(toggles == 1, "recognition must ignore the remapped guide shortcut");
+    }
+    interaction.enterScrollingCapture();
+    tapRemappedGuides();
+    require(toggles == 1, "scrolling capture must ignore the guide shortcut despite using Move");
+    interaction.enterOverlayVisible(true);
+    handler.handleMousePress(nullptr, {20, 20});
+    tapRemappedGuides();
+    require(intelligent.pressActive() && toggles == 1,
+            "a smart selection press must block guides before the drag threshold");
+    handler.handleMouseRelease(nullptr, {20, 20});
+    handler.setExternalDragActive(true);
+    tapRemappedGuides();
+    require(toggles == 1, "an external selection drag must block guides before its first frame");
+    handler.setExternalDragActive(false);
+    selection.setRegionType(ScreenshotRegionType::Freehand);
+    handler.handleMousePress(nullptr, {20, 20});
+    tapRemappedGuides();
+    require(toggles == 1, "a paused freehand selection must block the remapped guide shortcut");
+    handler.handleMouseRelease(nullptr, {20, 20});
+    selection.setRegionType(ScreenshotRegionType::Polyline);
+    handler.handleMousePress(nullptr, {20, 20});
+    handler.handleMouseRelease(nullptr, {20, 20});
+    tapRemappedGuides();
+    require(selection.constructionActive() && toggles == 2,
+            "the remapped guide shortcut must work between polygon clicks");
+    require(handler.cancelRegionOperation(), "discard the unfinished polygon");
 
+    interaction.setCanvasTool(ScreenshotActiveTool::Brush);
+    tapRemappedGuides();
+    require(toggles == 3, "an idle annotation tool must accept the guide shortcut");
+    interaction.enterOverlayVisible(true);
     configured.insert(QStringLiteral("toggle_guides"), {});
     require(settings.setAllShortcutsAtomic(configured), "failed to clear the guide shortcut");
     controller.reloadConfiguredShortcuts();
-    dispatchShortcut(window, Qt::Key_G, Qt::ControlModifier);
-    dispatchShortcutRelease(window, Qt::Key_G, Qt::ControlModifier);
-    require(toggles == 2, "an unset guide shortcut must remain inactive");
+    tapRemappedGuides();
+    require(toggles == 3, "an unset guide shortcut must remain inactive");
     dispatchShortcut(window, Qt::Key_QuoteLeft);
     dispatchShortcutRelease(window, Qt::Key_QuoteLeft);
-    require(toggles == 2 && cursorToggles == 2,
+    require(toggles == 3 && cursorToggles == 2,
             "remapping and clearing the guide shortcut must preserve the cursor shortcut");
     require(settings.setAllShortcutsAtomic(original),
             "failed to restore screenshot shortcuts after guide test");
@@ -4651,7 +4971,8 @@ void shortcutExitConfirmationGatesCancellation() {
     int unrelatedActivations = 0;
     snow_shot::presentation::WindowShortcutManager::Binding unrelated;
     unrelated.id = QStringLiteral("confirmation-test.unrelated");
-    unrelated.keyCombinations = {QKeyCombination(Qt::NoModifier, Qt::Key_F11)};
+    unrelated.shortcuts = {
+        snow_shot::shortcuts::resolveShortcut(QKeyCombination(Qt::NoModifier, Qt::Key_F11))};
     unrelated.activate = [&unrelatedActivations](const auto&) {
         ++unrelatedActivations;
         return true;
@@ -4888,9 +5209,7 @@ struct RightClickReselectionFixture {
     ScreenshotIntelligentSelectionModel intelligent;
     ScreenshotInteractionState interaction;
     bool smart = false;
-    bool returningFromHistory = false;
-    bool historyConfirmed = true;
-    bool historyHasSelection = true;
+    bool viewingHistory = false;
     int reselections = 0;
     int historyChecks = 0;
     int confirmations = 0;
@@ -4931,16 +5250,14 @@ struct RightClickReselectionFixture {
             capture.sessionState = ScreenshotSessionState::OverlayVisible;
             return true;
         };
-        result.returnToCurrentScreenshot = [this] {
+        result.reselectHistoricalScreenshot = [this] {
             ++historyChecks;
-            if (!returningFromHistory)
+            if (!viewingHistory)
                 return false;
             selection.clearSelection();
-            if (historyHasSelection)
-                selection.setSelectionRect(QRectF(60, 50, 100, 80));
+            intelligent.setSmartSelectionSuppressed(true);
             interaction.returnToSelectionMode(false);
-            if (historyConfirmed)
-                interaction.confirmSelection();
+            capture.sessionState = ScreenshotSessionState::OverlayVisible;
             return true;
         };
         result.selectionConfirmed = [this] { ++confirmations; };
@@ -5197,29 +5514,65 @@ void explicitReselectionShortcutSupersedesPreviousTool() {
             "an explicit Move command must discard pending restoration before confirmation");
 }
 
-void historyReturnRestoresToolOnlyForConfirmedSelection() {
-    for (const bool confirmed : {false, true}) {
-        for (const bool hasSelection : {false, true}) {
-            RightClickReselectionFixture fixture(ScreenshotActiveTool::Angle);
-            fixture.returningFromHistory = true;
-            fixture.historyConfirmed = confirmed;
-            fixture.historyHasSelection = hasSelection;
-            require(fixture.input.handleRightClick(nullptr, QPointF(250, 220)) ==
-                            ScreenshotOverlayRightClickResult::Handled &&
-                        fixture.historyChecks == 1 && fixture.reselections == 0,
-                    "outside right click must preserve the existing history return path");
-            if (confirmed && hasSelection) {
-                fixture.requireRestored(ScreenshotActiveTool::Angle);
-            } else {
-                require(fixture.interaction.moveToolActive() && fixture.activatedTools.size() == 1,
-                        "empty or unconfirmed history return must defer tool restoration");
-                fixture.interaction.returnToSelectionMode(false);
-                fixture.selection.setSelectionRect(QRectF(70, 60, 160, 140));
-                fixture.input.confirmSelection();
-                fixture.requireRestored(ScreenshotActiveTool::Angle);
-            }
+void historicalReselectionRestoresToolAfterManualConfirmation() {
+    RightClickReselectionFixture fixture(ScreenshotActiveTool::Angle);
+    fixture.viewingHistory = true;
+    require(fixture.input.handleRightClick(nullptr, QPointF(80, 80)) ==
+                    ScreenshotOverlayRightClickResult::Ignored &&
+                fixture.historyChecks == 0 &&
+                fixture.interaction.activeTool() == ScreenshotActiveTool::Angle,
+            "inside right click must preserve the drawing tool when viewing history");
+    require(fixture.input.handleRightClick(nullptr, QPointF(250, 220)) ==
+                    ScreenshotOverlayRightClickResult::ReselectingHistory &&
+                fixture.historyChecks == 1 && fixture.reselections == 0 &&
+                fixture.interaction.manualSelecting() && !fixture.selection.hasPixelSelection() &&
+                fixture.activatedTools == QVector<ScreenshotActiveTool>{ScreenshotActiveTool::Move},
+            "outside right click must enter manual history reselection with Move");
+
+    class ReadySelector final : public ScreenshotSelectorServicePort {
+      public:
+        void discardInitialResult() override {}
+        bool ready() const override {
+            return true;
         }
-    }
+        bool refreshInFlight() const override {
+            return false;
+        }
+        bool startRefresh(const QVector<std::uintptr_t>&) override {
+            return true;
+        }
+        bool requestHitTest(const QPoint&, ScreenshotSelectorHitTestMode) override {
+            ++requests;
+            return true;
+        }
+        int requests = 0;
+    } selector;
+    class NoExclusions final : public ScreenshotOverlayExclusionPort {
+      public:
+        QVector<std::uintptr_t> excludedHwnds(const ScreenshotDisplaySession&) const override {
+            return {};
+        }
+    } exclusions;
+    ScreenshotSelectorWorkflow workflow({fixture.capture,
+                                         selector,
+                                         exclusions,
+                                         fixture.displays,
+                                         fixture.geometry,
+                                         fixture.interaction,
+                                         fixture.selection,
+                                         fixture.intelligent,
+                                         {}});
+    workflow.updateSmartSelectionMode(snow_shot::SmartSelectionMode::Window);
+    workflow.handleRefreshFinished(true);
+    workflow.handleInitialResult(true, {QRectF(70, 60, 160, 140)});
+    require(fixture.interaction.manualSelecting() && !fixture.selection.hasPixelSelection() &&
+                !fixture.intelligent.smartSelectionEnabled() && selector.requests == 0,
+            "smart settings and late selector results must keep history reselection empty");
+
+    fixture.input.handleMousePress(nullptr, QPointF(70, 60));
+    fixture.input.handleMouseMove(nullptr, QPointF(229, 199));
+    fixture.input.handleMouseRelease(nullptr, QPointF(229, 199));
+    fixture.requireRestored(ScreenshotActiveTool::Angle);
 }
 
 void rightClickReselectionTests() {
@@ -5229,7 +5582,7 @@ void rightClickReselectionTests() {
     selectionShortcutsRestorePendingReselectionTool();
     rightClickReselectionCancellationAndSessionEndDiscardRestoration();
     explicitReselectionShortcutSupersedesPreviousTool();
-    historyReturnRestoresToolOnlyForConfirmedSelection();
+    historicalReselectionRestoresToolAfterManualConfirmation();
 }
 
 void scrollingCaptureRoutesEveryToolbarShortcut() {
@@ -6121,11 +6474,11 @@ void unrelatedGlobalShortcutsLeaveScreenshotToolsUntouched() {
     for (const auto action :
          {GlobalAction::Screenshot, GlobalAction::ScreenshotDelay,
           GlobalAction::ScreenshotFullScreen, GlobalAction::ScreenshotFocusedWindow,
-          GlobalAction::OpenScreenRecordingFolder, GlobalAction::OpenCaptureHistory,
-          GlobalAction::OpenSettings, GlobalAction::PinClipboardContent,
-          GlobalAction::TranslateSelectedText, GlobalAction::PinSelectedFiles,
-          GlobalAction::RestoreLastClosedWindows, GlobalAction::ToggleGlobalShortcuts,
-          GlobalAction::ToggleDisableOnFocusedFullscreenWindow,
+          GlobalAction::ScreenshotRepeatLastCapture, GlobalAction::OpenScreenRecordingFolder,
+          GlobalAction::OpenCaptureHistory, GlobalAction::OpenSettings,
+          GlobalAction::PinClipboardContent, GlobalAction::TranslateSelectedText,
+          GlobalAction::PinSelectedFiles, GlobalAction::RestoreLastClosedWindows,
+          GlobalAction::ToggleGlobalShortcuts, GlobalAction::ToggleDisableOnFocusedFullscreenWindow,
           GlobalAction::OpenPinToScreenManagement, GlobalAction::GlobalCanvas,
           GlobalAction::SwitchWindowGroup})
         require(!shortcuts.handleGlobalScreenshotShortcut(action, true) && activations == 0 &&
@@ -6229,7 +6582,6 @@ void explicitToolbarCommandFinishesCanvasResize() {
     interaction.setCanvasTool(ScreenshotActiveTool::Text);
     int restoredTools = 0;
     int confirmations = 0;
-    int scrollingResumes = 0;
     ScreenshotOverlayInputActions actions;
     actions.activateTool = [&](ScreenshotActiveTool tool, ScreenshotToolActivationReason reason) {
         require(reason == ScreenshotToolActivationReason::SelectionResize,
@@ -6243,12 +6595,6 @@ void explicitToolbarCommandFinishesCanvasResize() {
         return true;
     };
     actions.selectionConfirmed = [&] { ++confirmations; };
-    actions.resumeScrollingCapture = [&] {
-        require(!interaction.selecting() && !interaction.dragging(),
-                "scrolling may resume only after the resized selection is confirmed");
-        ++scrollingResumes;
-        interaction.enterScrollingCapture();
-    };
     ScreenshotOverlayInputHandler handler(
         {capture, interaction, selection, intelligent, geometry, displays, actions});
     require(handler.beginSelectionResizeAtCanvasPosition(QPointF(90, 50)),
@@ -6270,15 +6616,11 @@ void explicitToolbarCommandFinishesCanvasResize() {
             "resized tool must not return after explicit tool activation");
 
     interaction.enterScrollingCapture();
-    selection.setSelectionRect(QRectF(10, 20, 80, 60));
-    require(handler.beginSelectionResizeAtCanvasPosition(QPointF(90, 50)) &&
-                handler.activateToolbarShortcutForSelection(activateShape) && scrollingResumes == 1,
-            "a scrolling resize must finish before dispatching its toolbar command");
-    handler.handleMouseRelease(nullptr, QPointF(140, 50));
-    handler.resetTransientShortcuts();
-    require(scrollingResumes == 1 && confirmations == 2 &&
-                interaction.activeTool() == ScreenshotActiveTool::Shape,
-            "later release must not restart scrolling over the requested tool");
+    require(
+        !handler.beginSelectionResizeAtCanvasPosition(QPointF(committed.right(), 50)) &&
+            !handler.activateToolbarShortcutForSelection(activateShape) && confirmations == 1 &&
+            interaction.scrollingCapture(),
+        "scrolling must not start a resize transaction or dispatch through resize confirmation");
 }
 
 void selectionToolbarCommandsDoNotReopenRetiredCaptures() {
@@ -6474,31 +6816,114 @@ void startupInputWaitsForRevealAndIgnoresSyntheticEvents() {
     require(handler.acceptInput(), "external drags must continue receiving input before reveal");
 }
 
+namespace {
+class InputSelector final : public ScreenshotSelectorServicePort {
+  public:
+    bool available = true;
+    int requests = 0;
+    int discarded = 0;
+    QPoint lastPoint;
+    bool ready() const override {
+        return available;
+    }
+    bool refreshInFlight() const override {
+        return false;
+    }
+    bool startRefresh(const QVector<std::uintptr_t>&) override {
+        return true;
+    }
+    bool requestHitTest(const QPoint& point, ScreenshotSelectorHitTestMode) override {
+        ++requests;
+        lastPoint = point;
+        return true;
+    }
+    void discardInitialResult() override {
+        ++discarded;
+    }
+};
+
+class NoOverlayExclusions final : public ScreenshotOverlayExclusionPort {
+  public:
+    QVector<std::uintptr_t> excludedHwnds(const ScreenshotDisplaySession&) const override {
+        return {};
+    }
+};
+} // namespace
+
+void smartPressSurvivesLateSelectorCallbacks() {
+    InputSelector selector;
+    NoOverlayExclusions exclusions;
+    ScreenshotCaptureState capture;
+    capture.sessionId = 1;
+    capture.sessionState = ScreenshotSessionState::OverlayVisible;
+    ScreenshotDisplaySession displays;
+    displays.appendDisplay(display(QStringLiteral("screen"), QStringLiteral("screen"),
+                                   QRect(0, 0, 300, 300), solidImage(QSize(300, 300), Qt::white)));
+    ScreenshotGeometryMapper geometry;
+    geometry.rebuild(displays);
+    ScreenshotSelectionModel selection;
+    ScreenshotIntelligentSelectionModel intelligent;
+    intelligent.beginCaptureSession(snow_shot::SmartSelectionMode::Window);
+    ScreenshotInteractionState interaction;
+    interaction.enterOverlayVisible(true);
+    ScreenshotSelectorWorkflow workflow({capture,
+                                         selector,
+                                         exclusions,
+                                         displays,
+                                         geometry,
+                                         interaction,
+                                         selection,
+                                         intelligent,
+                                         {}});
+    ScreenshotOverlayInputActions actions;
+    actions.requestUiSelectorHitTestOnDisplay = [&](const QPoint& point, quint32 id) {
+        require(workflow.requestHitTest(point, id), "only a ready selector should be queried");
+    };
+    ScreenshotOverlayInputHandler handler(
+        {capture, interaction, selection, intelligent, geometry, displays, actions});
+    const QPoint origin(20, 30);
+    const QRect target(10, 10, 100, 100);
+    require(workflow.updateSelectionAt(origin), "initial smart query must be admitted");
+    handler.handleMousePress(nullptr, origin);
+    workflow.handleInitialResult(true, {QRectF(target)});
+    require(intelligent.pressActive() && !selection.hasPixelSelection() && selector.discarded == 1,
+            "a late result must leave the press frozen and release its duplicate target");
+    handler.handleMouseRelease(nullptr, origin);
+    require(selector.requests == 2 && selector.lastPoint == origin && !intelligent.pressActive() &&
+                !selection.hasPixelSelection(),
+            "an empty click must retry the original position without confirming unseen pixels");
+    workflow.handleInitialResult(true, {QRectF(target)});
+    handler.handleMousePress(nullptr, origin);
+    handler.handleMouseRelease(nullptr, origin);
+    require(interaction.movingSelection() && selection.pixelSelection() == target,
+            "the next stationary click must confirm the recovered preview");
+
+    for (bool drag : {false, true}) {
+        workflow.clearSelection();
+        interaction.enterOverlayVisible(true);
+        capture.sessionState = ScreenshotSessionState::OverlayVisible;
+        selector.available = false;
+        handler.handleMousePress(nullptr, origin);
+        workflow.handleRefreshFinished(false);
+        require(interaction.manualSelecting() && handler.selectionPointerActive(),
+                "falling back to manual selection must preserve the pending press");
+        const QPoint end = drag ? QPoint(120, 170) : origin;
+        if (drag) {
+            handler.handleMouseMove(nullptr, end);
+            require(interaction.dragging() && selection.pixelSelection() == QRect(origin, end),
+                    "a delayed manual drag must use the original press as its anchor");
+        }
+        handler.handleMouseRelease(nullptr, end);
+        require(!handler.selectionPointerActive() && interaction.movingSelection() == drag &&
+                    selection.pixelSelection() == (drag ? QRect(origin, end) : QRect()) &&
+                    selector.requests == 2,
+                "manual fallback must finish a drag or clear an empty press without retrying");
+    }
+}
+
 void rectangularRegionOperationsUseSmartSelection() {
-    class Selector final : public ScreenshotSelectorServicePort {
-      public:
-        bool available = true;
-        int requests = 0;
-        bool ready() const override {
-            return available;
-        }
-        bool refreshInFlight() const override {
-            return false;
-        }
-        bool startRefresh(const QVector<std::uintptr_t>&) override {
-            return true;
-        }
-        bool requestHitTest(const QPoint&, ScreenshotSelectorHitTestMode) override {
-            ++requests;
-            return true;
-        }
-    } selector;
-    class Exclusions final : public ScreenshotOverlayExclusionPort {
-      public:
-        QVector<std::uintptr_t> excludedHwnds(const ScreenshotDisplaySession&) const override {
-            return {};
-        }
-    } exclusions;
+    InputSelector selector;
+    NoOverlayExclusions exclusions;
     ScreenshotCaptureState capture;
     ScreenshotDisplaySession displays;
     displays.appendDisplay(display(QStringLiteral("smart-regions"), QStringLiteral("smart-regions"),
@@ -6763,6 +7188,9 @@ void individualRegionSnapInput() {
 }
 
 void independentRegionInputAndShortcuts() {
+    using RegionOperation = ScreenshotSelectionModel::RegionOperation;
+    const auto add = QStringLiteral("add_screenshot_region");
+    const auto subtract = QStringLiteral("subtract_screenshot_region");
     const storage::ScreenshotShortcutSettings settings;
     const auto original = settings.allShortcuts();
     const auto restore = qScopeGuard([&] {
@@ -6786,9 +7214,14 @@ void independentRegionInputAndShortcuts() {
     ScreenshotInteractionState interaction;
     interaction.confirmSelection();
     int historyCalls = 0, confirmations = 0;
+    bool localInputAllowed = true;
+    bool recaptureBusy = false;
     QPoint cursor(150, 150);
     ScreenshotOverlayInputActions actions;
     actions.currentLogicalCursorPosition = [&] { return cursor; };
+    actions.localShortcutInputAllowed = [&] { return localInputAllowed; };
+    actions.regionOperationAvailable = [&] { return !recaptureBusy; };
+    actions.mainToolbarVisible = [] { return false; };
     actions.selectPreviousSelection = actions.selectNextPreviousSelection = [&] {
         ++historyCalls;
         return true;
@@ -6797,23 +7230,82 @@ void independentRegionInputAndShortcuts() {
     ScreenshotOverlayInputHandler handler(
         {capture, interaction, selection, intelligent, geometry, displays, actions});
     QWidget window;
+    window.show();
     snow_shot::presentation::WindowShortcutManager manager;
     manager.addScopeWindow(&window);
     ScreenshotOverlayShortcutController shortcuts(manager, handler, interaction, intelligent,
                                                   actions);
+    const auto press = [&](Qt::Key key) {
+        const bool handled = dispatchShortcut(window, key);
+        static_cast<void>(dispatchShortcutRelease(window, key));
+        return handled;
+    };
     selection.setSelectionRect(QRect(10, 10, 40, 40));
+    require(!press(Qt::Key_F6) && !press(Qt::Key_F7) && !handler.regionOperationActive(),
+            "region operations must have no default shortcuts");
+    require(settings.setShortcuts(add, {QStringLiteral("F6")}) &&
+                settings.setShortcuts(subtract, {QStringLiteral("F7")}),
+            "configure region operations after constructing the shortcut controller");
+    interaction.beginCapture();
+    require(!press(Qt::Key_F6), "region shortcuts require a confirmed selection");
+    interaction.confirmSelection();
+    interaction.setCanvasTool(ScreenshotActiveTool::Shape);
+    require(!press(Qt::Key_F7), "region shortcuts are unavailable with a drawing tool");
+    interaction.enterScrollingCapture();
+    require(!press(Qt::Key_F6), "scrolling capture owns the selection");
+    interaction.confirmSelection();
+    localInputAllowed = false;
+    require(!press(Qt::Key_F6), "region shortcuts must respect text input");
+    localInputAllowed = true;
+    recaptureBusy = true;
+    require(!press(Qt::Key_F7), "region shortcuts must wait for recapture to finish");
+    recaptureBusy = false;
+    handler.armCanvasColorSampling();
+    require(!press(Qt::Key_F6), "region shortcuts must respect active canvas color sampling");
+    handler.cancelCanvasColorSampling();
+    const auto suspension = manager.suspendInput();
+    require(!press(Qt::Key_F7), "a modal input suspension blocks region shortcuts");
+    manager.resumeInput(suspension);
+    require(!dispatchShortcut(window, Qt::Key_F6, Qt::NoModifier, true),
+            "repeated keypresses must not start a region operation");
     require(!dispatchShortcut(window, Qt::Key_Space, Qt::ControlModifier),
             "single-region Space retains its existing modifier eligibility");
     static_cast<void>(dispatchShortcutRelease(window, Qt::Key_Space, Qt::ControlModifier));
-    handler.beginRegionOperation(false);
+    require(press(Qt::Key_F6) && selection.regionOperation() == RegionOperation::Add,
+            "the configured add shortcut must enter add mode with the toolbar hidden");
+    require(!press(Qt::Key_F7) && selection.regionOperation() == RegionOperation::Add,
+            "the opposite shortcut must not interrupt an active region operation");
     handler.handleMousePress(nullptr, {80, 10});
     handler.handleMouseMove(nullptr, {119, 49});
     handler.handleMouseRelease(nullptr, {119, 49});
     require(selection.createdRegionCount() == 2 && interaction.movingSelection(),
             "confirming add preserves the multi-region session");
+    const auto addedSelection = selection;
+    const auto addedRegion = selection.selectionRegion();
+    require(press(Qt::Key_F7) && selection.regionOperation() == RegionOperation::Subtract &&
+                selection.confirmedRegion() == addedRegion,
+            "the subtract shortcut must enter subtract mode and preserve the base region");
+    require(dispatchShortcut(window, Qt::Key_Escape) &&
+                dispatchShortcutRelease(window, Qt::Key_Escape) &&
+                !handler.regionOperationActive() && selection.selectionRegion() == addedRegion,
+            "Esc must cancel subtraction and restore the selection");
+    require(settings.setShortcuts(subtract, {QStringLiteral("F8")}) && !press(Qt::Key_F7) &&
+                press(Qt::Key_F8) && selection.regionOperation() == RegionOperation::Subtract,
+            "the remapped shortcut must replace the previous binding immediately");
+    handler.handleMousePress(nullptr, {15, 15});
+    handler.handleMouseMove(nullptr, {29, 29});
+    handler.handleMouseRelease(nullptr, {29, 29});
+    require(!handler.regionOperationActive() &&
+                selection.selectionRegion() == addedRegion.subtracted(QRect(15, 15, 15, 15)),
+            "drawing a subtraction must remove only the selected pixels");
+    require(settings.setShortcuts(subtract, {}) && !press(Qt::Key_F8),
+            "clearing a binding must immediately disable its shortcut");
+    selection = addedSelection;
     const auto second = selection.regionAt({90, 20});
     handler.handleMousePress(nullptr, {90, 20});
     handler.handleMouseMove(nullptr, {110, 50});
+    require(!press(Qt::Key_F6) && !handler.regionOperationActive(),
+            "a region move drag must not be interrupted by the add shortcut");
     require(dispatchShortcut(window, Qt::Key_R) && selection.createdRegionCount() == 2,
             "duplication during a region drag is a consumed no-op");
     static_cast<void>(dispatchShortcutRelease(window, Qt::Key_R));
@@ -7618,7 +8110,8 @@ void aspectRatioDragConfirmationPreservesPreview() {
     };
     for (const auto preset :
          {Preset::Free, Preset::Square, Preset::Landscape3x2, Preset::Landscape4x3,
-          Preset::Landscape16x9, Preset::Portrait2x3, Preset::Portrait3x4, Preset::Portrait9x16}) {
+          Preset::Landscape16x9, Preset::Landscape16x10, Preset::Portrait2x3, Preset::Portrait3x4,
+          Preset::Portrait9x16, Preset::Portrait10x16}) {
         const QString savedPreset = screenshotSelectionAspectRatioPresetId(preset);
         require(
             configuration.setValues({{ratioKey, savedPreset}, {lockKey, preset != Preset::Free}}),
@@ -7940,7 +8433,7 @@ void configuredSnapArmsBeforeManualSelection() {
                         dispatchShortcut(shortcutWindow, Qt::Key_Q, Qt::NoModifier, true));
                     require(selection.aspectRatioLocked() && saved == 1,
                             "auto-repeat must not unlock a snap armed before dragging");
-                    handler.handleMouseMove(nullptr, QPointF(250, 350));
+                    handler.handleMouseMove(nullptr, QPointF(250, 370));
                     require(selection.aspectRatioPreset() == Preset::Portrait9x16 && saved == 2,
                             "prearmed Q must keep tracking the nearest ratio while held");
                     require(dispatchShortcutRelease(shortcutWindow, Qt::Key_Q),
@@ -8014,7 +8507,7 @@ void configuredSnapTracksPresetsAndPersistsSelectionRatio() {
     require(dispatchShortcutRelease(shortcutWindow, Qt::Key_Q),
             "releasing the prearmed snap key must cancel its pending gesture");
     handler.handleMousePress(nullptr, QPointF(100, 100));
-    handler.handleMouseMove(nullptr, QPointF(250, 200));
+    handler.handleMouseMove(nullptr, QPointF(260, 200));
     require(
         selection.aspectRatioPreset() == Preset::Free && saved == 0 &&
             !dispatchShortcut(shortcutWindow, Qt::Key_Q, Qt::NoModifier, true),
@@ -8025,24 +8518,27 @@ void configuredSnapTracksPresetsAndPersistsSelectionRatio() {
     static_cast<void>(dispatchShortcutRelease(shortcutWindow, Qt::Key_Control));
     require(dispatchShortcut(shortcutWindow, Qt::Key_Q),
             "Q must snap a rectangular marquee already being adjusted");
-    require(selection.aspectRatioPreset() == Preset::Landscape3x2 &&
-                configuration.value(ratioKey) == QStringLiteral("3:2") && saved == 1,
+    require(selection.aspectRatioPreset() == Preset::Landscape16x10 &&
+                qFuzzyCompare(selection.normalizedSelection().height() /
+                                  selection.normalizedSelection().width(),
+                              10.0 / 16.0) &&
+                configuration.value(ratioKey) == QStringLiteral("16:10") && saved == 1,
             "the unconstrained pointer ratio must choose and save its nearest preset immediately");
     handler.handleMouseMove(nullptr, QPointF(250, 350));
-    require(selection.aspectRatioPreset() == Preset::Portrait9x16 &&
-                configuration.value(ratioKey) == QStringLiteral("9:16") && saved == 2,
+    require(selection.aspectRatioPreset() == Preset::Portrait10x16 &&
+                configuration.value(ratioKey) == QStringLiteral("10:16") && saved == 2,
             "a held Q must track a changing nearest preset without repeated writes");
     require(dispatchShortcutRelease(shortcutWindow, Qt::Key_Q),
             "releasing Q must stop target tracking");
     handler.handleMouseMove(nullptr, QPointF(350, 300));
-    require(selection.aspectRatioPreset() == Preset::Portrait9x16 && saved == 2 &&
+    require(selection.aspectRatioPreset() == Preset::Portrait10x16 && saved == 2 &&
                 qFuzzyCompare(selection.normalizedSelection().height() /
                                   selection.normalizedSelection().width(),
-                              screenshotSelectionAspectRatioHeightOverWidth(Preset::Portrait9x16)),
+                              16.0 / 10.0),
             "releasing Q must keep the last snapped ratio through the rest of the drag");
     handler.handleMouseRelease(nullptr, QPointF(350, 300));
-    require(confirmed == 1 && selection.aspectRatioPreset() == Preset::Portrait9x16 &&
-                configuration.value(ratioKey) == QStringLiteral("9:16") &&
+    require(confirmed == 1 && selection.aspectRatioPreset() == Preset::Portrait10x16 &&
+                configuration.value(ratioKey) == QStringLiteral("10:16") &&
                 configuration.value(lockKey).toBool(),
             "confirmation must preserve the selected snap and saved lock");
 
@@ -8345,7 +8841,7 @@ int main(int argc, char** argv) {
                 "initialize isolated quick selection settings");
         quickSelectionModificationControlsBorderResize();
         nonMoveToolPermanentlySwitchesForSelectionResize();
-        recognitionAndScrollingToolsResizeSelectionBorder();
+        selectionBorderResizeFollowsToolMode();
         appStorage.shutdown();
         return 0;
     }
@@ -8357,7 +8853,7 @@ int main(int argc, char** argv) {
         manualSelectionCanMoveExistingSelection();
         moveToolModificationLeavesConfirmedStageUntilRelease();
         nonMoveToolPermanentlySwitchesForSelectionResize();
-        recognitionAndScrollingToolsResizeSelectionBorder();
+        selectionBorderResizeFollowsToolMode();
         return 0;
     }
     QTemporaryDir temporary;
@@ -8370,6 +8866,12 @@ int main(int argc, char** argv) {
     };
     require(storage::ApplicationStorage::instance().initialize(storageOptions).success,
             "failed to initialize isolated shortcut settings");
+    if (application.arguments().value(1) == QStringLiteral("--legacy-drawing")) {
+        legacyHistoryRemainsEditable(application.arguments().value(2),
+                                     temporary.filePath(QStringLiteral("legacy")));
+        storage::ApplicationStorage::instance().shutdown();
+        return 0;
+    }
     if (QCoreApplication::arguments().contains(QStringLiteral("--right-click-reselection-only"))) {
         rightClickReselectionTests();
         storage::ApplicationStorage::instance().shutdown();
@@ -8402,6 +8904,11 @@ int main(int argc, char** argv) {
         storage::ApplicationStorage::instance().shutdown();
         return 0;
     }
+    if (QCoreApplication::arguments().contains(QStringLiteral("--smart-selection-press-only"))) {
+        smartPressSurvivesLateSelectorCallbacks();
+        storage::ApplicationStorage::instance().shutdown();
+        return 0;
+    }
     auto metadataLifecycle = [&]() {
         const QDir root(temporary.path());
         idlePublicationsReconcileRepositoryLimits(root.filePath(QStringLiteral("metadata-limits")));
@@ -8430,6 +8937,7 @@ int main(int argc, char** argv) {
     }
     if (QCoreApplication::arguments().contains(QStringLiteral("--mcp-transient-only"))) {
         transientMcpDocumentPreservesUndoAndSources(temporary.path());
+        scaledMcpDocumentSurvivesHistory(temporary.filePath(QStringLiteral("scaled")));
         storage::ApplicationStorage::instance().shutdown();
         return 0;
     }
@@ -8501,6 +9009,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (QCoreApplication::arguments().contains(QStringLiteral("--shortcut-input-only"))) {
+        historyKeysOnlyWorkDuringSelectionStates();
         selectAllShortcutSelectsCurrentScreenThenDesktop();
         selectAllShortcutWithSingleScreen();
         selectAllShortcutHandsConfirmedRegionToPendingRecording();
@@ -8580,7 +9089,7 @@ int main(int argc, char** argv) {
     manualSelectionCanMoveExistingSelection();
     moveToolModificationLeavesConfirmedStageUntilRelease();
     nonMoveToolPermanentlySwitchesForSelectionResize();
-    recognitionAndScrollingToolsResizeSelectionBorder();
+    selectionBorderResizeFollowsToolMode();
     rightClickReselectionTests();
     selectionResizeModeAdjustsGrabOffsetAtPress();
     eraserWheelUsesBrushCreationWidthOnly();

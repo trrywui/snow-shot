@@ -34,6 +34,7 @@
     "CustomAiModelsSettingsWidget",
     "DrawingToolbarEditorSettingsWidget",
     "FloatingToolbarEditorSettingsWidget",
+    "ImageEditingToolbarEditorSettingsWidget",
     "GlobalMouseRow",
     "MouseOperationRow",
     "MouseOperations",
@@ -80,7 +81,8 @@
   "annotation": [
     "ScreenshotQuickTextAnnotationToolbar",
     "snow_shot::presentation::GlobalCanvasController",
-    "ScreenshotToolPalette"
+    "ScreenshotToolPalette",
+    "SerialNumberToolbar"
   ],
   "export": [
     "ScreenshotClipboardService",
@@ -134,6 +136,7 @@
   ],
   "history": [
     "CaptureHistoryRepository",
+    "HistoryBatchExport",
     "ImageStitchingDocument",
     "ImageStitchingEditorWidget",
     "ImageStitchingPdfExport",
@@ -143,7 +146,7 @@
     "ImageStitchingWindow",
     "HistoryEntryWidget",
     "HistoryFileLocation",
-    "ImageEditingWindow",
+    "HistoryView",
     "ImageSplitDocument",
     "ImageSplitEditorWidget",
     "ImageSplitExport",

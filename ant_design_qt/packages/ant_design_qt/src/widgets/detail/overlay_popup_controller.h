@@ -96,6 +96,7 @@ class OverlayPopupController final : public QObject, private PopupInteractionOwn
 
   bool popupVisible() const { return popupVisible_; }
   void setPopupVisible(bool value);
+  void showForHover();
 
   bool disabled() const { return disabled_; }
   void setDisabled(bool value);
@@ -105,6 +106,7 @@ class OverlayPopupController final : public QObject, private PopupInteractionOwn
 
   int mouseLeaveDelayMs() const { return mouseLeaveDelayMs_; }
   void setMouseLeaveDelayMs(int value);
+  void setHoverCloseHeld(bool held);
 
   void anchorWidgetChanged();
   void popupSurfaceChanged();
@@ -220,6 +222,7 @@ class OverlayPopupController final : public QObject, private PopupInteractionOwn
   QPoint lastHoverEventPosition_;
   quint64 hoverGeneration_ = 0;
   bool hoverReconcileQueued_ = false;
+  bool hoverCloseHeld_ = false;
   bool focusTriggerActive_ = false;
   bool focusPopupActive_ = false;
   bool openByHover_ = false;

@@ -84,14 +84,16 @@ pub fn encoder_name(vendor: u32, codec: crate::VideoCodec) -> Option<&'static st
 
 pub(crate) struct HardwareFrames {
     codec_name: &'static str,
-    pub device: SharedDevice,
     device_ref: Buffer,
     native: Buffer,
     qsv_device: Option<Buffer>,
     mapped: Option<Buffer>,
     size: (u32, u32),
+    canvas: (u32, u32),
     outstanding: Arc<AtomicUsize>,
     capacity: usize,
+    // Release FFmpeg's pool references before the final device trim.
+    pub device: SharedDevice,
 }
 
 impl HardwareFrames {
@@ -109,6 +111,7 @@ impl HardwareFrames {
         config: GpuInputConfig,
         codec: crate::VideoCodec,
         size: (u32, u32),
+        canvas: Option<(u32, u32)>,
         capacity: usize,
     ) -> Result<Self> {
         let device = config.device;
@@ -180,6 +183,7 @@ impl HardwareFrames {
             qsv_device,
             mapped,
             size,
+            canvas: canvas.unwrap_or(size),
             outstanding: Arc::new(AtomicUsize::new(0)),
             capacity,
         })
@@ -213,6 +217,8 @@ impl HardwareFrames {
             (*context).colorspace = AVColorSpace::AVCOL_SPC_BT709;
             (*context).color_primaries = AVColorPrimaries::AVCOL_PRI_BT709;
             (*context).color_trc = AVColorTransferCharacteristic::AVCOL_TRC_BT709;
+            // Match the horizontal filter phase in the recording NV12 shader.
+            (*context).chroma_sample_location = AVChromaLocation::AVCHROMA_LOC_LEFT;
         }
         Ok(())
     }
@@ -251,6 +257,7 @@ impl HardwareFrames {
         native.set_height(self.size.1);
         Ok(Some(GpuEncoderFrame {
             native,
+            canvas: self.canvas,
             device: self.device.clone(),
         }))
     }
@@ -289,10 +296,21 @@ impl HardwareFrames {
 /// even after submit returns and the application drops its copy.
 pub struct GpuEncoderFrame {
     native: ffmpeg::frame::Video,
+    canvas: (u32, u32),
     device: SharedDevice,
 }
 
 impl GpuEncoderFrame {
+    /// Logical input expected from the compositor, before edge extension.
+    pub fn canvas(&self) -> (u32, u32) {
+        self.canvas
+    }
+
+    /// Coded picture, excluding the codec's allocation alignment.
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.native.width(), self.native.height())
+    }
+
     pub fn texture(&self) -> Result<ID3D11Texture2D> {
         let raw = unsafe { (*self.native.as_ptr()).data[0].cast::<c_void>() };
         unsafe { ID3D11Texture2D::from_raw_borrowed(&raw) }
@@ -316,6 +334,10 @@ mod tests {
     #[ignore = "requires an offscreen hardware D3D11 device"]
     fn hardware_surface_identity_pool_pressure_and_ffmpeg_reference_lifetime() -> anyhow::Result<()>
     {
+        use windows::Win32::Graphics::Direct3D::{
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_UNDEFINED,
+        };
+
         crate::ffmpeg_util::ensure_ffmpeg_initialized()?;
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
         let adapter = unsafe { factory.EnumAdapters1(0) }?.cast()?;
@@ -325,10 +347,13 @@ mod tests {
                 device: device.clone(),
             },
             crate::VideoCodec::H264,
-            (32, 32),
+            (30, 26),
+            Some((29, 25)),
             2,
         )?;
         let first = pool.allocate()?.unwrap();
+        assert_eq!(first.canvas(), (29, 25));
+        assert_eq!(first.dimensions(), (30, 26));
         let composed_texture = first.texture()?;
         let composed_slice = first.slice();
         let native = pool.encode_frame(first)?;
@@ -345,6 +370,7 @@ mod tests {
         let mut encoder_reference = ffmpeg::frame::Video::empty();
         check(unsafe { av_frame_ref(encoder_reference.as_mut_ptr(), native.as_ptr()) })?;
         let second = pool.allocate()?.unwrap();
+        assert_eq!(second.canvas(), (29, 25));
         assert!(pool.allocate()?.is_none());
         drop(native);
         assert!(
@@ -356,7 +382,8 @@ mod tests {
         let other = HardwareFrames::new(
             GpuInputConfig { device },
             crate::VideoCodec::H264,
-            (32, 32),
+            (30, 26),
+            None,
             1,
         )?;
         assert!(
@@ -364,6 +391,27 @@ mod tests {
             "a different encoder pool must be rejected"
         );
         assert_eq!(pool.outstanding.load(Ordering::Acquire), 0);
+        drop(composed_texture);
+        drop(other);
+
+        // The native frame retains the device through FFmpeg's AVHWDeviceContext,
+        // even after both Rust pools and the original device handle are gone.
+        let held = pool.encode_frame(pool.allocate()?.unwrap())?;
+        let context = pool.device.context().clone();
+        {
+            let _guard = pool.device.lock();
+            unsafe { context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) };
+        }
+        drop(pool);
+        assert_eq!(
+            unsafe { context.IAGetPrimitiveTopology() },
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+        );
+        drop(held);
+        assert_eq!(
+            unsafe { context.IAGetPrimitiveTopology() },
+            D3D_PRIMITIVE_TOPOLOGY_UNDEFINED
+        );
         Ok(())
     }
 }

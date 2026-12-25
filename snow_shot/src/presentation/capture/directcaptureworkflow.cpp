@@ -16,11 +16,14 @@ QString queueError() {
 
 storage::ScreenshotExportContext windowNamesForExport(const DirectCaptureRequest& request) {
     const auto fields =
-        storage::screenshotWindowNameFields(request.exportDirectory, request.filenameFormat);
+        storage::screenshotWindowNameFields(request.exportDirectory, request.copy.filenameFormat);
     if (!fields.any())
         return {};
-    if (request.target == DirectCaptureTarget::FocusedWindow && request.window != 0)
+    if (request.capturesFocusedWindow() && request.window != 0)
         return platform::screenshotWindowNamesForWindow(request.window, fields);
+    if (request.previousSelection)
+        return platform::screenshotWindowNamesAtPoint(
+            QRectF(request.previousSelection->selection).center(), {}, fields);
     if (request.target == DirectCaptureTarget::CurrentMonitor && !request.monitorName.isEmpty())
         return platform::screenshotWindowNamesAtPoint(request.monitorCursor, {}, fields);
     return {};
@@ -45,11 +48,16 @@ qsizetype DirectCaptureWorkflow::pendingCount() const {
     return static_cast<qsizetype>(m_queue.size());
 }
 
+const DirectCaptureHistory* DirectCaptureWorkflow::pendingHistory() const {
+    return m_pendingHistory.get();
+}
+
 void DirectCaptureWorkflow::shutdown() {
     ++m_generation;
     m_phase = Phase::Stopped;
     m_queue.clear();
     m_frame = {};
+    m_pendingHistory.reset();
 }
 
 void DirectCaptureWorkflow::report(const QString& error, bool warning) {
@@ -67,10 +75,13 @@ void DirectCaptureWorkflow::startNext() {
         if (!self || self->m_generation != generation || self->m_phase != Phase::Acquiring)
             return;
         if (!frame.isValid()) {
-            self->report(frame.error.isEmpty()
-                             ? QCoreApplication::translate("DirectCaptureController",
-                                                           "The capture returned an invalid image")
-                             : frame.error);
+            if (!frame.failure.silent()) {
+                self->report(
+                    frame.failure.detail.isEmpty()
+                        ? QCoreApplication::translate("DirectCaptureController",
+                                                      "The capture returned an invalid image")
+                        : frame.failure.detail);
+            }
             if (self)
                 self->finish();
             return;
@@ -103,10 +114,19 @@ void DirectCaptureWorkflow::copy() {
             self->finish();
             return;
         }
-        // Move the callback before invoking user-facing output, which may shut down the host.
-        if (auto tasks = std::move(self->m_queue.front().afterCopy))
-            tasks(self->m_frame);
-        if (self && self->m_generation == generation && self->m_phase == Phase::Copying)
+        // A follow-up task may invoke Repeat synchronously or shut down the host.
+        auto& request = self->m_queue.front();
+        auto tasks = std::move(request.afterCopy);
+        if (request.historyMode != storage::CaptureHistoryMode::Disabled) {
+            self->m_pendingHistory = std::make_shared<DirectCaptureHistory>(
+                std::move(request), std::move(self->m_frame));
+        }
+        self->m_phase = Phase::History;
+        if (tasks) {
+            const auto history = self->m_pendingHistory;
+            tasks(history ? history->frame : self->m_frame);
+        }
+        if (self && self->m_generation == generation && self->m_phase == Phase::History)
             self->publishHistory();
     };
     if (!m_ports.copy(m_queue.front(), m_frame, complete))
@@ -114,21 +134,21 @@ void DirectCaptureWorkflow::copy() {
 }
 
 void DirectCaptureWorkflow::publishHistory() {
-    if (m_queue.front().historyMode == storage::CaptureHistoryMode::Disabled) {
+    if (!m_pendingHistory) {
         finish();
         return;
     }
-    m_phase = Phase::History;
     const quint64 generation = m_generation;
     const QPointer<DirectCaptureWorkflow> self(this);
     auto complete = [self, generation](QString error) {
         if (!self || self->m_generation != generation || self->m_phase != Phase::History)
             return;
+        self->m_pendingHistory.reset();
         self->report(error, true);
         if (self)
             self->finish();
     };
-    if (!m_ports.history(m_queue.front(), m_frame, complete))
+    if (!m_ports.history(m_pendingHistory, complete))
         complete(queueError());
 }
 

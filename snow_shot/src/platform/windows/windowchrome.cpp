@@ -14,6 +14,7 @@
 #include <QPoint>
 #include <QRect>
 #include <QWidget>
+#include <QWindow>
 #include <QHash>
 #include <QAbstractNativeEventFilter>
 
@@ -232,7 +233,9 @@ void bringWindowToForeground(QWidget* window) {
     }
 
     const HWND hwnd = toNativeHwnd(window->winId());
-    ShowWindow(hwnd, SW_RESTORE);
+    if (IsIconic(hwnd) != 0) {
+        ShowWindow(hwnd, SW_RESTORE);
+    }
     SetForegroundWindow(hwnd);
 }
 
@@ -507,6 +510,16 @@ bool handleNativeWindowEvent(QWidget* titleBar, void* message, qintptr* result) 
 } // namespace snow_shot::platform::windows
 
 namespace snow_shot::platform {
+bool disableWindowTransitionsForCapture(QWidget* window) {
+    if (!window || !window->isWindow() || !window->internalWinId() ||
+        QGuiApplication::platformName() != QStringLiteral("windows"))
+        return false;
+    const HWND hwnd = windows::toNativeHwnd(window->internalWinId());
+    const BOOL disabled = TRUE;
+    return SUCCEEDED(
+        DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disabled, sizeof(disabled)));
+}
+
 bool setWindowExcludedFromCapture(QWidget* window, bool excluded) {
     return windows::setWindowExcludedFromCapture(window, excluded);
 }

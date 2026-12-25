@@ -114,7 +114,7 @@ void StorageUsageTracker::drain() {
 
 QString StorageUsageTracker::defaultThumbnailCacheDirectory() {
     if constexpr (app::edition::isMacOS14Personal) {
-        const QString root = qEnvironmentVariable("SNOW_SHOT_PERSONAL_DATA_DIR");
+        const QString root = app::edition::personalDataDirectory();
         if (QDir::isAbsolutePath(root))
             return QDir(root).filePath(QStringLiteral("cache/history-thumbnails"));
     }
@@ -125,7 +125,7 @@ QString StorageUsageTracker::defaultThumbnailCacheDirectory() {
 
 QString StorageUsageTracker::defaultRecordingTempDirectory() {
     if constexpr (app::edition::isMacOS14Personal) {
-        const QString root = qEnvironmentVariable("SNOW_SHOT_PERSONAL_DATA_DIR");
+        const QString root = app::edition::personalDataDirectory();
         if (QDir::isAbsolutePath(root))
             return QDir(root).filePath(QStringLiteral("cache/recordings"));
     }

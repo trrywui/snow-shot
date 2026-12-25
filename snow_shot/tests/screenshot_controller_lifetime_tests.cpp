@@ -1,4 +1,8 @@
 #include "snow_shot/presentation/screenshotcontroller.h"
+#include "snow_shot/presentation/screenrecordingcontroller.h"
+#include "snow_shot/presentation/screenrecordingareawindow.h"
+#include "snow_shot/presentation/systemtraycontroller.h"
+#include "snow_shot/storage/settingsadapters.h"
 #include "snow_shot/presentation/directcapturecontroller.h"
 #include "snow_shot/app/applicationcontroller.h"
 #include "snow_shot/presentation/screenshotocrrecognitionservice.h"
@@ -6,28 +10,51 @@
 #include "snow_shot/storage/pinnedwindowrepository.h"
 #include "snow_shot/presentation/screenshotpinnedwindow.h"
 #include "snow_shot/presentation/screenshotoverlaywindow.h"
+#include "snow_shot/presentation/canvasstatusreadout.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
+#include "snow_shot/presentation/screenshotgeometry.h"
+#include "snow_shot/presentation/screenshotinteractionstate.h"
+#include "snow_shot/presentation/screenshotoverlayinputhandler.h"
+#include "snow_shot/presentation/screenshotselectionmodel.h"
+#include "snow_shot/presentation/screenshottoolbarcommands.h"
 #include "snow_shot/presentation/screenshottoolbarwindow.h"
+#include "snow_shot/presentation/languagemanager.h"
+#include "../src/presentation/capture/screenshotscrollingpipeline.h"
 #include "screenshot_controller_test_access.h"
+#include "recording_folder_test_support.h"
 #include "snow_shot/presentation/screenshotselectionparams.h"
 
 #include "widgets/platform_compatibility.h"
+#include "widgets/checkbox.h"
+#include "widgets/button.h"
+#include "widgets/modal.h"
 
+#include <atomic>
 #include <QApplication>
 #include <QCloseEvent>
+#include <QDir>
 #include <QEvent>
 #include <QElapsedTimer>
+#include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
+#include <QKeyEvent>
+#include <QMouseEvent>
 #include <QPointer>
+#include <QScreen>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QVector>
+#include <QWindow>
 
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
 #include <functional>
+#include <mutex>
+#include <utility>
 
 namespace {
 void require(bool condition, const char* message) {
@@ -41,6 +68,850 @@ snow_shot::storage::StorageInitializationOptions isolatedStorageOptions(const QS
     snow_shot::storage::StorageInitializationOptions options{root, root, 60000};
     options.isolateAuxiliaryStorage = true;
     return options;
+}
+
+using Access = ScreenshotControllerTestAccess;
+using ScrollingMode = ScreenshotScrollingRecognitionMode;
+enum class SecondDisplayCanvas { None, Pixels, Points };
+
+struct ScrollingSources {
+    std::atomic_bool holdFrame{false};
+    std::atomic_bool duplicate{false};
+
+    void add(QRect rect) {
+        const std::lock_guard lock(mutex);
+        requests.append(rect);
+    }
+
+    QList<QRect> selectionHistory() const {
+        const std::lock_guard lock(mutex);
+        return requests;
+    }
+
+  private:
+    mutable std::mutex mutex;
+    QList<QRect> requests;
+};
+
+class FixtureScrollingSource final : public snow_shot::capture_detail::ScrollingFrameSource {
+  public:
+    explicit FixtureScrollingSource(QSize size, std::shared_ptr<ScrollingSources> sources = {})
+        : frame(size, QImage::Format_RGBA8888), source(std::move(sources)) {
+        frame.fill(Qt::blue);
+    }
+    explicit FixtureScrollingSource(snow_shot::CaptureFailure error) : failure(std::move(error)) {}
+
+    snow_shot::capture_detail::ScrollingSourceEvent receive(int) override {
+        using Event = snow_shot::capture_detail::ScrollingSourceEvent;
+        if (failure.failed())
+            return {Event::Kind::Error, {}, failure};
+        if (!frame.isNull() && (!source || !source->holdFrame)) {
+            Event event;
+            event.kind = Event::Kind::Frame;
+            event.frame.image = std::exchange(frame, {});
+            event.frame.duplicate = source && source->duplicate;
+            return event;
+        }
+        QThread::msleep(2);
+        return {};
+    }
+
+    void setTargetFps(int) override {}
+    snow_shot::capture_detail::ScrollingSourceStats stats() const override {
+        return {};
+    }
+    void stop() override {}
+
+  private:
+    QImage frame;
+    std::shared_ptr<ScrollingSources> source;
+    snow_shot::CaptureFailure failure;
+};
+
+ScreenshotOverlayWindow*
+prepareScrollingSelection(ScreenshotController& controller, QRect selection,
+                          const std::shared_ptr<ScrollingSources>& sources,
+                          SecondDisplayCanvas second = SecondDisplayCanvas::None,
+                          int displayWidth = 800) {
+    QImage image(displayWidth, 600, QImage::Format_RGBA8888);
+    image.fill(Qt::white);
+    ScreenshotSelectionParams params;
+    params.selection = selection;
+    Access::prepareSelection(controller, std::move(image), params, true);
+    if (second != SecondDisplayCanvas::None) {
+        CapturedDisplayModel display;
+        display.stableId = QStringLiteral("scrolling-fixture-second-display");
+        display.logicalRect = QRect(displayWidth, 0, displayWidth, 600);
+        display.physicalRect = QRect(displayWidth, 0, displayWidth * 2, 1200);
+        display.image = QImage(display.physicalRect.size(), QImage::Format_RGBA8888);
+        display.image.fill(Qt::white);
+        display.logicalToPhysicalScale = 2.0;
+        display.canvasUsesPoints = second == SecondDisplayCanvas::Points;
+        display.backingScale = 2.0;
+        display.geometryResolved = true;
+        display.active = true;
+        Access::addDisplay(controller, std::move(display));
+    }
+    Access::setScrollingSource(controller, [sources](QRect rect) {
+        sources->add(rect);
+        return std::make_unique<FixtureScrollingSource>(rect.size(), sources);
+    });
+    return Access::presentSelection(controller);
+}
+
+QJsonObject scrollingState(const ScreenshotController& controller) {
+    return controller.mcpState().value(QStringLiteral("scrolling")).toObject();
+}
+
+QRect scrollingViewport(const ScreenshotController& controller) {
+    const auto bounds =
+        scrollingState(controller).value(QStringLiteral("viewport_bounds")).toArray();
+    require(bounds.size() == 4, "active scrolling must publish its viewport");
+    return {bounds[0].toInt(), bounds[1].toInt(), bounds[2].toInt(), bounds[3].toInt()};
+}
+
+void moveScrollingViewport(ScreenshotController& controller, QPoint offset) {
+    bool moved = false;
+    controller.mcpCommand(
+        QStringLiteral("snow_shot_screenshot_scrolling"),
+        {{QStringLiteral("action"), QStringLiteral("move")},
+         {QStringLiteral("offset"), QJsonArray{offset.x(), offset.y()}}},
+        [&](const QJsonObject&, const QString& error) { moved = error.isEmpty(); });
+    require(moved, "the scrolling move command must complete");
+}
+
+void waitForScrollingFrame(const ScreenshotController& controller) {
+    QElapsedTimer deadline;
+    deadline.start();
+    const auto ready = [&] {
+        return scrollingState(controller).value(QStringLiteral("ready")).toBool();
+    };
+    while (!ready() && deadline.elapsed() < 5000) {
+        QCoreApplication::processEvents();
+        QThread::msleep(1);
+    }
+    require(ready(), "the fixture must stitch the first frame");
+}
+
+void scrollingWaitsForUsableResult() {
+    ScreenshotController controller;
+    auto& commands = Access::commands(controller);
+    const auto sources = std::make_shared<ScrollingSources>();
+    prepareScrollingSelection(controller, QRect(180, 90, 160, 140), sources);
+    sources->holdFrame = true;
+    commands.startScrollingScreenshot();
+    auto* palette = Access::toolbar(controller)->palette();
+    auto* copy =
+        palette->findChild<adqt::widgets::AdButton*>(QStringLiteral("screenshotCopyButton"));
+    const auto checkPreparing = [&] {
+        const auto actions =
+            controller.mcpState().value(QStringLiteral("available_actions")).toObject();
+        const auto enabled = [&](const QString& action) {
+            return actions.value(action).toObject().value(QStringLiteral("enabled")).toBool();
+        };
+        require(Access::interaction(controller).scrollingCapture() && copy && copy->busy() &&
+                    !copy->isEnabled(),
+                "Copy shows progress while the first frame is pending");
+        require(!enabled(QStringLiteral("export")) && !enabled(QStringLiteral("scroll_once")),
+                "automation must not advertise a pending result");
+        require(controller.handleActiveScreenshotShortcut(
+                    snow_shot::presentation::GlobalShortcutAction::ScreenshotCopy) &&
+                    !Access::exportActive(controller),
+                "the active screenshot must consume global Copy without starting an export");
+        require(!commands.invoke(&ScreenshotToolbarCommandSink::copySelectionToClipboard) &&
+                    !commands.invoke(&ScreenshotToolbarCommandSink::saveSelectionToFile) &&
+                    !palette->activateScreenshotShortcut(QStringLiteral("copy_to_clipboard")) &&
+                    !palette->activateScreenshotShortcut(QStringLiteral("quick_save")),
+                "commands and shortcuts must wait for a stitched frame");
+    };
+    checkPreparing();
+    // A full native queue may have evicted the only nonduplicate frame.
+    // The fixture sends one observation, then the desktop stays static.
+    sources->duplicate = true;
+    sources->holdFrame = false;
+    waitForScrollingFrame(controller);
+    require(copy->isEnabled() && !copy->busy() &&
+                palette->canActivateScreenshotShortcut(QStringLiteral("copy_to_clipboard")) &&
+                palette->canActivateScreenshotShortcut(QStringLiteral("save_as_file")),
+            "a duplicate first observation must enable image and file actions");
+    const auto actionEnabled = [&](const QString& action) {
+        return controller.mcpState()
+            .value(QStringLiteral("available_actions"))
+            .toObject()
+            .value(action)
+            .toObject()
+            .value(QStringLiteral("enabled"))
+            .toBool();
+    };
+    const auto revision = scrollingState(controller).value(QStringLiteral("content_revision"));
+    require(actionEnabled(QStringLiteral("scroll_once")), "an active source accepts scroll input");
+    sources->holdFrame = true;
+    moveScrollingViewport(controller, QPoint(0, 20));
+    require(actionEnabled(QStringLiteral("export")) &&
+                !actionEnabled(QStringLiteral("scroll_once")),
+            "reopening the source preserves the export and suspends scroll input");
+    sources->holdFrame = false;
+    QElapsedTimer resumeDeadline;
+    resumeDeadline.start();
+    while (!actionEnabled(QStringLiteral("scroll_once")) && resumeDeadline.elapsed() < 5000) {
+        QCoreApplication::processEvents();
+        QThread::msleep(1);
+    }
+    require(sources->selectionHistory().size() == 2 &&
+                actionEnabled(QStringLiteral("scroll_once")) &&
+                scrollingState(controller).value(QStringLiteral("content_revision")) == revision,
+            "a duplicate first observation resumes scrolling without changing the export");
+    sources->duplicate = false;
+    sources->holdFrame = true;
+    palette->setScrollingRecognitionMode(ScrollingMode::Horizontal);
+    checkPreparing();
+    require(palette->activateScreenshotShortcut(QStringLiteral("scrolling_screenshot")) &&
+                !Access::interaction(controller).scrollingCapture() &&
+                palette->canActivateScreenshotShortcut(QStringLiteral("copy_to_clipboard")),
+            "leaving a pending capture restores the ordinary selection");
+
+    sources->holdFrame = false;
+    commands.startScrollingScreenshot();
+    waitForScrollingFrame(controller);
+    require(controller.handleActiveScreenshotShortcut(
+                snow_shot::presentation::GlobalShortcutAction::ScreenshotCopy) &&
+                Access::exportActive(controller),
+            "the copy shortcut must export a ready result after a canceled start");
+    QElapsedTimer deadline;
+    deadline.start();
+    while (Access::exportActive(controller) && deadline.elapsed() < 5000) {
+        QCoreApplication::processEvents();
+        QThread::msleep(1);
+    }
+    require(!Access::exportActive(controller), "the scrolling copy must finish");
+}
+
+adqt::widgets::AdModal* scrollingPrompt(ScreenshotController& controller) {
+    return controller.findChild<adqt::widgets::AdModal*>(
+        QStringLiteral("screenshotScrollingInterfacePrompt"));
+}
+
+void clickScrollingPromptChoice(QPushButton* choice) {
+    auto* surface = choice->window();
+    require(surface->isVisible() && surface->windowOpacity() == 1.0,
+            "the prompt must remain visible until a choice is made");
+    qreal opacityAtHide = -1.0;
+    const auto connection = QObject::connect(surface->windowHandle(), &QWindow::visibleChanged,
+                                             surface, [&](bool visible) {
+                                                 if (!visible)
+                                                     opacityAtHide = surface->windowOpacity();
+                                             });
+    choice->click();
+    QObject::disconnect(connection);
+    require(opacityAtHide >= 0.0, "the scrolling choice must hide the prompt synchronously");
+    // Offscreen has no native transitions, so it exercises the transparent fallback.
+    if (QGuiApplication::platformName() == QStringLiteral("offscreen"))
+        require(opacityAtHide == 0.0, "the prompt must be transparent before the native hide");
+}
+
+void scrollingInterfacePromptChoices(const QString& devicePath) {
+    using namespace snow_shot::storage;
+    auto& storage = ApplicationStorage::instance();
+    const ScreenshotSettings settings;
+    const QRect overlapping(20, 10, 760, 580);
+    require(settings.captureUiInScrollingScreenshot() &&
+                !settings.scrollingInterfacePromptAcknowledged(),
+            "a new device enables interface capture and has no acknowledgment");
+
+    for (const bool captureInterface : {false, true}) {
+        {
+            require(settings.setCaptureUiInScrollingScreenshot(captureInterface),
+                    "set capture policy");
+            ScreenshotController controller;
+            const auto sources = std::make_shared<ScrollingSources>();
+            const QRect selection = captureInterface ? QRect(180, 90, 160, 140) : overlapping;
+            prepareScrollingSelection(controller, selection, sources);
+            Access::commands(controller).startScrollingScreenshot();
+            require(!scrollingPrompt(controller) &&
+                        !settings.scrollingInterfacePromptAcknowledged(),
+                    "a start with exclusion or a clear selection must bypass the prompt without "
+                    "acknowledging it");
+            waitForScrollingFrame(controller);
+        }
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    }
+
+    {
+        ScreenshotController controller;
+        const auto sources = std::make_shared<ScrollingSources>();
+        prepareScrollingSelection(controller, overlapping, sources);
+        Access::commands(controller).startScrollingScreenshot();
+        const QPointer<adqt::widgets::AdModal> dialog(scrollingPrompt(controller));
+        require(dialog && dialog->isOpen() && dialog->windowModality() == Qt::ApplicationModal &&
+                    !dialog->closeOnEscape() && !dialog->closeButtonVisible() &&
+                    sources->selectionHistory().isEmpty(),
+                "an overlapping entry must require a choice before requesting a frame");
+        QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QCoreApplication::sendEvent(dialog->acceptButton(), &escape);
+        require(dialog && dialog->isOpen(), "Escape must leave the choice open");
+        controller.mcpCancelCapture();
+        require((!dialog || !dialog->isOpen()) &&
+                    !settings.scrollingInterfacePromptAcknowledged() &&
+                    sources->selectionHistory().isEmpty(),
+                "session teardown must cancel the pending start without acknowledging it");
+    }
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+    {
+        ScreenshotController controller;
+        const auto sources = std::make_shared<ScrollingSources>();
+        prepareScrollingSelection(controller, overlapping, sources);
+        Access::commands(controller).startScrollingScreenshot();
+        const QPointer<adqt::widgets::AdModal> dialog(scrollingPrompt(controller));
+        require(dialog && dialog->isOpen(), "display change starts with a pending choice");
+        QGuiApplication::primaryScreen()->geometryChanged(QRect(0, 0, 600, 600));
+        require((!dialog || !dialog->isOpen()) &&
+                    !Access::toolbar(controller)->palette()->scrollingScreenshotMode() &&
+                    !settings.scrollingInterfacePromptAcknowledged() &&
+                    sources->selectionHistory().isEmpty(),
+                "a display change cancels the prompt and restores the selection toolbar");
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        Access::commands(controller).startScrollingScreenshot();
+        require(scrollingPrompt(controller) && scrollingPrompt(controller)->isOpen(),
+                "the editor accepts a fresh start after the display change");
+        controller.mcpCancelCapture();
+    }
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+    {
+        ScreenshotController controller;
+        const auto sources = std::make_shared<ScrollingSources>();
+        auto* overlay = prepareScrollingSelection(controller, overlapping, sources);
+        Access::commands(controller).startScrollingScreenshot();
+        auto* dialog = scrollingPrompt(controller);
+        require(dialog && dialog->acceptButton()->text() == QStringLiteral("Hide interface") &&
+                    dialog->rejectButton()->text() == QStringLiteral("I’m using Remote Desktop") &&
+                    dialog->acceptButtonStyle() == adqt::widgets::AdButton::ButtonStyle::Solid &&
+                    !scrollingState(controller).value(QStringLiteral("active")).toBool(),
+                "Hide interface must be the primary choice before capture starts");
+        const QString snapshotDirectory =
+            qEnvironmentVariable("SNOW_SHOT_SCROLLING_SETTINGS_SNAPSHOT_DIR");
+        auto& language = snow_shot::presentation::LanguageManager::instance();
+        for (const auto& locale : {QStringLiteral("zh_CN"), QStringLiteral("zh_TW"),
+                                   QStringLiteral("ru"), QStringLiteral("en_US")}) {
+            require(language.setLanguage(locale), "load the confirmation language");
+            QCoreApplication::processEvents();
+            require(dialog->windowTitle() == QCoreApplication::translate(
+                                                 "ScreenshotController",
+                                                 "Capture UI during scrolling screenshots") &&
+                        dialog->rejectButton()->text() ==
+                            QCoreApplication::translate("ScreenshotController",
+                                                        "I’m using Remote Desktop"),
+                    "the open prompt must update its title and choices together");
+            if (!snapshotDirectory.isEmpty()) {
+                const auto file =
+                    QDir(snapshotDirectory).filePath(QStringLiteral("prompt-%1.png").arg(locale));
+                require(QDir().mkpath(snapshotDirectory) &&
+                            dialog->acceptButton()->window()->grab().save(file),
+                        "save the scrolling prompt visual fixture");
+            }
+        }
+        clickScrollingPromptChoice(dialog->acceptButton());
+        waitForScrollingFrame(controller);
+        auto* toolbar = overlay->findChild<ScreenshotToolbarWindow*>();
+        auto* checkbox = toolbar ? toolbar->findChild<adqt::widgets::AdCheckbox*>(
+                                       QStringLiteral("screenshotScrollingCaptureInterface"))
+                                 : nullptr;
+        require(checkbox && !checkbox->isChecked() && !settings.captureUiInScrollingScreenshot() &&
+                    settings.scrollingInterfacePromptAcknowledged() &&
+                    sources->selectionHistory() == QList<QRect>{overlapping},
+                "Hide interface must save, acknowledge, and start the current capture once");
+        require(storage.configuration().setValue(
+                    QStringLiteral("screenshot/capture_ui_in_scrolling_screenshot"), true,
+                    ConfigurationWriteOrigin::Remote) &&
+                    checkbox->isChecked() &&
+                    !toolbar->palette()->canActivateScreenshotShortcut(
+                        QStringLiteral("copy_to_clipboard")) &&
+                    !scrollingState(controller).value(QStringLiteral("ready")).toBool(),
+                "a synced change must update the checkbox and reset the live result");
+        waitForScrollingFrame(controller);
+        require(sources->selectionHistory().size() == 2 &&
+                    toolbar->palette()->canActivateScreenshotShortcut(
+                        QStringLiteral("copy_to_clipboard")),
+                "the synced change must reopen the same capture once and restore Copy");
+    }
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+    storage.shutdown();
+    require(storage.initialize(isolatedStorageOptions(devicePath)).success &&
+                settings.scrollingInterfacePromptAcknowledged() &&
+                settings.captureUiInScrollingScreenshot(),
+            "reloading local settings must retain the acknowledgment and the shared setting");
+    {
+        ScreenshotController controller;
+        const auto sources = std::make_shared<ScrollingSources>();
+        prepareScrollingSelection(controller, overlapping, sources);
+        Access::commands(controller).startScrollingScreenshot();
+        require(!scrollingPrompt(controller),
+                "an acknowledged device must skip the overlap dialog");
+        waitForScrollingFrame(controller);
+    }
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+    QTemporaryDir otherDevice;
+    require(otherDevice.isValid(), "create an independent local state directory");
+    storage.shutdown();
+    // The second device can read the same ordinary configuration while keeping its own
+    // acknowledgment.
+    auto options = isolatedStorageOptions(otherDevice.path());
+    auto selectedStorage = ApplicationStorage::resolveDirectory(options);
+    selectedStorage.effectiveDirectory = devicePath;
+    options.resolvedDirectory = std::make_shared<StorageDirectorySelection>(selectedStorage);
+    require(storage.initialize(options).success &&
+                !settings.scrollingInterfacePromptAcknowledged() &&
+                settings.captureUiInScrollingScreenshot(),
+            "a shared configuration must not carry the original device's acknowledgment");
+    {
+        ScreenshotController controller;
+        const auto sources = std::make_shared<ScrollingSources>();
+        prepareScrollingSelection(controller, overlapping, sources);
+        bool completed = false;
+        controller.mcpCommand(
+            QStringLiteral("snow_shot_screenshot_scrolling"),
+            {{QStringLiteral("action"), QStringLiteral("start")},
+             {QStringLiteral("axis"), QStringLiteral("horizontal")}},
+            [&](const QJsonObject&, const QString& error) {
+                require(error.isEmpty(),
+                        "the visible programmatic start must finish after the choice");
+                completed = true;
+            });
+        auto* dialog = scrollingPrompt(controller);
+        require(dialog && dialog->isOpen() && !completed && sources->selectionHistory().isEmpty(),
+                "a visible programmatic start must wait for the overlap decision");
+        clickScrollingPromptChoice(dialog->rejectButton());
+        waitForScrollingFrame(controller);
+        QCoreApplication::processEvents();
+        require(completed && settings.scrollingInterfacePromptAcknowledged() &&
+                    settings.captureUiInScrollingScreenshot() &&
+                    scrollingState(controller).value(QStringLiteral("axis")).toString() ==
+                        QStringLiteral("horizontal") &&
+                    sources->selectionHistory().size() == 1,
+                "Remote Desktop must acknowledge and start once with interface capture and the "
+                "requested axis");
+    }
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    storage.shutdown();
+    require(storage.initialize(isolatedStorageOptions(devicePath)).success,
+            "restore the isolated test device");
+}
+
+void scrollingPreservesEditableRegions(QRect second) {
+    ScreenshotController controller;
+    const auto sources = std::make_shared<ScrollingSources>();
+    const QRect first(80, 100, 120, 100);
+    auto* overlay = prepareScrollingSelection(controller, first, sources);
+    auto& selection = Access::selection(controller);
+    selection.beginRegionOperation(ScreenshotSelectionModel::RegionOperation::Add);
+    selection.setSelectionRect(second);
+    selection.commitRegionOperation();
+    selection.setLayoutCompaction({true, 8});
+    const auto original = selection.selectionRegion();
+    const auto firstId = selection.regionAt(first.center());
+    const auto secondId = selection.regionAt(second.center());
+    const auto revision = selection.changeRevision();
+    const auto editorState = controller.mcpState().value(QStringLiteral("selection"));
+    const auto checkSelection = [&] {
+        require(firstId && secondId && firstId != secondId && selection.multiRegionEditing() &&
+                    selection.createdRegionCount() == 2 &&
+                    selection.selectionRegion() == original &&
+                    selection.regionAt(first.center()) == firstId &&
+                    selection.regionAt(second.center()) == secondId &&
+                    selection.changeRevision() == revision &&
+                    controller.mcpState().value(QStringLiteral("selection")) == editorState,
+                "scrolling must preserve both edit targets and the published editor selection");
+    };
+
+    auto& commands = Access::commands(controller);
+    commands.startScrollingScreenshot();
+    waitForScrollingFrame(controller);
+    const auto bounds = first.united(second);
+    require(scrollingViewport(controller) == bounds && overlay->screenshotSelection() == bounds &&
+                sources->selectionHistory() == QList<QRect>{bounds},
+            "the overlay and capture source must span the complete selection");
+    checkSelection();
+    auto& input = Access::overlayInput(controller);
+    const QPointF edge(400, 180);
+    require(!input.beginSelectionResizeAtCanvasPosition(edge) &&
+                !input.duplicateLatestRegionAt(QPointF(560, 200)) &&
+                !input.activateMoveEntireSelectionShortcut() && !input.cycleRegionType(false),
+            "scrolling must decline selection gestures and shortcuts");
+    input.finishSelectionResizeAtCanvasPosition(edge + QPointF(45, 0));
+    commands.addScreenshotRegion();
+    commands.subtractScreenshotRegion();
+    commands.setScreenshotRegionType(int(ScreenshotRegionType::Freehand));
+    commands.setSelectionBackgroundOpacityPercent(73);
+    commands.setSelectionBackgroundBlurPercent(50);
+    commands.setLayoutCompaction(false, 0);
+    require(!input.selectionTransactionActive() && sources->selectionHistory().size() == 1 &&
+                Access::interaction(controller).scrollingCapture(),
+            "disabled edits must leave capture running without a restart");
+    checkSelection();
+
+    const auto toolbarPosition = Access::toolbar(controller)->contentPosition();
+    moveScrollingViewport(controller, {40, 60});
+    const auto moved = bounds.translated(0, 60);
+    QElapsedTimer deadline;
+    deadline.start();
+    while (sources->selectionHistory().size() == 1 && deadline.elapsed() < 5000) {
+        QCoreApplication::processEvents();
+        QThread::msleep(1);
+    }
+    require(scrollingViewport(controller) == moved && overlay->screenshotSelection() == moved &&
+                Access::toolbar(controller)->contentPosition() != toolbarPosition &&
+                sources->selectionHistory() == QList<QRect>{bounds, moved},
+            "MCP moves the overlay, toolbar and capture source on the current axis");
+    checkSelection();
+    require(Access::toolbar(controller)
+                ->palette()
+                ->activateScreenshotShortcut(QStringLiteral("scrolling_screenshot")),
+            "the scrolling shortcut must toggle the tool off");
+    checkSelection();
+    require(Access::interaction(controller).movingSelection() &&
+                !scrollingState(controller).contains(QStringLiteral("viewport_bounds")),
+            "the editor resumes without retaining the moved viewport");
+
+    commands.startScrollingScreenshot();
+    require(scrollingViewport(controller) == bounds, "a new stream starts at the editor bounds");
+    commands.setCanvasTool(SnowCanvasTool::Shape);
+    checkSelection();
+    require(selection.duplicateLatestRegion(QPointF(560, 200), QRect(0, 0, 800, 600)) &&
+                selection.createdRegionCount() == 3,
+            "the restored latest region must remain available for duplication");
+
+    commands.setMoveTool();
+    commands.startScrollingScreenshot();
+    controller.mcpCancelCapture();
+    const QRect next(40, 30, 150, 100);
+    prepareScrollingSelection(controller, next, sources);
+    commands.startScrollingScreenshot();
+    commands.setMoveTool();
+    require(selection.resizable() && selection.pixelSelection() == next,
+            "ending a capture must leave no scrolling state in the next session");
+}
+
+void scrollingRestoresCustomSelectionOnStopAndFailure() {
+    ScreenshotController controller;
+    const QRect bounds(80, 90, 180, 140);
+    ScreenshotSelectionParams params;
+    params.selection = bounds;
+    Access::prepareSelection(controller, QImage(800, 600, QImage::Format_RGBA8888), params, true);
+    auto& selection = Access::selection(controller);
+    QPainterPath path;
+    path.addEllipse(QRectF(bounds));
+    const auto region = ScreenshotRegionGeometry::fromPath(path, ScreenshotRegionType::Freehand);
+    selection.setSelectionRegion(region);
+    selection.setRegionType(ScreenshotRegionType::Freehand);
+    const auto revision = selection.changeRevision();
+    const auto checkRestored = [&] {
+        require(Access::interaction(controller).movingSelection() &&
+                    selection.regionType() == ScreenshotRegionType::Freehand &&
+                    selection.selectionRegion() == region && selection.changeRevision() == revision,
+                "returning from scrolling must restore the custom path and editing mode");
+    };
+    auto& commands = Access::commands(controller);
+    // There is no overlay to host a scrolling capture yet.
+    commands.startScrollingScreenshot();
+    require(selection.changeRevision() == revision, "rejected scrolling changed the selection");
+    checkRestored();
+
+    Access::presentSelection(controller);
+    Access::setScrollingSource(controller, [](QRect rect) {
+        return std::make_unique<FixtureScrollingSource>(rect.size());
+    });
+    commands.startScrollingScreenshot();
+    require(scrollingViewport(controller) == bounds &&
+                selection.regionType() == ScreenshotRegionType::Freehand &&
+                selection.selectionRegion() == region && selection.changeRevision() == revision,
+            "the freehand path remains intact behind the rectangular overlay");
+    moveScrollingViewport(controller, {0, 55});
+    require(scrollingViewport(controller) == bounds.translated(0, 55),
+            "the freehand selection's viewport can move independently");
+    bool stopped = false;
+    controller.mcpCommand(
+        QStringLiteral("snow_shot_screenshot_scrolling"),
+        {{QStringLiteral("action"), QStringLiteral("stop")}},
+        [&](const QJsonObject&, const QString& error) { stopped = error.isEmpty(); });
+    require(stopped, "the scrolling stop command must complete");
+    checkRestored();
+
+    Access::setScrollingSource(controller, [](QRect) {
+        return std::make_unique<FixtureScrollingSource>(
+            snow_shot::CaptureFailure{QStringLiteral("test timeout"),
+                                      snow_shot::CaptureFailure::Kind::BlockingFirstFrameTimeout});
+    });
+    commands.startScrollingScreenshot();
+    require(Access::interaction(controller).scrollingCapture(), "start the failing source");
+    QElapsedTimer deadline;
+    deadline.start();
+    while (Access::interaction(controller).scrollingCapture() && deadline.elapsed() < 5000) {
+        QCoreApplication::processEvents();
+        QThread::msleep(1);
+    }
+    checkRestored();
+}
+
+void scrollingToolbarFollowsSelectionDrag(ScrollingMode mode, SecondDisplayCanvas second) {
+    const bool horizontal = mode == ScrollingMode::Horizontal;
+    constexpr int displayWidth = 1440;
+    const QRect selection = horizontal ? QRect(930, 150, 175, 180) : QRect(80, 120, 350, 210);
+    ScreenshotController controller;
+    const auto sources = std::make_shared<ScrollingSources>();
+    auto* overlay = prepareScrollingSelection(controller, selection, sources, second, displayWidth);
+    const auto revision = Access::selection(controller).changeRevision();
+    Access::commands(controller).startScrollingScreenshot();
+    waitForScrollingFrame(controller);
+    auto* toolbar = overlay->findChild<ScreenshotToolbarWindow*>();
+    require(toolbar && toolbar->isVisible() && !toolbar->styleToolbarAboveMain(),
+            "the scrolling toolbar must start below the selection");
+    if (horizontal) {
+        toolbar
+            ->findChild<adqt::widgets::AdButton*>(
+                QStringLiteral("screenshotScrollingHorizontalButton"))
+            ->click();
+        waitForScrollingFrame(controller);
+    }
+    auto* button = toolbar->findChild<adqt::widgets::AdButton*>(
+        horizontal ? QStringLiteral("screenshotScrollingMoveHorizontalButton")
+                   : QStringLiteral("screenshotScrollingMoveVerticalButton"));
+    require(button && button->isEnabled(), "the active axis must expose its move control");
+    const auto send = [button](QEvent::Type type, QPointF position) {
+        const auto changed = type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton;
+        const auto held = type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton;
+        QMouseEvent event(type, button->mapFromGlobal(position), position, changed, held,
+                          Qt::NoModifier);
+        QCoreApplication::sendEvent(button, &event);
+    };
+
+    const auto originalPosition = toolbar->contentPosition();
+    const auto nativeId = toolbar->internalWinId();
+    const auto originalRequests = sources->selectionHistory().size();
+    const QPointF pointer(horizontal ? 1000.375 : 500.375, 150.375);
+    const auto findHint = [&] {
+        return overlay->findChild<CanvasStatusReadout*>(
+            QStringLiteral("scrollingSelectionMoveHint"));
+    };
+    require(!findHint(), "scrolling capture must start without a drag hint");
+    send(QEvent::MouseButtonPress, pointer);
+    QElapsedTimer pauseDeadline;
+    pauseDeadline.start();
+    while (!findHint() && pauseDeadline.elapsed() < 5000) {
+        QCoreApplication::processEvents();
+        QThread::msleep(1);
+    }
+    auto* hint = findHint();
+    require(hint && hint->isVisible() &&
+                hint->message() == CanvasStatusReadout::Message::ScrollingSelectionMove,
+            "pausing for a drag must show the resume hint");
+    const auto checkHintAnchor = [&](const QRect& area) {
+        const auto* host = qobject_cast<ScreenshotOverlayWindow*>(hint->parentWidget());
+        require(host && host->canvas(),
+                "the hint must belong to the overlay containing the selection");
+        const auto* canvas = host->canvas();
+        const QRect anchor = canvas->canvasToViewTransform()
+                                 .mapRect(QRectF(area))
+                                 .intersected(QRectF(canvas->rect()))
+                                 .translated(canvas->pos())
+                                 .toRect();
+        require(hint->isVisible() && anchor.contains(hint->geometry()) &&
+                    hint->x() == anchor.left() + 8 &&
+                    hint->geometry().bottom() == anchor.bottom() - 8,
+                "the hint must follow the selection's lower-left corner");
+    };
+    checkHintAnchor(selection);
+    send(QEvent::MouseMove, pointer + QPointF(0.25, 0.25));
+    require(scrollingViewport(controller) == selection,
+            "a subpixel drag must round the displacement from the press");
+    const QPointF within = pointer + QPoint(70, 65);
+    send(QEvent::MouseMove, within);
+    require(scrollingViewport(controller) ==
+                selection.translated(horizontal ? QPoint(70, 0) : QPoint(0, 65)),
+            "a diagonal drag must follow the mouse exactly on the active axis");
+    checkHintAnchor(scrollingViewport(controller));
+    require(toolbar->contentPosition() != originalPosition,
+            "the toolbar must follow the first move");
+    require(button->isDown() && sources->selectionHistory().size() == originalRequests,
+            "the initial gesture must stay pressed and hold capture paused");
+    const auto intermediatePosition = toolbar->contentPosition();
+    const QPointF final = horizontal ? QPointF(1680.375, 150.375) : QPointF(500.375, 415.375);
+    send(QEvent::MouseMove, final);
+    const QRect moved = scrollingViewport(controller);
+    // From x=1440 the second display has two backing pixels per point.
+    const int canvasDx = second == SecondDisplayCanvas::Pixels ? 920 : 680;
+    const QRect expected =
+        horizontal ? selection.translated(canvasDx, 0) : selection.translated(0, 265);
+    require(moved == expected, "the last drag sample must map to the expected selection");
+    checkHintAnchor(moved);
+    require((hint->parentWidget() != overlay) == horizontal,
+            "the hint must move across displays with the selection");
+    require(toolbar->contentPosition() != intermediatePosition,
+            "the last drag sample must anchor the toolbar before release");
+    require(toolbar->parentWidget() == overlay && toolbar->internalWinId() == nativeId &&
+                button->isDown(),
+            "the live move must retain native toolbar ownership and the active gesture");
+    if (horizontal) {
+        require(toolbar->occupiedContentRect().translated(toolbar->contentPosition()).left() >=
+                    displayWidth,
+                "the toolbar must follow onto the scaled display");
+    } else {
+        require(toolbar->styleToolbarAboveMain(),
+                "the toolbar must flip at the bottom display edge");
+    }
+    send(QEvent::MouseButtonRelease, final);
+    require(hint->isHidden(), "release must clear the drag hint before capture resumes");
+    QElapsedTimer deadline;
+    deadline.start();
+    while (sources->selectionHistory().size() == originalRequests && deadline.elapsed() < 5000) {
+        QCoreApplication::processEvents();
+        QThread::msleep(1);
+    }
+    const auto requests = sources->selectionHistory();
+    require(!button->isDown() && requests.size() == originalRequests + 1 &&
+                requests.back() == expected && (!horizontal || toolbar->parentWidget() != overlay),
+            "release must finish the grab, reconcile the owner, and resume once at the final "
+            "selection");
+    const auto checkSelection = [&] {
+        require(Access::selection(controller).pixelSelection() == selection &&
+                    Access::selection(controller).changeRevision() == revision,
+                "dragging a rectangular viewport must preserve the editor selection");
+    };
+    checkSelection();
+    Access::commands(controller).setMoveTool();
+    checkSelection();
+}
+
+void recordingHandoffPreservesEditableSelection() {
+    for (const bool scrolling : {false, true}) {
+        ScreenshotController controller;
+        const auto sources = std::make_shared<ScrollingSources>();
+        prepareScrollingSelection(controller, QRect(10, 10, 100, 90), sources);
+        auto& selection = Access::selection(controller);
+        selection.beginRegionOperation(ScreenshotSelectionModel::RegionOperation::Add);
+        selection.setSelectionRect(QRect(150, 100, 90, 80));
+        selection.commitRegionOperation();
+        selection.setRegionType(ScreenshotRegionType::Freehand);
+        const auto revision = selection.changeRevision();
+        const auto bounds = selection.pixelSelection();
+        auto& commands = Access::commands(controller);
+        if (scrolling) {
+            commands.startScrollingScreenshot();
+            moveScrollingViewport(controller, {30, 70});
+        }
+        require(scrollingState(controller).value(QStringLiteral("active")) == scrolling,
+                "the recording handoff must start in the requested scrolling state");
+        bool handedOff = false;
+        QObject::connect(&controller, &ScreenshotController::captureActivityChanged, &controller,
+                         [&](const QString& source, bool active) {
+                             if (active && source == QStringLiteral("recording-transition"))
+                                 handedOff =
+                                     selection.multiRegionEditing() &&
+                                     selection.createdRegionCount() == 2 &&
+                                     selection.regionType() == ScreenshotRegionType::Freehand &&
+                                     selection.changeRevision() == revision;
+                         });
+        commands.startScreenRecording();
+        require(handedOff, "recording must preserve the selection through handoff");
+        require(scrollingState(controller).value(QStringLiteral("active")) == false,
+                "scrolling must stop before the deferred recording window opens");
+        QCoreApplication::processEvents();
+        const auto expected = scrolling ? bounds.translated(0, 70) : bounds;
+        bool found = false;
+        for (auto* widget : QApplication::topLevelWidgets()) {
+            if (auto* area = qobject_cast<ScreenRecordingAreaWindow*>(widget))
+                found |= area->recordingRegion() == expected;
+        }
+        require(found, "deferred recording must open at the visible capture bounds");
+    }
+}
+
+void recordingFolderShortcut(QApplication& application, const QString& directory) {
+    using Action = snow_shot::presentation::GlobalShortcutAction;
+    const snow_shot::storage::RecordingSettings settings;
+    RecordingFolderTestReceiver receiver;
+    const auto previousFormat = settings.outputFormat();
+    require(settings.setVideoSaveDirectory(directory) &&
+                settings.setOutputFormat(QStringLiteral("m4a")),
+            "configure an audio recording without capturing the desktop");
+    snow_shot::app::ApplicationController app(application);
+    auto* tray = app.findChild<snow_shot::presentation::SystemTrayController*>();
+    require(tray, "the application owns the quick action dispatcher");
+    const auto openFolder = [&] { tray->quickActionRequested(Action::OpenScreenRecordingFolder); };
+    openFolder();
+    require(receiver.directories == QStringList{directory} &&
+                !app.findChild<ScreenshotController*>(),
+            "the folder quick action works before capture services are initialized");
+    receiver.directories.clear();
+
+    app.restorePinnedWindows();
+    auto* controller = app.findChild<ScreenshotController*>();
+    require(controller, "the capture controller is initialized");
+    openFolder();
+    require(receiver.directories == QStringList{directory} &&
+                !controller->findChild<ScreenRecordingController*>(),
+            "opening the folder without a recorder must keep recording initialization lazy");
+    receiver.directories.clear();
+
+    tray->quickActionRequested(Action::ScreenRecord);
+    auto* recorder = controller->findChild<ScreenRecordingController*>();
+    require(recorder && recorder->isOpen(), "the recording action opens the audio controls");
+    recorder->setFileManagerForTests(receiver.launcher());
+    require(QDir(directory).mkpath(QStringLiteral("elsewhere")), "create a separate destination");
+    QFile output(QDir(directory).filePath(QStringLiteral("elsewhere/chosen.m4a")));
+    require(output.open(QIODevice::WriteOnly), "create the completed recording");
+    output.close();
+    recorder->completeRecordingForTests(output.fileName());
+    openFolder();
+    require(receiver.files == QStringList{output.fileName()} && receiver.directories.isEmpty(),
+            "the global action reveals the current recording through the existing recorder");
+    require(settings.setOutputFormat(previousFormat), "restore the recording format");
+}
+
+void audioShortcutOpensWithoutCapturingTheDesktop() {
+    const snow_shot::storage::RecordingSettings settings;
+    require(settings.setMicrophoneEnabled(true) && settings.setSystemAudioEnabled(false) &&
+                settings.setStartDelaySeconds(0),
+            "prepare microphone-only recording");
+    for (bool copy : {false, true}) {
+        require(settings.setOutputFormat(QStringLiteral("m4a")), "select audio recording");
+        ScreenshotController controller;
+        int checks = 0;
+        controller.setRecordingPermissionCheck([&](bool screen, bool mic, bool input, bool) {
+            ++checks;
+            require(!screen && mic && !input,
+                    "starting microphone audio only requests microphone access");
+            return false;
+        });
+        controller.setCaptureSuspended(true);
+        controller.captureAndStartScreenRecording();
+        require(!controller.automationRecordingController()->isOpen() && checks == 0,
+                "audio launch observes capture suspension without querying permissions");
+        controller.setCaptureSuspended(false);
+        if (copy)
+            controller.startOrStopScreenRecordingAndCopy();
+        else
+            controller.captureAndStartScreenRecording();
+        auto* recorder = controller.automationRecordingController();
+        require(recorder && recorder->isOpen() && checks == 0,
+                "the real recording shortcut opens controls without admitting a screen capture");
+        recorder->startRecording();
+        require(checks == 1 && !recorder->isRecording(),
+                "denied microphone access prevents recording");
+    }
+    require(settings.setOutputFormat(QStringLiteral("mp4")), "select video recording");
+    ScreenshotController controller;
+    int checks = 0;
+    controller.setRecordingPermissionCheck([&](bool screen, bool mic, bool input, bool) {
+        ++checks;
+        require(screen && !mic && !input, "only screen access is needed for region selection");
+        return false;
+    });
+    controller.captureAndStartScreenRecording();
+    require(checks == 1 && !controller.automationRecordingController()->isOpen(),
+            "denying screen access keeps the video selector closed");
 }
 
 void drainRetiredCaptureSurfaces() {
@@ -342,6 +1213,8 @@ void capturePreparationRechecksAfterActivityObservers() {
                              if (active) {
                                  require(!pendingWait.expired(),
                                          "activity must follow acquisition preparation");
+                                 require(!controller.captureAvailable(),
+                                         "history and action entry points both reserve admission");
                                  ++starts;
                                  controller.setCaptureSuspended(true);
                              } else {
@@ -384,8 +1257,8 @@ void plainGlobalMouseScreenshotHasNoPendingAction() {
 }
 
 void capturePreparationSurvivesControllerRetirement() {
-    enum class Entry { Action, GlobalMouse, Mcp };
-    for (const auto entry : {Entry::Action, Entry::GlobalMouse, Entry::Mcp}) {
+    enum class Entry { Action, HistoryEdit, GlobalMouse, Mcp };
+    for (const auto entry : {Entry::Action, Entry::HistoryEdit, Entry::GlobalMouse, Entry::Mcp}) {
         auto controller = std::make_unique<ScreenshotController>();
         auto* retiring = controller.get();
         CapturePreparationPopup popup;
@@ -396,6 +1269,10 @@ void capturePreparationSurvivesControllerRetirement() {
         bool accepted = true;
         if (entry == Entry::Action) {
             accepted = retiring->captureForAction(ScreenshotController::CaptureAction::Copy);
+        } else if (entry == Entry::HistoryEdit) {
+            retiring->editHistoryRecord(QStringLiteral("retired-history-edit"));
+            require(!controller, "a history edit must survive retirement by a blocker");
+            continue;
         } else if (entry == Entry::GlobalMouse) {
             accepted = retiring->beginGlobalMouseCapture(
                 snow_shot::presentation::settings::SettingsGlobalMouseAction::ScreenshotCopy, 1,
@@ -537,6 +1414,31 @@ int runScreenshotControllerLifetimeTests(int argc, char** argv) {
     require(temporary.isValid() &&
                 storage.initialize(isolatedStorageOptions(temporary.path())).success,
             "controller lifetime tests require isolated storage");
+
+    if (application.arguments().contains(QStringLiteral("--recording-shortcut-launch-tests"))) {
+        recordingFolderShortcut(application, temporary.path());
+        recordingHandoffPreservesEditableSelection();
+        audioShortcutOpensWithoutCapturingTheDesktop();
+        return 0;
+    }
+
+    if (application.arguments().contains(QStringLiteral("--scrolling-interface-tests"))) {
+        scrollingInterfacePromptChoices(temporary.path());
+        scrollingWaitsForUsableResult();
+        scrollingPreservesEditableRegions(QRect(300, 200, 100, 90));
+        // A contained target leaves a rectangular outline while retaining two editable regions.
+        scrollingPreservesEditableRegions(QRect(90, 110, 30, 40));
+        scrollingRestoresCustomSelectionOnStopAndFailure();
+        scrollingToolbarFollowsSelectionDrag(ScrollingMode::Vertical, SecondDisplayCanvas::None);
+        for (const auto canvas : {SecondDisplayCanvas::Pixels, SecondDisplayCanvas::Points}) {
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            scrollingToolbarFollowsSelectionDrag(ScrollingMode::Horizontal, canvas);
+        }
+        snow_shot::capture_detail::ScreenshotScrollingPipeline::waitForShutdowns();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        storage.shutdown();
+        return 0;
+    }
 
     directCaptureDestructionKeepsControllerAvailableToActivityObservers();
     refusedPreparationPublishesCurrentAvailabilityAfterUnwinding();

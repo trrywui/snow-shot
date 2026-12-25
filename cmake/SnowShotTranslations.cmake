@@ -96,6 +96,7 @@ function(snow_shot_add_translations target)
     )
     qt_add_lupdate(
         SOURCE_TARGETS
+            snow_draw_qt
             snow_shot_canvas_status_readout
             snow_shot_login_item
             snow_shot_administrator
@@ -122,7 +123,8 @@ function(snow_shot_add_translations target)
             snow_shot_updates
         # Include companion-preview sources defined after this translation target.
         # Preserve macOS-only messages when extracting on Windows as well.
-        SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/include/snow_shot/presentation/screenshotoriginalimagepreviewwindow.h"
+        SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/include/snow_shot/presentation/recordinginputs.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/include/snow_shot/presentation/screenshotoriginalimagepreviewwindow.h"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/presentation/ocr/screenshotoriginalimagepreviewwindow.cpp"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos/loginitembackend.mm"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/update/macosupdateservice.cpp"

@@ -1,6 +1,7 @@
 #ifndef SNOW_SHOT_PRESENTATION_SCREENSHOTSCROLLINGCAPTURECONTROLLER_H
 #define SNOW_SHOT_PRESENTATION_SCREENSHOTSCROLLINGCAPTURECONTROLLER_H
 
+#include "snow_shot/capturefailure.h"
 #include "snow_shot/presentation/screenshotscrollingtypes.h"
 #include "snow_shot/presentation/screenshotscrollingsnapshot.h"
 
@@ -10,8 +11,10 @@
 #include <QRect>
 #include <QSize>
 
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 
 class ScreenshotDisplaySession;
 class ScreenshotGeometryMapper;
@@ -25,8 +28,10 @@ struct ScreenshotScrollingCaptureControllerContext {
     // When enabled the overlay and the screenshot toolbar stay capturable, so
     // they appear in the stitched scrolling screenshot.
     std::function<bool()> captureUiInScrollingScreenshot = []() { return false; };
-    std::function<void()> captureFailed = {};
+    std::function<void(const snow_shot::CaptureFailure&)> captureFailed = {};
     std::function<bool()> presentationSuppressed = [] { return false; };
+    // Uses the stitcher's default limit when omitted.
+    std::optional<std::uint64_t> maxOutputPixels = std::nullopt;
 };
 
 class ScreenshotScrollingCaptureController final : public QObject {
@@ -41,26 +46,35 @@ class ScreenshotScrollingCaptureController final : public QObject {
 
     [[nodiscard]] bool
     start(const QRect& canvasSelection,
-          ScreenshotScrollingRecognitionMode mode = ScreenshotScrollingRecognitionMode::Vertical);
+          ScreenshotScrollingRecognitionMode mode = ScreenshotScrollingRecognitionMode::Vertical,
+          bool presentationJustHidden = false);
+    [[nodiscard]] bool initialUiOverlapsSelection(const QRect& canvasSelection,
+                                                  ScreenshotScrollingRecognitionMode mode) const;
     [[nodiscard]] bool restart();
     [[nodiscard]] bool setRecognitionMode(ScreenshotScrollingRecognitionMode mode);
     [[nodiscard]] ScreenshotScrollingRecognitionMode recognitionMode() const;
     void stop(bool restoreScreenshotPresentation);
     [[nodiscard]] bool active() const;
     void setExportPaused(bool paused);
+    // Keep the capture source paused while the editor loads, including after snapshot acquisition.
+    void setImageEditingPaused(bool paused);
     void setAutoScroll(bool enabled);
+    void setAutoScrollReversed(bool reversed);
     void setAutoScrollIntervalMs(int milliseconds);
     [[nodiscard]] QJsonObject state() const;
     [[nodiscard]] bool setTrimRange(int start, int end);
     [[nodiscard]] bool moveSelection(QPoint offset);
+    [[nodiscard]] bool canScrollOnce() const;
     // Acknowledges native input dispatch; capture continues asynchronously.
     [[nodiscard]] QJsonObject scrollOnce(const QString& direction, QString* error);
     [[nodiscard]] bool beginSelectionMove(ScreenshotScrollingRecognitionMode axis,
-                                          QPoint physicalPointer);
-    void updateSelectionMove(QPoint physicalPointer);
+                                          QPointF canvasPointer);
+    [[nodiscard]] bool updateSelectionMove(QPointF canvasPointer);
+    void refreshToolbarExclusion();
     void endSelectionMove();
     [[nodiscard]] bool movingSelection() const;
     [[nodiscard]] QSize trimmedSize() const;
+    [[nodiscard]] quint64 contentRevision() const;
     [[nodiscard]] qreal sourceScale() const;
     // Cancellation releases preparation state when capture discards a pending request.
     // Detached exports keep their accepted completion through capture teardown.
@@ -71,6 +85,7 @@ class ScreenshotScrollingCaptureController final : public QObject {
 
   signals:
     void stateChanged();
+    void viewportMoved();
 
   private:
     friend class ScreenshotControllerTestAccess;

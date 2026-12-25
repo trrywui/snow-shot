@@ -1,4 +1,6 @@
 #include "snow_shot/app/singleinstancecoordinator.h"
+#include "snow_shot/app/distribution.h"
+#include "snow_shot/app/edition.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -13,6 +15,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
@@ -65,6 +68,64 @@ QLocalServer* launchServer(single_instance::SingleInstanceCoordinator& primary,
             return server;
     require(false, "primary exposes the expected launch protocol endpoint");
     return nullptr;
+}
+
+void lockFilesFollowStartupAndShutdown(
+    single_instance::SingleInstanceCoordinator::PrimaryReservation reservation) {
+    const QString directory =
+        single_instance::distribution::isStoreManaged()
+            ? QDir(single_instance::distribution::writableDataDirectory())
+                  .filePath(QStringLiteral(".snow-shot-device-state/runtime"))
+            : QDir(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation))
+                  .filePath(single_instance::edition::registryName() + QStringLiteral("/runtime"));
+    const single_instance::SingleInstanceCoordinator probe;
+    const QString path = probe.lockFilePath();
+    const QString startup = path + QStringLiteral(".startup");
+    require(QFileInfo(path).absolutePath() == directory,
+            "the instance lock belongs in the edition's local runtime directory");
+    require(reservation && reservation.ownership->fileName() == path && reservation.startup &&
+                reservation.startup->fileName() == startup && QFile::exists(path) &&
+                QFile::exists(startup),
+            "early reservation and later launches agree on both lock paths");
+    {
+        single_instance::SingleInstanceCoordinator primary(std::move(reservation));
+        primary.finishPrimaryStartup();
+        require(QFile::exists(path) && !QFile::exists(startup),
+                "finishing startup removes only the startup marker");
+    }
+    require(!QFile::exists(path), "normal shutdown releases the instance lock");
+}
+
+void personalDataRootsSeparateOwnershipAndForwarding() {
+    QTemporaryDir temporary;
+    require(temporary.isValid(), "create isolated runtime directory");
+    const single_instance::SingleInstanceCoordinator installed;
+    const QString root = QDir(temporary.path()).canonicalPath();
+    qputenv("SNOW_SHOT_PERSONAL_DATA_DIR", root.toUtf8());
+    auto reservation = single_instance::SingleInstanceCoordinator::reservePrimaryLock();
+    require(reservation && reservation.startup &&
+                QFileInfo(reservation.ownership->fileName()).absolutePath() ==
+                    QDir(root).filePath(QStringLiteral("runtime")),
+            "early startup locks must belong to the development data root");
+    single_instance::SingleInstanceCoordinator development(std::move(reservation));
+    require(development.acquireOrForward({}).outcome ==
+                single_instance::SingleInstanceOutcome::Primary,
+            "an isolated copy owns its own launch endpoints");
+    development.finishPrimaryStartup();
+    const single_instance::SingleInstanceCoordinator sameRoot;
+    require(sameRoot.lockFilePath() == development.lockFilePath() &&
+                !single_instance::SingleInstanceCoordinator::reservePrimaryLock(),
+            "another launch with the same data root must see the existing primary");
+    require(QFileInfo(installed.lockFilePath()).completeBaseName() !=
+                launchServer(development, 1)->serverName(),
+            "development requests must not use the installed application's forwarding channel");
+    qputenv("SNOW_SHOT_PERSONAL_DATA_DIR", (root + QStringLiteral("/another")).toUtf8());
+    single_instance::SingleInstanceCoordinator another;
+    require(another.acquireOrForward({}).outcome ==
+                    single_instance::SingleInstanceOutcome::Primary &&
+                launchServer(another)->serverName() != launchServer(development)->serverName(),
+            "independent data roots must own separate launch channels");
+    qunsetenv("SNOW_SHOT_PERSONAL_DATA_DIR");
 }
 
 void forwardingToLegacyPrimaryDispatchesOnce() {
@@ -572,6 +633,43 @@ void customTimeoutWaitsForColdPrimaryReadiness() {
             "configured shell forwarding window survives delayed cold-primary readiness");
 }
 
+void forwardingWaitsForReservedPrimary() {
+    auto reservation = single_instance::SingleInstanceCoordinator::reservePrimaryLock();
+    require(reservation && reservation.startup && reservation.startup->isLocked(),
+            "reserve primary ownership and mark startup before listening");
+    single_instance::SingleInstanceCoordinator primary(std::move(reservation));
+    require(primary.findChildren<QLocalServer*>().isEmpty(), "reserved primary has no endpoints");
+
+    QTemporaryDir directory;
+    require(directory.isValid(), "create reserved-primary fixture directory");
+    const QString ready = directory.filePath(QStringLiteral("ready"));
+    const QString begin = directory.filePath(QStringLiteral("begin"));
+    QProcess secondary;
+    secondary.start(
+        QCoreApplication::applicationFilePath(),
+        {QStringLiteral("--single-instance-custom-timeout"), QStringLiteral("1500"), ready, begin});
+    require(secondary.waitForStarted(3000) &&
+                waitUntil([&] { return QFileInfo::exists(ready); }, 3000),
+            "secondary is ready to forward with the ordinary timeout");
+    writeReadyFile(begin);
+    require(!secondary.waitForFinished(1800),
+            "the secondary keeps waiting past the ordinary timeout while startup is marked");
+
+    int requests = 0;
+    primary.setLaunchRequestHandler([&](const QStringList& arguments) {
+        require(arguments == QStringList{QStringLiteral("snow-shot-test")},
+                "the primary receives the original launch arguments");
+        ++requests;
+    });
+    require(primary.acquireOrForward({}).outcome == single_instance::SingleInstanceOutcome::Primary,
+            "the reserved primary can publish its endpoints");
+    primary.finishPrimaryStartup();
+    require(waitUntil([&] { return secondary.state() == QProcess::NotRunning; }, 3000) &&
+                secondary.exitStatus() == QProcess::NormalExit &&
+                secondary.exitCode() == EXIT_SUCCESS && requests == 1,
+            "the secondary's launch is acknowledged and dispatched once after startup");
+}
+
 #ifdef Q_OS_WIN
 class DelayedAcceptServer final : public QLocalServer {
   protected:
@@ -693,8 +791,17 @@ void pipeRejectsAnonymousClients() {
 } // namespace
 
 int main(int argc, char** argv) {
+    QStandardPaths::setTestModeEnabled(true);
+    if constexpr (single_instance::edition::isMacOS14Personal)
+        qunsetenv("SNOW_SHOT_PERSONAL_DATA_DIR");
     QCoreApplication::setOrganizationName(QStringLiteral("SnowShotTests"));
     QCoreApplication::setApplicationName(QStringLiteral("single-instance-coordinator"));
+    single_instance::SingleInstanceCoordinator::PrimaryReservation reservation;
+    if (argc == 1 || (argc == 3 && QByteArray(argv[1]) == "--single-instance-stale-owner")) {
+        reservation = single_instance::SingleInstanceCoordinator::reservePrimaryLock();
+        require(reservation && reservation.ownership->isLocked(),
+                "reserve primary startup before creating the application and its IPC servers");
+    }
     QCoreApplication application(argc, argv);
     if (application.arguments().value(1) == QStringLiteral("--single-instance-refused-forward")) {
         single_instance::SingleInstanceCoordinator secondary;
@@ -780,7 +887,7 @@ int main(int argc, char** argv) {
     }
     if (application.arguments().size() == 3 &&
         application.arguments().at(1) == QStringLiteral("--single-instance-stale-owner")) {
-        single_instance::SingleInstanceCoordinator owner;
+        single_instance::SingleInstanceCoordinator owner(std::move(reservation));
         const auto result = owner.acquireOrForward(application.arguments());
         require(result.outcome == single_instance::SingleInstanceOutcome::Primary,
                 "child could not acquire stale-owner fixture");
@@ -799,6 +906,9 @@ int main(int argc, char** argv) {
         return EXIT_SUCCESS;
     }
 
+    lockFilesFollowStartupAndShutdown(std::move(reservation));
+    if constexpr (single_instance::edition::isMacOS14Personal)
+        personalDataRootsSeparateOwnershipAndForwarding();
 #ifdef Q_OS_WIN
     pipeRejectsAnonymousClients();
     forwardingWaitsForSlowPrimary();
@@ -818,5 +928,6 @@ int main(int argc, char** argv) {
     disappearingReceiptEndpointDoesNotDowngrade();
     invalidReceiptsDoNotDowngrade();
     customTimeoutWaitsForColdPrimaryReadiness();
+    forwardingWaitsForReservedPrimary();
     return 0;
 }

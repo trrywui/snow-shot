@@ -9,13 +9,13 @@
 #include <algorithm>
 #include <cmath>
 #include <type_traits>
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
-#include "snow_draw_engine_qt/snow_canvas_export_types.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_export_types.h"
 
 namespace snow_shot::app::mcp {
 // Capture image geometry once per annotation. Rendering scale and monitor DPI are independent.
-inline QSizeF mcpDistancePixelScale(const QList<CanvasExportSource>& sources,
-                                    const QRectF& selection) {
+template <typename Source = CanvasExportSource>
+inline QSizeF mcpDistancePixelScale(const QList<Source>& sources, const QRectF& selection) {
     QSizeF result(1.0, 1.0);
     bool found = false;
     for (const auto& source : sources) {
@@ -78,6 +78,8 @@ inline bool mcpStylePatch(Commands& commands, Canvas& canvas, const QJsonObject&
         shapes.append(QStringLiteral("thought_bubble"));
     const QHash<QString, QStringList> enums{
         {QStringLiteral("unit"), units},
+        {QStringLiteral("symbol_type"),
+         {QStringLiteral("bracket"), QStringLiteral("check_mark"), QStringLiteral("cross")}},
         {QStringLiteral("angle_type"), {QStringLiteral("directed"), QStringLiteral("interior")}},
         {QStringLiteral("connection_type"),
          {QStringLiteral("none"), QStringLiteral("leader_line"), QStringLiteral("gradient")}},
@@ -117,7 +119,8 @@ inline bool mcpStylePatch(Commands& commands, Canvas& canvas, const QJsonObject&
     const QStringList colors{QStringLiteral("arrow_outline_color"), QStringLiteral("stroke"),
                              QStringLiteral("fill"), QStringLiteral("color")};
     const QStringList textFields{QStringLiteral("text"), QStringLiteral("font_family")};
-    const QStringList numbers{QStringLiteral("arrow_outline_width"),
+    const QStringList numbers{QStringLiteral("symbol_width"),
+                              QStringLiteral("arrow_outline_width"),
                               QStringLiteral("stroke_width"),
                               QStringLiteral("font_size"),
                               QStringLiteral("opacity"),
@@ -174,7 +177,8 @@ inline bool mcpStylePatch(Commands& commands, Canvas& canvas, const QJsonObject&
                    QStringLiteral("decimal_places"), QStringLiteral("endpoint_scale"),
                    QStringLiteral("endpoint_style")};
     else if (target == QStringLiteral("bracket"))
-        allowed = {QStringLiteral("stroke"), QStringLiteral("stroke_width")};
+        allowed = {QStringLiteral("symbol_width"), QStringLiteral("symbol_type"),
+                   QStringLiteral("stroke"), QStringLiteral("stroke_width")};
     else if (target == QStringLiteral("angle"))
         allowed = {QStringLiteral("stroke"), QStringLiteral("stroke_width"), QStringLiteral("unit"),
                    QStringLiteral("decimal_places"), QStringLiteral("angle_type")};
@@ -185,6 +189,7 @@ inline bool mcpStylePatch(Commands& commands, Canvas& canvas, const QJsonObject&
                    QStringLiteral("factor"),
                    QStringLiteral("connection_type"),
                    QStringLiteral("source_outline"),
+                   QStringLiteral("sharp_magnification"),
                    QStringLiteral("leader_arrowhead"),
                    QStringLiteral("arrow_ratio"),
                    QStringLiteral("corner_radius"),
@@ -240,7 +245,8 @@ inline bool mcpStylePatch(Commands& commands, Canvas& canvas, const QJsonObject&
                 if (!radius.isDouble() || !std::isfinite(radius.toDouble()) ||
                     radius.toDouble() < 0 || radius.toDouble() > 8192)
                     return false;
-        } else if (it.key() == QStringLiteral("source_outline")) {
+        } else if (it.key() == QStringLiteral("source_outline") ||
+                   it.key() == QStringLiteral("sharp_magnification")) {
             if (!it->isBool())
                 return false;
         } else if (textFields.contains(it.key())) {
@@ -254,6 +260,8 @@ inline bool mcpStylePatch(Commands& commands, Canvas& canvas, const QJsonObject&
                                                        : 8192;
             if (!it->isDouble() || !std::isfinite(value) || value > maximum ||
                 value < (it.key() == QStringLiteral("angle") ? -360 : 0))
+                return false;
+            if (it.key() == QStringLiteral("symbol_width") && (value < 6 || value > 512))
                 return false;
             if (it.key() == QStringLiteral("arrow_outline_width") && value > 72)
                 return false;
@@ -336,6 +344,8 @@ inline bool mcpStylePatch(Commands& commands, Canvas& canvas, const QJsonObject&
         style.factor = number("factor", style.factor);
         style.connectionType = static_cast<SnowCanvasMagnifierConnectionType>(
             enumeration("connection_type", static_cast<int>(style.connectionType)));
+        style.sharpMagnification =
+            patch.value(QStringLiteral("sharp_magnification")).toBool(style.sharpMagnification);
         style.sourceOutline =
             patch.value(QStringLiteral("source_outline")).toBool(style.sourceOutline);
         style.leaderArrowhead = static_cast<SnowCanvasArrowhead>(
@@ -348,6 +358,8 @@ inline bool mcpStylePatch(Commands& commands, Canvas& canvas, const QJsonObject&
             {QStringLiteral("factor"), SnowCanvasMagnifierStylePropertyFactor},
             {QStringLiteral("connection_type"), SnowCanvasMagnifierStylePropertyConnectionType},
             {QStringLiteral("source_outline"), SnowCanvasMagnifierStylePropertySourceOutline},
+            {QStringLiteral("sharp_magnification"),
+             SnowCanvasMagnifierStylePropertySharpMagnification},
             {QStringLiteral("leader_arrowhead"), SnowCanvasMagnifierStylePropertyLeaderArrowhead},
             {QStringLiteral("arrow_ratio"), SnowCanvasMagnifierStylePropertyArrowRatio}};
         const quint32 cornerProperties = patch.contains(QStringLiteral("corner_radius")) ||
@@ -369,10 +381,15 @@ inline bool mcpStylePatch(Commands& commands, Canvas& canvas, const QJsonObject&
             return canvas.setMagnifierStyleFromToolbar(style, flags, creationDefaults);
     } else if (target == QStringLiteral("bracket")) {
         auto style = state.bracketStyle;
+        style.symbolWidth = number("symbol_width", style.symbolWidth);
+        style.symbolType = static_cast<SnowCanvasSymbolType>(
+            enumeration("symbol_type", static_cast<int>(style.symbolType)));
         style.stroke = color("stroke", style.stroke);
         style.strokeWidth = number("stroke_width", style.strokeWidth);
         const quint32 flags = (patch.contains(QStringLiteral("stroke")) ? 1u : 0u) |
-                              (patch.contains(QStringLiteral("stroke_width")) ? 2u : 0u);
+                              (patch.contains(QStringLiteral("stroke_width")) ? 2u : 0u) |
+                              (patch.contains(QStringLiteral("symbol_type")) ? 4u : 0u) |
+                              (patch.contains(QStringLiteral("symbol_width")) ? 8u : 0u);
         const auto editTarget = state.source == SnowCanvasStyleToolbarSource::SelectedBracket
                                     ? SnowCanvasStyleEditTarget::Selection
                                     : SnowCanvasStyleEditTarget::Creation;
@@ -555,8 +572,10 @@ inline bool mcpStylePatch(Commands& commands, Canvas& canvas, const QJsonObject&
         style.opacity = number("opacity", style.opacity);
         style.strokeWidth = number("stroke_width", style.strokeWidth);
         quint32 flags = 0;
-        if (patch.contains(QStringLiteral("filter")))
+        if (patch.contains(QStringLiteral("filter"))) {
+            style.solidFill = false;
             flags |= SnowCanvasFilterStylePropertyType;
+        }
         if (patch.contains(QStringLiteral("strength")))
             flags |= SnowCanvasFilterStylePropertyStrength;
         if (patch.contains(QStringLiteral("opacity")))

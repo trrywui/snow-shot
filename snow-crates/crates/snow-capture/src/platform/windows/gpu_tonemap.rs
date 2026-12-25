@@ -193,6 +193,7 @@ const SMALL_TEXTURE_THRESHOLD: u32 = 512;
 /// Encapsulates the D3D11 resources and caching logic common to both
 /// texture/UAV management, SRV caching, and the dispatch call.
 struct GpuComputePass {
+    shared: Option<snow_d3d11::SharedDevice>,
     cs: ID3D11ComputeShader,
     /// 1D compute shader for small textures (256x1 thread groups).
     cs_1d: Option<ID3D11ComputeShader>,
@@ -252,6 +253,7 @@ impl GpuComputePass {
             .map_err(CaptureError::platform)?;
 
         Ok(Self {
+            shared: None,
             cs,
             cs_1d,
             cbuf,
@@ -421,6 +423,9 @@ impl GpuComputePass {
         uav: &ID3D11UnorderedAccessView,
     ) {
         unsafe {
+            // Other outputs may prepare their own shaders, LUTs, textures and
+            // constant buffers concurrently. Only the binding sequence is global.
+            let _guard = self.shared.as_ref().map(snow_d3d11::SharedDevice::lock);
             let use_1d = (width < SMALL_TEXTURE_THRESHOLD || height < SMALL_TEXTURE_THRESHOLD)
                 && self.cs_1d.is_some();
 
@@ -482,6 +487,12 @@ pub(crate) struct GpuTonemapper {
 }
 
 impl GpuTonemapper {
+    pub(super) fn for_capture(gpu: &super::d3d11::CaptureDevice) -> CaptureResult<Self> {
+        let mut converter = Self::new(gpu.device())?;
+        converter.pass.shared = gpu.shared().cloned();
+        Ok(converter)
+    }
+
     pub(crate) fn new(device: &ID3D11Device) -> CaptureResult<Self> {
         let bytecode = cached_bytecode().as_ref().map_err(|e| {
             CaptureError::platform(anyhow::anyhow!("shader compilation failed: {e}"))
@@ -695,6 +706,12 @@ pub(crate) struct GpuF16Converter {
 }
 
 impl GpuF16Converter {
+    pub(super) fn for_capture(gpu: &super::d3d11::CaptureDevice) -> CaptureResult<Self> {
+        let mut converter = Self::new(gpu.device())?;
+        converter.pass.shared = gpu.shared().cloned();
+        Ok(converter)
+    }
+
     pub(crate) fn new(device: &ID3D11Device) -> CaptureResult<Self> {
         let bytecode = cached_bytecode_f16().as_ref().map_err(|e| {
             CaptureError::platform(anyhow::anyhow!("F16 shader compilation failed: {e}"))
@@ -915,6 +932,7 @@ mod tests {
                 context.CopySubresourceRegion(&self.texture, 0, 0, 0, 0, source, 0, Some(&bounds));
             }
             surface::map_staging_to_frame_blocking(
+                &Default::default(),
                 context,
                 &self.texture,
                 None,
@@ -1184,7 +1202,8 @@ mod tests {
             !cfg!(debug_assertions),
             "HDR rotation benchmark requires Release"
         );
-        let (device, context) = super::super::d3d11::create_d3d11_device_default(true)?;
+        let gpu = super::super::d3d11::CaptureDevice::private(None)?;
+        let (device, context) = (gpu.device(), gpu.context());
         let dxgi: windows::Win32::Graphics::Dxgi::IDXGIDevice = device.cast()?;
         let adapter = unsafe { dxgi.GetAdapter()?.GetDesc()? };
         println!(
@@ -1193,7 +1212,7 @@ mod tests {
         );
         println!("source,crop,mode,median_ms,p95_ms");
         for (width, height) in [(1920, 1080), (3840, 2160)] {
-            let (source, desc) = hdr_source(&device, width, height)?;
+            let (source, desc) = hdr_source(device, width, height)?;
             for (crop_width, crop_height) in [(height, width), (320, 180)] {
                 let desktop = CaptureBlitRegion {
                     src_x: (height - crop_width) / 2,
@@ -1205,13 +1224,13 @@ mod tests {
                 };
                 let crop =
                     rotation::native_blit(desktop, height, width, DXGI_MODE_ROTATION_ROTATE90)?;
-                let mut baseline = GpuTonemapper::new(&device)?;
-                let mut fused = GpuTonemapper::new(&device)?;
+                let mut baseline = GpuTonemapper::new(device)?;
+                let mut fused = GpuTonemapper::new(device)?;
                 fused.set_rotation(DXGI_MODE_ROTATION_ROTATE90);
                 let mut native =
-                    Readback::new(&device, crop.width, crop.height, CapturePixelFormat::Bgra8)?;
+                    Readback::new(device, crop.width, crop.height, CapturePixelFormat::Bgra8)?;
                 let mut upright =
-                    Readback::new(&device, crop_width, crop_height, CapturePixelFormat::Bgra8)?;
+                    Readback::new(device, crop_width, crop_height, CapturePixelFormat::Bgra8)?;
                 let mut cpu_output = Frame::empty();
                 let mut samples = [Vec::new(), Vec::new()];
                 for iteration in 0..60 {
@@ -1219,14 +1238,14 @@ mod tests {
                         let started = Instant::now();
                         if mode == 0 {
                             let output = baseline.tonemap(
-                                &device,
-                                &context,
+                                device,
+                                context,
                                 &source,
                                 &desc,
                                 HdrFrameContext::default(),
                                 None,
                             )?;
-                            native.copy(&context, output, crop.src_x, crop.src_y)?;
+                            native.copy(context, output, crop.src_x, crop.src_y)?;
                             cpu_output = rotation::orient_frame(
                                 &native.frame,
                                 cpu_output,
@@ -1235,14 +1254,14 @@ mod tests {
                             std::hint::black_box(cpu_output.as_bytes());
                         } else {
                             let output = fused.tonemap(
-                                &device,
-                                &context,
+                                device,
+                                context,
                                 &source,
                                 &desc,
                                 HdrFrameContext::default(),
                                 None,
                             )?;
-                            upright.copy(&context, output, desktop.src_x, desktop.src_y)?;
+                            upright.copy(context, output, desktop.src_x, desktop.src_y)?;
                             std::hint::black_box(upright.frame.as_bytes());
                         }
                         if iteration >= 10 {
@@ -1286,6 +1305,37 @@ mod tests {
             context.Unmap(&staging, 0);
             Ok(pixel)
         }
+    }
+
+    #[test]
+    fn shared_snapshot_dispatches_keep_monitor_pixels_separate() -> anyhow::Result<()> {
+        use super::super::d3d11::CaptureDevice;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory4};
+
+        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1()? };
+        let adapter = unsafe { factory.EnumWarpAdapter()? };
+        let shared = snow_d3d11::SharedDevice::create_compute(&adapter)?;
+        let render = |channel: usize| -> anyhow::Result<()> {
+            let gpu = CaptureDevice::borrowed(&shared);
+            let mut converter = GpuF16Converter::for_capture(&gpu)?;
+            let mut pixel = [0, 0, 0, half::f16::ONE.to_bits()];
+            pixel[channel] = half::f16::ONE.to_bits();
+            let (source, desc) = hdr_source_from_pixels(gpu.device(), 4, 4, &[pixel; 16])?;
+            let mut expected = [0, 0, 0, 255];
+            expected[channel] = 255;
+            for _ in 0..8 {
+                let output =
+                    converter.convert(gpu.device(), gpu.context(), &source, &desc, None)?;
+                assert_eq!(read_pixel(gpu.device(), gpu.context(), output)?, expected);
+            }
+            Ok(())
+        };
+        std::thread::scope(|scope| {
+            let red = scope.spawn(|| render(0));
+            let blue = render(2);
+            red.join().unwrap()?;
+            blue
+        })
     }
 
     #[test]

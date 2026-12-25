@@ -3,20 +3,20 @@
 
 #include "snow_shot/presentation/components/canvasactiontoolbar.h"
 #include "snow_shot/presentation/components/imagedropsurface.h"
-#include "snow_draw_engine_qt/snow_canvas_image.h"
-#include "snow_draw_engine_qt/snow_canvas_overlay_style.h"
+#include "snow_draw_qt/snow_canvas_image.h"
+#include "snow_draw_qt/snow_canvas_overlay_style.h"
 #include "antd_icons.h"
 #include "snow_shot/presentation/screenshotwheelinput.h"
+#include "snow_shot/presentation/styles/imageformscrollstyle.h"
 #include "snow_shot/presentation/styles/outputdescriptionstyle.h"
 #include "snow_shot/presentation/styles/thememanager.h"
 #include "snow_shot/presentation/styles/sequencenumberbadgestyle.h"
 #include "snow_shot/presentation/windowshortcutmanager.h"
-#include "snow_shot/shortcuts/shortcutbinding.h"
+#include "snow_shot/shortcuts/shortcutresolver.h"
 #include "theme/theme_manager.h"
 #include "widgets/button.h"
 #include "widgets/form.h"
 #include "widgets/input_number.h"
-#include "widgets/scroll_area.h"
 #include "widgets/segmented.h"
 
 #include <QApplication>
@@ -848,21 +848,18 @@ void ImageSplitPreviewCanvas::wheelEvent(QWheelEvent* event) {
 }
 void ImageSplitPreviewCanvas::keyPressEvent(QKeyEvent* event) {
     auto& d = *m_impl;
-    if (event->key() == Qt::Key_Escape && d.dragging) {
+    const auto key = snow_shot::shortcuts::commandKey(*event);
+    if (key == Qt::Key_Escape && d.dragging) {
         d.document->cancelLineDrag();
         d.dragging = false;
         unsetCursor();
-    } else if ((event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace) && d.editing) {
+    } else if ((key == Qt::Key_Delete || key == Qt::Key_Backspace) && d.editing) {
         if (d.selectedIndex >= 0)
             d.document->removeLine(d.selectedVertical, d.selectedIndex);
         d.selectedIndex = -1;
         d.hoveredIndex = -1;
-    } else if (event->key() == Qt::Key_F || event->key() == Qt::Key_Home) {
+    } else if (key == Qt::Key_F || key == Qt::Key_Home) {
         fitToCanvas();
-    } else if (d.editing && shortcuts::matchesStandardShortcut(*event, QKeySequence::Undo)) {
-        d.document->undo();
-    } else if (d.editing && shortcuts::matchesStandardShortcut(*event, QKeySequence::Redo)) {
-        d.document->redo();
     } else {
         QWidget::keyPressEvent(event);
         return;
@@ -1194,7 +1191,7 @@ ImageSplitEditorWidget::ImageSplitEditorWidget(ImageSplitDocument* document, QWi
     outer->setSpacing(metric.marginMD);
     d.canvas = new ImageSplitPreviewCanvas(document, this);
     outer->addWidget(d.canvas, 1);
-    auto* toolbar = new CanvasActionToolbar(d.canvas);
+    auto* toolbar = new CanvasActionToolbar(CanvasActionToolbar::Role::Preview, d.canvas);
     toolbar->setObjectName(QStringLiteral("imageSplitCanvasToolbar"));
     auto* overlay = new QVBoxLayout(d.canvas);
     overlay->setContentsMargins(16, 16, 16, 16);
@@ -1226,21 +1223,9 @@ ImageSplitEditorWidget::ImageSplitEditorWidget(ImageSplitDocument* document, QWi
     outer->addWidget(d.emptyState, 1);
     auto* scroll = new AdScrollArea(this);
     scroll->setObjectName(QStringLiteral("imageSplitSettingsScroll"));
-    scroll->setFixedWidth(340);
-    scroll->setWidgetResizable(true);
-    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    scroll->setFrameShape(QFrame::NoFrame);
-    scroll->viewport()->setAutoFillBackground(false);
     d.form = new AdForm;
     d.form->setObjectName(QStringLiteral("imageSplitSettingsForm"));
-    d.form->setFormLayout(AdForm::FormLayout::Vertical);
-    d.form->setLabelAlign(AdForm::LabelAlign::Left);
-    d.form->setColon(false);
-    d.form->setRequiredMark(AdForm::RequiredMark::Hidden);
-    d.form->setContentsMargins(0, 0, 12, 0);
-    scroll->setContentWidget(d.form);
-    // QScrollArea::setWidget enables background filling on the content widget.
-    d.form->setAutoFillBackground(false);
+    styles::configureImageFormScrollArea(*scroll, *d.form);
     outer->addWidget(scroll);
     const auto segmented = [&d](const char* name, const QStringList& values) {
         auto* control = new AdSegmented(d.form);
@@ -1307,7 +1292,6 @@ ImageSplitEditorWidget::ImageSplitEditorWidget(ImageSplitDocument* document, QWi
     grid->addWidget(d.rowsField, 0, 0, Qt::AlignTop);
     grid->addWidget(d.columnsField, 0, 1, Qt::AlignTop);
     formLayout->insertLayout(gridIndex, grid);
-    formLayout->setAlignment(Qt::AlignTop);
     d.description = new QWidget(this);
     d.description->setObjectName(QStringLiteral("imageSplitOutputDescription"));
     d.description->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
@@ -1381,11 +1365,8 @@ ImageSplitEditorWidget::ImageSplitEditorWidget(ImageSplitDocument* document, QWi
     for (const bool undo : {true, false}) {
         WindowShortcutManager::Binding binding;
         binding.id = undo ? QStringLiteral("imageSplitUndo") : QStringLiteral("imageSplitRedo");
-        for (const auto& sequence :
-             QKeySequence::keyBindings(undo ? QKeySequence::Undo : QKeySequence::Redo)) {
-            if (sequence.count() == 1)
-                binding.keyCombinations.append(sequence[0]);
-        }
+        binding.shortcuts =
+            snow_shot::shortcuts::standardShortcuts(undo ? QKeySequence::Undo : QKeySequence::Redo);
         binding.priority = WindowShortcutManager::StandardPriority::WindowCommand;
         binding.canActivate = [this, undo](const auto& context) {
             return !m_impl->busy() && !m_impl->calculating &&

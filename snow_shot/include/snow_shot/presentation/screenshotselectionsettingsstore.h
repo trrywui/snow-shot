@@ -15,6 +15,8 @@ class ScreenshotSelectionSettingsStore final {
     [[nodiscard]] int cornerRadius() const;
     [[nodiscard]] int shadowWidth() const;
     [[nodiscard]] QColor shadowColor() const;
+    [[nodiscard]] QPoint shadowOffset() const;
+    [[nodiscard]] QPoint borderOffset() const;
     [[nodiscard]] ScreenshotSelectionBorderType borderType() const;
     [[nodiscard]] int borderWidth() const;
     [[nodiscard]] QColor borderColor() const;
@@ -34,6 +36,8 @@ class ScreenshotSelectionSettingsStore final {
 
     [[nodiscard]] int backgroundOpacityPercent() const;
     void setBackgroundOpacityPercent(int percent);
+    [[nodiscard]] int backgroundBlurPercent() const;
+    void setBackgroundBlurPercent(int percent);
 
     void clear();
 };

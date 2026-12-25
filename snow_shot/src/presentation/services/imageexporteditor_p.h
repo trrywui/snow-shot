@@ -25,7 +25,8 @@ class ImageExportEditor : public QWidget {
     Q_DECLARE_TR_FUNCTIONS(ScreenshotSaveAsFileDialog)
   protected:
     enum class Phase { Editing, Saving, Result, Closed };
-    ImageExportEditor(ScreenshotSaveDialogState state, bool includePdf);
+    ImageExportEditor(ScreenshotSaveDialogState state, bool includePdf,
+                      bool deferLargePreviews = false);
     void initializeControls();
     void retranslateControls();
     void loadSource(std::shared_ptr<ScreenshotExportArtifact> artifact);
@@ -43,9 +44,11 @@ class ImageExportEditor : public QWidget {
     virtual void validateFields() = 0;
     virtual void exportFailed(const QString& message) = 0;
     virtual void exportReady() = 0;
+    virtual void showError(const QString& message) = 0;
+    virtual void sourceSizeReady() {}
     adqt::widgets::AdFormItem* addField(const char* label, QWidget* editor, const char* key);
     void persistFormatOptions();
-    void showError(const QString& message);
+    void setOutputFormat(ScreenshotImageFileFormat format);
     void commitDimensionEdit();
     void updateControls();
     void changed();
@@ -57,12 +60,13 @@ class ImageExportEditor : public QWidget {
     std::shared_ptr<screenshot_save_export::Encoded> m_encoded;
     QTimer m_renderTimer;
     Phase m_phase = Phase::Editing;
+    bool m_deferredSave = false;
+    QStackedWidget* m_previewPanel = nullptr;
     ScreenshotSavePreviewCanvas* m_preview = nullptr;
     QLabel* m_outputDescription = nullptr;
     adqt::widgets::AdForm* m_form = nullptr;
     adqt::widgets::AdInputNumber* m_width = nullptr;
     adqt::widgets::AdInputNumber* m_height = nullptr;
-    QLabel* m_error = nullptr;
     QStackedWidget* m_rightPanel = nullptr;
     std::shared_ptr<ScreenshotExportArtifact> m_artifact;
     std::shared_ptr<ScreenshotExportArtifact> m_pendingArtifact;
@@ -92,6 +96,7 @@ class ImageExportEditor : public QWidget {
     std::optional<quint64> m_renderGeneration;
     adqt::widgets::AdSelect* m_format = nullptr;
     QLabel* m_sizeLabel = nullptr;
+    QLabel* m_previewDisabled = nullptr;
     adqt::widgets::AdSegmented* m_sizeUnit = nullptr;
     bool m_percentage = false;
     AspectRatioLockButton* m_lock = nullptr;
@@ -104,4 +109,5 @@ class ImageExportEditor : public QWidget {
     ScreenshotExportJobHandle m_sourceJob;
     quint64 m_sourceRevision = 0;
     bool m_includePdf;
+    bool m_deferLargePreviews;
 };

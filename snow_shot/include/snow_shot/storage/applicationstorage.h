@@ -49,11 +49,12 @@ struct StorageDirectorySelection {
     QString requestedDirectory;
     QString effectiveDirectory;
     QString fallbackReason;
-    QString executableDirectory;
+    StorageDirectoryPaths paths;
     StorageMode mode = StorageMode::Degraded;
 };
 
 struct StorageStatus {
+    StorageDirectoryPaths paths;
     QString requestedDirectory;
     QString effectiveDirectory;
     QString fallbackReason;
@@ -137,6 +138,9 @@ class ApplicationStorage final : public QObject {
     [[nodiscard]] StorageStatus status() const;
     [[nodiscard]] CaptureHistoryPolicy captureHistoryPolicy() const;
     [[nodiscard]] QString configurationDirectory() const;
+    [[nodiscard]] QString deviceStateDirectory() const {
+        return m_status.paths.deviceStateDirectory;
+    }
     [[nodiscard]] SmartSelectionMode smartSelectionMode() const;
 
     bool requestCaptureHistoryPolicy(const CaptureHistoryPolicy& policy);
@@ -214,8 +218,6 @@ class ApplicationStorage final : public QObject {
     struct DirectoryChange;
     quint64 m_storageGeneration = 0;
     quint64 m_usageGeneration = 0;
-    QString m_bootstrapDirectory;
-    QString m_executableDirectory;
     bool m_isolateAuxiliaryStorage = false;
     std::function<StorageResult()> m_suspendForDirectoryChange;
     std::function<void()> m_drainForDirectoryChange;

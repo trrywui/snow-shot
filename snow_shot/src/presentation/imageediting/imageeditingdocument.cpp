@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "snow_shot/presentation/imageeditingdocument.h"
 #include "snow_shot/presentation/screenshotcanvastoolstyles.h"
-#include "snow_draw_engine_qt/snow_canvas_image.h"
-#include <QCryptographicHash>
-#include <QCoreApplication>
+#include "snow_draw_qt/snow_canvas_image.h"
+#include "snow_shot/presentation/collagedocument.h"
+#include "snow_shot/runtime/runtimeactivitytracker.h"
+#include <snow/memory/pixel_buffer.h>
+#include <QtConcurrentRun>
+#include <QPointer>
 #include <QSet>
 #include <cstring>
-#include <QPainter>
 #include <algorithm>
+#include <iterator>
+#include <limits>
+#include <utility>
 
 namespace snow_shot::presentation {
 namespace {
@@ -41,73 +46,161 @@ exteriorSamplingSources(const QList<SnowCanvasBaseImageSource>& sources, const Q
     return result;
 }
 
-QImage removeStrip(const QImage& image, const ImageEditingDocument::Crop& crop,
-                   const std::function<bool()>& cancelled) {
-    if (image.isNull() || image.depth() < 8 || (cancelled && cancelled()))
-        return {};
-    const bool rows = crop.axis == ImageEditingDocument::CropAxis::Rows;
-    const int extent = rows ? image.height() : image.width();
-    if (crop.start < 0 || crop.length <= 0 || crop.length >= extent ||
-        crop.start > extent - crop.length)
-        return {};
-    const QSize size(image.width() - (rows ? 0 : crop.length),
-                     image.height() - (rows ? crop.length : 0));
-    QImage result = snowCanvasAllocateImage(size, image.format());
-    if (result.isNull())
-        return {};
-    result.setColorSpace(image.colorSpace());
-    result.setColorTable(image.colorTable());
-    const qsizetype pixelBytes = image.depth() / 8;
-    for (int y = 0; y < result.height(); ++y) {
-        if ((y & 63) == 0 && cancelled && cancelled())
-            return {};
-        uchar* destination = result.scanLine(y);
-        if (rows) {
-            std::memcpy(destination, image.constScanLine(y < crop.start ? y : y + crop.length),
-                        static_cast<std::size_t>(result.width() * pixelBytes));
-        } else {
-            const uchar* source = image.constScanLine(y);
-            std::memcpy(destination, source, static_cast<std::size_t>(crop.start * pixelBytes));
-            std::memcpy(destination + crop.start * pixelBytes,
-                        source + (crop.start + crop.length) * pixelBytes,
-                        static_cast<std::size_t>((result.width() - crop.start) * pixelBytes));
-        }
-    }
-    return result;
+QList<SnowCanvasBaseImageSource> sourcesForImage(const QList<SnowCanvasBaseImageSource>& context,
+                                                 const QImage& image, const QRectF& bounds) {
+    auto sources = exteriorSamplingSources(context, bounds);
+    sources.append({image, bounds, {}});
+    return sources;
 }
 
-QImage joinStrip(const QImage& current, const ImageEditingDocument::Crop& crop,
-                 const std::function<bool()>& cancelled) {
-    if (cancelled && cancelled())
+// Releasing the final reference to a large mapped image can take a frame on
+// the UI thread. Keep the pixels and their budget reservation together until
+// the previous image is no longer used by the document or its canvas.
+QFuture<void> releaseReplacedSources(QList<SnowCanvasBaseImageSource> sources) {
+    const auto large = [](const SnowCanvasBaseImageSource& source) {
+        return source.image.sizeInBytes() >= qsizetype(snow::memory::kMappedPixelBufferMinimum);
+    };
+    if (std::none_of(sources.cbegin(), sources.cend(), large))
         return {};
-    QImage restored = snowCanvasAllocateImage(crop.beforeSize, current.format());
-    if (restored.isNull())
-        return {};
-    restored.setColorSpace(current.colorSpace());
-    restored.setColorTable(current.colorTable());
-    const qsizetype pixelBytes = current.depth() / 8;
-    for (int y = 0; y < restored.height(); ++y) {
-        if ((y & 63) == 0 && cancelled && cancelled())
-            return {};
-        uchar* destination = restored.scanLine(y);
-        if (crop.axis == ImageEditingDocument::CropAxis::Rows) {
-            const uchar* source = y < crop.start ? current.constScanLine(y)
-                                  : y < crop.start + crop.length
-                                      ? crop.removed.constScanLine(y - crop.start)
-                                      : current.constScanLine(y - crop.length);
-            std::memcpy(destination, source,
-                        static_cast<std::size_t>(restored.width() * pixelBytes));
-        } else {
-            const uchar* source = current.constScanLine(y);
-            std::memcpy(destination, source, static_cast<std::size_t>(crop.start * pixelBytes));
-            std::memcpy(destination + crop.start * pixelBytes, crop.removed.constScanLine(y),
-                        static_cast<std::size_t>(crop.length * pixelBytes));
-            std::memcpy(destination + (crop.start + crop.length) * pixelBytes,
-                        source + crop.start * pixelBytes,
-                        static_cast<std::size_t>((current.width() - crop.start) * pixelBytes));
+    return QtConcurrent::run(
+        runtime::trackRuntimeWork([sources = std::move(sources)]() mutable { sources.clear(); }));
+}
+
+QImage reorientRaster(const QImage& image, SnowCanvasOrientation axes,
+                      const std::function<bool()>& cancelled) {
+    const auto size = axes.mapSize(image.size());
+    return retainImageStitchingRaster(size, snowCanvasImageStorageBytes(size, image.format()), [&] {
+        return snowCanvasReorientImage(image, axes, cancelled);
+    });
+}
+
+bool reorientSamplingSources(QList<SnowCanvasBaseImageSource>& sources, SnowCanvasOrientation axes,
+                             const QTransform& transform, const std::function<bool()>& cancelled) {
+    // Exterior coverage may split one donor into four rectangles. Transform its pixels once.
+    QHash<qint64, QImage> transformed;
+    for (auto& source : sources) {
+        if (cancelled && cancelled())
+            return false;
+        auto& image = transformed[source.image.cacheKey()];
+        if (image.isNull()) {
+            image = reorientRaster(source.image, axes, cancelled);
+            if (image.isNull())
+                return false;
         }
+        source.image = image;
+        source.canvasRect = transform.mapRect(source.canvasRect);
+        source.coverage = transform.mapRect(source.coverage);
     }
-    return restored;
+    return true;
+}
+
+QImage removeStrip(const QImage& image, const ImageEditingStrip& strip,
+                   const std::function<bool()>& cancelled) {
+    if (image.isNull() || image.depth() % 8 != 0 || (cancelled && cancelled()))
+        return {};
+    const bool rows = strip.rows();
+    const int extent = imageStripExtent(strip.axis, image.size());
+    if (strip.start < 0 || strip.length() <= 0 || strip.length() >= extent ||
+        strip.start > extent - strip.length())
+        return {};
+    const QSize size(image.width() - (rows ? 0 : strip.length()),
+                     image.height() - (rows ? strip.length() : 0));
+    return retainImageStitchingRaster(
+        size, snowCanvasImageStorageBytes(size, image.format()), [&]() -> QImage {
+            QImage result = snowCanvasAllocateImageLike(image, size);
+            if (result.isNull())
+                return {};
+            const qsizetype pixelBytes = image.depth() / 8;
+            const auto prefix = static_cast<std::size_t>(strip.start * pixelBytes);
+            const auto removed = static_cast<std::size_t>(strip.length() * pixelBytes);
+            const auto rowBytes = static_cast<std::size_t>(result.width() * pixelBytes);
+            for (int y = 0; y < result.height(); ++y) {
+                if ((y & 63) == 0 && cancelled && cancelled())
+                    return {};
+                uchar* destination = result.scanLine(y);
+                if (rows) {
+                    std::memcpy(destination,
+                                image.constScanLine(y < strip.start ? y : y + strip.length()),
+                                rowBytes);
+                } else {
+                    const uchar* source = image.constScanLine(y);
+                    std::memcpy(destination, source, prefix);
+                    std::memcpy(destination + prefix, source + prefix + removed, rowBytes - prefix);
+                }
+            }
+            return result;
+        });
+}
+
+void repeatPixel(uchar* destination, std::size_t bytes, const QByteArray& pixel) {
+    std::size_t filled = static_cast<std::size_t>(pixel.size());
+    std::memcpy(destination, pixel.constData(), filled);
+    while (filled < bytes) {
+        const auto count = std::min(filled, bytes - filled);
+        std::memcpy(destination + filled, destination, count);
+        filled += count;
+    }
+}
+
+QImage insertStrip(const QImage& image, const ImageEditingDocument::StripDelta& delta,
+                   const std::function<bool()>& cancelled) {
+    if (image.isNull() || image.depth() % 8 != 0 || (cancelled && cancelled()))
+        return {};
+    const auto& strip = delta.strip;
+    const bool rows = strip.rows();
+    const int extent = imageStripExtent(strip.axis, image.size());
+    if (strip.start < 0 || strip.start > extent || strip.length() <= 0 ||
+        strip.length() > std::numeric_limits<int>::max() - extent)
+        return {};
+    const qsizetype pixelBytes = image.depth() / 8;
+    const QSize bandSize =
+        rows ? QSize(image.width(), strip.length()) : QSize(strip.length(), image.height());
+    if (strip.expands()
+            ? delta.sample.size() != pixelBytes
+            : (delta.removed.size() != bandSize || delta.removed.format() != image.format()))
+        return {};
+    const QSize size(image.width() + (rows ? 0 : strip.length()),
+                     image.height() + (rows ? strip.length() : 0));
+    return retainImageStitchingRaster(
+        size, snowCanvasImageStorageBytes(size, image.format()), [&]() -> QImage {
+            QImage result = snowCanvasAllocateImageLike(image, size);
+            if (result.isNull())
+                return {};
+
+            const auto prefix = rows ? 0 : static_cast<std::size_t>(strip.start * pixelBytes);
+            const auto bandBytes = static_cast<std::size_t>(bandSize.width() * pixelBytes);
+            const auto rowBytes = static_cast<std::size_t>(image.width() * pixelBytes);
+            const uchar* filled = nullptr;
+            if (strip.expands()) {
+                // Build one run in the destination and reuse it for all subsequent scanlines.
+                uchar* first = result.scanLine(rows ? strip.start : 0) + prefix;
+                repeatPixel(first, bandBytes, delta.sample);
+                filled = first;
+            }
+            for (int y = 0; y < result.height(); ++y) {
+                if ((y & 63) == 0 && cancelled && cancelled())
+                    return {};
+                uchar* destination = result.scanLine(y);
+                if (rows) {
+                    const uchar* source = nullptr;
+                    if (y >= strip.start && y < strip.start + strip.length())
+                        source = filled ? filled : delta.removed.constScanLine(y - strip.start);
+                    else
+                        source = image.constScanLine(y < strip.start ? y : y - strip.length());
+                    if (destination != source)
+                        std::memcpy(destination, source, rowBytes);
+                } else {
+                    const uchar* source = image.constScanLine(y);
+                    const uchar* band = filled ? filled : delta.removed.constScanLine(y);
+                    std::memcpy(destination, source, prefix);
+                    if (destination + prefix != band)
+                        std::memcpy(destination + prefix, band, bandBytes);
+                    std::memcpy(destination + prefix + bandBytes, source + prefix,
+                                rowBytes - prefix);
+                }
+            }
+            return result;
+        });
 }
 } // namespace
 
@@ -115,13 +208,17 @@ ImageEditingDocument::ImageEditingDocument(QObject* parent)
     : QObject(parent), m_runtime(SnowCanvasRuntimeConfig{screenshotCanvasToolStyleDefaults()}) {
     m_runtime.setDocumentChangedHandler([this] {
         m_exportCache = {};
-        pruneCrops();
-        emit changed();
+        if (!m_publishingImageEdit) {
+            if (!m_runtime.canRedo())
+                discardRedoBranch(baseState());
+            emit changed();
+        }
     });
 }
 
 bool ImageEditingDocument::load(const ImageEditingSource& source) {
-    if (source.image.isNull() || !source.canvasRect.isValid() || source.resultStyle)
+    if (m_publishingImageEdit || !source.error.isEmpty() || source.image.isNull() ||
+        !source.canvasRect.isValid() || source.resultStyle)
         return false;
     QImage image = source.image.depth() < 8 ? source.image.convertToFormat(QImage::Format_ARGB32)
                                             : source.image;
@@ -130,7 +227,8 @@ bool ImageEditingDocument::load(const ImageEditingSource& source) {
     // Restore builds and validates a replacement runtime before publishing it. A second
     // runtime and deep clone would duplicate the complete document and undo history.
     const bool restored =
-        !source.canvasSession.isEmpty()   ? m_runtime.restoreDocumentSession(source.canvasSession)
+        !source.canvasSession.isEmpty()
+            ? m_runtime.restoreRenderSnapshot({source.canvasSession, source.canvasFont})
         : !source.canvasHistory.isEmpty() ? m_runtime.restoreDocumentHistory(source.canvasHistory)
                                           : m_runtime.reset();
     if (!restored)
@@ -143,167 +241,335 @@ bool ImageEditingDocument::load(const ImageEditingSource& source) {
     m_unitsPerPixel = QSizeF(source.canvasRect.width() / m_image.width(),
                              source.canvasRect.height() / m_image.height());
     m_samplingSources = exteriorSamplingSources(source.samplingSources, source.canvasRect);
-    m_crops.clear();
+    m_imageEdits.clear();
     m_serial = 0;
-    updateSources();
+    ++m_baseGeneration;
+    m_original = {m_image.cacheKey(), {}};
+    m_rasterReferences.clear();
+    m_exportCache = {};
+    m_baseSources = sourcesForImage(m_samplingSources, m_image, bounds());
+    m_runtime.setBaseImageSources(m_baseSources);
     m_runtime.seedSmartEraseSnapshot(source.smartErase);
     m_saved = checkpoint();
-    emit baseImageChanged();
-    emit changed();
+    notifyBaseImageChanged();
     return true;
 }
 
 QRectF ImageEditingDocument::bounds() const {
-    return QRectF(m_origin, QSizeF(m_image.width() * m_unitsPerPixel.width(),
-                                   m_image.height() * m_unitsPerPixel.height()));
+    return boundsForPixelSize(m_image.size());
+}
+QRectF ImageEditingDocument::boundsForPixelSize(QSize size) const {
+    return QRectF(m_origin, QSizeF(size.width() * m_unitsPerPixel.width(),
+                                   size.height() * m_unitsPerPixel.height()));
+}
+QRectF ImageEditingDocument::stripBounds(const ImageEditingStrip& strip) const {
+    const auto imageBounds = bounds();
+    if (strip.rows())
+        return {m_origin.x(), m_origin.y() + strip.start * m_unitsPerPixel.height(),
+                imageBounds.width(), strip.length() * m_unitsPerPixel.height()};
+    return {m_origin.x() + strip.start * m_unitsPerPixel.width(), m_origin.y(),
+            strip.length() * m_unitsPerPixel.width(), imageBounds.height()};
 }
 QPointF ImageEditingDocument::imagePixelAt(QPointF point) const {
     return {(point.x() - m_origin.x()) / m_unitsPerPixel.width(),
             (point.y() - m_origin.y()) / m_unitsPerPixel.height()};
 }
 
-ImageEditingDocument::Crop
-ImageEditingDocument::prepareCrop(const QImage& image, CropAxis axis, int first, int last,
-                                  const std::function<bool()>& cancelled) {
-    Crop crop;
-    crop.axis = axis;
-    crop.sourceKey = image.cacheKey();
-    crop.beforeSize = image.size();
-    const int extent = axis == CropAxis::Rows ? image.height() : image.width();
-    first = std::clamp(first, 0, extent);
-    last = std::clamp(last, 0, extent);
-    crop.start = std::min(first, last);
-    crop.length = std::abs(first - last);
-    if (image.isNull() || crop.length == 0 || crop.length >= extent || (cancelled && cancelled()))
-        return crop;
-    const bool rows = axis == CropAxis::Rows;
-    crop.result = removeStrip(image, crop, cancelled);
-    if (crop.result.isNull())
-        return crop;
-    crop.removed =
-        snowCanvasCopyImage(image, rows ? QRect(0, crop.start, image.width(), crop.length)
-                                        : QRect(crop.start, 0, crop.length, image.height()));
-    if (crop.removed.isNull() || (cancelled && cancelled())) {
-        crop.result = {};
-        crop.removed = {};
-        return crop;
+ImageEditingDocument::Edit ImageEditingDocument::editRequest(Action action, Delta delta) const {
+    Edit edit;
+    edit.action = action;
+    edit.state = baseState();
+    edit.nextState = action == Action::Commit
+                         ? m_serial + 1
+                         : m_runtime.hostHistoryState(action == Action::Redo ? 1 : -1);
+    edit.revision = m_runtime.documentRevision();
+    edit.generation = m_baseGeneration;
+    edit.sourceKey = m_image.cacheKey();
+    if (!edit.requiresRaster())
+        return edit;
+
+    edit.previousRelease = m_rasterRelease;
+    edit.sourceImage = m_image;
+    edit.samplingSources = m_samplingSources;
+    edit.delta = std::move(delta);
+    if (const auto axes = edit.axes(); !axes.isIdentity()) {
+        edit.canvasTransform = axes.anchored(bounds());
+        edit.drawing =
+            action == Action::Commit
+                ? m_runtime.requestHostOrientation(edit.nextState, axes, bounds())
+                : m_runtime.requestOrientationHistory(action == Action::Redo, edit.nextState);
     }
-    return crop;
+    return edit;
 }
 
-bool ImageEditingDocument::applyCrop(Crop crop) {
-    if (crop.result.isNull() || crop.sourceKey != m_image.cacheKey())
-        return false;
-    const auto before = baseState();
-    const auto token = ++m_serial;
-    if (!m_runtime.commitHostHistoryState(token))
-        return false;
-    m_image = std::move(crop.result);
-    m_crops.insert(token, CropEntry{before, std::move(crop)});
-    pruneCrops();
-    updateSources();
-    emit baseImageChanged();
-    emit changed();
-    return true;
+ImageEditingDocument::Edit ImageEditingDocument::stripRequest(ImageEditingStrip strip,
+                                                              QPoint sample) const {
+    auto edit = editRequest(Action::Commit, StripDelta{strip, {}, {}});
+    edit.sample = sample;
+    return edit;
 }
-bool ImageEditingDocument::crop(CropAxis axis, int first, int last) {
-    return applyCrop(prepareCrop(m_image, axis, first, last));
+
+SnowCanvasOrientation ImageEditingDocument::Edit::axes() const {
+    const auto* forward = std::get_if<SnowCanvasOrientation>(&delta);
+    if (!forward)
+        return {};
+    return action == Action::Undo ? forward->inverted() : *forward;
 }
-ImageEditingDocument::HistoryTransition ImageEditingDocument::historyTransition(bool redo) const {
-    HistoryTransition transition;
-    transition.redo = redo;
-    transition.state = baseState();
-    transition.nextState = m_runtime.hostHistoryState(redo ? 1 : -1);
-    transition.revision = m_runtime.documentRevision();
-    transition.sourceKey = m_image.cacheKey();
-    if (transition.nextState != transition.state) {
-        const auto entry = m_crops.constFind(redo ? transition.nextState : transition.state);
-        if (entry != m_crops.cend()) {
-            transition.image = m_image;
-            transition.crop = entry->crop;
+
+SnowCanvasOrientation ImageEditingDocument::transformAxes(Transform transform,
+                                                          SnowCanvasOrientation orientation) {
+    switch (transform) {
+    case Transform::RotateClockwise:
+        return SnowCanvasOrientation(1);
+    case Transform::RotateCounterclockwise:
+        return SnowCanvasOrientation(-1);
+    case Transform::FlipHorizontal:
+        return SnowCanvasOrientation(0, true);
+    case Transform::FlipVertical:
+        return SnowCanvasOrientation(2, true);
+    case Transform::Reset:
+        return orientation.inverted();
+    }
+    Q_UNREACHABLE();
+}
+
+ImageEditingDocument::Edit ImageEditingDocument::transformRequest(Transform transform) const {
+    const auto axes = transformAxes(transform, orientation());
+    if (axes.isIdentity())
+        return {};
+    return editRequest(Action::Commit, axes);
+}
+
+ImageEditingDocument::Edit ImageEditingDocument::historyTransition(bool redo) const {
+    const auto state = redo ? m_runtime.hostHistoryState(1) : baseState();
+    const auto entry = m_imageEdits.constFind(state);
+    return editRequest(redo ? Action::Redo : Action::Undo,
+                       entry == m_imageEdits.cend() ? Delta{StripDelta{}} : entry->delta);
+}
+
+qint64 ImageEditingDocument::Edit::workingBytes() const {
+    if (!requiresRaster())
+        return 0;
+    qint64 bytes = 0;
+    const auto add = [&bytes](qint64 n) {
+        bytes += std::min(n, std::numeric_limits<qint64>::max() - bytes);
+    };
+    if (const auto* change = std::get_if<StripDelta>(&delta)) {
+        add(sourceImage.sizeInBytes());
+        if (action == Action::Undo)
+            add(change->removed.sizeInBytes());
+        else if (change->strip.expands())
+            add(sourceImage.sizeInBytes());
+    } else {
+        QSet<qint64> seen;
+        const auto estimate = [&](const QImage& image) {
+            add(snowCanvasImageStorageBytes(axes().mapSize(image.size()), image.format()));
+        };
+        estimate(sourceImage);
+        for (const auto& source : samplingSources) {
+            if (!seen.contains(source.image.cacheKey())) {
+                seen.insert(source.image.cacheKey());
+                estimate(source.image);
+            }
         }
     }
-    return transition;
+    return bytes;
 }
-void ImageEditingDocument::prepareHistoryTransition(HistoryTransition& transition,
-                                                    const std::function<bool()>& cancelled) {
-    if (transition.image.isNull())
-        return;
-    transition.image = transition.redo ? removeStrip(transition.image, transition.crop, cancelled)
-                                       : joinStrip(transition.image, transition.crop, cancelled);
-}
-bool ImageEditingDocument::applyHistoryTransition(HistoryTransition transition) {
-    if (baseState() != transition.state || m_image.cacheKey() != transition.sourceKey ||
-        m_runtime.documentRevision() != transition.revision ||
-        m_runtime.hostHistoryState(transition.redo ? 1 : -1) != transition.nextState)
-        return false;
-    if (transition.state != transition.nextState && transition.image.isNull())
-        return false;
-    if (!(transition.redo ? m_runtime.redo() : m_runtime.undo()))
-        return false;
-    if (transition.state != transition.nextState) {
-        m_image = std::move(transition.image);
-        updateSources();
-        emit baseImageChanged();
+
+ImageEditingDocument::Edit
+ImageEditingDocument::prepareEdit(Edit edit, const std::function<bool()>& cancelled) {
+    if (!edit.requiresRaster())
+        return edit;
+    // A burst of clicks still needs only the source and one output allocation.
+    // The worker waits here before reserving memory for the next output.
+    if (edit.previousRelease.isValid())
+        edit.previousRelease.waitForFinished();
+    const QImage image = std::exchange(edit.sourceImage, {});
+    if (image.isNull() || image.depth() % 8 != 0 || (cancelled && cancelled()))
+        return {};
+
+    if (auto* delta = std::get_if<StripDelta>(&edit.delta)) {
+        const auto& strip = delta->strip;
+        if (edit.action == Action::Commit) {
+            if (!strip.canApply(image.size()))
+                return {};
+            if (strip.expands()) {
+                if (!image.rect().contains(edit.sample))
+                    return {};
+                const qsizetype bytes = image.depth() / 8;
+                const uchar* pixel = image.constScanLine(edit.sample.y()) + edit.sample.x() * bytes;
+                delta->sample = QByteArray(reinterpret_cast<const char*>(pixel), bytes);
+            }
+        }
+        const bool insert = strip.expands() != (edit.action == Action::Undo);
+        edit.result =
+            insert ? insertStrip(image, *delta, cancelled) : removeStrip(image, strip, cancelled);
+        if (edit.action == Action::Commit && !strip.expands()) {
+            if (edit.result.isNull() || (cancelled && cancelled()))
+                return {};
+            const QRect band = strip.rows() ? QRect(0, strip.start, image.width(), strip.length())
+                                            : QRect(strip.start, 0, strip.length(), image.height());
+            delta->removed = retainImageStitchingRaster(
+                band.size(), snowCanvasImageStorageBytes(band.size(), image.format()),
+                [&] { return snowCanvasCopyImage(image, band); });
+            if (delta->removed.isNull())
+                return {};
+        }
+    } else {
+        const auto axes = edit.axes();
+        edit.result = reorientRaster(image, axes, cancelled);
+        if (edit.result.isNull() ||
+            !reorientSamplingSources(edit.samplingSources, axes, edit.canvasTransform, cancelled) ||
+            (cancelled && cancelled()) || !edit.drawing.prepare())
+            return {};
     }
-    emit changed();
-    return true;
+    if (edit.result.isNull() || (cancelled && cancelled()))
+        return {};
+    return edit;
 }
-bool ImageEditingDocument::travel(bool redo) {
-    auto transition = historyTransition(redo);
-    prepareHistoryTransition(transition);
-    return applyHistoryTransition(std::move(transition));
+
+SnowCanvasImageEditResult ImageEditingDocument::applyEdit(Edit edit) {
+    using Result = SnowCanvasImageEditResult;
+    const bool commit = edit.action == Action::Commit;
+    const bool redo = edit.action == Action::Redo;
+    if (m_publishingImageEdit || edit.generation != m_baseGeneration ||
+        edit.sourceKey != m_image.cacheKey() || edit.state != baseState() ||
+        edit.revision != m_runtime.documentRevision() ||
+        (commit ? edit.nextState == 0 || edit.nextState != m_serial + 1
+                : edit.nextState != m_runtime.hostHistoryState(redo ? 1 : -1)))
+        return Result::Failed;
+    if (!edit.requiresRaster())
+        return (redo ? m_runtime.redo() : m_runtime.undo()) ? Result::Applied : Result::Failed;
+    if (!edit.prepared())
+        return Result::Failed;
+
+    const auto& transform = edit.canvasTransform;
+    const auto axes = edit.axes();
+    const auto scale = axes.mapSize(m_unitsPerPixel);
+    const auto previous = raster();
+    auto replaced = m_baseSources;
+    const QRectF nextBounds(m_origin, QSizeF(edit.result.width() * scale.width(),
+                                             edit.result.height() * scale.height()));
+    const auto sources = sourcesForImage(edit.samplingSources, edit.result, nextBounds);
+    const auto install = [&] {
+        if (commit) {
+            discardRedoBranch(edit.state);
+            m_serial = edit.nextState;
+            const Raster next{axes.isIdentity() ? edit.result.cacheKey() : previous.pixels,
+                              previous.orientation.then(axes)};
+            m_imageEdits.insert(m_serial, ImageEntry{next, std::move(edit.delta)});
+            ++m_rasterReferences[next.key()];
+        }
+        m_unitsPerPixel = scale;
+        m_image = std::move(edit.result);
+        m_samplingSources = std::move(edit.samplingSources);
+        m_baseSources = sources;
+        ++m_baseGeneration;
+        m_exportCache = {};
+    };
+    const QPointer<ImageEditingDocument> lifetime(this);
+    m_publishingImageEdit = true;
+    Result applied;
+    if (!axes.isIdentity()) {
+        applied = m_runtime.applyHostOrientation(edit.drawing, sources, install);
+    } else if (!commit) {
+        applied = m_runtime.travelHostStripHistory(redo, edit.nextState, sources, install)
+                      ? Result::Applied
+                      : Result::Failed;
+    } else {
+        const auto& strip = std::get<StripDelta>(edit.delta).strip;
+        const auto band = stripBounds(strip);
+        const qreal distance = strip.rows() ? band.height() : band.width();
+        const SnowCanvasImageStripEdit canvasEdit{
+            strip.rows() ? SnowCanvasImageStripEdit::Axis::Rows
+                         : SnowCanvasImageStripEdit::Axis::Columns,
+            strip.rows() ? band.top() : band.left(), strip.expands() ? distance : -distance,
+            nextBounds};
+        applied = m_runtime.commitHostStripEdit(edit.nextState, canvasEdit, sources, install);
+    }
+    if (lifetime) {
+        m_publishingImageEdit = false;
+        if (applied == Result::Applied) {
+            m_rasterRelease = releaseReplacedSources(std::move(replaced));
+            notifyBaseImageChanged(transform);
+        }
+    }
+    return applied;
 }
-void ImageEditingDocument::pruneCrops() {
-    if (m_runtime.canRedo())
-        return;
-    QSet<quint64> retained;
-    for (quint64 state = baseState(); state && m_crops.contains(state);
-         state = m_crops.value(state).before)
-        retained.insert(state);
-    // A host entry is published just before its Qt delta is installed.
-    if (baseState() && !m_crops.contains(baseState()))
-        return;
-    for (auto it = m_crops.begin(); it != m_crops.end();)
-        if (!retained.contains(it.key()))
-            it = m_crops.erase(it);
-        else
-            ++it;
+
+bool ImageEditingDocument::crop(CropAxis axis, int first, int last) {
+    const int extent = imageStripExtent(axis, m_image.size());
+    first = std::clamp(first, 0, extent);
+    last = std::clamp(last, 0, extent);
+    return applyEdit(
+               prepareEdit(stripRequest({axis, std::min(first, last), -std::abs(first - last)}))) ==
+           SnowCanvasImageEditResult::Applied;
 }
+
+void ImageEditingDocument::discardRedoBranch(quint64 state) {
+    // Tokens increase monotonically. A new edit can only discard a suffix.
+    while (!m_imageEdits.isEmpty() && m_imageEdits.lastKey() > state) {
+        auto entry = std::prev(m_imageEdits.end());
+        auto count = m_rasterReferences.find(entry->raster.key());
+        if (--count.value() == 0)
+            m_rasterReferences.erase(count);
+        m_imageEdits.erase(entry);
+    }
+}
+
 bool ImageEditingDocument::undo() {
-    return travel(false);
+    return applyEdit(prepareEdit(historyTransition(false))) == SnowCanvasImageEditResult::Applied;
 }
 bool ImageEditingDocument::redo() {
-    return travel(true);
-}
-void ImageEditingDocument::updateSources() {
-    m_exportCache = {};
-    m_runtime.setBaseImageSources(baseImageSources());
+    return applyEdit(prepareEdit(historyTransition(true))) == SnowCanvasImageEditResult::Applied;
 }
 QList<SnowCanvasBaseImageSource> ImageEditingDocument::baseImageSources() const {
-    auto sources = m_samplingSources;
-    sources.append({m_image, bounds(), {}});
-    return sources;
+    return m_baseSources;
 }
+void ImageEditingDocument::notifyBaseImageChanged(const QTransform& canvasTransform) {
+    const QPointer<ImageEditingDocument> lifetime(this);
+    emit baseImageChanged(canvasTransform);
+    if (lifetime)
+        emit changed();
+}
+QString ImageEditingDocument::Raster::key() const {
+    return QStringLiteral("%1:%2:%3")
+        .arg(pixels)
+        .arg(orientation.turns())
+        .arg(orientation.mirrored());
+}
+
+ImageEditingDocument::Raster ImageEditingDocument::raster() const {
+    const auto entry = m_imageEdits.constFind(baseState());
+    return entry == m_imageEdits.cend() ? m_original : entry->raster;
+}
+
+QString ImageEditingDocument::rasterKey() const {
+    return raster().key();
+}
+
+bool ImageEditingDocument::retainsRaster(const QString& key) const {
+    return m_rasterReferences.contains(key) || key == m_original.key();
+}
+
+bool ImageEditingDocument::isOriginalRaster() const {
+    const auto current = raster();
+    return current.pixels == m_original.pixels && current.orientation.isIdentity();
+}
+
+SnowCanvasOrientation ImageEditingDocument::orientation() const {
+    return raster().orientation;
+}
+
 QByteArray ImageEditingDocument::checkpoint() const {
-    const QByteArray bytes = m_runtime.documentCheckpoint();
-    if (bytes.isEmpty())
-        return QByteArrayLiteral("unserializable:") +
-               QByteArray::number(m_runtime.documentRevision()) + ":" +
-               QByteArray::number(baseState());
-    const auto state = baseState();
-    if (!m_checkpointContent.isEmpty() && bytes.constData() == m_checkpointContent.constData() &&
-        state == m_checkpointBaseState)
-        return m_checkpoint;
-    QCryptographicHash hash(QCryptographicHash::Sha256);
-    hash.addData(bytes);
-    hash.addData(QByteArray::number(state));
-    m_checkpoint = hash.result();
-    // Share the runtime's bounded cache; retaining the bytes also makes identity comparisons
-    // safe when a different runtime happens to have the same document revision.
-    m_checkpointContent = bytes.size() <= 16 * 1024 * 1024 ? bytes : QByteArray{};
-    m_checkpointBaseState = state;
-    return m_checkpoint;
+    auto fingerprint = m_runtime.documentFingerprint();
+    if (fingerprint.isEmpty())
+        fingerprint = QByteArrayLiteral("unserializable:") +
+                      QByteArray::number(m_runtime.documentRevision()) + ":";
+    // A reset or four turns can restore saved content at a different history position.
+    // Strips change pixel content. Orientations only permute those same pixels.
+    fingerprint.append(rasterKey().toLatin1());
+    return fingerprint;
 }
 bool ImageEditingDocument::dirty() const {
     return !m_image.isNull() && checkpoint() != m_saved;
@@ -312,9 +578,15 @@ void ImageEditingDocument::markExported(QByteArray checkpoint) {
     m_saved = std::move(checkpoint);
     emit changed();
 }
-ScreenshotExportSource ImageEditingDocument::exportSource(QString* error) const {
+void ImageEditingDocument::releaseDerivedCaches() {
+    // Submitted exports own their snapshots independently.
+    m_exportCache = {};
+    m_runtime.clearRenderState(SnowCanvasRenderCacheScope::Runtime);
+}
+
+ScreenshotExportSource ImageEditingDocument::exportSource(ImageEditingError* error) const {
     if (error)
-        error->clear();
+        *error = {};
     if (m_image.isNull())
         return {};
     if (!m_runtime.hasDocumentContent()) {
@@ -324,7 +596,8 @@ ScreenshotExportSource ImageEditingDocument::exportSource(QString* error) const 
     const auto content = checkpoint();
     const auto smartEraseKey = m_runtime.smartEraseSnapshot().cacheKey();
     if (m_exportCache.source.isValid() && m_exportCache.checkpoint == content &&
-        m_exportCache.smartEraseKey == smartEraseKey)
+        m_exportCache.smartEraseKey == smartEraseKey &&
+        m_exportCache.canvasFont == m_runtime.renderFont())
         return m_exportCache.source;
     m_exportCache = {};
     const auto source = snapshot();
@@ -338,7 +611,7 @@ ScreenshotExportSource ImageEditingDocument::exportSource(QString* error) const 
     // Retain one result only, and avoid keeping an additional tall-image raster between actions.
     constexpr qint64 maximumRetainedBytes = 64 * 1024 * 1024;
     if (qint64(m_image.width()) * m_image.height() <= maximumRetainedBytes / 4)
-        m_exportCache = {content, smartEraseKey, output};
+        m_exportCache = {content, smartEraseKey, source.canvasFont, output};
     return output;
 }
 
@@ -347,10 +620,11 @@ ImageEditingSource ImageEditingDocument::snapshot() const {
     result.image = m_image;
     result.originalFileName = m_originalFileName;
     result.canvasRect = bounds();
-    result.canvasSession = m_runtime.serializeDocumentSnapshot();
+    auto snapshot = m_runtime.captureRenderSnapshot();
+    result.canvasSession = std::move(snapshot.document);
+    result.canvasFont = std::move(snapshot.baseFont);
     if (result.canvasSession.isEmpty())
-        result.error = QCoreApplication::translate(
-            "ImageEditingWindow", "The editing content could not be prepared for export");
+        result.error = ImageEditingError::ExportPreparationFailed;
     result.smartErase = m_runtime.smartEraseSnapshot();
     result.samplingSources = baseImageSources();
     return result;

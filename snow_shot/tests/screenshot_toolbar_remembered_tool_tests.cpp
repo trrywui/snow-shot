@@ -4,6 +4,7 @@
 #include "../src/platform/windows/captureexclusioncomposition.h"
 #include "snow_shot/platform/windowcaptureexclusion.h"
 #endif
+#include "snow_shot/presentation/screenshotcanvastools.h"
 #include "snow_shot/presentation/screenshotcapturestate.h"
 #include "snow_shot/presentation/screenshotdisplaysession.h"
 #include "snow_shot/presentation/screenshotgeometry.h"
@@ -22,7 +23,7 @@
 
 #include <QApplication>
 #include "widgets/radio_button_group.h"
-#include "widgets/modal.h"
+#include "widgets/checkbox.h"
 #include "widgets/button.h"
 #include <QAbstractButton>
 #include <QEvent>
@@ -49,10 +50,15 @@ void require(bool condition, const char* message) {
 
 class RecordingToolbarCommands : public ScreenshotToolbarCommandSink {
   public:
+    ScreenshotToolbarWindow* toolbar = nullptr;
     void setMoveTool() override {
         ++moveToolCount;
+        if (toolbar)
+            toolbar->setActiveTool(ScreenshotToolPalette::Tool::Move);
     }
     void setCanvasTool(SnowCanvasTool tool) override {
+        if (toolbar)
+            toolbar->setActiveTool(*snow_shot::presentation::paletteToolForCanvasTool(tool));
         switch (tool) {
         case SnowCanvasTool::Select:
             ++selectToolCount;
@@ -69,6 +75,9 @@ class RecordingToolbarCommands : public ScreenshotToolbarCommandSink {
         case SnowCanvasTool::RectangleEraser:
             ++rectangleEraserCount;
             break;
+        case SnowCanvasTool::SmartEraser:
+            ++smartEraserCount;
+            break;
         case SnowCanvasTool::BrushEraser:
             ++brushEraserCount;
             break;
@@ -80,12 +89,14 @@ class RecordingToolbarCommands : public ScreenshotToolbarCommandSink {
     void previewWatermarkFromToolbar(const SnowCanvasWatermarkConfig&) override {}
     void setFilterStyleFromToolbar(const SnowCanvasFilterStyle&, quint32) override {}
     void setOcrTool() override {}
-    void startScrollingScreenshot() override {}
+    void startScrollingScreenshot() override {
+        ++scrollingRequests;
+    }
     void splitScrollingScreenshot() override {
         ++scrollingImageSplits;
     }
-    void editScrollingScreenshot() override {
-        ++scrollingImageEdits;
+    void openSelectionInImageEditor() override {
+        ++imageEdits;
     }
     void pinSelectionToScreen() override {}
     void cancelCapture() override {}
@@ -108,9 +119,14 @@ class RecordingToolbarCommands : public ScreenshotToolbarCommandSink {
         interval = milliseconds;
         ++intervalChanges;
     }
+    void setScrollingScreenshotAutoScrollReversed(bool reversed) override {
+        directionChanges.append(reversed);
+    }
+    QList<bool> directionChanges;
     int interval = 0;
+    int scrollingRequests = 0;
     int scrollingImageSplits = 0;
-    int scrollingImageEdits = 0;
+    int imageEdits = 0;
     int intervalChanges = 0;
     int moveToolCount = 0;
     int selectToolCount = 0;
@@ -119,6 +135,7 @@ class RecordingToolbarCommands : public ScreenshotToolbarCommandSink {
     int elementEraserCount = 0;
     int rectangleEraserCount = 0;
     int brushEraserCount = 0;
+    int smartEraserCount = 0;
     int recaptureCount = 0;
 };
 
@@ -285,6 +302,7 @@ void selectionToolbarStateSurvivesEvictedMoveControls() {
         }
     } commands;
     ScreenshotToolbarWindow window(commands);
+    commands.toolbar = &window;
     auto* palette = window.palette();
     const auto moveControls = [&] {
         return palette->findChild<QWidget*>(QStringLiteral("screenshotMoveActionControls"));
@@ -344,10 +362,37 @@ void selectionToolbarStateSurvivesEvictedMoveControls() {
             "the rebuilt visibility button must save and dispatch exactly one new action");
 }
 
+void toolRequestsWaitForHostSelection() {
+    using Tool = ScreenshotToolPalette::Tool;
+    RecordingToolbarCommands commands;
+    ScreenshotToolbarWindow window(commands);
+    auto* palette = window.palette();
+    const storage::ScreenshotToolbarSettings settings;
+    const auto remembered = settings.lastDrawingTool();
+    int contentChanges = 0;
+    QObject::connect(palette, &ScreenshotToolPalette::visibleContentChanged,
+                     [&] { ++contentChanges; });
+
+    require(palette->activateToolShortcut(Tool::Shape) && commands.shapeToolCount == 1 &&
+                palette->activeTool() == Tool::Move && contentChanges == 0 &&
+                settings.lastDrawingTool() == remembered,
+            "an unconfirmed drawing request must leave the current toolbar intact");
+    window.setActiveTool(Tool::Shape);
+    const auto changes = contentChanges;
+    require(palette->activateToolShortcut(Tool::Shape) && commands.moveToolCount == 1 &&
+                palette->activeTool() == Tool::Shape && contentChanges == changes,
+            "a toggle must wait for confirmation before switching to Move");
+    require(palette->activateToolShortcut(Tool::ScrollingScreenshot) &&
+                commands.scrollingRequests == 1 && palette->activeTool() == Tool::Shape &&
+                contentChanges == changes,
+            "an unconfirmed scrolling request must preserve the drawing toolbar");
+}
+
 void repeatedToolsReachMoveCommand() {
     using Tool = ScreenshotToolPalette::Tool;
     RecordingToolbarCommands commands;
     ScreenshotToolbarWindow window(commands);
+    commands.toolbar = &window;
     auto* palette = window.palette();
     for (const Tool tool : {Tool::Select, Tool::Shape, Tool::Ocr, Tool::Move}) {
         palette->setActiveTool(tool);
@@ -369,22 +414,39 @@ void eraserSubtoolsReachToolbarCommands() {
     require(settings.setLastEraserTool(QStringLiteral("eraser")), "seed element eraser command");
     RecordingToolbarCommands commands;
     ScreenshotToolbarWindow window(commands);
+    commands.toolbar = &window;
     auto* palette = window.palette();
     require(window.activateDrawingShortcut(QStringLiteral("eraser")) &&
                 commands.elementEraserCount == 1 && palette->activeTool() == Tool::Eraser,
             "generic eraser shortcut reaches the existing command");
-    const auto switchMode = [&](Tool tool) {
+    const auto eraserGroup = [&] {
         auto* selector =
             palette->findChild<QWidget*>(QStringLiteral("screenshotEraserModeSelector"));
         auto* group = selector != nullptr
                           ? selector->findChild<adqt::widgets::AdRadioButtonGroup*>()
                           : nullptr;
-        require(group && group->button(static_cast<int>(tool)),
-                "eraser selector exposes requested command");
+        require(group, "eraser selector exposes a radio group");
+        return group;
+    };
+    const auto switchMode = [&](Tool tool) {
+        auto* group = eraserGroup();
+        require(group->button(static_cast<int>(tool)), "eraser selector exposes requested command");
         group->button(static_cast<int>(tool))->click();
     };
+    commands.toolbar = nullptr;
+    switchMode(Tool::SmartEraser);
+    require(commands.smartEraserCount == 1 && palette->activeTool() == Tool::Eraser &&
+                eraserGroup()->checkedId() == static_cast<int>(Tool::Eraser) &&
+                settings.lastEraserTool() == QStringLiteral("eraser"),
+            "a rejected Smart erase request preserves the checked and remembered mode");
     switchMode(Tool::RectangleEraser);
-    require(commands.rectangleEraserCount == 1 && palette->activeTool() == Tool::RectangleEraser,
+    require(commands.rectangleEraserCount == 1 && palette->activeTool() == Tool::Eraser &&
+                eraserGroup()->checkedId() == static_cast<int>(Tool::Eraser) &&
+                settings.lastEraserTool() == QStringLiteral("eraser"),
+            "an unconfirmed eraser request must keep the selected and remembered modes");
+    commands.toolbar = &window;
+    switchMode(Tool::RectangleEraser);
+    require(commands.rectangleEraserCount == 2 && palette->activeTool() == Tool::RectangleEraser,
             "rectangle selector reaches its distinct command exactly once");
     switchMode(Tool::BrushEraser);
     require(commands.brushEraserCount == 1 && palette->activeTool() == Tool::BrushEraser,
@@ -393,11 +455,22 @@ void eraserSubtoolsReachToolbarCommands() {
     require(window.activateDrawingShortcut(QStringLiteral("eraser")) &&
                 commands.brushEraserCount == 2 && palette->activeTool() == Tool::BrushEraser,
             "a new capture restores the remembered brush command");
+    switchMode(Tool::SmartEraser);
+    require(commands.smartEraserCount == 2 && palette->activeTool() == Tool::SmartEraser,
+            "a confirmed Smart erase request activates once");
+    window.resetForNewCapture();
+    require(window.activateDrawingShortcut(QStringLiteral("eraser")) &&
+                commands.smartEraserCount == 3 && palette->activeTool() == Tool::SmartEraser,
+            "a new capture restores Smart erase");
 }
 
 void scrollingIntervalRestoresAndReachesCommands() {
     const storage::ScreenshotSettings settings;
-    require(settings.setScrollingAutoScrollIntervalMs(350), "save initial interval");
+    require(settings.setScrollingAutoScrollIntervalMs(350) &&
+                settings.setCaptureUiInScrollingScreenshot(false) &&
+                storage::ScreenshotShortcutSettings().setShortcuts(QStringLiteral("image_editing"),
+                                                                   {QStringLiteral("F9")}),
+            "save initial scrolling settings");
     RecordingToolbarCommands commands;
     {
         ScreenshotToolbarWindow window(commands);
@@ -412,9 +485,12 @@ void scrollingIntervalRestoresAndReachesCommands() {
         window.resetForNewCapture();
         require(palette->scrollingAutoScrollIntervalMs() == 470,
                 "new captures must retain the selected interval");
-        QWidget owner;
-        window.setTransientOwnerWindow(&owner);
         palette->setScrollingScreenshotMode(true);
+        emit palette->scrollingAutoScrollReversedChanged(true);
+        emit palette->scrollingAutoScrollReversedChanged(false);
+        require(commands.directionChanges == QList<bool>{true, false} &&
+                    commands.intervalChanges == 1,
+                "reverse direction changes must reach capture once without editing the interval");
         auto* splitButton = palette->findChild<QAbstractButton*>(
             QStringLiteral("screenshotScrollingImageSplittingButton"));
         require(splitButton != nullptr, "scrolling toolbar must expose Image Splitting");
@@ -423,20 +499,32 @@ void scrollingIntervalRestoresAndReachesCommands() {
                 "Image Splitting must reach the capture command exactly once");
         auto* editingButton = palette->findChild<QAbstractButton*>(
             QStringLiteral("screenshotScrollingImageEditingButton"));
-        require(editingButton != nullptr, "scrolling toolbar must expose Image Editing");
+        auto* mainEdit =
+            palette->findChild<QAbstractButton*>(QStringLiteral("screenshotImageEditingButton"));
+        require(editingButton && mainEdit && editingButton->toolTip() == mainEdit->toolTip() &&
+                    editingButton->toolTip().contains(QStringLiteral("F9")),
+                "both Image editing buttons show the configured screenshot shortcut");
+        palette->setImageAvailability(ScreenshotImageAvailability::Preparing);
+        require(!editingButton->isEnabled() && !mainEdit->isEnabled() && !splitButton->isEnabled(),
+                "image tools wait for the scrolling result");
+        palette->setImageAvailability(ScreenshotImageAvailability::Interactive);
         editingButton->click();
-        require(commands.scrollingImageEdits == 1,
-                "Image Editing must reach the capture command exactly once");
-        auto* settingsButton = palette->findChild<QAbstractButton*>(
-            QStringLiteral("screenshotScrollingSettingsButton"));
-        require(settingsButton != nullptr, "scrolling toolbar must expose settings");
-        settingsButton->click();
-        auto* modal = palette->findChild<adqt::widgets::AdModal*>(
-            QStringLiteral("screenshotScrollingSettingsModal"));
-        require(modal && modal->ownerWindow() == &owner,
-                "scrolling settings must use the toolbar's overlay owner for popup alignment");
-        window.setTransientOwnerWindow(nullptr);
-        require(!modal->isOpen(), "detaching the overlay must dismiss scrolling settings");
+        require(commands.imageEdits == 1,
+                "scrolling Image editing must invoke the main editor command exactly once");
+        auto* checkbox = palette->findChild<adqt::widgets::AdCheckbox*>(
+            QStringLiteral("screenshotScrollingCaptureInterface"));
+        require(checkbox && !checkbox->isChecked(), "the checkbox must restore the saved value");
+        checkbox->click();
+        require(settings.captureUiInScrollingScreenshot(), "the checkbox must save on click");
+        require(settings.setCaptureUiInScrollingScreenshot(false) && !checkbox->isChecked(),
+                "a change from app settings must update the existing checkbox");
+
+        auto& configuration = storage::ApplicationStorage::instance().configuration();
+        configuration.suspendWrites(true);
+        checkbox->click();
+        require(!checkbox->isChecked() && !settings.captureUiInScrollingScreenshot(),
+                "a rejected write must restore the checkbox to the saved value");
+        configuration.suspendWrites(false);
     }
     ScreenshotToolbarWindow restored(commands);
     require(restored.palette()->scrollingAutoScrollIntervalMs() == 470,
@@ -459,6 +547,7 @@ void rememberedDrawingToolRestoresOncePerCapture() {
 
     RecordingToolbarCommands commands;
     ScreenshotToolbarWindow window(commands);
+    commands.toolbar = &window;
     window.resetForNewCapture();
     require(window.palette() != nullptr && window.palette()->activeTool() == Tool::Move,
             "a new capture must reset the toolbar to the move tool");
@@ -580,21 +669,23 @@ void selectionShortcutsReachToolbarCommands(bool hiddenTools = false, bool captu
                 if (tool == SnowCanvasTool::Shape) {
                     checkCommitted();
                     interaction.setCanvasTool(ScreenshotActiveTool::Shape);
-                } else {
-                    RecordingToolbarCommands::setCanvasTool(tool);
                 }
+                RecordingToolbarCommands::setCanvasTool(tool);
             }
             void setOcrTool() override {
                 checkCommitted();
                 interaction.setOcrTool();
+                toolbar->setActiveTool(Tool::Ocr);
             }
             void setTableTool() override {
                 checkCommitted();
                 interaction.setTableTool();
+                toolbar->setActiveTool(Tool::Table);
             }
             void setQrTool() override {
                 checkCommitted();
                 interaction.setQrTool();
+                toolbar->setActiveTool(Tool::Qr);
             }
             void copySelectionToClipboard() override {
                 checkCommitted();
@@ -608,6 +699,7 @@ void selectionShortcutsReachToolbarCommands(bool hiddenTools = false, bool captu
         require(toolbarSettings.setLastDrawingTool(QStringLiteral("shape")),
                 "seed remembered shape for every command");
         ScreenshotToolbarWindow window(commands);
+        commands.toolbar = &window;
         window.resetForNewCapture();
         int presentations = 0;
         int confirmations = 0;
@@ -742,6 +834,7 @@ void selectionShortcutsReachToolbarCommands(bool hiddenTools = false, bool captu
 void speechBubbleReachesScreenshotCommands() {
     RecordingToolbarCommands commands;
     ScreenshotToolbarWindow window(commands);
+    commands.toolbar = &window;
     auto* palette = window.palette();
     require(palette != nullptr &&
                 palette->activateDrawingShortcut(QStringLiteral("speech_bubble")) &&
@@ -862,6 +955,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (application.arguments().contains(QStringLiteral("--edit-selection-toolbar-only"))) {
+        toolRequestsWaitForHostSelection();
         repeatedToolsReachMoveCommand();
         editSelectionToolbarFollowsSetting();
         moveOptionsCapabilityIsIndependentOfVisibility();
@@ -884,6 +978,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     eraserSubtoolsReachToolbarCommands();
+    toolRequestsWaitForHostSelection();
     repeatedToolsReachMoveCommand();
     editSelectionToolbarFollowsSetting();
     moveOptionsCapabilityIsIndependentOfVisibility();

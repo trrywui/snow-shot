@@ -31,7 +31,7 @@ class MacOSOcrAssets(unittest.TestCase):
             path = self.model / name
             path.write_bytes(name.encode())
             files.append(dict(ocr.descriptor(path), url=f'https://example.invalid/{name}'))
-        self.source = dict(runtime=dict(version='1.2.0'), models=[dict(type='small', id='small-id', files=files)])
+        self.source = dict(runtime=dict(version='1.1.0'), models=[dict(type='small', id='small-id', files=files)])
         ocr.atomic_json(self.model / '.complete.json', dict(schema=1, component='small-id'))
         paragraph = self.runtime / 'assets/ocr/models/paragraph-id'
         paragraph.mkdir()
@@ -39,6 +39,7 @@ class MacOSOcrAssets(unittest.TestCase):
         self.source['paragraph_model'] = dict(id='paragraph-id', files=[
             dict(ocr.descriptor(paragraph / 'line2para_1_2-epoch12-signed-1.625.onnx'), url='https://example.invalid/paragraph')])
         ocr.atomic_json(paragraph / '.complete.json', dict(schema=1, component='paragraph-id'))
+        patch.object(ocr, 'worker_version', return_value='1.2.0').start()
         self.run = patch.object(ocr, 'run', return_value='snow-ocr-process 1.2.0 macos-aarch64 protocol 8').start()
         self.addCleanup(patch.stopall)
         original_fetch = ocr.fetch
@@ -334,7 +335,7 @@ class MacOSOcrAssets(unittest.TestCase):
         arguments = ('--worker', self.runtime / 'snow-ocr-process',
                      '--cache', cached.parent)
         self.command('stage', *arguments, '--runtime-only')
-        with patch.object(ocr.urllib.request, 'urlopen', side_effect=AssertionError('network')):
+        with patch.object(ocr.subprocess, 'run', side_effect=AssertionError('network')):
             self.command('stage', *arguments)
         ocr.verify_assets(self.source, self.runtime)
         for item in self.source['models'][0]['files']:
@@ -481,31 +482,49 @@ class MacOSOcrAssets(unittest.TestCase):
         cached.mkdir(parents=True)
         for item in self.source['models'][0]['files']:
             ocr.copy_changed(self.model / item['name'], cached / item['name'])
-        with patch.object(ocr.urllib.request, 'urlopen', side_effect=AssertionError('network')):
+        with patch.object(ocr.subprocess, 'run', side_effect=AssertionError('network')):
             ocr.stage_models(self.source, self.root / 'cache', self.root / 'staged')
         for item in self.source['models'][0]['files']:
             self.assertTrue(ocr.valid(self.root / 'staged/small-id' / item['name'], item))
 
+    def test_fetch_uses_system_curl_with_https_only_redirects(self):
+        item = self.source['models'][0]['files'][0]
+        destination = self.root / 'downloads/model'
+
+        def download(command, *, stdout, check):
+            self.assertTrue(check)
+            self.assertEqual(command[:2], ['/usr/bin/curl', '--disable'])
+            self.assertIn('--fail', command)
+            self.assertIn('--location', command)
+            for flag in ('--proto', '--proto-redir'):
+                self.assertEqual(command[command.index(flag) + 1], '=https')
+            self.assertEqual(command[-1], item['url'])
+            stdout.write((self.model / item['name']).read_bytes())
+            self.assertFalse(destination.exists())
+
+        with patch.object(ocr.subprocess, 'run', side_effect=download):
+            ocr.fetch(item, destination)
+        self.assertTrue(ocr.valid(destination, item))
+        self.assertEqual(list(destination.parent.iterdir()), [destination])
+
     def test_failed_or_corrupt_download_never_promotes(self):
         item = self.source['models'][0]['files'][0]
         destination = self.root / 'downloads/model'
-        with patch.object(ocr.urllib.request, 'urlopen', side_effect=OSError('interrupted')):
-            with self.assertRaises(OSError):
+
+        def interrupted(command, *, stdout, check):
+            stdout.write(b'partial')
+            raise subprocess.CalledProcessError(18, command)
+
+        with patch.object(ocr.subprocess, 'run', side_effect=interrupted):
+            with self.assertRaises(subprocess.CalledProcessError):
                 ocr.fetch(item, destination)
         self.assertFalse(destination.exists())
         self.assertEqual(list(destination.parent.iterdir()), [])
-        class Response:
-            url = item['url']
-            def __enter__(self):
-                return self
-            def __exit__(self, *args):
-                pass
-            def read(self, size):
-                if getattr(self, 'sent', False):
-                    return b''
-                self.sent = True
-                return b'wrong bytes'
-        with patch.object(ocr.urllib.request, 'urlopen', return_value=Response()):
+
+        def corrupt(command, *, stdout, check):
+            stdout.write(b'x' * item['size'])
+
+        with patch.object(ocr.subprocess, 'run', side_effect=corrupt):
             with self.assertRaisesRegex(ValueError, 'integrity'):
                 ocr.fetch(item, destination)
         self.assertEqual(list(destination.parent.iterdir()), [])

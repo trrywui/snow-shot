@@ -22,6 +22,14 @@ pub enum CaptureWorkload {
 
 pub(crate) type CaptureMode = CaptureWorkload;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotOperation {
+    Prepare,
+    Frame,
+    Region,
+    DesktopRegion,
+}
+
 /// WGC surface update strategy.
 ///
 /// WGC's `ReportOnly` mode supplies complete surfaces and therefore permits
@@ -161,10 +169,53 @@ impl Default for CaptureSampleMetadata {
     }
 }
 
+/// A first picture is still fallible until the consumer publishes it. Keep
+/// that one-use permission out of cloneable frame metadata and recycled pixels.
+#[must_use]
+pub(crate) struct PendingFrame {
+    pub frame: Frame,
+    #[cfg(windows)]
+    pub startup: Option<crate::first_frame::FirstFrameDeadline>,
+    #[cfg(target_os = "macos")]
+    pub startup: Option<snow_macos::startup::CaptureStartup>,
+}
+
+impl From<Frame> for PendingFrame {
+    fn from(frame: Frame) -> Self {
+        Self {
+            frame,
+            #[cfg(any(windows, target_os = "macos"))]
+            startup: None,
+        }
+    }
+}
+
+impl PendingFrame {
+    pub fn publish<T>(self, publish: impl FnOnce(Frame) -> T) -> CaptureResult<T> {
+        #[cfg(windows)]
+        if let Some(deadline) = self.startup {
+            return deadline.publish(|| publish(self.frame));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(startup) = self.startup {
+            return startup
+                .commit(|| publish(self.frame))
+                .map_err(crate::platform::macos::map_error);
+        }
+        Ok(publish(self.frame))
+    }
+
+    pub fn into_frame(self) -> CaptureResult<Frame> {
+        self.publish(std::convert::identity)
+    }
+}
+
 pub(crate) trait MonitorCapturer: Send {
-    /// Persistent native windows may retain verified geometry while desktop
-    /// discovery omits them (for example during minimization). The default
-    /// keeps ordinary snapshot and recording inspection policies unchanged.
+    #[cfg(windows)]
+    fn set_acquisition(&mut self, _acquisition: crate::first_frame::Acquisition) {}
+
+    /// Geometry already resolved by a continuous producer for stream preparation.
+    /// Only persistent windows also use it for explicit inspection during minimization.
     fn retained_target_info(&self) -> Option<crate::CaptureTargetInfo> {
         None
     }
@@ -217,6 +268,11 @@ pub(crate) trait MonitorCapturer: Send {
     }
 
     fn capture(&mut self, reuse: Option<Frame>) -> CaptureResult<Frame>;
+
+    /// Native streams can defer committing the first picture until delivery.
+    fn capture_pending(&mut self, reuse: Option<Frame>) -> CaptureResult<PendingFrame> {
+        self.capture(reuse).map(PendingFrame::from)
+    }
 
     /// Capture a frame with an explicit hint about whether `reuse`
     /// contains the previous output from this same capture target.
@@ -317,6 +373,21 @@ pub(crate) trait MonitorCapturer: Send {
     /// idle. This method is idempotent.
     fn release_capture_access(&mut self) {}
 
+    /// Close all source access now, allowing only passive handles to be
+    /// destroyed after the frame has been sent to the caller.
+    #[cfg(windows)]
+    fn close_snapshot(&mut self) -> crate::capture_session::SnapshotCleanup {
+        self.release_capture_access();
+        Default::default()
+    }
+
+    /// Close capture access and keep only preparation safe for the next snapshot.
+    /// Returning None leaves cleanup and preparation to the session.
+    #[cfg(windows)]
+    fn park_after_snapshot(&mut self) -> Option<crate::capture_session::SnapshotCleanup> {
+        None
+    }
+
     /// Whether this capturer currently owns active OS capture access.
     fn capture_access_active(&self) -> bool {
         false
@@ -324,6 +395,11 @@ pub(crate) trait MonitorCapturer: Send {
 }
 
 pub(crate) trait CaptureBackend: Send + Sync {
+    #[cfg(windows)]
+    fn fixed_snapshot_backend(&self) -> Option<CaptureBackendKind> {
+        None
+    }
+
     /// Native target composition bypasses the legacy physical-pixel region planner.
     fn create_target_capturer(
         &self,

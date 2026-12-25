@@ -14,6 +14,7 @@ pub mod compositor;
 pub mod desktop;
 pub mod microphone;
 pub mod run_loop;
+pub mod startup;
 pub mod time;
 pub mod webcam;
 

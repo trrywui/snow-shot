@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <shobjidl.h>
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -23,17 +24,14 @@ using PreferenceReader = packaged_context_menu::Preference (*)();
 [[nodiscard]] bool
 isSupportedPath(std::wstring_view path,
                 ShellContextMenuMode mode = ShellContextMenuMode::ImageAndDocumentFiles) noexcept;
-[[nodiscard]] HRESULT createEditCommand(HMODULE module, ProcessLauncher launcher,
-                                        IExplorerCommand** command,
-                                        PreferenceReader preferenceReader = nullptr,
-                                        ShellAction action = ShellAction::Pin,
-                                        char edition = 'A') noexcept;
-[[nodiscard]] HRESULT serveExplorerCommand(REFCLSID registration, ShellAction action, bool mini);
+[[nodiscard]] HRESULT
+createEditCommand(HMODULE module, ProcessLauncher launcher, IExplorerCommand** command,
+                  PreferenceReader preferenceReader = nullptr,
+                  std::optional<ShellAction> action = ShellAction::Pin) noexcept;
 
 } // namespace snow_shot::platform::windows::explorer
 
 extern "C" HRESULT __stdcall DllGetClassObject(REFCLSID clsid, REFIID iid, void** object);
 extern "C" HRESULT __stdcall DllCanUnloadNow();
-extern "C" HRESULT __stdcall SnowShotRunExplorerCommandServer(ULONG index, BOOL mini);
 
 #endif

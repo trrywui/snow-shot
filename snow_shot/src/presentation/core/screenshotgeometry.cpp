@@ -5,8 +5,10 @@
 
 #include <QGuiApplication>
 #include <QScreen>
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
 #include <QtGui/qscreen_platform.h>
+#endif
+#ifdef Q_OS_MACOS
 #import <AppKit/AppKit.h>
 #endif
 #include <QtGlobal>
@@ -357,10 +359,8 @@ void rebuildDisplayGeometry(ScreenshotDisplaySession& displaySession, QPoint& ca
 #ifdef Q_OS_MACOS
             display.screen = nullptr;
             for (QScreen* screen : QGuiApplication::screens()) {
-                auto* native = screen->nativeInterface<QNativeInterface::QCocoaScreen>();
-                if (native &&
-                    [[[native->nativeScreen() deviceDescription] objectForKey:@"NSScreenNumber"]
-                        unsignedIntValue] == display.nativeDisplayId) {
+                if (display.nativeDisplayId && ScreenshotGeometryMapper::nativeDisplayIdForScreen(
+                                                   *screen) == display.nativeDisplayId) {
                     display.screen = screen;
                     break;
                 }
@@ -875,10 +875,8 @@ CapturedDisplayModel ScreenshotGeometryMapper::preCaptureDisplayModel(QScreen& s
 #ifdef Q_OS_MACOS
     // Selection can finish before image acquisition. Use the same display identity
     // and point-based canvas as the captured frame from the start of the session.
-    auto* native = screen.nativeInterface<QNativeInterface::QCocoaScreen>();
-    if (native) {
-        display.nativeDisplayId = [[[native->nativeScreen() deviceDescription]
-            objectForKey:@"NSScreenNumber"] unsignedIntValue];
+    display.nativeDisplayId = static_cast<quint32>(nativeDisplayIdForScreen(screen));
+    if (display.nativeDisplayId) {
         display.stableId = QStringLiteral("display:%1").arg(display.nativeDisplayId);
         display.capturedLogicalRect = display.logicalRect;
         display.backingScale = screen.devicePixelRatio();
@@ -887,6 +885,20 @@ CapturedDisplayModel ScreenshotGeometryMapper::preCaptureDisplayModel(QScreen& s
     }
 #endif
     return display;
+}
+
+quint64 ScreenshotGeometryMapper::nativeDisplayIdForScreen(const QScreen& screen) {
+#ifdef Q_OS_MACOS
+    if (auto* native = screen.nativeInterface<QNativeInterface::QCocoaScreen>())
+        return [[[native->nativeScreen() deviceDescription] objectForKey:@"NSScreenNumber"]
+            unsignedIntValue];
+#elif defined(Q_OS_WIN)
+    if (auto* native = screen.nativeInterface<QNativeInterface::QWindowsScreen>())
+        return reinterpret_cast<quintptr>(native->handle());
+#else
+    Q_UNUSED(screen);
+#endif
+    return 0;
 }
 
 QRect ScreenshotGeometryMapper::physicalRectForScreen(const QScreen& screen) {
@@ -1133,13 +1145,19 @@ QPoint ScreenshotGeometryMapper::selectionToolbarContentPosition(const QRectF& s
             return candidate;
         }
     }
-    return clampContentPositionToRect(topLeft, content, bounds);
+    const QPoint fallbackPosition = clampContentPositionToRect(topLeft, content, bounds);
+    if (content.isEmpty() || !bounds.isValid()) {
+        return fallbackPosition;
+    }
+    return QPoint(std::max(fallbackPosition.x(), bounds.left() + effectiveGap),
+                  std::max(fallbackPosition.y(), bounds.top() + effectiveGap));
 }
 
 ScreenshotAnchoredToolbarPlacement ScreenshotGeometryMapper::anchoredToolbarPlacement(
     const QPoint& bottomRightAnchor, const QPoint& topRightAnchor,
     const ScreenshotToolbarPlacementGeometry& bottomPlacement,
-    const ScreenshotToolbarPlacementGeometry& topPlacement, const QRect& bounds, int gap) {
+    const ScreenshotToolbarPlacementGeometry& topPlacement, const QRect& bounds, int gap,
+    int fallbackRightAndBottomMargin) {
     const bool bottomMainValid = !bottomPlacement.mainToolbarContentRect.isEmpty();
     const bool topMainValid = !topPlacement.mainToolbarContentRect.isEmpty();
     if (!bottomMainValid && !topMainValid) {
@@ -1209,10 +1227,16 @@ ScreenshotAnchoredToolbarPlacement ScreenshotGeometryMapper::anchoredToolbarPlac
     const QRect& selectedOccupied = useTopRightPlacement ? topOccupied : bottomOccupied;
     const QPoint& selectedPosition = useTopRightPlacement ? topPosition : bottomPosition;
 
-    return ScreenshotAnchoredToolbarPlacement{
-        clampContentPositionToRect(selectedPosition, selectedOccupied, bounds),
-        useTopRightPlacement,
-    };
+    QPoint fallbackPosition =
+        clampContentPositionToRect(selectedPosition, selectedOccupied, bounds);
+    if (fallbackRightAndBottomMargin > 0 && bounds.isValid()) {
+        const QPoint maxPosition =
+            bounds.bottomRight() - selectedOccupied.bottomRight() -
+            QPoint(fallbackRightAndBottomMargin, fallbackRightAndBottomMargin);
+        fallbackPosition.setX(std::min(fallbackPosition.x(), maxPosition.x()));
+        fallbackPosition.setY(std::min(fallbackPosition.y(), maxPosition.y()));
+    }
+    return ScreenshotAnchoredToolbarPlacement{fallbackPosition, useTopRightPlacement};
 }
 
 QPointF ScreenshotGeometryMapper::logicalDragPositionForPhysicalPoint(
@@ -1244,7 +1268,7 @@ ScreenshotGeometryMapper::pinnedImageGeometry(const QRect& nativeWindowGeometry,
 
 ScreenshotPinnedImagePlacement ScreenshotGeometryMapper::pinnedImagePlacement(
     const ScreenshotDisplaySession& displaySession, const QRect& canvasSelection,
-    const QSize& imagePixelSize, int shadowPadding) const {
+    const QSize& imagePixelSize, QPoint contentOffset) const {
     ScreenshotPinnedImagePlacement placement;
     if (canvasSelection.width() < 1 || canvasSelection.height() < 1 || imagePixelSize.isEmpty()) {
         return placement;
@@ -1261,9 +1285,13 @@ ScreenshotPinnedImagePlacement ScreenshotGeometryMapper::pinnedImagePlacement(
         return placement;
     }
 
-    const QPoint nativeContentTopLeft = canvasSelection.topLeft() + m_canvasOrigin;
-    const QRect nativeGeometry(nativeContentTopLeft - QPoint(shadowPadding, shadowPadding),
-                               imagePixelSize);
+    const qint64 left = qint64(canvasSelection.x()) + m_canvasOrigin.x() - contentOffset.x();
+    const qint64 top = qint64(canvasSelection.y()) + m_canvasOrigin.y() - contentOffset.y();
+    if (left < std::numeric_limits<int>::min() || top < std::numeric_limits<int>::min() ||
+        left + imagePixelSize.width() > std::numeric_limits<int>::max() ||
+        top + imagePixelSize.height() > std::numeric_limits<int>::max())
+        return placement;
+    const QRect nativeGeometry(QPoint(int(left), int(top)), imagePixelSize);
 
     const CapturedDisplayModel* placementDisplay =
         anchorDisplay->canvasUsesPoints

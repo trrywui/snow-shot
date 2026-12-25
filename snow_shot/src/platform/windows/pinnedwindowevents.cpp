@@ -29,6 +29,21 @@ QSize physicalSizeAtScale(const QSize& size, int percent) {
         resize_geometry::scaledSize(size, percent / 100.));
 }
 #if defined(Q_OS_WIN) || defined(_WIN32)
+Qt::MouseButton releasedButton(const MSG& message) {
+    switch (message.message) {
+    case WM_LBUTTONUP:
+        return Qt::LeftButton;
+    case WM_RBUTTONUP:
+        return Qt::RightButton;
+    case WM_MBUTTONUP:
+        return Qt::MiddleButton;
+    case WM_XBUTTONUP:
+        return GET_XBUTTON_WPARAM(message.wParam) == XBUTTON1 ? Qt::BackButton : Qt::ForwardButton;
+    default:
+        return Qt::NoButton;
+    }
+}
+
 Qt::Edges resizeEdgesForNativeHitTest(LRESULT hitTest) {
     switch (hitTest) {
     case HTLEFT:
@@ -108,9 +123,14 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
     Qt::KeyboardModifiers modifiers = Qt::NoModifier;
     const bool isWindowsMessage = eventType == QByteArrayLiteral("windows_generic_MSG") ||
                                   eventType == QByteArrayLiteral("windows_dispatcher_MSG");
-    if (isWindowsMessage && message && static_cast<const MSG*>(message)->message == WM_NCHITTEST) {
-        // Hit testing can precede any key event delivered to this nonactivating
-        // window. Sample the live device state once for every routing policy.
+    const UINT type = isWindowsMessage && message ? static_cast<const MSG*>(message)->message : 0;
+    const bool endingMove =
+        window.m_windowDragActive &&
+        (type == WM_EXITSIZEMOVE || type == WM_CAPTURECHANGED || type == WM_CANCELMODE ||
+         type == WM_LBUTTONUP || type == WM_NCLBUTTONUP);
+    if (type == WM_NCHITTEST || endingMove) {
+        // USER32 can consume key changes during a system move. Resolve release
+        // and hit testing against the same live modifier state.
         if (GetAsyncKeyState(VK_CONTROL) & 0x8000)
             modifiers |= Qt::ControlModifier;
         if (GetAsyncKeyState(VK_MENU) & 0x8000)
@@ -136,27 +156,34 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
             return false;
         }
 
+        // Qt's Windows plugin maps the button-up message to physical screen pixels
+        // in MSG::pt before dispatching nativeEvent. Preserve that exact sample.
+        if (auto& stroke = window.m_mouseStroke;
+            stroke && stroke->physicalOrigin &&
+            releasedButton(*nativeMessage) == stroke->press.reportedButton) {
+            stroke->physicalRelease = QPoint(nativeMessage->pt.x, nativeMessage->pt.y);
+        }
+
         // The system move keyboard hook forwards this before USER32 consumes Escape.
         if ((nativeMessage->message == WM_KEYDOWN || nativeMessage->message == WM_SYSKEYDOWN) &&
             nativeMessage->wParam == VK_ESCAPE)
             window.endWindowShake(true);
 
         if (nativeMessage->message == WM_GETDPISCALEDSIZE &&
-            window.m_nativeGeometryController != nullptr) {
+            window.m_surface.geometry() != nullptr) {
             auto* pending = pointerFromLParam<SIZE>(nativeMessage->lParam);
             if (pending == nullptr)
                 return false;
             if (window.m_windowsNativeDpi == 0)
                 window.m_windowsNativeDpi = GetDpiForWindow(pinnedHwnd);
             using Phase = ScreenshotPinnedNativeGeometryController::Phase;
-            const bool keepTarget =
-                !window.m_presented || window.m_interactionResizeHandle ||
-                window.m_selectionGeometryActive || window.m_attentionOrigin.isValid() ||
-                window.m_platform->isMinimized() ||
-                window.m_nativeGeometryController->phase() == Phase::Programmatic;
+            const bool keepTarget = !window.m_presented || window.controlsInteractiveGeometry() ||
+                                    window.m_attentionOrigin.isValid() ||
+                                    window.m_surface.platform()->isMinimized() ||
+                                    window.m_surface.geometry()->phase() == Phase::Programmatic;
             const QSize desired =
                 keepTarget
-                    ? window.m_nativeGeometryController->targetGeometry().size()
+                    ? window.m_surface.geometry()->targetGeometry().size()
                     : resize_geometry::dpiScaledOuterSize(
                           QSize(static_cast<int>(pending->cx), static_cast<int>(pending->cy)),
                           static_cast<int>(window.m_windowsNativeDpi),
@@ -236,6 +263,25 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
             }
         }
 
+        // A system sizing loop can outlive the tool change that removed the resize handles.
+        if (window.recognitionBlocksResizing()) {
+            if (nativeMessage->message == WM_SIZING) {
+                writeNativeRect(window.authoritativeNativeGeometry(),
+                                pointerFromLParam<RECT>(nativeMessage->lParam));
+                if (result)
+                    *result = TRUE;
+                return true;
+            }
+            if ((nativeMessage->message == WM_SYSCOMMAND &&
+                 (nativeMessage->wParam & 0xfff0) == SC_SIZE) ||
+                (nativeMessage->message == WM_NCLBUTTONDOWN &&
+                 resizeEdgesForNativeHitTest(nativeMessage->wParam) != Qt::Edges())) {
+                if (result)
+                    *result = 0;
+                return true;
+            }
+        }
+
         // A system move can still deliver non-client pointer messages. Re-arm its leave
         // tracking after Qt dispatch, which may replace the registration.
         const UINT pointerMessage = nativeMessage->message;
@@ -248,7 +294,7 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
                     &window,
                     [&window] {
                         window.m_nonClientTrackingPending = false;
-                        if (window.m_nonClientPointerInside && !window.m_closing &&
+                        if (window.m_nonClientPointerInside && !window.isClosing() &&
                             window.internalWinId() != 0 &&
                             !native::trackNonClientLeave(window.internalWinId()))
                             qWarning("Failed to track pinned window non-client mouse leave");
@@ -285,10 +331,10 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
         const bool pendingSystemMoveHandoff =
             nativeMessage->message == WM_CAPTURECHANGED && nativeMessage->lParam == 0 &&
             !automaticButtonRelease && !window.m_auxiliaryWindowInteractionActive &&
-            window.m_nativeGeometryController != nullptr &&
-            (window.m_nativeGeometryController->phase() ==
+            window.m_surface.geometry() != nullptr &&
+            (window.m_surface.geometry()->phase() ==
                  ScreenshotPinnedNativeGeometryController::Phase::MovePending ||
-             window.m_nativeGeometryController->phase() ==
+             window.m_surface.geometry()->phase() ==
                  ScreenshotPinnedNativeGeometryController::Phase::Moving);
         const bool moveCancelled = window.m_windowDragActive && !pendingSystemMoveHandoff &&
                                    (nativeMessage->message == WM_CANCELMODE ||
@@ -316,11 +362,11 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
         if (window.m_interactionPlacement && captureLost && !automaticButtonRelease &&
             !window.m_startingMouseDrag) {
             window.endControlledInteraction(true);
-        } else if (!window.m_interactionPlacement && (moveCancelled || resizeCancelled)) {
+        } else if (!window.controlsInteractiveGeometry() && (moveCancelled || resizeCancelled)) {
             static_cast<void>(window.finishNativeGeometryInteraction());
             window.m_systemSizingActive = false;
             if (window.m_windowDragActive) {
-                window.finishWindowMove(!automaticButtonRelease);
+                window.finishWindowMove(!automaticButtonRelease, modifiers);
             }
             if (window.m_editController != nullptr) {
                 window.m_editController->endTemporaryResizeWindowTool();
@@ -328,42 +374,20 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
             window.endAuxiliaryWindowInteraction();
         }
         if (nativeMessage->message == WM_WINDOWPOSCHANGING &&
-            window.m_nativeGeometryController != nullptr && !window.m_platform->isMinimized()) {
+            window.m_surface.geometry() != nullptr && !window.m_surface.platform()->isMinimized()) {
             auto* position = pointerFromLParam<WINDOWPOS>(nativeMessage->lParam);
             if (position != nullptr) {
-                const bool moveRequested = (position->flags & SWP_NOMOVE) == 0;
                 const bool sizeRequested = (position->flags & SWP_NOSIZE) == 0;
-                QRect proposal = window.m_nativeGeometryController->targetGeometry();
-                if (!proposal.isValid() || proposal.isEmpty()) {
-                    proposal = native::currentClientGeometry(reinterpret_cast<WId>(pinnedHwnd));
-                }
-                if (proposal.isValid() && !proposal.isEmpty()) {
-                    if (moveRequested) {
-                        proposal.moveTopLeft(QPoint(position->x, position->y));
-                    }
-                    if (sizeRequested) {
-                        proposal.setSize(
-                            QSize(std::max(1, position->cx), std::max(1, position->cy)));
-                    }
-                    const QRect constrained = window.m_nativeGeometryController->constrainWindowPos(
-                        proposal, moveRequested, sizeRequested);
-                    if (moveRequested) {
-                        position->x = constrained.x();
-                        position->y = constrained.y();
-                    }
-                    if (sizeRequested) {
-                        position->cx = constrained.width();
-                        position->cy = constrained.height();
-                    }
-                }
+                const bool constrained = window.m_surface.constrainWindowPosition(position);
                 // A translucent QWidget is published with UpdateLayeredWindow.
                 // Letting USER preserve/copy old client bits while Qt replaces
                 // that alpha surface makes live shrinking alternate between
                 // the stale surface and a cleared backing-store frame.
-                if (!window.m_presented || (sizeRequested && window.m_systemSizingActive)) {
+                if (!window.m_presented || (sizeRequested && window.m_systemSizingActive &&
+                                            !window.m_passiveGeometryReconciliationActive)) {
                     position->flags |= SWP_NOCOPYBITS;
                 }
-                if (window.m_nativeGeometryController->targetGeometry().isValid()) {
+                if (constrained) {
                     // The controller owns physical geometry and the caller owns
                     // pixel preservation. Qt's default handler re-rounds this
                     // rectangle through DIPs and adds SWP_NOCOPYBITS on resize,
@@ -375,8 +399,7 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
             }
         }
 
-        if (nativeMessage->message == WM_DPICHANGED &&
-            window.m_nativeGeometryController != nullptr) {
+        if (nativeMessage->message == WM_DPICHANGED && window.m_surface.geometry() != nullptr) {
             const unsigned int dpi = LOWORD(nativeMessage->wParam);
             if (dpi > 0)
                 window.m_windowsNativeDpi = dpi;
@@ -390,16 +413,15 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
                     window.endWindowShake(true);
             }
             auto* suggestedRect = pointerFromLParam<RECT>(nativeMessage->lParam);
-            if (window.m_platform->isMinimized()) {
+            if (window.m_surface.platform()->isMinimized()) {
                 // An iconic suggestion must not become content geometry. Qt still
                 // receives the notification to update its display/DPI bookkeeping.
                 if (suggestedRect)
-                    writeNativeRect(window.m_nativeGeometryController->targetGeometry(),
-                                    suggestedRect);
+                    writeNativeRect(window.m_surface.geometry()->targetGeometry(), suggestedRect);
                 return false;
             }
             const bool shakingDuringApply =
-                window.m_attentionOrigin.isValid() && window.m_platformApplying;
+                window.m_attentionOrigin.isValid() && window.m_surface.isApplying();
             if (!shakingDuringApply)
                 window.stopAttentionShake();
             if (shakingDuringApply) {
@@ -407,20 +429,17 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
                 // current native transaction before returning to its origin;
                 // never adopt a DPI resize as part of an attention animation.
                 if (suggestedRect)
-                    writeNativeRect(window.m_nativeGeometryController->targetGeometry(),
-                                    suggestedRect);
+                    writeNativeRect(window.m_surface.geometry()->targetGeometry(), suggestedRect);
                 QTimer::singleShot(0, &window, [&window] { window.stopAttentionShake(); });
-            } else if (suggestedRect != nullptr && !window.m_presented) {
-                writeNativeRect(window.m_nativeGeometryController->targetGeometry(), suggestedRect);
             } else if (suggestedRect != nullptr &&
-                       (window.m_interactionResizeHandle || window.m_selectionGeometryActive)) {
-                writeNativeRect(window.m_nativeGeometryController->targetGeometry(), suggestedRect);
+                       (!window.m_presented || window.controlsInteractiveGeometry())) {
+                writeNativeRect(window.m_surface.geometry()->targetGeometry(), suggestedRect);
             } else if (suggestedRect != nullptr &&
-                       window.m_nativeGeometryController->adoptDpiTarget(
+                       window.m_surface.geometry()->adoptDpiTarget(
                            qRectFromNativeRect(*suggestedRect), window.physicalCursorPosition())) {
                 // The adopted target equals the system suggestion verbatim;
                 // writing it back is how the proposed geometry gets applied.
-                writeNativeRect(window.m_nativeGeometryController->targetGeometry(), suggestedRect);
+                writeNativeRect(window.m_surface.geometry()->targetGeometry(), suggestedRect);
             }
         }
 
@@ -441,8 +460,8 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
                         .expandedTo(minimumSize);
                 const auto trackLimits = resize_geometry::trackSizeLimits(
                     minimumSize, maximumSize,
-                    window.m_nativeGeometryController->committedGeometry().size(),
-                    window.m_nativeGeometryController->targetGeometry().size());
+                    window.m_surface.geometry()->committedGeometry().size(),
+                    window.m_surface.geometry()->targetGeometry().size());
                 limits->ptMinTrackSize.x = trackLimits.minimum.width();
                 limits->ptMinTrackSize.y = trackLimits.minimum.height();
                 limits->ptMaxTrackSize.x = trackLimits.maximum.width();
@@ -487,18 +506,19 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
                                         GET_Y_LPARAM(nativeMessage->lParam));
             const ScreenshotPinnedGeometryMapping mapping(
                 window.currentNativeGeometry(), window.size(), window.devicePixelRatioF());
-            if (!window.m_windowDragActive && !window.m_systemSizingActive)
+            if (!window.m_windowDragActive &&
+                (!window.m_systemSizingActive || window.recognitionBlocksResizing()))
                 window.updateWindowDragCursor(mapping.localPosition(nativePosition), modifiers);
             if (result)
                 *result = HTCLIENT;
             return true;
         }
 
-        if (!window.m_interactionPlacement && !window.m_selectionGeometryActive &&
+        if (!window.controlsInteractiveGeometry() &&
             (nativeMessage->message == WM_NCLBUTTONUP || nativeMessage->message == WM_LBUTTONUP)) {
             static_cast<void>(window.finishNativeGeometryInteraction());
             if (nativeMessage->wParam == HTCAPTION || window.m_windowDragActive) {
-                window.finishWindowMove();
+                window.finishWindowMove(false, modifiers);
             }
             if (window.m_editController != nullptr) {
                 window.m_editController->endTemporaryResizeWindowTool();
@@ -509,8 +529,8 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
         if (nativeMessage->message == WM_ENTERSIZEMOVE) {
             window.stopAttentionShake();
             window.beginAuxiliaryWindowInteraction();
-            if (window.m_nativeGeometryController != nullptr) {
-                const auto phase = window.m_nativeGeometryController->phase();
+            if (window.m_surface.geometry() != nullptr) {
+                const auto phase = window.m_surface.geometry()->phase();
                 if (phase == ScreenshotPinnedNativeGeometryController::Phase::ResizePending ||
                     phase == ScreenshotPinnedNativeGeometryController::Phase::Resizing) {
                     window.m_preserveScaleForSettledGeometry = false;
@@ -527,14 +547,14 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
             }
         }
 
-        if (nativeMessage->message == WM_MOVING && window.m_nativeGeometryController != nullptr) {
+        if (nativeMessage->message == WM_MOVING && window.m_surface.geometry() != nullptr) {
             auto* proposedNativeRect = pointerFromLParam<RECT>(nativeMessage->lParam);
             const auto cursor = window.physicalCursorPosition();
             if (proposedNativeRect != nullptr && cursor) {
-                const QRect target = window.m_nativeGeometryController->updateMove(
+                const QRect target = window.m_surface.geometry()->updateMove(
                     qRectFromNativeRect(*proposedNativeRect), *cursor);
                 if (target.isValid() && !target.isEmpty()) {
-                    if (target != window.m_nativeGeometryController->committedGeometry()) {
+                    if (target != window.m_surface.geometry()->committedGeometry()) {
                         window.exitHideToTop();
                     }
                     writeNativeRect(target, proposedNativeRect);
@@ -554,12 +574,11 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
             const QSize baseline = window.orientedInitialWindowSize();
             if (proposedNativeRect != nullptr &&
                 dragHandleForSizingEdge(nativeMessage->wParam, &handle) &&
-                window.m_nativeGeometryController != nullptr) {
-                const std::optional<QRect> modified =
-                    window.m_nativeGeometryController->updateResize(
-                        qRectFromNativeRect(*proposedNativeRect), handle, baseline,
-                        kMinimumScalePercent / 100.0, kMaximumScalePercent / 100.0,
-                        snow_shot::presentation::pinnedShadowMargin());
+                window.m_surface.geometry() != nullptr) {
+                const std::optional<QRect> modified = window.m_surface.geometry()->updateResize(
+                    qRectFromNativeRect(*proposedNativeRect), handle, baseline,
+                    kMinimumScalePercent / 100.0, kMaximumScalePercent / 100.0,
+                    snow_shot::presentation::pinnedShadowMargin());
                 if (!modified.has_value()) {
                     return false;
                 }
@@ -578,11 +597,11 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
             }
         }
 
-        if (nativeMessage->message == WM_EXITSIZEMOVE && !window.m_selectionGeometryActive) {
+        if (nativeMessage->message == WM_EXITSIZEMOVE && !window.controlsInteractiveGeometry()) {
             static_cast<void>(window.finishNativeGeometryInteraction());
             window.m_systemSizingActive = false;
             if (window.m_windowDragActive) {
-                window.finishWindowMove();
+                window.finishWindowMove(false, modifiers);
             }
             if (window.m_editController != nullptr) {
                 window.m_editController->endTemporaryResizeWindowTool();
@@ -590,14 +609,14 @@ bool PinnedWindowWindowsEvents::handle(ScreenshotPinnedWindow& window, const QBy
             window.endAuxiliaryWindowInteraction();
         }
 
-        if (nativeMessage->message == WM_WINDOWPOSCHANGED && window.m_platform &&
-            window.m_platform->stackingChanged) {
+        if (nativeMessage->message == WM_WINDOWPOSCHANGED && window.m_surface.platform() &&
+            window.m_surface.platform()->stackingChanged) {
             const auto* position = pointerFromLParam<WINDOWPOS>(nativeMessage->lParam);
             if (position && !(position->flags & SWP_NOZORDER))
-                window.m_platform->stackingChanged();
+                window.m_surface.platform()->stackingChanged();
         }
         if (nativeMessage->message == WM_WINDOWPOSCHANGED &&
-            window.m_nativeGeometryController != nullptr && window.m_presented) {
+            window.m_surface.geometry() != nullptr && window.m_presented) {
             window.handleNativeGeometryObservation();
         }
     }

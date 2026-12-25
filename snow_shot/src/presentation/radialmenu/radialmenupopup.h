@@ -3,6 +3,7 @@
 
 #include "radialmenurenderer.h"
 #include <QPointer>
+#include <QTimer>
 #include <QWidget>
 
 namespace snow_shot::presentation {
@@ -11,7 +12,8 @@ class RadialMenuPopup final : public QWidget {
   public:
     RadialMenuPopup();
     void openAt(QPointF pointer, QScreen& screen, const storage::RadialMenuLayout& tools,
-                int delaySeconds, bool nativeDrag);
+                int delaySeconds, bool nativeDrag,
+                const QString& buttonSize = QStringLiteral("medium"));
     void setTools(const storage::RadialMenuLayout& tools);
     void setDelaySeconds(int seconds);
     void dismiss();
@@ -44,8 +46,10 @@ class RadialMenuPopup final : public QWidget {
     storage::RadialMenuLayout m_tools;
     styles::ThemeColorScheme m_theme;
     radial::Renderer m_renderer;
+    QTimer m_releaseTimer{this};
     QPointer<QScreen> m_screen;
     QPointF m_anchor;
+    QString m_buttonSize;
     qreal m_maskRadius = 0;
     int m_delay = 0;
     int m_hovered = radial::outside;

@@ -392,20 +392,21 @@ class PlanTests(unittest.TestCase):
             command = job["commands"]["before"]
             binary = Path(command[0]).name
             self.assertIn(binary, examples)
-            supported = set(re.findall(r'"((?:capture|stitch|recording|ocr|scrolling)-[a-z-]+|overwrite|preserve)"',
+            supported = set(re.findall(r'"((?:capture|stitch|ocr)-[a-z-]+|overwrite|preserve)"',
                                        examples[binary].read_text()))
             if binary == "memory_overwrite_benchmark":
                 supported.discard("capture-full-overwrite")
             self.assertIn(command[1], supported)
             selected.setdefault(binary, set()).add(command[1])
+        self.assertEqual(set(selected), set(examples))
         for binary, scenarios in selected.items():
-            supported = set(re.findall(r'"((?:capture|stitch|recording|ocr|scrolling)-[a-z-]+|overwrite|preserve)"',
+            supported = set(re.findall(r'"((?:capture|stitch|ocr)-[a-z-]+|overwrite|preserve)"',
                                        examples[binary].read_text()))
             if binary == "memory_overwrite_benchmark":
                 supported.discard("capture-full-overwrite")
             self.assertEqual(scenarios, supported)
 
-    def test_production_overwrite_reference_and_export_paths_are_paired(self):
+    def test_production_overwrite_and_reference_paths_are_paired(self):
         plan = self.generate(("--before-rust", str(self.root / "rust-before"),
                               "--after-rust", str(self.root / "rust-after"), "--samples", "23"))
         jobs = {job["name"]: job for job in plan["jobs"]}
@@ -414,7 +415,8 @@ class PlanTests(unittest.TestCase):
             ("rust-capture-full-preserve", "preserve", "23"),
             ("rust-stitch-reference-vertical", "stitch-reference-vertical", "23"),
             ("rust-stitch-reference-horizontal", "stitch-reference-horizontal", "23"),
-            ("rust-scrolling-png-export", "scrolling-png-export", "7"),
+            ("rust-stitch-fallback-vertical", "stitch-fallback-vertical", "23"),
+            ("rust-stitch-fallback-horizontal", "stitch-fallback-horizontal", "23"),
         ):
             before, after = jobs[name]["commands"].values()
             self.assertEqual(before[1:], [argument, samples])

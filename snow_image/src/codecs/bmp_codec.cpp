@@ -215,28 +215,28 @@ Result<ImageView> first_frame_view(const Document& document) {
 template <typename ReadRow>
 Result<void> write_bmp_rows(const ImageView& view, const Output& output, ReadRow read_row,
                             std::stop_token stop) {
-    const std::uint64_t row_bytes64 = static_cast<std::uint64_t>(view.width) * 4U;
-    const std::uint64_t image_bytes64 = row_bytes64 * view.height;
-    constexpr std::uint32_t kHeaderBytes = 14U + 124U;
-    if (image_bytes64 > std::numeric_limits<std::uint32_t>::max() - kHeaderBytes) {
+    const std::uint64_t pixels = static_cast<std::uint64_t>(view.width) * view.height;
+    if (pixels > kBmpMaximumPixels) {
         return Status::error(ErrorCode::limit_exceeded, "BMP output exceeds the format size limit.",
                              "snow BMP");
     }
+    const std::uint64_t row_bytes64 = static_cast<std::uint64_t>(view.width) * 4U;
+    const auto image_bytes = static_cast<std::uint32_t>(pixels * 4U);
     std::vector<std::byte> header;
-    header.reserve(kHeaderBytes);
+    header.reserve(kBmpHeaderBytes);
     header.push_back(std::byte{'B'});
     header.push_back(std::byte{'M'});
-    append_u32(header, kHeaderBytes + static_cast<std::uint32_t>(image_bytes64));
+    append_u32(header, kBmpHeaderBytes + image_bytes);
     append_u16(header, 0);
     append_u16(header, 0);
-    append_u32(header, kHeaderBytes);
+    append_u32(header, kBmpHeaderBytes);
     append_u32(header, 124);
     append_i32(header, static_cast<std::int32_t>(view.width));
     append_i32(header, -static_cast<std::int32_t>(view.height));
     append_u16(header, 1);
     append_u16(header, 32);
     append_u32(header, kBiBitfields);
-    append_u32(header, static_cast<std::uint32_t>(image_bytes64));
+    append_u32(header, image_bytes);
     append_i32(header, 2835);
     append_i32(header, 2835);
     append_u32(header, 0);
@@ -246,8 +246,8 @@ Result<void> write_bmp_rows(const ImageView& view, const Output& output, ReadRow
     append_u32(header, 0x000000FFU);
     append_u32(header, 0xFF000000U);
     append_u32(header, 0x73524742U);
-    header.resize(kHeaderBytes, std::byte{0});
-    Result<void> status = output.sink->write(header);
+    header.resize(kBmpHeaderBytes, std::byte{0});
+    Result<void> status = output->write(header);
     if (!status)
         return status.error();
 
@@ -271,7 +271,7 @@ Result<void> write_bmp_rows(const ImageView& view, const Output& output, ReadRow
             row[destination_offset + 3U] =
                 channel_count == 4U ? source[source_offset + 3U] : std::byte{0xFF};
         }
-        status = output.sink->write(row);
+        status = output->write(row);
         if (!status)
             return status.error();
     }
@@ -280,16 +280,11 @@ Result<void> write_bmp_rows(const ImageView& view, const Output& output, ReadRow
 
 } // namespace
 
-CodecCapability BmpCodec::capabilities() const noexcept {
-    return CodecCapability::inspect | CodecCapability::decode | CodecCapability::encode |
-           CodecCapability::streaming_decode | CodecCapability::metadata_decode;
-}
-
-int BmpCodec::probe(std::span<const std::byte> header, std::string_view name_hint) const noexcept {
+int BmpCodec::probe(std::span<const std::byte> header, Format hint) const noexcept {
     if (header.size() >= 2 && header[0] == std::byte{'B'} && header[1] == std::byte{'M'}) {
         return 100;
     }
-    return format_from_extension(name_hint) == Format::bmp ? 10 : 0;
+    return hint == Format::bmp ? 10 : 0;
 }
 
 Result<DocumentInfo> BmpCodec::inspect(const Input& input, const DecodeOptions& options,
@@ -427,43 +422,27 @@ Result<EncodedArtifactReceipt> BmpCodec::encode_to_sink(const Document& document
     return receipt_for_document(document, format());
 }
 
-RasterEncodeRoute BmpCodec::raster_encode_route(const DocumentDescriptor& descriptor,
-                                                const EncodeOptions&) const noexcept {
-    if (descriptor.frames.size() != 1U)
-        return RasterEncodeRoute::materialized;
-    const auto& frame = descriptor.frames.front();
-    if (frame.layout.planes.size() != 1U ||
-        frame.layout.planes.front().semantic != PlaneSemantic::packed)
-        return RasterEncodeRoute::materialized;
-    const auto& format = frame.layout.planes.front().format;
-    return format.sample_type == SampleType::unsigned_integer && format.bits_per_channel == 8 &&
-                   (format.channels == ChannelLayout::rgb ||
-                    format.channels == ChannelLayout::rgba ||
-                    format.channels == ChannelLayout::bgr || format.channels == ChannelLayout::bgra)
-               ? RasterEncodeRoute::native
-               : RasterEncodeRoute::materialized;
-}
-
 Result<EncodedArtifactReceipt> BmpCodec::encode_raster_to_sink(const RasterSource& source,
                                                                const Output& output,
                                                                const EncodeOptions& options,
                                                                std::stop_token stop) const {
     const auto& descriptor = source.descriptor();
-    if (raster_encode_route(descriptor, options) != RasterEncodeRoute::native)
+    const auto& pixel_format = descriptor.format;
+    if (pixel_format.sample_type != SampleType::unsigned_integer ||
+        pixel_format.bits_per_channel != 8 ||
+        (pixel_format.channels != ChannelLayout::rgb &&
+         pixel_format.channels != ChannelLayout::rgba &&
+         pixel_format.channels != ChannelLayout::bgr &&
+         pixel_format.channels != ChannelLayout::bgra))
         return Codec::encode_raster_to_sink(source, output, options, stop);
-    // The compatibility adapter borrows mapped packed storage without copying.
-    if (has_access(source.access(), RasterAccess::mapped_planes))
-        return Codec::encode_raster_to_sink(source, output, options, stop);
-    const auto& frame = descriptor.frames.front();
-    const auto& plane = frame.layout.planes.front();
     const std::size_t row_bytes =
-        static_cast<std::size_t>(frame.width) * plane.format.channel_count();
+        static_cast<std::size_t>(descriptor.width) * pixel_format.channel_count();
     snow::memory::PixelArray<std::byte> row(row_bytes);
-    const ImageView layout{frame.width, frame.height, plane.format, 0, {}};
+    const ImageView layout{descriptor.width, descriptor.height, pixel_format, 0, {}};
     Result<void> written = write_bmp_rows(
         layout, output,
         [&](std::uint32_t y) -> Result<std::span<const std::byte>> {
-            Result<void> read = source.read_rows(0, 0, y, 1, row_bytes, row, stop);
+            Result<void> read = source.read_rows(y, 1, row_bytes, row, stop);
             if (!read)
                 return read.error();
             return std::span<const std::byte>(row);

@@ -7,6 +7,10 @@ desktop transform (the highest intersecting display density), then applies the
 orientation-aware quality cap and output-format alignment. Odd capture dimensions
 and negative origins are retained; output dimensions are fixed at startup.
 
+Use `--no-default-features` for the application recording crates with Snow Shot's
+8-bit x265 build. The [standalone media profile](../../snow-crates/docs/macos-media.md)
+provides Main10 for tests that encode HDR.
+
 ## Focused checks
 
 Use the toolchain described in `../../docs-macos-build.md`:
@@ -24,12 +28,14 @@ ctest --test-dir build/snow-shot-macos-arm64-debug --output-on-failure \
 
 export FFMPEG_DIR="$PWD/.tools/macos/installed/dynamic/arm64-osx-snow-shot"
 export DYLD_LIBRARY_PATH="$FFMPEG_DIR/lib"
-cargo test --manifest-path snow-crates/Cargo.toml \
+cargo test --manifest-path snow-crates/Cargo.toml --no-default-features \
   -p snow-recording-c -p snow-recording-runtime -p snow-recording-effects --lib
-cargo test --manifest-path snow-crates/Cargo.toml \
+cargo test --manifest-path snow-crates/Cargo.toml --no-default-features \
   -p snow-recording-export --lib streaming::tests::
+cargo test --manifest-path snow-crates/Cargo.toml --no-default-features \
+  -p snow-recording-export --test macos_native -- sdr_profile software_sdr
 cargo test --manifest-path snow-crates/Cargo.toml -p snow-macos --lib desktop::tests
-cargo clippy --manifest-path snow-crates/Cargo.toml \
+cargo clippy --manifest-path snow-crates/Cargo.toml --no-default-features \
   -p snow-recording-c -p snow-recording-runtime -p snow-recording-effects \
   -p snow-recording-export --all-targets -- -D warnings
 ```
@@ -43,20 +49,18 @@ test checks native click-through, drawing input, stacking and fullscreen Space
 policies through repeated show/hide cycles. Native desktop geometry tests exercise
 mixed display density without requiring multiple physical displays.
 
-Recording settings and render progress share recording-area ownership and application
-modality. Render progress detaches before area teardown so rendering, cancellation,
-and retry can continue independently. Run the focused offscreen and Cocoa checks:
+Recording settings are modal to the recording area. Each export opens an independent
+progress window. The recorder stays interactive while exports run, and closing the
+area leaves cancellation and retry available. The offscreen and Cocoa checks run with
 
 ```sh
 ctest --test-dir build/snow-shot-macos-arm64-debug --output-on-failure \
   -R '^snow-shot-(macos-)?recording-modal-stacking-tests$'
 ```
 
-The Cocoa fixture uses the controller with a fake recording backend; it does not
-capture the desktop or open audio devices. It checks native window levels and order
-above both recording controls after raises, cancellation, and retry. On 2026-10-01,
-the render-progress check reproduced the detached dialog's stacking failure before
-the fix and passed afterward, along with its offscreen ownership/lifecycle check.
+The Cocoa fixture uses the controller with a fake recording backend. It checks that
+settings and render progress stay above the recording controls. Render windows remain
+independent through cancellation, retry, and closing the recording area.
 
 Recording border input has a focused Cocoa check (requires permission to post mouse
 events; otherwise CTest reports a skip):

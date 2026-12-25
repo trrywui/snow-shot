@@ -2,9 +2,15 @@
 
 ## Project Structure & Module Organization
 - `snow_shot/` – Snow Shot app (GPL-3.0). Code lives in `src/{app,image,network,platform,presentation,storage}`, tests in `tests/`, assets in `resources/` and `i18n/`.
-- `snow_image/`, `ant_design_qt/`, `snow_draw_engine_qt/` – C++ libraries; each has its own `CMakeLists.txt`, `tests/`, and license file.
+- `snow_image/`, `ant_design_qt/`, `snow_draw_qt/` – C++ libraries; each has its own `CMakeLists.txt`, `tests/`, and license file.
+- `snow-draw-engine/` and `snow_draw_qt/` are sibling Git submodules. The first owns the Rust workspace and C API, the second owns the Qt canvas. Run focused drawing crate tests inside `snow-draw-engine/`.
 - `snow-crates/crates/*` – Rust workspace (`snow-capture`, `snow-ocr-process`, …); `snow_rust_ffi/` bundles the C FFI static library consumed by CMake.
 - `cmake/` – shared modules, `vcpkg-overlay-ports/`, `vcpkg-overlay-triplets/`, `test-support/`. `scripts/` – PowerShell entry points. `build/<preset>/` and `.tools/vcpkg/` are generated; never commit them.
+
+## Library Compatibility
+- Design project-owned libraries, crates, and FFI interfaces for Snow Shot. Do not preserve source or binary compatibility for hypothetical external callers.
+- When replacing an API or implementation, find and migrate all in-repo callers, including tests, examples, and benchmarks, in the same change. Remove the superseded API and implementation along with obsolete build options and documentation.
+- Add or retain compatibility code (aliases, forwarding overloads, deprecated entry points, or legacy fallback paths) only when an explicit user request or a concrete Snow Shot requirement calls for it. State which requirement it serves.
 
 ## Build, Test, and Development Commands
 - Toolchain: VS 2026 x64 or ARM64 developer tools, CMake 4.2+, MSVC 14.51, Rust 1.97.1, repository-managed vcpkg/Qt. Windows ARM64 requires the ARM64 compiler/SDK and host-matching Qt tools/libclang; see `docs-windows-arm64-build.md`.
@@ -46,5 +52,5 @@
 - PRs: state motivation, list affected presets/targets, link issues, and confirm format, lint, and related tests pass. Do not run the full suite for a PR unless the user explicitly asks.
 
 ## Licensing & Configuration
-- Multi-license repo: keep Apache-2.0 code in `ant_design_qt/`, `snow_draw_engine_qt/`, and `snow_memory/`; keep GPL-3.0-or-later code in `snow_shot/`, `snow_image/`, `snow-crates/`, and `snow_rust_ffi/`. The independent `snow-crates/crates/simd-paddle-ocr-rs/` submodule retains Apache-2.0. After adding a dependency, run `scripts/collect-third-party-licenses.ps1` and update the project's `THIRD_PARTY_NOTICES.md` (`snow_shot/`, `ant_design_qt/`).
+- Multi-license repo: keep Apache-2.0 code in `ant_design_qt/`, `snow-draw-engine/`, `snow_draw_qt/`, and `snow_memory/`; keep GPL-3.0-or-later code in `snow_shot/`, `snow_image/`, `snow-crates/`, and `snow_rust_ffi/`. The independent `snow-crates/crates/simd-paddle-ocr-rs/` submodule retains Apache-2.0. After adding a dependency, run `scripts/collect-third-party-licenses.ps1` and update the project's `THIRD_PARTY_NOTICES.md` (`snow_shot/`, `ant_design_qt/`).
 - `SNOW_APPS_API_BASE_URL` is set per preset; never hard-code endpoints or secrets.

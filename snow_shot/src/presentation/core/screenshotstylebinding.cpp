@@ -1,6 +1,6 @@
 #include "snow_shot/presentation/screenshotstylebinding.h"
 
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 #include "snow_shot/presentation/screenshottoolpalette.h"
 #include "snow_shot/presentation/screenshotcanvastoolstyles.h"
 #include "snow_shot/presentation/screenshotcanvastoolmapping.h"
@@ -9,12 +9,13 @@
 #include <QDebug>
 #include <QPointer>
 #include <numbers>
+#include <utility>
 
 namespace snow_shot::presentation {
 ScreenshotStyleBinding::ScreenshotStyleBinding(ScreenshotToolPalette& palette,
                                                SnowCanvasWidget& canvas, QObject* parent,
                                                Replicate replicate, Save save)
-    : QObject(parent) {
+    : QObject(parent), m_previewCanvas(&canvas) {
     auto& storage = storage::ApplicationStorage::instance();
     if (storage.isInitialized()) {
         const auto refreshColor = [source = QPointer<ScreenshotToolPalette>(&palette),
@@ -94,6 +95,28 @@ ScreenshotStyleBinding::ScreenshotStyleBinding(ScreenshotToolPalette& palette,
             qWarning() << "Unable to apply canvas style edit";
             return false;
         });
+    const auto clearPreview = [this, guard = QPointer<QObject>(this)] {
+        if (!guard || !std::exchange(m_previewInProgress, false) || !m_previewCanvas)
+            return false;
+        return m_previewCanvas->clearStylePreview();
+    };
+    palette.setStylePreviewHandlers(
+        [this, guard = QPointer<QObject>(this)](const SnowCanvasStyleEdit& edit) {
+            if (!guard || !m_previewCanvas)
+                return false;
+            const bool previewed = m_previewCanvas->previewStyleEdit(edit);
+            if (guard)
+                m_previewInProgress = previewed;
+            return previewed;
+        },
+        clearPreview, [clearPreview] { static_cast<void>(clearPreview()); });
+    connect(&canvas, &SnowCanvasWidget::textStylePreviewFinishedForExport, &palette,
+            &ScreenshotToolPalette::cancelStylePreviews);
+    connect(&canvas, &SnowCanvasWidget::styleToolbarStateChanged, this,
+            [this, source = QPointer<ScreenshotToolPalette>(&palette)] {
+                if (m_previewInProgress && source)
+                    source->cancelStylePreviews();
+            });
     // Restore after tool handlers have synchronized the canvas and materialized its editors.
     connect(&palette, &ScreenshotToolPalette::watermarkActivated, this,
             [source = QPointer<ScreenshotToolPalette>(&palette),
@@ -128,6 +151,11 @@ ScreenshotStyleBinding::ScreenshotStyleBinding(ScreenshotToolPalette& palette,
             });
 }
 
+ScreenshotStyleBinding::~ScreenshotStyleBinding() {
+    if (std::exchange(m_previewInProgress, false) && m_previewCanvas)
+        m_previewCanvas->clearStylePreview();
+}
+
 void replicateScreenshotStyleEdit(SnowCanvasWidget& peer, const SnowCanvasStyleEdit& edit) {
     // Document and creation styles are already shared by the screenshot runtime. Applying
     // a text patch again through an idle viewport would bypass an active draft's ownership.
@@ -145,6 +173,9 @@ bool stepScreenshotStyle(ScreenshotToolPalette& palette, SnowCanvasWidget& canva
         canvas.canvasStyleToolbarState().source == SnowCanvasStyleToolbarSource::SelectedAngle) {
         return canvas.adjustAngleValue(direction * (fine ? 0.1 : 1.0) * std::numbers::pi / 180.0);
     }
+    if (canvas.canvasTool() == SnowCanvasTool::Bracket &&
+        canvas.canvasStyleToolbarState().bracketStyle.symbolType != SnowCanvasSymbolType::Bracket)
+        return canvas.stepSymbolWidth(direction);
     const auto activeTool = activeToolForCanvasTool(canvas.canvasTool());
     if (activeTool && strokeWidthWheelTarget(*activeTool))
         return palette.stepStrokeWidth(direction);

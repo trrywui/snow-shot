@@ -1,4 +1,4 @@
-#include "snow_draw_engine_qt/snow_canvas_image.h"
+#include "snow_draw_qt/snow_canvas_image.h"
 #include "snowimageqtcodec.h"
 #include "snowimageqtsrgbrowreader.h"
 #include "snowimageopacity.h"
@@ -25,6 +25,10 @@
 #include <QImageReader>
 #include <QPainter>
 #include <QTransform>
+
+#ifdef Q_OS_WIN
+#include "snow_shot/platform/windows/extendedfilepath.h"
+#endif
 
 namespace snow_shot::image_codec {
 namespace {
@@ -366,8 +370,7 @@ QImage takeDecodedImage(OwnedBackendBuffer output, QImage::Format format) {
 
 QImage decodeBytes(const QByteArray& encoded, snow::image::Format expectedFormat,
                    uint32_t preferredIconExtent = 0,
-                   QImage::Format pixelFormat = QImage::Format_RGBA8888,
-                   bool firstFrameOnly = false) {
+                   QImage::Format pixelFormat = QImage::Format_RGBA8888) {
     const uint32_t bridgeExpectedFormat = bridgeFormat(expectedFormat);
     if (!backendAbiIsCompatible() || encoded.isEmpty() ||
         (bridgeExpectedFormat == SNOW_SHOT_IMAGE_CODEC_FORMAT_UNKNOWN &&
@@ -380,10 +383,9 @@ QImage decodeBytes(const QByteArray& encoded, snow::image::Format expectedFormat
         return {};
     std::array<char, kBackendErrorCapacity> backendError{};
     const auto decoder = preferredIconExtent != 0 ? snow_shot_image_codec_decode_icon_rgba8
-                         : firstFrameOnly         ? snow_shot_image_codec_decode_first_rgba8
-                                                  : (pixelFormat == QImage::Format_ARGB32
-                                                         ? snow_shot_image_codec_decode_bgra8
-                                                         : snow_shot_image_codec_decode_rgba8);
+                         : pixelFormat == QImage::Format_ARGB32
+                             ? snow_shot_image_codec_decode_bgra8
+                             : snow_shot_image_codec_decode_rgba8;
     const int32_t succeeded =
         decoder(reinterpret_cast<const uint8_t*>(encoded.constData()),
                 static_cast<uint64_t>(encoded.size()),
@@ -393,6 +395,31 @@ QImage decodeBytes(const QByteArray& encoded, snow::image::Format expectedFormat
         return {};
     }
     return takeDecodedImage(std::move(output), pixelFormat);
+}
+
+QImage decodePreviewBytes(const QByteArray& encoded, snow::image::Format expectedFormat,
+                          uint32_t maximumExtent, AnimationCancellationCheck& cancelled) {
+    const uint32_t format = bridgeFormat(expectedFormat);
+    if (!backendAbiIsCompatible() || encoded.isEmpty() ||
+        (format == SNOW_SHOT_IMAGE_CODEC_FORMAT_UNKNOWN &&
+         expectedFormat != snow::image::Format::unknown) ||
+        (cancelled && cancelled()))
+        return {};
+
+    OwnedBackendBuffer output(new (std::nothrow) SnowShotImageCodecBuffer{}, &releaseBackendBuffer);
+    if (!output)
+        return {};
+    const auto check = [](void* context) -> int32_t {
+        return (*static_cast<AnimationCancellationCheck*>(context))() ? 1 : 0;
+    };
+    std::array<char, kBackendErrorCapacity> error{};
+    if (!snow_shot_image_codec_decode_preview_rgba8(
+            reinterpret_cast<const uint8_t*>(encoded.constData()),
+            static_cast<uint64_t>(encoded.size()), format, maximumExtent, &cancelled,
+            cancelled ? check : nullptr, output.get(), error.data(), error.size()) ||
+        (cancelled && cancelled()))
+        return {};
+    return takeDecodedImage(std::move(output), QImage::Format_RGBA8888);
 }
 
 QImage decodeBgraBytes(const QByteArray& encoded, snow::image::Format expectedFormat) {
@@ -443,6 +470,8 @@ std::optional<snow::image::EncoderInfo> encoderInfo(snow::image::Format format) 
     result.effort = encoderOptionRange(bridge.effort);
     result.lossless_effort = encoderOptionRange(bridge.lossless_effort);
     result.compression_level = encoderOptionRange(bridge.compression_level);
+    result.limits = {bridge.maximum_width, bridge.maximum_height, bridge.maximum_frames,
+                     bridge.maximum_pixels};
     return result;
 }
 
@@ -922,8 +951,9 @@ QImage decode(const QByteArray& encoded, snow::image::Format expectedFormat,
     return decodeBytes(encoded, expectedFormat);
 }
 
-QImage decodeFirstFrame(const QByteArray& encoded, snow::image::Format expectedFormat) {
-    return decodeBytes(encoded, expectedFormat, 0, QImage::Format_RGBA8888, true);
+QImage decodeFirstFrame(const QByteArray& encoded, snow::image::Format expectedFormat,
+                        AnimationCancellationCheck cancelled) {
+    return decodePreviewBytes(encoded, expectedFormat, 0, cancelled);
 }
 
 QImage decodeBgra(const QByteArray& encoded, snow::image::Format expectedFormat) {
@@ -943,23 +973,8 @@ QImage decodeThumbnail(const QByteArray& encoded, snow::image::Format expectedFo
         *naturalSize = sourceSize;
     const QSize outputSize =
         sourceSize.scaled(targetSize.boundedTo(sourceSize), Qt::KeepAspectRatio);
-    OwnedBackendBuffer output(new (std::nothrow) SnowShotImageCodecBuffer{}, &releaseBackendBuffer);
-    if (!output)
-        return {};
-    const auto check = [](void* context) -> int32_t {
-        const auto& callback = *static_cast<AnimationCancellationCheck*>(context);
-        return callback && callback() ? 1 : 0;
-    };
-    std::array<char, kBackendErrorCapacity> error{};
-    if (!snow_shot_image_codec_decode_thumbnail_rgba8(
-            reinterpret_cast<const uint8_t*>(encoded.constData()),
-            static_cast<uint64_t>(encoded.size()), bridgeFormat(expectedFormat),
-            static_cast<uint32_t>(std::max(outputSize.width(), outputSize.height())), &cancelled,
-            cancelled ? check : nullptr, output.get(), error.data(), error.size()))
-        return {};
-    auto image = takeDecodedImage(std::move(output), QImage::Format_RGBA8888);
-    if (cancelled && cancelled())
-        return {};
+    const auto extent = static_cast<uint32_t>(std::max(outputSize.width(), outputSize.height()));
+    auto image = decodePreviewBytes(encoded, expectedFormat, extent, cancelled);
     if (!image.isNull() && image.size() != outputSize)
         image = snowCanvasScaleImage(image, outputSize, Qt::IgnoreAspectRatio,
                                      Qt::SmoothTransformation);
@@ -1044,6 +1059,39 @@ QSize inspectCanvasSize(const QByteArray& encoded, snow::image::Format expectedF
         information.height > static_cast<uint32_t>(std::numeric_limits<int>::max()))
         return {};
     return QSize(static_cast<int>(information.width), static_cast<int>(information.height));
+}
+
+bool validatePngFile(const QString& path, QSize expectedSize,
+                     const AnimationCancellationCheck& cancelled) {
+    if (expectedSize.isEmpty() || (cancelled && cancelled()))
+        return false;
+    struct Validation {
+        QSize size;
+        const AnimationCancellationCheck& cancelled;
+    } validation{expectedSize, cancelled};
+    const SnowShotImageCodecRgba8Sink sink{
+        sizeof(SnowShotImageCodecRgba8Sink),
+        SNOW_SHOT_IMAGE_CODEC_ABI_VERSION,
+        &validation,
+        [](void* context, uint32_t width, uint32_t height) -> int32_t {
+            const auto& size = static_cast<const Validation*>(context)->size;
+            return width == static_cast<uint32_t>(size.width()) &&
+                   height == static_cast<uint32_t>(size.height());
+        },
+        nullptr,
+        [](void*, uint32_t, uint32_t, uint64_t, const uint8_t*, uint64_t) -> int32_t { return 1; },
+        [](void* context) -> int32_t {
+            const auto& stopped = static_cast<const Validation*>(context)->cancelled;
+            return stopped && stopped();
+        }};
+#ifdef Q_OS_WIN
+    const auto encodedPath = platform::windows::extendedFilePath(path).toUtf8();
+#else
+    const auto encodedPath = path.toUtf8();
+#endif
+    return snow_shot_image_codec_decode_file_rgba8_stream(encodedPath.constData(),
+                                                          SNOW_SHOT_IMAGE_CODEC_FORMAT_PNG, 0,
+                                                          &sink, nullptr, 0) != 0;
 }
 
 QImage decodeFile(const QString& path, snow::image::Format expectedFormat) {

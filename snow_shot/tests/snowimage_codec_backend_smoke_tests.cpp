@@ -159,7 +159,27 @@ bool srgbEncodingsRetainColorDescription(const std::array<uint8_t, 3U * 2U * 4U>
         snow_shot_image_codec_encode_rgba8(pixels.data(), pixels.size(), 3, 2, 12, &options,
                                            &encoded, error->data(), error->size()) != 0 &&
         pngDeclaresSrgb(encoded.data, encoded.size);
+    StreamContext previewContext;
+    SnowShotImageCodecBuffer preview{};
+    const auto decodePreview = [&] {
+        return snow_shot_image_codec_decode_preview_rgba8(
+                   encoded.data, encoded.size, options.format, 0, &previewContext, &cancelled,
+                   &preview, error->data(), error->size()) != 0;
+    };
+    previewContext.cancelled = true;
+    const bool stopped = !decodePreview() && !preview.data;
+    previewContext.cancelled = false;
+    const bool fullSize = decodePreview() && preview.width == 3 && preview.height == 2 &&
+                          preview.size == pixels.size() &&
+                          std::memcmp(preview.data, pixels.data(), pixels.size()) == 0 &&
+                          preview.color.primaries == SNOW_SHOT_IMAGE_CODEC_PRIMARIES_SRGB &&
+                          preview.color.transfer == SNOW_SHOT_IMAGE_CODEC_TRANSFER_SRGB;
+    snow_shot_image_codec_release_buffer(&preview);
     snow_shot_image_codec_release_buffer(&encoded);
+    if (!stopped || !fullSize) {
+        std::cerr << "Full previews must respect cancellation and preserve sRGB pixels\n";
+        return false;
+    }
     StreamContext context{pixels.data()};
     const auto source = bridgeSource(&context);
     const auto sink = bridgeSink(&context);
@@ -333,9 +353,45 @@ bool largeBuffersReleaseAcrossCodecBoundary() {
            !decoded.data;
 }
 
+bool largeRasterPlansUseRows() {
+    constexpr uint32_t captureHeight = 2160 * 512;
+    SnowShotImageCodecEncodeOptions options{};
+    options.struct_size = sizeof(options);
+    options.abi_version = SNOW_SHOT_IMAGE_CODEC_ABI_VERSION;
+    options.format = SNOW_SHOT_IMAGE_CODEC_FORMAT_PNG;
+    options.compression_level = 1;
+    uint64_t working = 0;
+    if (!snow_shot_image_codec_encode_resources(3840, captureHeight, &options, &working) ||
+        working == 0 || working > 64ULL * 1024 * 1024)
+        return false;
+
+    StreamContext context(nullptr, 65'536, 32'769);
+    const auto source = bridgeSource(&context);
+    constexpr uint32_t outputWidth = 32'768;
+    constexpr uint32_t outputHeight = 16'385;
+    uint64_t retained = 0;
+    if (!snow_shot_image_codec_resize_resources(context.width, context.height, outputWidth,
+                                                outputHeight, &retained, &working))
+        return false;
+    std::array<char, 512> error{};
+    auto* resize = snow_shot_image_codec_prepare_resize(&source, outputWidth, outputHeight,
+                                                        error.data(), error.size());
+    if (!resize)
+        return false;
+    std::vector<uint8_t> row(outputWidth * 4U);
+    const bool read = snow_shot_image_codec_resize_rows(resize, 0, 1, row.data(), row.size(),
+                                                        row.size(), error.data(), error.size());
+    snow_shot_image_codec_destroy_resize(resize);
+    return read && context.readCount > 0 && context.readCount <= 4;
+}
+
 int main() {
     if (!largeBuffersReleaseAcrossCodecBoundary()) {
         std::cerr << "Large codec buffers must preserve pixels and unmap on release\n";
+        return EXIT_FAILURE;
+    }
+    if (!largeRasterPlansUseRows()) {
+        std::cerr << "Large PNG and resize plans must use bounded row storage\n";
         return EXIT_FAILURE;
     }
     constexpr std::array<uint8_t, 12> resizePixels{0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255};

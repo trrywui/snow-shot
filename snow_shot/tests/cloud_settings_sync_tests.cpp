@@ -6,6 +6,7 @@
 #include "snow_shot/storage/configurationschema.h"
 #include "snow_shot/storage/configurationstore.h"
 #include "snow_shot/storage/exporttasks.h"
+#include "snow_shot/storage/radialmenusettings.h"
 #include "snow_shot/presentation/translationpagecontroller.h"
 
 #include <QCryptographicHash>
@@ -599,6 +600,186 @@ void restorePausedAccount(const QString& path) {
             "restoring a paused account does not contact the sync endpoint");
 }
 
+void colorPickerDisplayModeSync(const QString& firstPath, const QString& secondPath) {
+    const auto key = u"screenshot_ui/color_picker_display_mode"_s;
+    const auto hide = u"always_hide"_s;
+    const auto follow = u"follow_guide_visibility"_s;
+    Service service;
+    {
+        Device previous(firstPath, service);
+        previous.signInAndSync(u"A"_s);
+        const auto owner = previous.store.cloudSyncState().value(u"owner"_s).toString();
+        previous.account.signOut();
+        auto state = previous.store.cloudSyncState();
+        state[u"profiles"_s] = QJsonObject{
+            {owner, QJsonObject{{u"joined"_s, true}, {u"values"_s, QJsonObject{{key, hide}}}}}};
+        require(!owner.isEmpty() && previous.store.setCloudSyncState(state) &&
+                    previous.store.flushNow().success,
+                "save an account profile from before the picker upgrade");
+    }
+    service.set(u"A"_s, key, hide);
+    service.holdRead = true;
+    Device first(firstPath, service);
+    first.signIn(u"A"_s);
+    waitUntil([&] { return service.held.size() == 1; }, "hold the initial picker settings read");
+    require(first.store.value(key) == hide, "preserve the cached Always hide choice offline");
+    service.holdRead = false;
+    service.release();
+    first.check();
+    require(first.store.value(key) == hide && first.store.setValue(key, follow),
+            "an existing Always hide choice must survive sync until explicitly changed");
+    first.check();
+    require(service.operation(u"A"_s, key).value(u"value"_s) == follow,
+            "Follow guide visibility must sync as its own choice");
+    Device second(secondPath, service);
+    second.signInAndSync(u"A"_s);
+    require(second.store.value(key) == follow && second.store.setValue(key, hide),
+            "a second device can switch from Follow guide visibility to Always hide");
+    second.check();
+    first.check();
+    require(first.store.value(key) == hide, "Always hide must sync back unchanged");
+}
+
+void rectangularSelectionSync(const QString& firstPath, const QString& secondPath) {
+    const auto enabled = u"pin_to_screen/rectangular_text_selection_when_displayed"_s;
+    const auto shown = u"pin_to_screen/rectangular_text_selection_prompt_shown"_s;
+    Service service;
+    Device first(firstPath, service);
+    first.signInAndSync(u"A"_s);
+    require(first.store.value(enabled) == true && first.store.value(shown) == false &&
+                first.store.setValue(shown, true),
+            "dismissing the first prompt changes only its history");
+    first.check();
+    Device second(secondPath, service);
+    second.signInAndSync(u"A"_s);
+    require(second.store.value(shown) == true && second.store.value(enabled) == true &&
+                second.store.setValue(enabled, false),
+            "a second device sees the dismissal");
+    second.check();
+    first.check();
+    require(first.store.value(enabled) == false && first.store.value(shown) == true &&
+                first.store.setValue(enabled, true, ConfigurationWriteOrigin::Reset),
+            "the preference syncs separately from history");
+    first.check();
+    second.check();
+    require(second.store.value(enabled) == true && second.store.value(shown) == true,
+            "resetting the preference keeps the prompt suppressed");
+}
+
+void copyAfterRecognitionPromptSync(const QString& firstPath, const QString& secondPath) {
+    const auto action = u"screenshot/auto_execute_after_text_recognition"_s;
+    const auto shown = u"screenshot/copy_after_recognition_prompt_shown"_s;
+    Service service;
+    Device first(firstPath, service);
+    first.signInAndSync(u"A"_s);
+    require(first.store.value(shown) == false && first.store.setValue(shown, true),
+            "showing the OCR prompt records first use even if cancelled");
+    first.check();
+
+    Device second(secondPath, service);
+    second.signInAndSync(u"A"_s);
+    require(second.store.value(shown) == true && second.store.value(action) == u"no_action"_s,
+            "a second device skips the dismissed prompt without enabling automatic copy");
+    require(second.store.setValue(action, u"copy_text_and_end_screenshot"_s),
+            "enable automatic copy on the second device");
+    second.check();
+    first.check();
+    require(first.store.value(action) == u"copy_text_and_end_screenshot"_s &&
+                first.store.value(shown) == true &&
+                first.store.setValue(action, u"no_action"_s, ConfigurationWriteOrigin::Reset),
+            "the recognition action syncs independently of prompt history");
+    first.check();
+    second.check();
+    require(second.store.value(shown) == true && second.store.value(action) == u"no_action"_s,
+            "resetting the recognition action keeps the prompt suppressed");
+}
+
+void radialMenuSync(const QString& firstPath, const QString& secondPath) {
+    using namespace snow_shot::storage;
+    const auto layout = radialMenuLayoutKey();
+    const auto size = radialMenuButtonSizeKey();
+    const auto crop = u"pin_to_screen_shortcuts/apply_crop"_s;
+    const QJsonArray shortcut{QJsonObject{{u"portable"_s, u"Ctrl+F7"_s}}};
+    const auto empty = radialMenuLayoutToJson({});
+    auto custom = empty;
+    custom[4] = radialMenuMainWindowId();
+    custom[13] = u"global_shortcuts/screenshot_copy"_s;
+    Service service;
+    service.set(u"A"_s, size, u"large"_s);
+    {
+        const auto owner =
+            QString::fromLatin1(QCryptographicHash::hash(service.origin().toUtf8() + '\0' + 'A',
+                                                         QCryptographicHash::Sha256)
+                                    .toHex());
+        const QJsonObject rejected{
+            {u"operation"_s, QJsonObject{{u"op"_s, u"set"_s}, {u"value"_s, shortcut}}},
+            {u"sequence"_s, u"1"_s},
+            {u"rejection"_s, u"invalid_value"_s}};
+        const QJsonObject profile{{u"joined"_s, true},
+                                  {u"confirmed"_s, service.snapshots[u"A"_s]},
+                                  {u"values"_s, QJsonObject{{crop, shortcut}}},
+                                  {u"sequence"_s, u"1"_s},
+                                  {u"pending"_s, QJsonObject{{crop, rejected}}}};
+        const QJsonObject journal{{u"version"_s, 1},
+                                  {u"profiles"_s, QJsonObject{{owner, profile}}}};
+        ConfigurationStore store(firstPath, true, true);
+        require(store.setCloudSyncState(journal, {{layout, custom}, {size, u"small"_s}}) &&
+                    store.flushNow().success,
+                "an existing account has local wheel preferences from before wheel sync");
+    }
+    Device first(firstPath, service);
+    first.signInAndSync(u"A"_s);
+    require(service.operation(u"A"_s, layout).value(u"value"_s) == custom &&
+                first.store.value(size) == u"large"_s,
+            "upgrade seeds only the missing wheel setting and honors the existing cloud size");
+    require(service.operation(u"A"_s, crop).value(u"value"_s) == shortcut,
+            "upgrade retries a pending crop shortcut rejected by the previous API");
+    Device second(secondPath, service);
+    second.signInAndSync(u"A"_s);
+    require(second.store.value(layout) == custom && second.store.value(size) == u"large"_s,
+            "another device receives the wheel layout and size together");
+    require(second.store.setValues({{layout, empty}, {size, u"small"_s}}),
+            "remove every wheel action and shrink the buttons");
+    second.check();
+    first.check();
+    require(first.store.value(layout) == empty && first.store.value(size) == u"small"_s &&
+                service.operation(u"A"_s, layout).value(u"op"_s) == u"set"_s,
+            "an intentionally empty wheel survives sync as sixteen empty slots");
+    require(first.store.setValues({{layout, first.store.defaultValue(layout)},
+                                   {size, first.store.defaultValue(size)}},
+                                  ConfigurationWriteOrigin::Reset),
+            "reset the wheel section");
+    first.check();
+    second.check();
+    require(second.store.value(layout) == second.store.defaultValue(layout) &&
+                second.store.value(size) == u"medium"_s &&
+                service.operation(u"A"_s, layout).value(u"op"_s) == u"reset"_s &&
+                service.operation(u"A"_s, size).value(u"op"_s) == u"reset"_s,
+            "wheel resets restore each device's factory settings");
+
+    auto cloud = custom;
+    cloud[2] = u"global_shortcuts/future_tool"_s;
+    service.set(u"A"_s, layout, cloud);
+    second.check();
+    require(second.store.value(layout) == custom,
+            "a tool this device cannot display leaves a gap in the same slot");
+    custom[0] = u"global_shortcuts/screen_record"_s;
+    require(second.store.setValue(layout, custom), "edit a visible sector");
+    cloud[0] = custom.at(0);
+    waitUntil(
+        [&] {
+            return service.operation(u"A"_s, layout).value(u"value"_s) == cloud &&
+                   !second.sync.checking();
+        },
+        "editing a visible sector syncs without clearing a cloud-only action");
+    custom[2] = u"global_shortcuts/screenshot"_s;
+    require(second.store.setValue(layout, custom), "assign a locally empty sector");
+    second.check();
+    require(service.operation(u"A"_s, layout).value(u"value"_s) == cloud &&
+                second.store.value(layout) == custom,
+            "a conflicting edit stays local and preserves the unrecognized cloud action");
+}
+
 void competingEdits(const QString& firstPath, const QString& secondPath) {
     Service service;
     Device first(firstPath, service);
@@ -871,12 +1052,14 @@ void explorerSettingsOnUpgrade(const QString& path) {
     device.check();
     const QJsonArray tools{u"stitch_images"_s, u"edit_images"_s};
     service.set(u"A"_s, options, tools);
+    service.set(u"A"_s, u"system/context_menu_merge"_s, true);
     service.set(u"A"_s, scope, u"images_only"_s);
     const QJsonArray accessKey{QJsonObject{{u"portable"_s, u"C"_s}}};
     service.set(u"A"_s, shortcut, accessKey);
     device.check();
     require(device.store.value(options) == tools && device.store.value(scope) == u"images_only"_s &&
-                device.store.value(shortcut) == accessKey,
+                device.store.value(shortcut) == accessKey &&
+                device.store.value(u"system/context_menu_merge"_s) == true,
             "modern Explorer settings override legacy annotation and retain a hidden shortcut");
 
     device.account.signOut();
@@ -886,7 +1069,8 @@ void explorerSettingsOnUpgrade(const QString& path) {
     const QJsonArray pin{u"pin_to_screen"_s};
     require(device.store.value(options) == pin &&
                 device.store.value(scope) == device.store.defaultValue(scope) &&
-                device.store.value(shortcut) == QJsonArray{},
+                device.store.value(shortcut) == QJsonArray{} &&
+                device.store.value(u"system/context_menu_merge"_s) == false,
             "switching accounts restores the legacy baseline before reading the cloud");
     service.holdRead = false;
     service.release();
@@ -1027,14 +1211,14 @@ void signedOutMouseEditMergesWithLegacyCloud(const QString& path) {
     const Binding wheel{Kind::Wheel, Qt::NoButton, Qt::ShiftModifier};
     const Binding doubleClick{Kind::DoubleClick, Qt::LeftButton};
     Service service;
-    service.set(u"A"_s, u"pin_to_screen/double_click_action"_s, u"close"_s);
+    service.set(u"A"_s, u"pin_to_screen/double_click_action"_s, u"thumbnail_mode"_s);
     Device device(path, service);
     require(device.store.setValue(fineOpacity, encode(wheel)), "customize the wheel before login");
     device.signIn(u"A"_s);
     device.check();
-    require(device.store.mouseAction(Category::Pinned, doubleClick) == Action::Close &&
+    require(device.store.mouseAction(Category::Pinned, doubleClick) == Action::Thumbnail &&
                 device.store.mouseAction(Category::Pinned, wheel) == Action::FineOpacity &&
-                service.operation(u"A"_s, definition(Action::Close).key()).value(u"value"_s) ==
+                service.operation(u"A"_s, definition(Action::Thumbnail).key()).value(u"value"_s) ==
                     encode(doubleClick) &&
                 service.operation(u"A"_s, fineOpacity).value(u"value"_s) == encode(wheel),
             "first login merges the legacy cloud click with the customized local wheel");
@@ -1364,6 +1548,10 @@ int main(int argc, char* argv[]) {
     QGuiApplication application(argc, argv);
     QTemporaryDir temp;
     require(temp.isValid(), "temporary settings directory");
+    if (application.arguments().contains(u"--color-picker-display-mode-only"_s)) {
+        colorPickerDisplayModeSync(temp.filePath(u"first.json"_s), temp.filePath(u"second.json"_s));
+        return 0;
+    }
 #ifdef Q_OS_WIN
     if (application.arguments().contains(u"--explorer-upgrade"_s)) {
         explorerSettingsOnUpgrade(temp.filePath(u"explorer.json"_s));
@@ -1383,6 +1571,13 @@ int main(int argc, char* argv[]) {
     workerCheckpointSurvivesRestart(temp.filePath(u"worker-checkpoint.json"_s));
     ocrModelDownloadOrigin(temp.filePath(u"ocr-origin.json"_s));
     restorePausedAccount(temp.filePath(u"paused-account.json"_s));
+    colorPickerDisplayModeSync(temp.filePath(u"picker-a.json"_s),
+                               temp.filePath(u"picker-b.json"_s));
+    rectangularSelectionSync(temp.filePath(u"rectangle-a.json"_s),
+                             temp.filePath(u"rectangle-b.json"_s));
+    copyAfterRecognitionPromptSync(temp.filePath(u"ocr-prompt-a.json"_s),
+                                   temp.filePath(u"ocr-prompt-b.json"_s));
+    radialMenuSync(temp.filePath(u"wheel-a.json"_s), temp.filePath(u"wheel-b.json"_s));
     competingEdits(temp.filePath(u"first.json"_s), temp.filePath(u"second.json"_s));
     pauseSurvivesWriteFailure(temp.filePath(u"suspended-pause"_s), true);
     pauseSurvivesWriteFailure(temp.filePath(u"failed-pause"_s), false);

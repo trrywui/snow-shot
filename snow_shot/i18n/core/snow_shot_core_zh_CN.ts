@@ -4,6 +4,10 @@
     <context>
         <name>AboutPageWidget</name>
         <message>
+            <source>%1 / %2 MB</source>
+            <translation>%1 / %2 MB</translation>
+        </message>
+        <message>
             <source>%1 logo</source>
             <translation>%1 标志</translation>
         </message>
@@ -12,12 +16,8 @@
             <translation>%1 · %2</translation>
         </message>
         <message>
-            <source>%1 · Make expression clearer</source>
-            <translation>%1 · 让表达更清晰</translation>
-        </message>
-        <message>
-            <source>, excellent work</source>
-            <translation>，出色工作</translation>
+            <source>%1%</source>
+            <translation>%1%</translation>
         </message>
         <message>
             <source>About %1</source>
@@ -32,34 +32,24 @@
             <translation>此副本无法使用自动更新</translation>
         </message>
         <message>
-            <source>Based on Snow Apps %1. Maintained by %2.</source>
-            <translation>基于 Snow Apps %1，由 %2 维护。</translation>
+            <source>Based on Snow Shot %1. Maintained by %2</source>
+            <translation>基于 Snow Shot %1，由 %2 维护</translation>
         </message>
         <message>
-            <source>Built for daily work, and growing with the community</source>
-            <translation>为日常工作打造，也在社区中持续成长</translation>
+            <source>Cancel</source>
+            <translation>取消</translation>
         </message>
         <message>
             <source>Cancel download</source>
             <translation>取消下载</translation>
         </message>
         <message>
-            <source>Capture, annotate, recognize text, and record your screen,
-so every moment on screen can be expressed clearly and shared easily</source>
-            <translation>截图、标注、文本识别和屏幕录制，
-让屏幕上的每一刻都能清晰表达、轻松分享</translation>
-        </message>
-        <message>
             <source>Changelog</source>
             <translation>更新日志</translation>
         </message>
         <message>
-            <source>Check for a newer version of %1</source>
-            <translation>检查 %1 是否有新版本</translation>
-        </message>
-        <message>
-            <source>Check for a newer version of Snow Shot</source>
-            <translation>检查是否有新版 Snow Shot</translation>
+            <source>Check</source>
+            <translation>检查</translation>
         </message>
         <message>
             <source>Check for updates</source>
@@ -90,20 +80,20 @@ so every moment on screen can be expressed clearly and shared easily</source>
             <translation>无法打开链接。请在浏览器中打开 %1</translation>
         </message>
         <message>
-            <source>Current version</source>
-            <translation>当前版本</translation>
-        </message>
-        <message>
             <source>Current version: %1</source>
             <translation>当前版本：%1</translation>
         </message>
         <message>
-            <source>Discover more features and ways to use it</source>
-            <translation>发现更多功能与使用方式</translation>
+            <source>Details</source>
+            <translation>详情</translation>
         </message>
         <message>
             <source>Discussion and support · group no. %1</source>
             <translation>交流与答疑 · 群号 %1</translation>
+        </message>
+        <message>
+            <source>Download</source>
+            <translation>下载</translation>
         </message>
         <message>
             <source>Download update</source>
@@ -118,24 +108,16 @@ so every moment on screen can be expressed clearly and shared easily</source>
             <translation>正在下载更新…</translation>
         </message>
         <message>
-            <source>Easy annotation</source>
-            <translation>轻松标注</translation>
+            <source>Downloading…</source>
+            <translation>正在下载…</translation>
         </message>
         <message>
-            <source>Elegant screenshots</source>
-            <translation>优雅截图</translation>
-        </message>
-        <message>
-            <source>Feedback and suggestions</source>
-            <translation>反馈与建议</translation>
+            <source>Feedback</source>
+            <translation>意见反馈</translation>
         </message>
         <message>
             <source>Free and open-source software. Distributed without any warranty</source>
             <translation>自由开源软件，不提供任何担保</translation>
-        </message>
-        <message>
-            <source>Free · open source</source>
-            <translation>自由 · 开源</translation>
         </message>
         <message>
             <source>GNU General Public License v3.0 or later</source>
@@ -146,12 +128,8 @@ so every moment on screen can be expressed clearly and shared easily</source>
             <translation>GitHub</translation>
         </message>
         <message>
-            <source>Make every moment clear</source>
-            <translation>每一刻，都能清晰表达</translation>
-        </message>
-        <message>
-            <source>Make the next experience better</source>
-            <translation>让下一次体验更好</translation>
+            <source>Microsoft Store</source>
+            <translation>Microsoft Store</translation>
         </message>
         <message>
             <source>Official website</source>
@@ -162,12 +140,8 @@ so every moment on screen can be expressed clearly and shared easily</source>
             <translation>打开 Microsoft Store</translation>
         </message>
         <message>
-            <source>Original Snow Apps by mg-chao</source>
-            <translation>mg-chao 的原始 Snow Apps 项目</translation>
-        </message>
-        <message>
-            <source>Pin to screen</source>
-            <translation>固定到屏幕</translation>
+            <source>Original Snow Shot by mg-chao</source>
+            <translation>mg-chao 的原始 Snow Shot 项目</translation>
         </message>
         <message>
             <source>Preparing to restart and update…</source>
@@ -194,44 +168,20 @@ so every moment on screen can be expressed clearly and shared easily</source>
             <translation>已准备好安装 %1</translation>
         </message>
         <message>
+            <source>Restart</source>
+            <translation>重启</translation>
+        </message>
+        <message>
             <source>Restart and update</source>
             <translation>重启并更新</translation>
-        </message>
-        <message>
-            <source>Screen recording</source>
-            <translation>屏幕录制</translation>
-        </message>
-        <message>
-            <source>Screenshot capture</source>
-            <translation>截图捕捉</translation>
-        </message>
-        <message>
-            <source>Screenshot history</source>
-            <translation>截图历史</translation>
-        </message>
-        <message>
-            <source>Screenshot selection, annotation tools, and recognized text</source>
-            <translation>截图选区、标注工具与识别文字</translation>
-        </message>
-        <message>
-            <source>Snow Shot</source>
-            <translation>Snow Shot</translation>
         </message>
         <message>
             <source>Snow Shot logo</source>
             <translation>Snow Shot 标志</translation>
         </message>
         <message>
-            <source>Snow Shot · make expression clearer</source>
-            <translation>Snow Shot · 让表达更清晰</translation>
-        </message>
-        <message>
-            <source>Text recognition</source>
-            <translation>文本识别</translation>
-        </message>
-        <message>
-            <source>Turn pixels into usable text</source>
-            <translation>把画面变成可用文字</translation>
+            <source>Software updates</source>
+            <translation>软件更新</translation>
         </message>
         <message>
             <source>Unavailable</source>
@@ -254,8 +204,8 @@ so every moment on screen can be expressed clearly and shared easily</source>
             <translation>更新下载进度</translation>
         </message>
         <message>
-            <source>Update failed: %1</source>
-            <translation>更新失败：%1</translation>
+            <source>Update failed</source>
+            <translation>更新失败</translation>
         </message>
         <message>
             <source>Updates are managed by Microsoft Store</source>
@@ -274,8 +224,8 @@ so every moment on screen can be expressed clearly and shared easily</source>
             <translation>正在验证更新…</translation>
         </message>
         <message>
-            <source>View the source and improve it together</source>
-            <translation>查看源码，一起改进</translation>
+            <source>Version</source>
+            <translation>版本</translation>
         </message>
         <message>
             <source>View update details</source>
@@ -283,7 +233,7 @@ so every moment on screen can be expressed clearly and shared easily</source>
         </message>
         <message>
             <source>You are up to date</source>
-            <translation>当前已是最新版本</translation>
+            <translation>已是最新版本</translation>
         </message>
     </context>
     <context>
@@ -330,6 +280,10 @@ so every moment on screen can be expressed clearly and shared easily</source>
         <message>
             <source>Opacity: %1%</source>
             <translation>不透明度：%1%</translation>
+        </message>
+        <message>
+            <source>Release to resume capture</source>
+            <translation>停止拖动后恢复捕获</translation>
         </message>
         <message>
             <source>Rendering preview</source>
@@ -568,28 +522,20 @@ so every moment on screen can be expressed clearly and shared easily</source>
             <translation>%1 不能用作标注快捷键，请尝试其他按键</translation>
         </message>
         <message>
-            <source>%1 is already assigned to another annotation tool, try another key</source>
-            <translation>%1 已分配给另一个标注工具，请尝试其他按键</translation>
-        </message>
-        <message>
-            <source>%1 is already assigned to another pinned window action, try another key</source>
-            <translation>%1 已分配给其他固定到屏幕窗口操作，请尝试其他快捷键</translation>
-        </message>
-        <message>
-            <source>%1 is already assigned to another recording action, try another key</source>
-            <translation>%1 已分配给其他屏幕录制操作，请尝试其他按键</translation>
-        </message>
-        <message>
-            <source>%1 is already assigned to another shortcut, try another key</source>
-            <translation>%1 已分配给其他快捷键，请尝试其他按键</translation>
+            <source>%1 is already assigned</source>
+            <translation>%1 已被占用</translation>
         </message>
         <message>
             <source>%1 is assigned to %2</source>
             <translation>%1 已被“%2”占用</translation>
         </message>
         <message>
-            <source>Add key configuration</source>
-            <translation>添加按键配置</translation>
+            <source>Add shortcut</source>
+            <translation>添加快捷键</translation>
+        </message>
+        <message>
+            <source>Could not remove this binding</source>
+            <translation>无法解除此绑定</translation>
         </message>
         <message>
             <source>Global shortcuts are not supported on this platform</source>
@@ -620,16 +566,16 @@ so every moment on screen can be expressed clearly and shared easily</source>
             <translation>无效的截图快捷键</translation>
         </message>
         <message>
-            <source>Please press a key</source>
-            <translation>请按下按键</translation>
+            <source>Press a letter or digit</source>
+            <translation>请按下一个字母或数字</translation>
         </message>
         <message>
-            <source>Tap Control to focus Unregister</source>
-            <translation>轻按 Control 键，将焦点移至“取消注册”</translation>
+            <source>Press a shortcut</source>
+            <translation>请按下快捷键</translation>
         </message>
         <message>
-            <source>The conflicting binding could not be cleared</source>
-            <translation>无法清空占用方的绑定</translation>
+            <source>This context menu access key is already assigned</source>
+            <translation>此右键菜单访问键已被占用</translation>
         </message>
         <message>
             <source>This key cannot be registered as a global shortcut, try another key</source>
@@ -652,24 +598,12 @@ so every moment on screen can be expressed clearly and shared easily</source>
             <translation>此按键不能用作标注快捷键，请尝试其他按键</translation>
         </message>
         <message>
-            <source>This key is already assigned to another annotation tool, try another key</source>
-            <translation>此按键已分配给另一个标注工具，请尝试其他按键</translation>
+            <source>This shortcut is already assigned</source>
+            <translation>此快捷键已被占用</translation>
         </message>
         <message>
-            <source>This key is already assigned to another pinned window action, try another key</source>
-            <translation>此快捷键已分配给其他固定到屏幕窗口操作，请尝试其他快捷键</translation>
-        </message>
-        <message>
-            <source>This key is already assigned to another recording action, try another key</source>
-            <translation>此按键已分配给其他屏幕录制操作，请尝试其他按键</translation>
-        </message>
-        <message>
-            <source>This key is already assigned to another shortcut, try another key</source>
-            <translation>此按键已分配给其他快捷键，请尝试其他按键</translation>
-        </message>
-        <message>
-            <source>Unregister</source>
-            <translation>取消注册</translation>
+            <source>Unbind</source>
+            <translation>解除绑定</translation>
         </message>
         <message>
             <source>Unsupported key</source>
@@ -705,6 +639,10 @@ so every moment on screen can be expressed clearly and shared easily</source>
     </context>
     <context>
         <name>ShortcutDisplayService</name>
+        <message>
+            <source>%1 (unavailable)</source>
+            <translation>%1（不可用）</translation>
+        </message>
         <message>
             <source>Enter</source>
             <translation>Enter</translation>

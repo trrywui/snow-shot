@@ -2,9 +2,11 @@
 #include "snow_shot/presentation/imageeditingwindow.h"
 #include "snow_shot/presentation/components/windowconfirmation.h"
 #include "snow_shot/shortcuts/annotationoptionshortcut.h"
-#include "snow_shot/presentation/screenshotpinnedrenderpreparation.h"
 #include "snow_shot/presentation/canvasdrawingpreferences.h"
 #include "imageeditingexportcontroller.h"
+#include "imageeditcontroller.h"
+#include "../services/imageimportsourcereader_p.h"
+#include "snow_draw_qt/snow_canvas_image.h"
 #include "snow_shot/presentation/imageeditingcanvas.h"
 #include "snow_shot/presentation/components/canvasactiontoolbar.h"
 #include "snow_shot/presentation/components/imagedropsurface.h"
@@ -26,20 +28,23 @@
 #include "snow_shot/presentation/screenshotcanvastools.h"
 #include "snow_shot/presentation/screenshotstylebinding.h"
 #include "snow_shot/presentation/screenshotfloatingtoolpalettewindow.h"
+#ifdef Q_OS_MACOS
+#include "../../platform/macos/windowcursorcoordinator.h"
+#endif
 #include "snow_shot/presentation/pinnedgeometry.h"
 #include "snow_shot/presentation/screenshottoolpalettehost.h"
 #include "snow_shot/presentation/screenshotrecognitionsessioncontroller.h"
+#include "../ocr/screenshotrecognitiontoolbaractions.h"
 #include "snow_shot/presentation/screenshotrecognitionwindow.h"
 #include "snow_shot/presentation/screenshotmessageservice.h"
 #include "snow_shot/presentation/screenshotautofiltercontroller.h"
 #include "snow_shot/presentation/canvashistoryshortcuts.h"
-#include "snow_shot/presentation/pinnedwindowgroupmanager.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/configurationstore.h"
-#include "snow_shot/storage/pinnedwindowrepository.h"
 #include "widgets/modal.h"
 #include "widgets/message.h"
 #include "icon_renderer.h"
+#include "antd_icons.h"
 #include "widgets/button.h"
 #include <QApplication>
 #include <QClipboard>
@@ -54,6 +59,7 @@
 #include <QScreen>
 #include <QScopedValueRollback>
 #include <QScopeGuard>
+#include <QSignalBlocker>
 #include <QThread>
 #include <QStackedLayout>
 #include <QTextDocument>
@@ -63,7 +69,10 @@
 #include <QDataStream>
 #include <QCryptographicHash>
 #include <algorithm>
+#include <chrono>
+#include <optional>
 #include <utility>
+#include <variant>
 
 namespace snow_shot::presentation {
 using adqt::widgets::AdButton;
@@ -71,29 +80,24 @@ using adqt::widgets::AdMessage;
 using adqt::widgets::AdMessageHandle;
 using adqt::widgets::AdMessageService;
 using adqt::widgets::AdModal;
+using components::CanvasActionToolbar;
 using Session = ScreenshotRecognitionSessionController;
 using Tool = ScreenshotToolPalette::Tool;
 using ExportOperation = ImageEditingExportController::Operation;
 namespace {
-const char* selectedFileErrorSource(platform::SelectedFileError error) {
+ImageEditingError selectedFileError(platform::SelectedFileError error) {
     switch (error) {
     case platform::SelectedFileError::PermissionDenied:
-        return QT_TRANSLATE_NOOP("ImageEditingWindow",
-                                 "Allow Snow Shot to access Finder in System Settings > Privacy & "
-                                 "Security > Automation, then try again");
+        return ImageEditingError::FinderAccessDenied;
     case platform::SelectedFileError::Timeout:
-        return QT_TRANSLATE_NOOP("ImageEditingWindow",
-                                 "The file manager took too long to return the selected files. "
-                                 "Please try again");
+        return ImageEditingError::FileManagerTimeout;
     case platform::SelectedFileError::Unavailable:
-        return QT_TRANSLATE_NOOP("ImageEditingWindow",
-                                 "The file manager is unavailable. Open it and try again");
+        return ImageEditingError::FileManagerUnavailable;
     case platform::SelectedFileError::QueryFailed:
     case platform::SelectedFileError::None:
-        return QT_TRANSLATE_NOOP("ImageEditingWindow",
-                                 "Could not read the selected image files. Please try again");
+        return ImageEditingError::FileSelectionFailed;
     }
-    return nullptr;
+    Q_UNREACHABLE();
 }
 
 QStringList imageFilePaths(const QStringList& paths,
@@ -117,6 +121,43 @@ QString imageFileFilter() {
         patterns.append(QStringLiteral("*.") + suffix);
     return ImageEditingWindow::tr("Images") + QStringLiteral(" (%1)").arg(patterns.join(u' '));
 }
+
+// Disabling either root also dims all its buttons. Intercept input only for this editor's
+// widget trees, including dynamically created palette controls, while pixels are changing.
+class ImageEditInputGuard final : public QObject {
+  public:
+    ImageEditInputGuard(ImageEditingCanvas* canvas, CanvasActionToolbar* toolbar,
+                        ScreenshotFloatingToolPaletteWindow* floating,
+                        ScreenshotToolPalette* palette)
+        : m_canvas(canvas), m_toolbar(toolbar), m_floating(floating), m_paletteSignals(palette) {
+        qApp->installEventFilter(this);
+    }
+    ~ImageEditInputGuard() override {
+        qApp->removeEventFilter(this);
+    }
+
+  private:
+    bool eventFilter(QObject* target, QEvent* event) override {
+        if (!event->isInputEvent() && event->type() != QEvent::Shortcut &&
+            event->type() != QEvent::InputMethod)
+            return false;
+        for (auto* object = target; object; object = object->parent()) {
+            if (object == m_toolbar)
+                return false;
+            if (object == m_canvas || object == m_floating) {
+                event->accept();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    ImageEditingCanvas* m_canvas;
+    CanvasActionToolbar* m_toolbar;
+    ScreenshotFloatingToolPaletteWindow* m_floating;
+    // Direct palette requests (including selection operations) can bypass widget input.
+    QSignalBlocker m_paletteSignals;
+};
 
 class PreviewSurface final : public QWidget {
   public:
@@ -154,9 +195,9 @@ class PreviewSurface final : public QWidget {
     QColor m_foreground;
 };
 ScreenshotToolPalette::Options editorOptions() {
-    auto options = screenshotDrawingToolbarOptions();
+    auto options = screenshotDrawingToolbarOptions(
+        storage::ScreenshotToolbarLayoutKind::ImageEditingActionTools);
     options.moveToolPresentation = ScreenshotToolPalette::MoveToolPresentation::Pan;
-    options.showCropTools = true;
     options.showAirDropButton = true;
     options.actions = ScreenshotToolPalette::CopyAction | ScreenshotToolPalette::PinAction;
     options.copyButtonWithNeutralIcon = false;
@@ -164,42 +205,66 @@ ScreenshotToolPalette::Options editorOptions() {
     options.showDrawingModeShortcutOnConfirm = false;
     return options;
 }
-struct EditingFileImport {
+struct EditingImageImport {
     ImageEditingSource source;
     std::shared_ptr<ImageStitchingImportReservation> reservation;
-    bool rejected = false;
+    QStringList additionalFiles;
+
+    bool allocate(qint64 bytes) {
+        if (!source.error.isEmpty())
+            return false;
+        if (reservation && reservation->resize(bytes))
+            return true;
+        source.error = ImageEditingError::ImageTooLarge;
+        return false;
+    }
+
+    void finishDecode(QImage image) {
+        if (!source.error.isEmpty())
+            return;
+        if (image.isNull()) {
+            source.error = ImageEditingError::LoadFailed;
+            return;
+        }
+        // Normalize on the decode worker before attaching the lease. A metadata change
+        // or mono conversion after retention would detach the pixels from their budget.
+        const auto bytes = imageStitchingImageImportBytes(image.size());
+        if (!bytes || !allocate(std::max(bytes, image.sizeInBytes()))) {
+            source.error = ImageEditingError::ImageTooLarge;
+            return;
+        }
+        if (image.depth() < 8)
+            image = image.convertToFormat(QImage::Format_ARGB32);
+        if (image.devicePixelRatio() != 1)
+            image.setDevicePixelRatio(1);
+        if (!image.isNull() && allocate(image.sizeInBytes()))
+            source.image = snowCanvasRetainImage(image, std::move(reservation));
+        if (source.image.isNull()) {
+            source.error = ImageEditingError::ImageTooLarge;
+            return;
+        }
+        source.pixelSize = source.image.size();
+        source.canvasRect = QRectF(QPointF(), QSizeF(source.pixelSize));
+        source.flattened = true;
+    }
+
+    void readFile(const QString& path,
+                  const ScreenshotClipboardContentReader::CancellationCheck& cancelled) {
+        source.originalFileName = QFileInfo(path).fileName();
+        if (!reservation) {
+            source.error = ImageEditingError::ImageTooLarge;
+            return;
+        }
+        finishDecode(readImageImportFile(path, std::nullopt, cancelled,
+                                         [this](qint64 bytes) { return allocate(bytes); }));
+    }
 };
 
 ScreenshotExportCoordinator::Work readEditingFile(QString path,
-                                                  const std::shared_ptr<EditingFileImport>& file) {
+                                                  const std::shared_ptr<EditingImageImport>& file) {
     return [path = std::move(path), file](const auto& cancellation) {
-        const auto cancelled = [&cancellation] { return cancellation.isCancellationRequested(); };
-        file->source.originalFileName = QFileInfo(path).fileName();
         file->reservation = reserveImageStitchingImport(0);
-        file->rejected = !file->reservation;
-        const auto files = ScreenshotClipboardContentReader::snapshotLocalFiles(
-            {path}, cancelled, ScreenshotClipboardContentReader::FilePurpose::ImageImport);
-        if (!file->rejected && !files.isEmpty()) {
-            file->source.image = ScreenshotClipboardContentReader::decodeImageFile(
-                files.first(), cancelled, [file](qint64 bytes) {
-                    if (!file->reservation->resize(bytes)) {
-                        file->rejected = true;
-                        return false;
-                    }
-                    return true;
-                });
-            if (!file->source.image.isNull()) {
-                const auto bytes = imageStitchingImageImportBytes(file->source.image.size());
-                file->rejected =
-                    bytes == 0 ||
-                    !file->reservation->resize(std::max(bytes, file->source.image.sizeInBytes()));
-                if (file->rejected)
-                    file->source.image = {};
-            }
-        }
-        file->source.pixelSize = file->source.image.size();
-        file->source.canvasRect = QRectF(QPointF(), QSizeF(file->source.pixelSize));
-        file->source.flattened = true;
+        file->readFile(path, [&cancellation] { return cancellation.isCancellationRequested(); });
         return ScreenshotExportTaskResult{};
     };
 }
@@ -209,21 +274,30 @@ struct ImageEditingWindow::Impl {
     ImageEditingWindow& q;
     ImageEditingServices services;
     ImageEditingDocument document;
+    ImageEditController imageEdits{document};
     AdModal* modal;
     PreviewSurface* surface;
     ImageEditingCanvas* canvas;
-    components::CanvasActionToolbar* zoomToolbar;
+    CanvasActionToolbar* canvasToolbar;
     QStackedLayout* stack;
     components::ImageDropSurface* emptyState;
     components::ImageDropSurface* dropHint;
     AdButton* addImages;
     QPointer<QFileDialog> fileDialog;
     bool choosingFiles = false;
-    std::shared_ptr<ImageStitchingImportReservation> fileReservation;
     ScreenshotFloatingToolPaletteWindow* floating;
     QPointer<QWidget> editorWindow;
+    QTimer cacheReleaseTimer{&q};
     ScreenshotToolPaletteHost* host;
     ScreenshotToolPalette* palette;
+    using Transform = ImageEditingDocument::Transform;
+    struct TransformAction {
+        AdButton* button;
+        Transform operation;
+    };
+    QList<TransformAction> transformActions;
+    std::optional<ImageEditInputGuard> inputGuard;
+    std::optional<quint64> resumeDetectionForLoad;
     AdButton *fit, *actual;
     QPointer<AdMessageHandle> statusMessage;
     WindowShortcutManager shortcuts;
@@ -236,17 +310,17 @@ struct ImageEditingWindow::Impl {
         QPointer<Session> controller;
         QHash<QString, QByteArray> saved;
     };
-    QHash<quint64, RecognitionState> sessions;
+    QHash<QString, RecognitionState> sessions;
     QPointer<AdModal> confirmation;
-    ScreenshotExportJobHandle loadJob, cropJob;
+    ScreenshotExportJobHandle loadJob;
     std::shared_ptr<ScreenshotExportArtifact> loadArtifact;
     ImageEditingExportController exporter;
-    WheelStepAccumulator wheel;
+    WheelStepAccumulator angleWheelSteps;
     QPoint toolbarOffset;
     bool manuallyPlaced = false;
     bool placingToolbar = false, draggingToolbar = false;
     bool windowInteractionActive = false;
-    bool loading = false, cropBusy = false, closing = false;
+    bool loading = false, closing = false;
     bool translateWhenReady = false;
     ScreenshotRecognitionResults initialRecognition;
     std::unique_ptr<ScreenshotCanvasColorSamplingSession> colorSampling;
@@ -254,24 +328,35 @@ struct ImageEditingWindow::Impl {
     QImage colorImage;
     quint64 colorGeneration = 0;
     quint64 loadGeneration = 0;
-    enum class Notice { None, Loading, LoadError, Exporting, Exported };
-    Notice notice = Notice::None;
-    const char* errorSource = nullptr;
+    enum class Notice { None, Loading, Exporting, Exported };
+    using Status = std::variant<Notice, ImageEditingError>;
+    Status status = Notice::None;
 
     Impl(ImageEditingWindow& owner, ImageEditingServices service)
-        : q(owner), services(std::move(service)), document(&q), modal(new AdModal(&q)),
+        : q(owner), services(std::move(service)), document(&q),
+          modal(new AdModal(&q, AdModal::WindowTitleBar::Platform)),
           surface(new PreviewSurface(document)), canvas(new ImageEditingCanvas(document, surface)),
-          zoomToolbar(new components::CanvasActionToolbar(canvas)),
+          canvasToolbar(new CanvasActionToolbar(CanvasActionToolbar::Role::Preview, canvas)),
           stack(new QStackedLayout(surface)),
           floating(new ScreenshotFloatingToolPaletteWindow(editorOptions())),
-          host(floating->paletteHost()), palette(host->palette()),
-          fit(zoomToolbar->addAction(icons::custom::outlined::FitToWindow(), "imageEditingFit")),
-          actual(zoomToolbar->addAction(icons::custom::outlined::ActualSize(),
-                                        "imageEditingActualSize")),
-          shortcuts(&q), autoFilter(new ScreenshotAutoFilterController(
-                             [this] { return document.bounds(); },
-                             [this](auto done) { done(document.image()); }, &q)),
+          host(floating->paletteHost()), palette(host->palette()), shortcuts(&q),
+          autoFilter(new ScreenshotAutoFilterController(
+              [this] { return document.bounds(); }, [this](auto done) { done(document.image()); },
+              &q)),
           exporter(services.printing, &q, services.pin, services.airDrop) {
+        // Window flag changes and short minimize/restore cycles can hide the
+        // modal transiently. Only evict expensive, reproducible data after idle.
+        cacheReleaseTimer.setObjectName(QStringLiteral("imageEditingCacheReleaseTimer"));
+        cacheReleaseTimer.setSingleShot(true);
+        cacheReleaseTimer.setInterval(std::chrono::seconds(5));
+        QObject::connect(&cacheReleaseTimer, &QTimer::timeout, &q, [this] {
+            if (closing || !editorWindow ||
+                (editorWindow->isVisible() && !editorWindow->isMinimized()))
+                return;
+            document.releaseDerivedCaches();
+            if (floating->isHidden())
+                floating->releasePresentationBuffers();
+        });
         surface->setObjectName(QStringLiteral("imageEditingPreview"));
         surface->installEventFilter(&q);
         canvas->installEventFilter(&q);
@@ -293,11 +378,33 @@ struct ImageEditingWindow::Impl {
                              emptyState->refreshTheme();
                              dropHint->refreshTheme();
                          });
-        zoomToolbar->setObjectName(QStringLiteral("imageEditingCanvasToolbar"));
+        canvasToolbar->setObjectName(QStringLiteral("imageEditingCanvasToolbar"));
+        const auto addTransform = [this](const adqt::icons::IconRef& icon, const char* name,
+                                         Transform operation) {
+            auto* button = canvasToolbar->addAction(icon, name);
+            transformActions.append({button, operation});
+            QObject::connect(button, &AdButton::clicked, &q,
+                             [this, operation] { transformImage(operation); });
+        };
+        addTransform(adqt::icons::antd::outlined::RotateRight(), "imageEditingRotateClockwise",
+                     Transform::RotateClockwise);
+        addTransform(adqt::icons::antd::outlined::RotateLeft(),
+                     "imageEditingRotateCounterclockwise", Transform::RotateCounterclockwise);
+        addTransform(icons::custom::outlined::FlipHorizontal(), "imageEditingFlipHorizontal",
+                     Transform::FlipHorizontal);
+        addTransform(icons::custom::outlined::FlipVertical(), "imageEditingFlipVertical",
+                     Transform::FlipVertical);
+        addTransform(adqt::icons::antd::outlined::Reload(), "imageEditingResetTransform",
+                     Transform::Reset);
+        canvasToolbar->addSeparator();
+        fit = canvasToolbar->addAction(icons::custom::outlined::FitToWindow(), "imageEditingFit");
+        actual = canvasToolbar->addAction(icons::custom::outlined::ActualSize(),
+                                          "imageEditingActualSize");
+        syncTransformActions();
         auto* overlay = new QVBoxLayout(canvas);
         overlay->setContentsMargins(16, 16, 16, 16);
         overlay->addStretch(1);
-        overlay->addWidget(zoomToolbar, 0, Qt::AlignHCenter);
+        overlay->addWidget(canvasToolbar, 0, Qt::AlignHCenter);
         floating->setObjectName(QStringLiteral("imageEditingToolbar"));
         floating->installEventFilter(&q);
         modal->setObjectName(QStringLiteral("imageEditingModal"));
@@ -339,10 +446,8 @@ struct ImageEditingWindow::Impl {
             draggingToolbar = false;
             rememberToolbarOffset();
         });
-        QObject::connect(palette, &ScreenshotToolPalette::cropRowsRequested, &q,
-                         [this] { drawing(ImageEditingCanvas::Mode::CropRows); });
-        QObject::connect(palette, &ScreenshotToolPalette::cropColumnsRequested, &q,
-                         [this] { drawing(ImageEditingCanvas::Mode::CropColumns); });
+        QObject::connect(palette, &ScreenshotToolPalette::imageEditingStripToolRequested, &q,
+                         [this](ImageEditingMode mode) { drawing(mode); });
         QObject::connect(fit, &AdButton::clicked, canvas, [this] { canvas->fit(true); });
         QObject::connect(actual, &AdButton::clicked, canvas, &ImageEditingCanvas::actualSize);
         QObject::connect(palette, &ScreenshotToolPalette::moveRequested, &q,
@@ -357,7 +462,10 @@ struct ImageEditingWindow::Impl {
         });
         palette->setDrawTemplateCallbacks(
             [this] { return document.runtime().serializeSelectedDrawTemplate(); },
-            [this](const QByteArray& data) { canvas->insertDrawTemplate(data, canvas->center()); });
+            [this](const QByteArray& data) {
+                if (!imageEdits.busy())
+                    canvas->insertDrawTemplate(data, canvas->center());
+            });
         QObject::connect(palette, &ScreenshotToolPalette::watermarkPreviewChanged, canvas,
                          &SnowCanvasWidget::previewCanvasWatermarkConfig);
         QObject::connect(palette, &ScreenshotToolPalette::spotlightPreviewChanged, canvas,
@@ -367,6 +475,7 @@ struct ImageEditingWindow::Impl {
         QObject::connect(palette, &ScreenshotToolPalette::textStylePopupInteractionEnded, &q,
                          [this] { canvas->endTextStylePopupInteraction(surface); });
         QObject::connect(canvas, &SnowCanvasWidget::activeToolChanged, &q, [this] {
+            angleWheelSteps.reset();
             if (canvas->mode() == ImageEditingCanvas::Mode::Draw)
                 if (auto tool = paletteToolForCanvasTool(canvas->canvasTool()))
                     host->setActiveTool(*tool);
@@ -375,6 +484,10 @@ struct ImageEditingWindow::Impl {
                          [this] { syncPalette(); });
         QObject::connect(canvas, &SnowCanvasWidget::historyStateChanged, &q,
                          [this] { syncPalette(); });
+        QObject::connect(&imageEdits, &ImageEditController::stateChanged, &q,
+                         [this] { syncImageEditState(); });
+        QObject::connect(&imageEdits, &ImageEditController::failed, &q,
+                         [this](auto result) { showImageEditError(result); });
         QObject::connect(&document, &ImageEditingDocument::changed, &q, [this] {
             pruneRecognitionSessions();
             syncPalette();
@@ -406,12 +519,17 @@ struct ImageEditingWindow::Impl {
         QObject::connect(palette, &ScreenshotToolPalette::autoFilterCategoryRequested, autoFilter,
                          &ScreenshotAutoFilterController::fillCategory);
         QObject::connect(autoFilter, &ScreenshotAutoFilterController::detectionFailed, &q,
-                         [this](const QString& error) { message(error); });
-        canvas->styleWheel = [this](QWheelEvent* event) {
-            return handleScreenshotStyleWheel(*palette, *canvas, *event, wheel);
+                         [this](const QString& error) { showStatus(ImageEditingError(error)); });
+        QObject::connect(canvas, &SnowCanvasWidget::angleAdjustmentTargetChanged, &q,
+                         [this] { angleWheelSteps.reset(); });
+        canvas->styleWheel = [this](const QWheelEvent& event) {
+            return handleScreenshotStyleWheel(*palette, *canvas, event, angleWheelSteps);
         };
-        canvas->historyRequested = [this](bool redo) { undo(redo); };
-        canvas->cropRequested = [this](auto axis, int first, int last) { crop(axis, first, last); };
+        canvas->historyRequested = [this](bool redo) { return undo(redo); };
+        canvas->stripRequested = [this](auto strip, QPoint sample) {
+            if (!loading && !closing)
+                imageEdits.editStrip(strip, sample);
+        };
         canvas->viewportChanged = [this] { syncRecognitionGeometry(); };
         QObject::connect(palette, &ScreenshotToolPalette::undoRequested, &q,
                          [this] { undo(false); });
@@ -420,7 +538,7 @@ struct ImageEditingWindow::Impl {
         new CanvasHistoryShortcuts(
             shortcuts, &q,
             [this](const auto&) {
-                return !document.image().isNull() && !loading && !cropBusy &&
+                return !document.image().isNull() && !loading && !imageEdits.busy() &&
                        !canvas->hasActiveTextEditing() &&
                        !(colorSampling && colorSampling->active());
             },
@@ -428,6 +546,14 @@ struct ImageEditingWindow::Impl {
                 undo(action == QStringLiteral("redo"));
                 return true;
             });
+        WindowShortcutManager::Binding cancelStrip;
+        cancelStrip.id = QStringLiteral("image-editing.cancel-strip");
+        cancelStrip.shortcuts = {
+            snow_shot::shortcuts::resolveShortcut(QKeyCombination(Qt::Key_Escape))};
+        cancelStrip.priority = WindowShortcutManager::StandardPriority::WindowCommand;
+        cancelStrip.canActivate = [this](const auto&) { return canvas->stripDragActive(); };
+        cancelStrip.activate = [this](const auto&) { return canvas->cancelDrag(); };
+        static_cast<void>(shortcuts.addBinding(&q, std::move(cancelStrip)));
         bindCanvasDrawingPreferences(document.runtime(), q);
         reloadShortcuts();
         auto& storage = storage::ApplicationStorage::instance();
@@ -435,9 +561,9 @@ struct ImageEditingWindow::Impl {
             QObject::connect(
                 &storage.configuration(), &storage::ConfigurationStore::valueChanged, &q,
                 [this](const QString& key, const QJsonValue&) {
-                    if (key == QStringLiteral("pin_to_screen/action_tools_layout")) {
+                    if (key == QStringLiteral("image_editing/action_tools_layout")) {
                         palette->setActionToolsLayout(storage::ScreenshotToolbarSettings().layout(
-                            storage::ScreenshotToolbarLayoutKind::PinnedActionTools));
+                            storage::ScreenshotToolbarLayoutKind::ImageEditingActionTools));
                         placeToolbar();
                     } else if (key == QStringLiteral("screenshot_toolbar/layout")) {
                         palette->setToolbarLayout(storage::ScreenshotToolbarSettings().layout(
@@ -475,10 +601,7 @@ struct ImageEditingWindow::Impl {
 #endif
         WindowShortcutManager::Binding paste;
         paste.id = QStringLiteral("imageEditingPaste");
-        for (const auto& sequence : QKeySequence::keyBindings(QKeySequence::Paste)) {
-            if (sequence.count() == 1)
-                paste.keyCombinations.append(sequence[0]);
-        }
+        paste.shortcuts = snow_shot::shortcuts::standardShortcuts(QKeySequence::Paste);
         paste.priority = WindowShortcutManager::StandardPriority::WindowCommand;
         paste.canActivate = [this](const auto& context) {
             const auto* receiver = qobject_cast<QWidget*>(context.receiver);
@@ -495,7 +618,7 @@ struct ImageEditingWindow::Impl {
         retranslate();
     }
     bool canPaste() const {
-        return modal->isOpen() && !closing && !loading && !choosingFiles && !cropBusy &&
+        return modal->isOpen() && !closing && !loading && !choosingFiles && !imageEdits.busy() &&
                !exporter.busy() && !confirmation && !shortcuts.inputSuspended() &&
                !(colorSampling && colorSampling->active());
     }
@@ -567,12 +690,12 @@ struct ImageEditingWindow::Impl {
                 binding.id = (drawing ? QStringLiteral("image-editing.drawing.")
                                       : QStringLiteral("image-editing.action.")) +
                              it.key();
-                binding.shortcutBindings = it.value();
+                binding.shortcuts = snow_shot::shortcuts::resolveShortcuts(it.value());
                 binding.priority =
                     drawing ? WindowShortcutManager::StandardPriority::DrawingShortcut
                             : WindowShortcutManager::StandardPriority::ScreenshotShortcut;
                 binding.canActivate = [this, id = it.key(), drawing](const auto& context) {
-                    if (document.image().isNull() || loading || cropBusy || closing ||
+                    if (document.image().isNull() || loading || imageEdits.busy() || closing ||
                         (colorSampling && colorSampling->active()) ||
                         WindowShortcutManager::focusAcceptsTextInput(context.focusWidget) ||
                         canvas->hasActiveTextEditing())
@@ -607,17 +730,17 @@ struct ImageEditingWindow::Impl {
         colorImage = {};
         if (colorSampling)
             colorSampling->end();
-        canvas->setCursor(canvas->mode() == ImageEditingCanvas::Mode::Pan ? Qt::OpenHandCursor
-                                                                          : Qt::CrossCursor);
+        canvas->restoreModeCursor();
     }
     void beginColorSampling(adqt::widgets::AdColorPicker* picker) {
-        if (!picker || loading || cropBusy)
+        if (!picker || loading || imageEdits.busy())
             return;
         cancelColorSampling();
         if (!colorSampling)
             colorSampling = std::make_unique<ScreenshotCanvasColorSamplingSession>(q);
         colorSampling->begin(picker, [this] { cancelColorSampling(); });
-        canvas->setCursor(ScreenshotCanvasColorSamplerWindow::samplingCursor());
+        canvas->setCursorForLayer(SnowCanvasCursorLayer::Host,
+                                  ScreenshotCanvasColorSamplerWindow::samplingCursor());
         canvas->setFocus();
         const auto source = document.exportSource();
         if (!source.isValid()) {
@@ -665,33 +788,32 @@ struct ImageEditingWindow::Impl {
             static_cast<void>(colorSampling->commit(preview, [this] { cancelColorSampling(); }));
         return true;
     }
-    void showNotice(Notice value) {
-        switch (value) {
-        case Notice::Loading:
-            message(ImageEditingWindow::tr("Loading image…"), AdMessage::Type::Loading);
-            break;
-        case Notice::LoadError:
-            message(ImageEditingWindow::tr("The image could not be loaded"));
-            break;
-        case Notice::Exporting:
-            message(ImageEditingWindow::tr("Exporting…"), AdMessage::Type::Loading);
-            break;
-        case Notice::Exported:
-            message(ImageEditingWindow::tr("Export completed"), AdMessage::Type::Success);
-            break;
-        case Notice::None:
-            message({});
-            break;
+    static QString transformLabel(Transform operation) {
+        switch (operation) {
+        case Transform::RotateClockwise:
+            return ImageEditingWindow::tr("Rotate clockwise by 90°");
+        case Transform::RotateCounterclockwise:
+            return ImageEditingWindow::tr("Rotate counterclockwise by 90°");
+        case Transform::FlipHorizontal:
+            return ImageEditingWindow::tr("Flip horizontally");
+        case Transform::FlipVertical:
+            return ImageEditingWindow::tr("Flip vertically");
+        case Transform::Reset:
+            return ImageEditingWindow::tr("Reset transform");
         }
-        notice = value;
+        Q_UNREACHABLE();
     }
     void retranslate() {
         modal->setWindowTitle(ImageEditingWindow::tr("Image editing"));
         floating->setWindowTitle(modal->windowTitle());
-        fit->setToolTip(ImageEditingWindow::tr("Fit image to window"));
-        fit->setAccessibleName(fit->toolTip());
-        actual->setToolTip(ImageEditingWindow::tr("View at actual size (100%)"));
-        actual->setAccessibleName(actual->toolTip());
+        const auto setLabel = [](AdButton* button, const QString& label) {
+            button->setToolTip(label);
+            button->setAccessibleName(label);
+        };
+        for (const auto& action : transformActions)
+            setLabel(action.button, transformLabel(action.operation));
+        setLabel(fit, ImageEditingWindow::tr("Fit image to window"));
+        setLabel(actual, ImageEditingWindow::tr("View at actual size (100%)"));
         emptyState->title->setText(ImageEditingWindow::tr("Add images to start image editing"));
         emptyState->description->setText(
             ImageEditingWindow::tr("Drag image files here, or choose add images"));
@@ -707,17 +829,35 @@ struct ImageEditingWindow::Impl {
             fileDialog->setWindowTitle(ImageEditingWindow::tr("Add images"));
             fileDialog->setNameFilter(imageFileFilter());
         }
-        if (notice != Notice::None)
-            showNotice(notice);
-        else if (errorSource)
-            sourceError(errorSource);
         if (confirmation)
             translateConfirmation();
         placeToolbar();
+        // Retranslation must not reopen a dismissed message or restart its timeout.
+        if (statusMessage && statusMessage->isOpen())
+            statusMessage->setContent(statusContent().text);
     }
-    void message(QString text, AdMessage::Type type = AdMessage::Type::Error) {
-        notice = Notice::None;
-        errorSource = nullptr;
+    struct StatusContent {
+        AdMessage::Type type;
+        QString text;
+    };
+    StatusContent statusContent() const {
+        if (const auto* error = std::get_if<ImageEditingError>(&status))
+            return {AdMessage::Type::Error, error->text()};
+        switch (std::get<Notice>(status)) {
+        case Notice::None:
+            return {};
+        case Notice::Loading:
+            return {AdMessage::Type::Loading, ImageEditingWindow::tr("Loading image…")};
+        case Notice::Exporting:
+            return {AdMessage::Type::Loading, ImageEditingWindow::tr("Exporting…")};
+        case Notice::Exported:
+            return {AdMessage::Type::Success, ImageEditingWindow::tr("Export completed")};
+        }
+        Q_UNREACHABLE();
+    }
+    void showStatus(Status value) {
+        status = std::move(value);
+        auto [type, text] = statusContent();
         if (text.isEmpty()) {
             if (statusMessage)
                 statusMessage->close();
@@ -732,10 +872,6 @@ struct ImageEditingWindow::Impl {
             request.durationMs = 0;
         statusMessage = AdMessageService::instance(surface->window())->open(std::move(request));
     }
-    void sourceError(const char* source) {
-        message(QCoreApplication::translate("ImageEditingWindow", source));
-        errorSource = source;
-    }
     void cancelLoading() {
         loadJob.cancel();
         if (loadArtifact)
@@ -744,15 +880,20 @@ struct ImageEditingWindow::Impl {
     }
     void setLoading(bool value) {
         loading = value;
+        if (loading) {
+            imageEdits.cancel();
+            canvas->cancelDrag();
+        }
         dropHint->hide();
+        syncTransformActions();
         surface->setEnabled(!loading);
-        floating->setEnabled(!loading && !cropBusy);
+        floating->setEnabled(!loading);
         // Keep the preview in the modal layout so loading never changes its geometry.
         if (loading) {
             show();
-            showNotice(Notice::Loading);
+            showStatus(Notice::Loading);
         } else {
-            showNotice(Notice::None);
+            showStatus(Notice::None);
         }
     }
     void beginWindowInteraction() {
@@ -792,8 +933,9 @@ struct ImageEditingWindow::Impl {
             return;
         auto* screen = editorWindow->screen();
         const auto frame = editorWindow->frameGeometry();
-        const auto bounds = screen ? screen->geometry() : frame;
-        floating->setPlacementContext(screen, bounds,
+        const auto logicalBounds = screen ? screen->geometry() : frame;
+        floating->restoreNativeSurface();
+        floating->setPlacementContext(screen, logicalBounds,
                                       screen ? pinnedScreenGeometry(*screen) : frame);
         floating->prepareForDisplay();
         const auto geometry = floating->placementSnapshot();
@@ -805,9 +947,11 @@ struct ImageEditingWindow::Impl {
                 frame.topLeft() + toolbarOffset - host->mainToolbarContentRect().topLeft();
             floating->moveContentTo(floating->constrainedContentPosition(position));
         } else {
+            const auto placementBounds = screen ? screen->availableGeometry() : frame;
             const auto placement = ScreenshotGeometryMapper::anchoredToolbarPlacement(
                 QPoint(frame.right() + 1, frame.bottom() + 1),
-                QPoint(frame.right() + 1, frame.top()), geometry.bottom, geometry.top, bounds, 4);
+                QPoint(frame.right() + 1, frame.top()), geometry.bottom, geometry.top,
+                placementBounds, 4);
             floating->setStyleToolbarAboveMain(placement.usesTopRightPlacement);
             floating->resetPhysicalSizeInvariant();
             floating->moveContentTo(placement.contentPosition);
@@ -827,7 +971,7 @@ struct ImageEditingWindow::Impl {
             if (screen) {
                 modal->setWindowScreen(screen);
                 const auto available = screen->availableGeometry().size() - QSize(40, 40);
-                modal->setWindowPreferredSize(QSize(1200, 800).boundedTo(available));
+                modal->setWindowPreferredSize(QSize(1100, 660).boundedTo(available));
                 modal->setWindowMinimumSize(QSize(900, 600).boundedTo(available));
             }
         }
@@ -836,6 +980,10 @@ struct ImageEditingWindow::Impl {
             if (editorWindow)
                 editorWindow->removeEventFilter(&q);
             editorWindow = surface->window();
+#ifdef Q_OS_MACOS
+            // The non-key toolbar inherits cursor updates from its current transient owner.
+            platform::macos::configureWindowCursorUpdates(editorWindow);
+#endif
             // Keep the toolbar native surface independent of the modal's content tree.
             // Reparenting that tree can destroy child HWNDs without hiding their QWidgets.
             floating->setTransientOwnerWindow(editorWindow);
@@ -846,22 +994,50 @@ struct ImageEditingWindow::Impl {
         floating->prepareForDisplay();
         placeToolbar();
     }
+    void syncImageEditState() {
+        if (!closing)
+            syncTransformActions();
+        if (imageEdits.busy()) {
+            if (inputGuard)
+                return;
+            // A release may arrive while input is blocked. End the gesture first.
+            canvas->cancelDrag();
+            inputGuard.emplace(canvas, canvasToolbar, floating, palette);
+            // Detection writes an undoable record. Keep it out of the entire edit sequence,
+            // including the intervals between consecutive transforms.
+            if (autoFilter->detecting())
+                resumeDetectionForLoad = loadGeneration;
+            autoFilter->setSuspended(true);
+            return;
+        }
+        inputGuard.reset();
+        autoFilter->setSuspended(false);
+        const auto interrupted = std::exchange(resumeDetectionForLoad, std::nullopt);
+        // A new detection record would discard the user's redo branch.
+        if (interrupted == loadGeneration && !closing && !loading &&
+            canvas->mode() == ImageEditingCanvas::Mode::Draw && !document.runtime().canRedo())
+            autoFilter->validate();
+    }
+    void syncTransformActions() {
+        for (const auto& action : transformActions)
+            action.button->setEnabled(canTransform(action.operation));
+    }
     void syncAvailability() {
+        syncTransformActions();
         const auto providers =
             services.providers ? services.providers() : ScreenshotPinnedRecognitionProviders{};
-        const auto cached = session                     ? session->cachedRecognitionResults()
-                            : document.baseState() == 0 ? initialRecognition
-                                                        : ScreenshotRecognitionResults{};
+        const auto current = sessions.value(document.rasterKey()).controller;
+        const auto cached = current                       ? current->cachedRecognitionResults()
+                            : document.isOriginalRaster() ? initialRecognition
+                                                          : ScreenshotRecognitionResults{};
         const bool sized = screenshotOcrImageWithinPixelLimit(document.image().size());
-        const auto textSession = sessions.value(document.baseState()).controller;
         palette->setOcrEnabled((sized && providers.recognition) || cached.text.has_value() ||
-                               (textSession && textSession->hasTextResult()));
+                               (current && current->hasTextResult()));
         palette->setTableEnabled((sized && providers.tableRecognition) ||
                                  !cached.tableEntries.isEmpty() || cached.table.has_value());
         palette->setQrEnabled((sized && providers.qrRecognition) || cached.qr.has_value());
-        palette->setLatexState((sized && providers.tableRecognition) ||
-                                   !cached.latexEntries.isEmpty() || cached.latex.has_value(),
-                               session && session->busy(Session::Mode::Latex));
+        palette->setLatexEnabled((sized && providers.tableRecognition) ||
+                                 !cached.latexEntries.isEmpty() || cached.latex.has_value());
         palette->setImageConversionEnabled((sized && providers.tableRecognition) ||
                                            !cached.conversions.isEmpty());
     }
@@ -874,8 +1050,9 @@ struct ImageEditingWindow::Impl {
         palette->setSpotlightConfig(canvas->canvasSpotlightConfig());
     }
     void drawing(ImageEditingCanvas::Mode mode) {
-        if (loading || cropBusy || document.image().isNull())
+        if (loading || imageEdits.busy() || document.image().isNull())
             return;
+        angleWheelSteps.reset();
         cancelColorSampling();
         if (session)
             session->deactivate();
@@ -883,8 +1060,7 @@ struct ImageEditingWindow::Impl {
         stack->setCurrentWidget(canvas);
         static_cast<void>(canvas->resetEditingStatePreservingTool());
         canvas->setMode(mode);
-        palette->setCropToolsState(mode == ImageEditingCanvas::Mode::CropRows,
-                                   mode == ImageEditingCanvas::Mode::CropColumns);
+        palette->setImageEditingMode(mode);
         fit->setEnabled(true);
         actual->setEnabled(true);
         if (mode == ImageEditingCanvas::Mode::Pan)
@@ -896,77 +1072,53 @@ struct ImageEditingWindow::Impl {
         syncPalette();
         placeToolbar();
     }
-    void setCropBusy(bool busy) {
-        cropBusy = busy;
-        canvas->setEnabled(!busy);
-        floating->setEnabled(!busy && !loading);
+    void showImageEditError(SnowCanvasImageEditResult result = SnowCanvasImageEditResult::Failed) {
+        showStatus(result == SnowCanvasImageEditResult::IntersectsFilter
+                       ? ImageEditingError::StripIntersectsFilter
+                       : ImageEditingError::EditFailed);
     }
-    void crop(ImageEditingDocument::CropAxis axis, int first, int last) {
-        if (cropBusy || loading || closing)
+    bool canTransform(Transform operation) const {
+        return !closing && !loading && !recognitionVisible && imageEdits.canTransform(operation);
+    }
+    void transformImage(Transform transform) {
+        if (!canTransform(transform))
             return;
-        auto result = std::make_shared<ImageEditingDocument::Crop>();
-        setCropBusy(true);
-        cropJob = ScreenshotExportCoordinator::shared().submit(
-            &q, ScreenshotExportCoordinator::Priority::Foreground,
-            [image = document.image(), axis, first, last, result](const auto& cancel) {
-                if (!cancel.isCancellationRequested())
-                    *result =
-                        ImageEditingDocument::prepareCrop(image, axis, first, last, [&cancel] {
-                            return cancel.isCancellationRequested();
-                        });
-                return ScreenshotExportTaskResult{};
-            },
-            [this, result](auto) {
-                setCropBusy(false);
-                if (!closing)
-                    static_cast<void>(document.applyCrop(std::move(*result)));
-            });
-        if (!cropJob.isValid()) {
-            setCropBusy(false);
+        if (!imageEdits.busy()) {
+            const QPointer<ImageEditingWindow> lifetime(&q);
+            const auto generation = loadGeneration;
+            canvas->cancelDrag();
+            cancelColorSampling();
+            if (!lifetime || !q.preparePendingEdits(true) || !lifetime ||
+                generation != loadGeneration || !canTransform(transform))
+                return;
         }
+        imageEdits.transform(transform);
     }
-    void undo(bool redo) {
-        if (cropBusy || loading)
-            return;
+    bool undo(bool redo) {
+        if (imageEdits.busy() || loading || closing)
+            return false;
+        canvas->cancelDrag();
         if (session && session->active()) {
             if (session->tableModeActive()) {
                 if (redo)
                     session->redoTableEdit();
                 else
                     session->undoTableEdit();
+            } else if (redo) {
+                session->redoTextEdit();
             } else {
-                if (redo)
-                    session->redoTextEdit();
-                else
-                    session->undoTextEdit();
+                session->undoTextEdit();
             }
-        } else {
-            static_cast<void>(canvas->resetEditingStatePreservingTool());
-            auto transition = std::make_shared<ImageEditingDocument::HistoryTransition>(
-                document.historyTransition(redo));
-            if (transition->state == transition->nextState) {
-                document.applyHistoryTransition(std::move(*transition));
-            } else {
-                setCropBusy(true);
-                cropJob = ScreenshotExportCoordinator::shared().submit(
-                    &q, ScreenshotExportCoordinator::Priority::Foreground,
-                    [transition](const auto& cancel) {
-                        if (!cancel.isCancellationRequested())
-                            ImageEditingDocument::prepareHistoryTransition(*transition, [&cancel] {
-                                return cancel.isCancellationRequested();
-                            });
-                        return ScreenshotExportTaskResult{};
-                    },
-                    [this, transition](auto) {
-                        setCropBusy(false);
-                        if (!closing)
-                            document.applyHistoryTransition(std::move(*transition));
-                    });
-                if (!cropJob.isValid())
-                    setCropBusy(false);
-            }
+            return true;
         }
-        syncPalette();
+        const QPointer<ImageEditingWindow> lifetime(&q);
+        static_cast<void>(canvas->resetEditingStatePreservingTool());
+        if (!lifetime || closing)
+            return false;
+        const bool applied = imageEdits.travelHistory(redo);
+        if (lifetime)
+            syncPalette();
+        return applied;
     }
     void bindRecognition();
     void activate(Session::Mode mode, bool translate = false,
@@ -974,7 +1126,7 @@ struct ImageEditingWindow::Impl {
     Session* ensureSession();
     void pruneRecognitionSessions(bool replaceDocument = false) {
         for (auto it = sessions.begin(); it != sessions.end();) {
-            if (!replaceDocument && it->controller && document.retainsBaseHistoryState(it.key())) {
+            if (!replaceDocument && it->controller && document.retainsRaster(it.key())) {
                 ++it;
                 continue;
             }
@@ -1027,13 +1179,14 @@ void ImageEditingWindow::Impl::syncRecognitionGeometry() {
 }
 
 void ImageEditingWindow::Impl::syncRecognitionDisplay() {
+    syncTransformActions();
     const bool showImage = showsRecognitionImage();
     const bool showFiltered = showImage && !session->showOriginalImage();
     canvas->setRecognitionDisplay(recognitionVisible, !recognitionVisible || showImage,
                                   showFiltered);
-    zoomToolbar->setVisible(!recognitionVisible || showImage);
+    canvasToolbar->setVisible(!recognitionVisible || showImage);
     if (showImage)
-        zoomToolbar->raise();
+        canvasToolbar->raise();
     fit->setEnabled(!recognitionVisible || showImage);
     actual->setEnabled(!recognitionVisible || showImage);
 }
@@ -1094,8 +1247,8 @@ ScreenshotRecognitionWindow* ImageEditingWindow::Impl::ensureRecognitionView() {
             return routeRecognitionViewportEvent(watched, event);
         });
         recognitionView->setTextSelectionFocusPreserver([this](QWidget* widget) {
-            return widget && (widget->window() == floating || widget == zoomToolbar ||
-                              zoomToolbar->isAncestorOf(widget));
+            return widget && (widget->window() == floating || widget == canvasToolbar ||
+                              canvasToolbar->isAncestorOf(widget));
         });
         QObject::connect(recognitionView, &ScreenshotRecognitionWindow::resultPageChanged, &q,
                          [this] { syncRecognitionDisplay(); });
@@ -1123,17 +1276,17 @@ ScreenshotRecognitionWindow* ImageEditingWindow::Impl::ensureRecognitionView() {
 Session* ImageEditingWindow::Impl::ensureSession() {
     const auto providers =
         services.providers ? services.providers() : ScreenshotPinnedRecognitionProviders{};
+    const auto state = document.rasterKey();
+    const auto target = QStringLiteral("image-editing:%1:%2").arg(quintptr(&q)).arg(state);
     if (!session)
-        session = sessions.value(document.baseState()).controller;
+        session = sessions.value(state).controller;
     if (session) {
-        session->setTarget(
-            {QStringLiteral("image-editing:%1:%2").arg(quintptr(&q)).arg(document.baseState()),
-             document.image(), document.bounds()});
+        session->setTarget({target, document.image(), document.bounds()});
         session->setProviders(providers.recognition, providers.qrRecognition,
                               providers.tableRecognition);
         return session;
     }
-    ScreenshotRecognitionSessionActions actions;
+    auto actions = makeScreenshotRecognitionToolbarActions([this] { return palette; });
     const auto owner = std::make_shared<QPointer<Session>>();
     actions.isCurrentSession = [this, owner] { return *owner && session == *owner; };
     actions.ensureContent = [this] { return ensureRecognitionView(); };
@@ -1165,24 +1318,12 @@ Session* ImageEditingWindow::Impl::ensureSession() {
         syncRecognitionDisplay();
         placeToolbar();
     };
-    actions.setTextEditingState = [this](bool available, bool editing, bool undo, bool redo) {
-        palette->setTextEditingState(available, editing, undo, redo);
-        palette->setOriginalImageToggleEnabled(available);
+    actions.setRecognitionTextState = [this](const ScreenshotRecognitionTextState& text) {
+        palette->setRecognitionTextState(text);
+        palette->setOriginalImageToggleEnabled(text.available);
     };
-    actions.setTextTranslationState = [this](bool a, bool b, bool c, bool d, bool e, bool f,
-                                             bool g) {
-        palette->setTextTranslationState(a, b, c, d, e, f, g);
-    };
-    actions.setTableEditingState = [this](bool a, bool b, bool c, bool d, bool e, bool f) {
-        palette->setTableEditingState(a, b, c, d, e, f);
-    };
-    actions.setLatexEditingState = [this](bool a, bool b, bool c) {
-        palette->setLatexEditingState(a, b, c);
-    };
-    actions.setBusyState = [this](bool a, bool b, bool c) {
-        palette->setOcrBusy(a);
-        palette->setTableBusy(b);
-        palette->setQrBusy(c);
+    actions.setRecognitionProgress = [this](const auto& progress) {
+        palette->setRecognitionProgress(progress);
     };
     actions.hideLoading = [this] {
         ScreenshotMessageService::destroyFor(surface->window(),
@@ -1210,56 +1351,30 @@ Session* ImageEditingWindow::Impl::ensureSession() {
                                              QStringLiteral("imageEditingModelDownload"));
     };
     actions.translationSettingsOwner = [this] { return surface->window(); };
-    actions.setTextTransformState = [this](const QString& a, const QString& b) {
-        palette->setTextTransformSelections(a, b);
-    };
-    actions.setTextTargetLanguage = [this](const QString& text) {
-        palette->setTextTargetLanguage(text);
-    };
-    actions.setTextTranslationServices = [this](const QVector<SnowShotChatModel>& models,
-                                                const QString& selection, bool modelsLoading) {
-        palette->setTextTranslationServices(models, selection, modelsLoading);
-    };
     actions.setShowOriginalImage = [this](bool show) {
         palette->setShowOriginalImage(show);
         syncRecognitionDisplay();
     };
-    actions.renderTranslationImage = [this] {
+    actions.translationCopySnapshot =
+        [this]() -> std::optional<ScreenshotRecognitionImageSnapshot> {
         if (!recognitionView)
-            return QImage{};
-        auto snapshot = recognitionView->imageSnapshot(
-            document.image(), document.bounds(), canvas->recognitionBackground(),
-            canvas->recognitionBackgroundRect(), ScreenshotResultStyle{}, true);
-        return snapshot ? renderScreenshotRecognitionImage(*snapshot) : QImage{};
-    };
-    actions.setConversionState = [this](bool active, bool busy, auto format) {
-        palette->setImageConversionBusy(
-            active && busy && format == SnowShotImageConversionFormat::Markdown,
-            active && busy && format == SnowShotImageConversionFormat::Html);
-    };
-    actions.setRecognitionModelState = [this](int mode, const auto& state) {
-        const auto tool = mode == int(Session::Mode::Document) ? Tool::Document
-                          : mode == int(Session::Mode::Table)  ? Tool::Table
-                          : mode == int(Session::Mode::Latex)  ? Tool::Latex
-                          : mode == int(Session::Mode::Html)   ? Tool::Html
-                                                               : Tool::Markdown;
-        palette->setRecognitionModelState(tool, state);
+            return {};
+        return recognitionView->imageSnapshot(document.image(), document.bounds(),
+                                              canvas->recognitionBackground(),
+                                              canvas->recognitionBackgroundRect(), true);
     };
     session = new Session(providers.recognition, providers.qrRecognition,
                           providers.tableRecognition, std::move(actions), &q);
     *owner = session;
     session->setIndependentEditing(true);
-    session->setTarget(
-        {QStringLiteral("image-editing:%1:%2").arg(quintptr(&q)).arg(document.baseState()),
-         document.image(), document.bounds()});
-    if (document.baseState() == 0) {
+    session->setTarget({target, document.image(), document.bounds()});
+    if (document.isOriginalRaster()) {
         auto seed = initialRecognition;
-        seed.key =
-            QStringLiteral("image-editing:%1:%2").arg(quintptr(&q)).arg(document.baseState());
+        seed.key = target;
         session->seedRecognitionResults(std::move(seed));
     }
     auto* created = session.data();
-    sessions.insert(document.baseState(), {created, created->contentCheckpoints()});
+    sessions.insert(state, {created, created->contentCheckpoints()});
     QObject::connect(created, &Session::recognitionResultsChanged, &q, [this, created] {
         if (session == created)
             syncAvailability();
@@ -1277,7 +1392,7 @@ Session* ImageEditingWindow::Impl::ensureSession() {
 void ImageEditingWindow::Impl::activate(
     Session::Mode mode, bool translate,
     ScreenshotClipboardService::PublicationId copySourceOnReady) {
-    if (loading || cropBusy || document.image().isNull())
+    if (loading || imageEdits.busy() || document.image().isNull())
         return;
     const QPointer<ImageEditingWindow> lifetime(&q);
     cancelColorSampling();
@@ -1298,7 +1413,7 @@ void ImageEditingWindow::Impl::activate(
     if (!lifetime || !current || current != session)
         return;
     syncAvailability();
-    palette->setCropToolsState(false, false);
+    palette->setImageEditingMode(ImageEditingMode::Pan);
     if (translate && translateWhenReady && session->hasTextResult()) {
         translateWhenReady = false;
         session->beginTextTranslation();
@@ -1345,12 +1460,8 @@ void ImageEditingWindow::Impl::bindRecognition() {
         current->setShowOriginalImage(false);
         if (!lifetime || !current || current != session)
             return;
-        const bool openEditor = !current->editing() || current->translating();
-        if (current->editing() || current->translating())
-            current->endTextEditing();
-        if (lifetime && current && current == session && openEditor)
-            current->beginTextEditing();
-        if (lifetime && current && current == session)
+        current->toggleTextEditing();
+        if (lifetime && current && current == session && !current->translating())
             host->setActiveTool(Tool::Ocr);
     });
     QObject::connect(palette, &ScreenshotToolPalette::textTranslateRequested, &q, [this] {
@@ -1362,7 +1473,7 @@ void ImageEditingWindow::Impl::bindRecognition() {
         if (!lifetime || !current || current != session)
             return;
         if (current->translating()) {
-            current->endTextEditing();
+            current->endTextTranslation();
             if (lifetime && current && current == session)
                 host->setActiveTool(Tool::Ocr);
         } else {
@@ -1405,12 +1516,17 @@ void ImageEditingWindow::Impl::bindRecognition() {
     SESSION_VALUE(textTranslationServiceRequested, applyTextTranslationService);
     SESSION_VALUE(recognitionModelChanged, setRecognitionModel);
 #undef SESSION_VALUE
+    QObject::connect(palette, &ScreenshotToolPalette::textRecognitionModelRequested, &q,
+                     [this](const QString& value, bool translate) {
+                         if (session)
+                             session->applyTextRecognitionModel(value, translate);
+                     });
     palette->setOriginalImageToggleEnabled(false);
 }
 
 bool ImageEditingWindow::Impl::exportContent(ExportOperation operation,
                                              ScreenshotRecognitionCopy intent) {
-    if (loading || cropBusy || !exporter.canStart(operation) || closing ||
+    if (loading || imageEdits.busy() || !exporter.canStart(operation) || closing ||
         document.image().isNull())
         return false;
 
@@ -1427,17 +1543,17 @@ bool ImageEditingWindow::Impl::exportContent(ExportOperation operation,
         if (!lifetime || closing)
             return false;
     }
-    if (!q.preparePendingEdits() ||
+    if (!document.runtime().prepareForImageExport() || !lifetime || !q.preparePendingEdits() ||
         (copying && !ScreenshotClipboardService::publicationCurrent(copyOptions.publication)))
         return false;
 
     const QPointer<Session> recognition =
         operation != ExportOperation::Pin && session && session->active() ? session : nullptr;
     const QString contentKey = recognition ? recognition->activeContentKey() : QString{};
-    const auto state = document.baseState();
+    const auto state = document.rasterKey();
     const auto finish = [this, lifetime, operation, recognition, contentKey,
                          state](const QByteArray& checkpoint, bool recognitionContent, bool success,
-                                QString error) {
+                                ImageEditingError error) {
         if (!lifetime || closing)
             return;
         if (operation == ExportOperation::Upload)
@@ -1455,18 +1571,18 @@ bool ImageEditingWindow::Impl::exportContent(ExportOperation operation,
             return;
         if (!exporter.busy()) {
             if (success)
-                showNotice(Notice::Exported);
+                showStatus(Notice::Exported);
             else if (!error.isEmpty())
-                message(std::move(error));
-            else if (notice == Notice::Exporting)
-                message({});
+                showStatus(std::move(error));
+            else if (status == Status{Notice::Exporting})
+                showStatus(Notice::None);
         }
         if (lifetime && !closing)
             emit q.exportFinished(success);
     };
     const auto completion = [finish](QByteArray checkpoint, bool recognitionContent) {
-        return [finish, checkpoint = std::move(checkpoint), recognitionContent](bool success,
-                                                                                QString error) {
+        return [finish, checkpoint = std::move(checkpoint),
+                recognitionContent](bool success, ImageEditingError error) {
             finish(checkpoint, recognitionContent, success, std::move(error));
         };
     };
@@ -1479,7 +1595,7 @@ bool ImageEditingWindow::Impl::exportContent(ExportOperation operation,
                 !ScreenshotClipboardService::publicationCurrent(copyOptions.publication))
                 return false;
             if (!exporter.busy())
-                showNotice(Notice::Exporting);
+                showStatus(Notice::Exporting);
             if (!lifetime || closing ||
                 !ScreenshotClipboardService::publicationCurrent(copyOptions.publication))
                 return false;
@@ -1487,7 +1603,7 @@ bool ImageEditingWindow::Impl::exportContent(ExportOperation operation,
                                       std::move(done));
         };
         if (!recognition) {
-            QString error;
+            ImageEditingError error;
             auto source = document.exportSource(&error);
             if (source.isValid())
                 return publish(std::move(source), completion(document.checkpoint(), false));
@@ -1495,9 +1611,11 @@ bool ImageEditingWindow::Impl::exportContent(ExportOperation operation,
             return false;
         }
         // Copying a preview can publish just one selection of a larger editable result.
-        auto checkpoint = std::make_shared<QByteArray>(intent == ScreenshotRecognitionCopy::Result
-                                                           ? recognitionCheckpoint(recognition)
-                                                           : QByteArray{});
+        auto checkpoint =
+            std::make_shared<QByteArray>(intent == ScreenshotRecognitionCopy::Result &&
+                                                 !recognition->originalImageTranslationActive()
+                                             ? recognitionCheckpoint(recognition)
+                                             : QByteArray{});
         const bool ocrOverlay =
             recognition->mode() == Session::Mode::Text && !recognition->editing();
         const auto draft = ocrOverlay ? recognition->textDraft() : QString{};
@@ -1524,9 +1642,10 @@ bool ImageEditingWindow::Impl::exportContent(ExportOperation operation,
                         ready(std::move(mime), std::move(error));
                     });
             };
-        return publish(std::move(prepare), [finish, checkpoint](bool success, QString error) {
-            finish(*checkpoint, true, success, std::move(error));
-        });
+        return publish(std::move(prepare),
+                       [finish, checkpoint](bool success, ImageEditingError error) {
+                           finish(*checkpoint, true, success, std::move(error));
+                       });
     }
 
     ImageEditingExportController::Content content;
@@ -1540,7 +1659,8 @@ bool ImageEditingWindow::Impl::exportContent(ExportOperation operation,
         if (snapshot) {
 #if SNOW_SHOT_ENABLE_TABLE_RECOGNITION
             if (snapshot->isMissingTableResult()) {
-                finish({}, true, false, ScreenshotRecognitionFileExport::noResultMessage());
+                finish({}, true, false,
+                       ImageEditingError(ScreenshotRecognitionFileExport::noResultMessage()));
                 return false;
             }
 #endif
@@ -1558,7 +1678,7 @@ bool ImageEditingWindow::Impl::exportContent(ExportOperation operation,
         if (snapshot) {
             content = ScreenshotExportSource::fromRecognitionImage(std::move(*snapshot));
         } else {
-            QString error;
+            ImageEditingError error;
             auto source = document.exportSource(&error);
             if (!source.isValid()) {
                 finish({}, false, false, error);
@@ -1568,7 +1688,7 @@ bool ImageEditingWindow::Impl::exportContent(ExportOperation operation,
             content = std::move(source);
         }
     }
-    showNotice(Notice::Exporting);
+    showStatus(Notice::Exporting);
     if (!lifetime || closing)
         return false;
     palette->setCloudUploadBusy(operation == ExportOperation::Upload);
@@ -1591,7 +1711,6 @@ void ImageEditingWindow::presentEmpty() {
         return;
     ++d.loadGeneration;
     d.cancelLoading();
-    d.errorSource = nullptr;
     d.setLoading(false);
     d.stack->setCurrentWidget(d.emptyState);
     d.show();
@@ -1602,7 +1721,6 @@ void ImageEditingWindow::openFiles(const QStringList& paths) {
         return;
     const auto generation = ++d.loadGeneration;
     d.cancelLoading();
-    d.errorSource = nullptr;
     d.setLoading(true);
     auto files = std::make_shared<QStringList>();
     d.loadJob = ScreenshotExportCoordinator::shared().submit(
@@ -1618,7 +1736,7 @@ void ImageEditingWindow::openFiles(const QStringList& paths) {
                 return;
             impl.setLoading(false);
             if (!result.succeeded()) {
-                impl.showNotice(Impl::Notice::LoadError);
+                impl.showStatus(ImageEditingError::LoadFailed);
                 return;
             }
             if (files->isEmpty())
@@ -1630,7 +1748,7 @@ void ImageEditingWindow::openFiles(const QStringList& paths) {
         });
     if (!d.loadJob.isValid()) {
         d.setLoading(false);
-        d.showNotice(Impl::Notice::LoadError);
+        d.showStatus(ImageEditingError::LoadFailed);
     }
 }
 void ImageEditingWindow::paste() {
@@ -1651,25 +1769,19 @@ void ImageEditingWindow::paste() {
         if (!snapshot && !rejected)
             return;
     }
-    loadImportedImage(std::move(paths), std::move(snapshot), std::move(reservation), rejected);
+    if (rejected)
+        reservation.reset();
+    loadImportedImage(std::move(paths), std::move(snapshot), std::move(reservation));
 }
 
 void ImageEditingWindow::loadImportedImage(
     QStringList paths, std::optional<ScreenshotClipboardContentSnapshot> snapshot,
-    std::shared_ptr<ImageStitchingImportReservation> reservation, bool reservationRejected) {
+    std::shared_ptr<ImageStitchingImportReservation> reservation) {
     auto& d = *m_impl;
-    struct PastedImage {
-        ImageEditingSource source;
-        QStringList additionalFiles;
-        std::shared_ptr<ImageStitchingImportReservation> reservation;
-        bool rejected = false;
-    };
-    auto pasted = std::make_shared<PastedImage>();
+    auto pasted = std::make_shared<EditingImageImport>();
     pasted->reservation = std::move(reservation);
-    pasted->rejected = reservationRejected || !pasted->reservation;
     const auto generation = ++d.loadGeneration;
     d.cancelLoading();
-    d.errorSource = nullptr;
     d.setLoading(true);
     const auto finish = [this, pasted, generation](ScreenshotExportTaskResult result) {
         auto& impl = *m_impl;
@@ -1678,12 +1790,8 @@ void ImageEditingWindow::loadImportedImage(
         const QPointer<ImageEditingWindow> guard(this);
         if (!result.succeeded() || pasted->source.image.isNull()) {
             impl.setLoading(false);
-            impl.sourceError(
-                pasted->rejected
-                    ? QT_TRANSLATE_NOOP(
-                          "ImageEditingWindow",
-                          "The image is too large or there is not enough memory to load it")
-                    : QT_TRANSLATE_NOOP("ImageEditingWindow", "The image could not be loaded"));
+            impl.showStatus(pasted->source.error.isEmpty() ? ImageEditingError::LoadFailed
+                                                           : std::move(pasted->source.error));
             if (!guard)
                 return;
             emit loaded(false);
@@ -1702,12 +1810,12 @@ void ImageEditingWindow::loadImportedImage(
             guard->present(std::move(pasted->source));
             if (!guard || guard->m_impl->closing || guard->m_impl->loadGeneration != generation + 1)
                 return;
-            guard->m_impl->fileReservation = std::move(pasted->reservation);
             if (!pasted->additionalFiles.isEmpty())
                 emit guard->additionalFilesRequested(pasted->additionalFiles);
         });
     };
-    if (pasted->rejected) {
+    if (!pasted->reservation) {
+        pasted->source.error = ImageEditingError::ImageTooLarge;
         finish({});
         return;
     }
@@ -1717,38 +1825,17 @@ void ImageEditingWindow::loadImportedImage(
             const auto cancelled = [&cancellation] {
                 return cancellation.isCancellationRequested();
             };
-            const auto allocate = [pasted](qint64 bytes) {
-                pasted->rejected = pasted->rejected || !pasted->reservation->resize(bytes);
-                return !pasted->rejected;
-            };
             if (snapshot) {
-                auto content = ScreenshotClipboardContentReader::decode(std::move(*snapshot),
-                                                                        cancelled, allocate);
-                if (content)
-                    pasted->source.image = std::move(content->image);
+                pasted->finishDecode(readImageImportClipboard(
+                    std::move(*snapshot), cancelled,
+                    [pasted](qint64 bytes) { return pasted->allocate(bytes); }));
             } else {
                 const auto files = imageFilePaths(paths, cancelled);
                 if (!files.isEmpty()) {
-                    const auto captured = ScreenshotClipboardContentReader::snapshotLocalFiles(
-                        {files.first()}, cancelled,
-                        ScreenshotClipboardContentReader::FilePurpose::ImageImport);
-                    if (!captured.isEmpty())
-                        pasted->source.image = ScreenshotClipboardContentReader::decodeImageFile(
-                            captured.first(), cancelled, allocate);
-                    pasted->source.originalFileName = QFileInfo(files.first()).fileName();
+                    pasted->readFile(files.first(), cancelled);
                     pasted->additionalFiles = files.mid(1);
                 }
             }
-            if (!pasted->source.image.isNull()) {
-                const auto bytes = imageStitchingImageImportBytes(pasted->source.image.size());
-                pasted->rejected =
-                    bytes == 0 || !allocate(std::max(bytes, pasted->source.image.sizeInBytes()));
-                if (pasted->rejected)
-                    pasted->source.image = {};
-            }
-            pasted->source.pixelSize = pasted->source.image.size();
-            pasted->source.canvasRect = QRectF(QPointF(), QSizeF(pasted->source.pixelSize));
-            pasted->source.flattened = true;
             return ScreenshotExportTaskResult{};
         },
         finish);
@@ -1761,52 +1848,28 @@ void ImageEditingWindow::presentFile(QString path) {
         return;
     const auto generation = ++d.loadGeneration;
     d.cancelLoading();
-    d.errorSource = nullptr;
     d.setLoading(true);
-    auto file = std::make_shared<EditingFileImport>();
+    auto file = std::make_shared<EditingImageImport>();
     d.loadJob = ScreenshotExportCoordinator::shared().submit(
         this, ScreenshotExportCoordinator::Priority::Foreground,
         readEditingFile(std::move(path), file), [this, file, generation](auto result) {
             if (m_impl->closing || m_impl->loadGeneration != generation)
                 return;
-            if (!result.succeeded() || file->source.image.isNull()) {
-                file->source.error =
-                    file->rejected
-                        ? tr("The image is too large or there is not enough memory to load it")
-                        : tr("The image could not be loaded");
-            }
-            presentFileImage(std::move(file->source), std::move(file->reservation), file->rejected);
+            if (!result.succeeded() && file->source.error.isEmpty())
+                file->source.error = ImageEditingError::LoadFailed;
+            present(std::move(file->source));
         });
-    if (!d.loadJob.isValid()) {
-        ImageEditingSource failure;
-        failure.error = tr("The image could not be loaded");
-        present(std::move(failure));
-    }
-}
-void ImageEditingWindow::presentFileImage(
-    ImageEditingSource source, std::shared_ptr<ImageStitchingImportReservation> reservation,
-    bool rejected) {
-    const auto generation = m_impl->loadGeneration;
-    const bool success = source.error.isEmpty() && !source.image.isNull();
-    const QPointer<ImageEditingWindow> guard(this);
-    present(std::move(source));
-    if (!guard || m_impl->closing || m_impl->loadGeneration != generation + 1)
-        return;
-    if (rejected)
-        m_impl->errorSource =
-            QT_TRANSLATE_NOOP("ImageEditingWindow",
-                              "The image is too large or there is not enough memory to load it");
-    if (success)
-        m_impl->fileReservation = std::move(reservation);
+    if (!d.loadJob.isValid())
+        present({});
 }
 void ImageEditingWindow::present(ImageEditingSource source) {
     auto& d = *m_impl;
     if (d.closing)
         return;
-    d.errorSource = nullptr;
     const auto generation = ++d.loadGeneration;
     d.cancelLoading();
-    if (source.image.isNull() && source.layeredImage.isValid()) {
+    d.imageEdits.cancel();
+    if (source.error.isEmpty() && source.image.isNull() && source.layeredImage.isValid()) {
         d.setLoading(true);
         auto result = std::make_shared<ImageEditingSource>(std::move(source));
         d.loadJob = ScreenshotExportCoordinator::shared().submit(
@@ -1835,7 +1898,7 @@ void ImageEditingWindow::present(ImageEditingSource source) {
                     result->image = renderScreenshotTextAnnotations(
                         result->image, result->canvasRect, result->textAnnotations);
                     if (result->image.isNull())
-                        result->error = ImageEditingWindow::tr("The image could not be loaded");
+                        result->error = ImageEditingError::LoadFailed;
                     result->textAnnotations = {};
                 }
                 return ScreenshotExportTaskResult{};
@@ -1847,7 +1910,7 @@ void ImageEditingWindow::present(ImageEditingSource source) {
         if (d.loadJob.isValid())
             return;
         source = std::move(*result);
-        source.error = tr("The image could not be loaded");
+        source.error = ImageEditingError::LoadFailed;
     }
     if (source.resultStyle && source.error.isEmpty()) {
         d.setLoading(true);
@@ -1861,22 +1924,17 @@ void ImageEditingWindow::present(ImageEditingSource source) {
                 present(completeImageEditingComposite(std::move(source), std::move(result.image)));
             }))
             return;
-        source.error = tr("The image could not be loaded");
+        source.error = ImageEditingError::LoadFailed;
     }
     d.setLoading(false);
     d.show();
-    if (!source.error.isEmpty() || !d.document.load(source)) {
-        if (source.error.isEmpty() || source.error == tr("The image could not be loaded") ||
-            source.error ==
-                QCoreApplication::translate("ImageEditingWindow", "The image could not be loaded"))
-            d.showNotice(Impl::Notice::LoadError);
-        else
-            d.message(source.error);
+    if (!d.document.load(source)) {
+        d.showStatus(source.error.isEmpty() ? ImageEditingError::LoadFailed
+                                            : std::move(source.error));
         emit loaded(false);
         return;
     }
     d.pruneRecognitionSessions(true);
-    d.fileReservation.reset();
     d.initialRecognition = source.recognition;
     // Loading can restore a session with older creation styles or reset a reused editor.
     const auto defaults = screenshotCanvasToolStyleDefaults();
@@ -1896,7 +1954,8 @@ void ImageEditingWindow::presentSource(ScreenshotExportSource source, QString or
     d.cancelLoading();
     d.setLoading(true);
     d.loadArtifact = std::make_shared<ScreenshotExportArtifact>(std::move(source));
-    if (!d.loadArtifact->requestImage(
+    const auto retainedArtifact = d.loadArtifact;
+    if (!retainedArtifact->requestImage(
             this, [this, generation, originalFileName = std::move(originalFileName)](
                       ScreenshotExportImageResult result) {
                 if (m_impl->closing || m_impl->loadGeneration != generation)
@@ -1904,18 +1963,11 @@ void ImageEditingWindow::presentSource(ScreenshotExportSource source, QString or
                 // Keep the artifact alive until its delivery callback returns.
                 [[maybe_unused]] const auto artifact = std::move(m_impl->loadArtifact);
                 ImageEditingSource editingSource;
-                editingSource.image = std::move(result.image);
-                editingSource.pixelSize = editingSource.image.size();
-                editingSource.canvasRect = QRectF(QPointF(), QSizeF(editingSource.pixelSize));
                 editingSource.originalFileName = originalFileName;
-                editingSource.flattened = true;
-                if (editingSource.image.isNull())
-                    editingSource.error = tr("The image could not be loaded");
-                present(std::move(editingSource));
+                present(completeImageEditingComposite(std::move(editingSource),
+                                                      std::move(result.image)));
             })) {
-        ImageEditingSource failure;
-        failure.error = tr("The image could not be loaded");
-        present(std::move(failure));
+        present({});
     }
 }
 void ImageEditingWindow::presentHistory(storage::CaptureHistoryRecord record) {
@@ -1925,24 +1977,10 @@ void ImageEditingWindow::presentHistory(storage::CaptureHistoryRecord record) {
     const auto generation = ++d.loadGeneration;
     d.cancelLoading();
     d.setLoading(true);
-    auto result = std::make_shared<ImageEditingSource>();
-    d.loadJob = ScreenshotExportCoordinator::shared().submit(
-        this, ScreenshotExportCoordinator::Priority::Foreground,
-        [record = std::move(record), result](const auto& cancel) {
-            if (!cancel.isCancellationRequested())
-                *result = readImageEditingHistory(
-                    storage::ApplicationStorage::instance().captureHistory(), record);
-            return ScreenshotExportTaskResult{};
-        },
-        [this, result, generation](auto) {
-            if (!m_impl->closing && m_impl->loadGeneration == generation)
-                present(std::move(*result));
-        });
-    if (!d.loadJob.isValid()) {
-        ImageEditingSource failure;
-        failure.error = tr("The image could not be loaded");
-        present(std::move(failure));
-    }
+    d.loadJob = requestImageEditingRecord(*this, std::move(record),
+                                          [this, generation](ImageEditingRecordSource source) {
+                                              presentRecordSource(std::move(source), generation);
+                                          });
 }
 void ImageEditingWindow::presentPinnedRecord(QString id) {
     auto& d = *m_impl;
@@ -1951,54 +1989,29 @@ void ImageEditingWindow::presentPinnedRecord(QString id) {
     const auto generation = ++d.loadGeneration;
     d.cancelLoading();
     d.setLoading(true);
-    if (d.services.pins)
-        if (auto* pin = d.services.pins->liveWindow(id)) {
-            const QPointer<ImageEditingWindow> guard(this);
-            pin->requestRenderedImageSnapshot(
-                [guard, generation](ScreenshotPinnedImageSnapshot snapshot) {
-                    if (!guard || guard->m_impl->closing ||
-                        guard->m_impl->loadGeneration != generation)
-                        return;
-                    if (!snapshot.error.isEmpty() || !snapshot.source.isValid()) {
-                        ImageEditingSource failure;
-                        failure.error =
-                            snapshot.error.isEmpty()
-                                ? ImageEditingWindow::tr("The image could not be loaded")
-                                : std::move(snapshot.error);
-                        guard->present(std::move(failure));
-                        return;
-                    }
-                    guard->presentSource(std::move(snapshot.source),
-                                         std::move(snapshot.originalFileName));
-                },
-                ScreenshotPinnedRenderMode::SourceResolution);
-            return;
-        }
-    const auto preparation = captureScreenshotPinnedRenderPreparation();
-    auto result = std::make_shared<ImageEditingSource>();
-    d.loadJob = ScreenshotExportCoordinator::shared().submit(
-        this, ScreenshotExportCoordinator::Priority::Foreground,
-        [id = std::move(id), result, preparation](const auto& cancel) {
-            if (!cancel.isCancellationRequested()) {
-                auto record =
-                    storage::ApplicationStorage::instance().pinnedWindows().loadRecord(id);
-                if (record)
-                    *result = readImageEditingPinned(std::move(*record), preparation);
-            }
-            return ScreenshotExportTaskResult{};
-        },
-        [this, result, generation](auto) {
-            if (!m_impl->closing && m_impl->loadGeneration == generation)
-                present(std::move(*result));
-        });
-    if (!d.loadJob.isValid()) {
-        ImageEditingSource failure;
-        failure.error = tr("The image could not be loaded");
-        present(std::move(failure));
+    const QPointer guard(this);
+    auto job = requestImageEditingRecord(*this, d.services.pins, id,
+                                         [this, generation](ImageEditingRecordSource source) {
+                                             presentRecordSource(std::move(source), generation);
+                                         });
+    if (guard && !m_impl->closing && m_impl->loadGeneration == generation)
+        m_impl->loadJob = std::move(job);
+    else
+        job.cancel();
+}
+void ImageEditingWindow::presentRecordSource(ImageEditingRecordSource source, quint64 generation) {
+    if (m_impl->closing || m_impl->loadGeneration != generation)
+        return;
+    if (source.error.isEmpty() && source.source.isValid()) {
+        presentSource(std::move(source.source), std::move(source.originalFileName));
+        return;
     }
+    ImageEditingSource failure;
+    failure.error = std::move(source.error);
+    present(std::move(failure));
 }
 bool ImageEditingWindow::dirty() const {
-    if (m_impl->cropBusy)
+    if (m_impl->imageEdits.busy())
         return true;
     if (m_impl->document.dirty())
         return true;
@@ -2013,10 +2026,10 @@ bool ImageEditingWindow::loading() const {
 QByteArray ImageEditingWindow::contentCheckpoint() const {
     QByteArray bytes;
     QDataStream stream(&bytes, QIODevice::WriteOnly);
-    stream << m_impl->document.checkpoint() << m_impl->cropBusy;
+    stream << m_impl->document.checkpoint() << m_impl->imageEdits.busy();
     auto states = m_impl->sessions.keys();
     std::sort(states.begin(), states.end());
-    for (auto state : states) {
+    for (const auto& state : states) {
         const auto session = m_impl->sessions.value(state).controller;
         if (!session)
             continue;
@@ -2063,12 +2076,9 @@ void ImageEditingWindow::confirmDiscard(std::function<void(bool)> done) {
         done(code == AdModal::DialogCode::Accepted);
     });
     dialog->setOpen(true);
-    if (dialog->acceptButton()) {
-        dialog->acceptButton()->setAutoDefault(false);
+    if (dialog->acceptButton())
         dialog->acceptButton()->setDefault(false);
-    }
     if (dialog->rejectButton()) {
-        dialog->rejectButton()->setAutoDefault(true);
         dialog->setInitialFocusWidget(dialog->rejectButton());
         dialog->rejectButton()->setDefault(true);
         dialog->rejectButton()->setFocus();
@@ -2093,17 +2103,19 @@ void ImageEditingWindow::shutdown() {
     auto& d = *m_impl;
     const QPointer<AdModal> confirmation = d.confirmation;
     d.closing = true;
+    // Release the palette signal blocker before any close callback can destroy the editor.
+    d.imageEdits.cancel();
     d.dropHint->hide();
     if (d.fileDialog) {
         d.fileDialog->reject();
         if (!lifetime)
             return;
     }
-    d.showNotice(Impl::Notice::None);
+    d.showStatus(Impl::Notice::None);
     if (!lifetime)
         return;
     d.floating->cancelDrag();
-    d.floating->hide();
+    d.floating->hideForSurfaceRelease();
     if (!lifetime)
         return;
     d.cancelColorSampling();
@@ -2113,7 +2125,6 @@ void ImageEditingWindow::shutdown() {
     if (!lifetime)
         return;
     d.cancelLoading();
-    d.cropJob.cancel();
     d.exporter.cancel();
     if (!lifetime)
         return;
@@ -2190,10 +2201,13 @@ bool ImageEditingWindow::eventFilter(QObject* object, QEvent* event) {
             (event->type() == QEvent::WindowStateChange && m_impl->editorWindow->isMinimized())) {
             m_impl->floating->cancelDrag();
             m_impl->floating->hide();
+            m_impl->cacheReleaseTimer.start();
         } else if (event->type() == QEvent::Move || event->type() == QEvent::Resize ||
                    event->type() == QEvent::Show || event->type() == QEvent::WindowStateChange ||
                    event->type() == QEvent::ScreenChangeInternal ||
                    event->type() == QEvent::DevicePixelRatioChange) {
+            if (m_impl->editorWindow->isVisible() && !m_impl->editorWindow->isMinimized())
+                m_impl->cacheReleaseTimer.stop();
             m_impl->placeToolbar();
         }
     }
@@ -2248,13 +2262,13 @@ ImageEditingWindow* ImageEditingWindowCoordinator::createWindow() {
 void ImageEditingWindowCoordinator::presentFiles(const QStringList& paths, bool skipUnreadable) {
     if (skipUnreadable) {
         for (const auto& path : paths) {
-            auto file = std::make_shared<EditingFileImport>();
+            auto file = std::make_shared<EditingImageImport>();
             if (!m_fileImports.enqueue(ScreenshotExportCoordinator::Priority::Foreground,
                                        readEditingFile(path, file), [this, file](auto result) {
-                                           if (result.succeeded() && !file->source.image.isNull())
-                                               createWindow()->presentFileImage(
-                                                   std::move(file->source),
-                                                   std::move(file->reservation), false);
+                                           if (!result.succeeded() || file->source.image.isNull())
+                                               return;
+                                           if (auto* window = createWindow())
+                                               window->present(std::move(file->source));
                                        }))
                 break;
         }
@@ -2270,7 +2284,7 @@ void ImageEditingWindowCoordinator::presentDroppedImage(
     std::shared_ptr<ImageStitchingImportReservation> reservation) {
     if (auto* window = createWindow()) {
         window->presentEmpty();
-        window->loadImportedImage({}, std::move(snapshot), std::move(reservation), false);
+        window->loadImportedImage({}, std::move(snapshot), std::move(reservation));
     }
 }
 void ImageEditingWindowCoordinator::presentSelectedFiles(
@@ -2298,14 +2312,14 @@ void ImageEditingWindowCoordinator::presentSelectedFiles(
                 return;
             impl.setLoading(false);
             if (!result.succeeded() || selection->error != platform::SelectedFileError::None) {
-                impl.sourceError(selectedFileErrorSource(selection->error));
+                impl.showStatus(selectedFileError(selection->error));
                 return;
             }
             window->openFiles(selection->paths);
         });
     if (!d.loadJob.isValid()) {
         d.setLoading(false);
-        d.showNotice(ImageEditingWindow::Impl::Notice::LoadError);
+        d.showStatus(ImageEditingError::LoadFailed);
     }
 }
 void ImageEditingWindowCoordinator::presentHistory(const storage::CaptureHistoryRecord& record) {

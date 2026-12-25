@@ -1,10 +1,12 @@
 #ifndef SNOW_SHOT_PRESENTATION_SCREENSHOTCANVASRENDERER_H
 #define SNOW_SHOT_PRESENTATION_SCREENSHOTCANVASRENDERER_H
 
-#include "snow_draw_engine_qt/snow_canvas_custom_renderer.h"
-#include "snow_draw_engine_qt/snow_canvas_snapping.h"
+#include "snow_draw_qt/snow_canvas_custom_renderer.h"
+#include "snow_draw_qt/snow_canvas_snapping.h"
+#include "snow_shot/image/screenshotselectioneffect.h"
 #include "snow_shot/presentation/screenshotimagesource.h"
 #include "snow_shot/presentation/screenshotresultcompositor.h"
+#include "snow_shot/presentation/screenshotscrollingtypes.h"
 #include "snow_shot/presentation/screenshotselectioneffectgeometry.h"
 #include "snow_shot/presentation/screenshotselectionshadowrenderer.h"
 #include "snow_shot/presentation/screenshottextannotationrenderer.h"
@@ -29,21 +31,28 @@
 #include <optional>
 
 class SnowCanvasWidget;
+class SnowCanvasRegionFilterScratch;
 class ScreenshotOcrPresentation;
 class ScreenshotOcrTextLayer;
 struct ScreenshotOcrTextPosition;
 
 struct ScreenshotSelectionVisualState {
+    enum class Presentation { Editable, CaptureViewport, CaptureBorderOnly };
+    static constexpr qreal captureBorderWidth = 1.0; // Logical pixels outside the opening.
+
     QRectF bounds;
+    Presentation presentation = Presentation::Editable;
     bool present = false;
     bool handlesVisible = true;
     bool borderVisible = true;
     int backgroundOpacityPercent = 0;
+    int backgroundBlurPercent = 0;
     int cornerRadius = 0;
     ScreenshotSelectionBorderType borderType = ScreenshotSelectionBorderType::Shadow;
     // Resolved values for the active selection effect.
     int effectWidth = 0;
     QColor effectColor = QColor(0x33, 0x33, 0x33);
+    QPoint effectOffset = {};
     bool toolbarHovered = false;
     bool effectEditorsVisible = false;
     ScreenshotSelectionEffectHandle hoveredEffectHandle = ScreenshotSelectionEffectHandle::None;
@@ -62,28 +71,36 @@ struct ScreenshotSelectionVisualState {
     QVector<QPointF> draftVertices;
     QVector<SnowCanvasSnapGuide> snapGuides;
 
-    [[nodiscard]] bool operator==(const ScreenshotSelectionVisualState& other) const {
-        return backgroundOpacityPercent == other.backgroundOpacityPercent &&
-               bounds == other.bounds && present == other.present &&
-               handlesVisible == other.handlesVisible && borderVisible == other.borderVisible &&
-               cornerRadius == other.cornerRadius && borderType == other.borderType &&
-               effectWidth == other.effectWidth && effectColor == other.effectColor &&
-               toolbarHovered == other.toolbarHovered &&
-               effectEditorsVisible == other.effectEditorsVisible &&
-               hoveredEffectHandle == other.hoveredEffectHandle &&
-               activeEffectHandle == other.activeEffectHandle &&
-               effectPreviewVisible == other.effectPreviewVisible && region == other.region &&
-               confirmedRegion == other.confirmedRegion &&
-               highlightedRegion == other.highlightedRegion &&
-               stationaryRegions == other.stationaryRegions && marquee == other.marquee &&
-               subtracting == other.subtracting && dangerColor == other.dangerColor &&
-               draftPath == other.draftPath && draftVertices == other.draftVertices &&
-               snapGuides == other.snapGuides;
+    [[nodiscard]] static ScreenshotSelectionVisualState rectangularViewport(const QRectF& bounds) {
+        ScreenshotSelectionVisualState state;
+        state.bounds = bounds;
+        state.presentation = Presentation::CaptureViewport;
+        state.present = !bounds.isEmpty();
+        state.handlesVisible = false;
+        return state;
     }
 
-    [[nodiscard]] bool operator!=(const ScreenshotSelectionVisualState& other) const {
-        return !(*this == other);
+    [[nodiscard]] bool isCaptureViewport() const {
+        return presentation == Presentation::CaptureViewport ||
+               presentation == Presentation::CaptureBorderOnly;
     }
+
+    [[nodiscard]] std::optional<QPointF> guideCenter() const {
+        if (!present || bounds.isEmpty() || presentation == Presentation::CaptureBorderOnly)
+            return std::nullopt;
+        return bounds.center();
+    }
+
+    [[nodiscard]] bool showsEffectsPreview() const {
+        return present && bounds.isValid() && (toolbarHovered || effectPreviewVisible) &&
+               (region || cornerRadius > 0 || effectWidth > 0);
+    }
+
+    [[nodiscard]] QRectF previewBounds() const {
+        return bounds.marginsAdded(screenshotSelectionEffectInsets(effectWidth, effectOffset));
+    }
+
+    [[nodiscard]] bool operator==(const ScreenshotSelectionVisualState&) const = default;
 };
 
 QRegion planScreenshotSelectionDamage(const ScreenshotSelectionVisualState& previous,
@@ -138,6 +155,7 @@ class ScreenshotCanvasRenderer final : public SnowCanvasCustomRenderer {
     ~ScreenshotCanvasRenderer() override;
 
     void setRenderMode(RenderMode mode);
+    void setScrollingViewport(const QRectF& viewport);
     void setImage(QImage image, const QRectF& canvasRect);
     // Sampling can use captures outside this overlay's background viewport.
     void setImageSource(ScreenshotImageSource source, const QRectF& damage = {},
@@ -151,7 +169,7 @@ class ScreenshotCanvasRenderer final : public SnowCanvasCustomRenderer {
         return m_imageSource;
     }
     void setScrollingResultPreview(QImage image, const QRectF& canvasRect,
-                                   std::optional<Qt::Orientation> cropGuide = std::nullopt);
+                                   const ScreenshotScrollingCropGuides& cropGuides = {});
     void clearScrollingResultPreview();
     [[nodiscard]] bool hasScrollingResultPreview() const;
     void setImageViewportPhysicalSize(const QSize& size);
@@ -159,8 +177,9 @@ class ScreenshotCanvasRenderer final : public SnowCanvasCustomRenderer {
     // Fractional coordinates are intentional: 16 Windows device pixels need not be integral dp.
     void setPinnedViewportRect(const QRectF& rect);
     void setPinnedContentClip(std::optional<QRectF> rect);
-    void setPinnedResultSurface(const QRectF& contentCanvasRect, const QRectF& surfaceCanvasRect,
-                                const ScreenshotResultStyle& style);
+    // The image already includes the selection mask, border and shadow.
+    void setPinnedResultSurface(const QRectF& surfaceCanvasRect);
+    void setPinnedImageUpscalingMode(Qt::TransformationMode mode);
     qsizetype selectionOutlineCacheBytes() const {
         return m_outlineCache.bytes();
     }
@@ -173,6 +192,9 @@ class ScreenshotCanvasRenderer final : public SnowCanvasCustomRenderer {
     }
     qsizetype selectionRegionHoverCacheBytes() const {
         return static_cast<qsizetype>(m_regionShadowRenderer.retainedBytes());
+    }
+    qsizetype selectionBorderCacheBytes() const {
+        return m_borderCache.retainedBytes();
     }
     void setPinnedCheckerboardEnabled(bool enabled);
     [[nodiscard]] bool pinnedCheckerboardEnabled() const {
@@ -236,6 +258,7 @@ class ScreenshotCanvasRenderer final : public SnowCanvasCustomRenderer {
     [[nodiscard]] bool selectionToolbarHovered() const;
     [[nodiscard]] bool selectionBorderVisible() const;
     [[nodiscard]] QRectF selection() const;
+    [[nodiscard]] std::optional<QPointF> selectionGuideCenter() const;
     // True when the next paint will Source-fill or blit screenshot content over
     // every pixel of widgetRect, so a parent translucent clear is redundant.
     [[nodiscard]] bool coversWidgetRect(const QRect& widgetRect) const override;
@@ -253,10 +276,8 @@ class ScreenshotCanvasRenderer final : public SnowCanvasCustomRenderer {
         bool valid = false;
         QTransform canvasToViewTransform;
         QRect viewportRect;
-        int cornerRadius = 0;
         int borderCornerRadius = 0;
         QRectF effectiveRect;
-        QRectF outlineRect;
         bool rectangular = false;
         QPainterPath effectivePath;
         QPainterPath outlinePath;
@@ -302,7 +323,13 @@ class ScreenshotCanvasRenderer final : public SnowCanvasCustomRenderer {
                   const QRect& viewport);
     };
     void invalidateCachedContent(bool originalChanged = true);
+    void releaseEffectCaches();
+    void updateBackdrop(const QRegion& damage);
     void refreshBaseImageSources();
+    void paintCaptureViewport(QPainter& painter, const SnowCanvasRenderContext& context) const;
+    void paintEditableSelection(QPainter& painter, const SnowCanvasRenderContext& context);
+    void paintGuideLines(QPainter& painter, const SnowCanvasRenderContext& context) const;
+    void paintSelectionGridGuide(QPainter& painter, const SnowCanvasRenderContext& context) const;
     void paintSelectionBackground(QPainter& painter, const SnowCanvasRenderContext& context,
                                   const QRectF& bounds);
     void paintSelectionPreview(QPainter& painter, const SnowCanvasRenderContext& context);
@@ -310,14 +337,10 @@ class ScreenshotCanvasRenderer final : public SnowCanvasCustomRenderer {
                               const QRectF& bounds);
     void paintBackground(QPainter& painter, const SnowCanvasRenderContext& context,
                          bool originalOnly);
-    void paintPinnedRegionEffects(QPainter& painter, const SnowCanvasRenderContext& context);
     [[nodiscard]] QRectF pinnedViewportForContext(const SnowCanvasRenderContext& context) const;
-    SelectionViewGeometry& selectionViewGeometry(const SnowCanvasRenderContext& context,
-                                                 int cornerRadius, int borderCornerRadius);
+    SelectionViewGeometry& selectionViewGeometry(const SnowCanvasRenderContext& context);
     [[nodiscard]] ScreenshotOcrTextLayer* ensureOcrTextLayer();
-    // Widget-space repaint region for an image canvas rect; empty when the
-    // rect maps outside the viewport, the full viewport when the display cache is
-    // unsynchronized.
+    // Keep offscreen pixels until the canvas has accounted for sampling dependencies.
     [[nodiscard]] QRegion canvasImageDamageRegion(const QRectF& canvasRect) const;
 
     SnowCanvasWidget& m_canvas;
@@ -336,21 +359,25 @@ class ScreenshotCanvasRenderer final : public SnowCanvasCustomRenderer {
     mutable QTransform m_opaqueCoverageTransform;
     mutable QRect m_opaqueCoverageViewport;
     mutable bool m_opaqueCoverageValid = false;
+    // The scrolling mask has no effect on the editor's selection or its cached contours.
+    QRectF m_scrollingViewport;
     QImage m_scrollingResultPreviewImage;
     QRectF m_scrollingResultPreviewCanvasRect;
-    std::optional<Qt::Orientation> m_scrollingCropGuide;
+    ScreenshotScrollingCropGuides m_scrollingCropGuides;
     QSize m_imageViewportPhysicalSize;
     std::optional<QRectF> m_pinnedViewportRect;
     std::optional<QRectF> m_pinnedContentClip;
-    QRectF m_pinnedContentCanvasRect;
     QRectF m_pinnedSurfaceCanvasRect;
-    ScreenshotResultStyle m_pinnedResultStyle;
+    Qt::TransformationMode m_pinnedImageUpscalingMode = Qt::SmoothTransformation;
     QColor m_pinnedBackgroundColor;
     PathRasterCache m_outlineCache;
     PathRasterCache m_maskCache;
+    ScreenshotSelectionBorderCache m_borderCache;
     ScreenshotRegionShadowRenderer m_regionShadowRenderer;
     SelectionCoverageCache m_selectionCoverage;
     QCache<QPoint, QImage> m_selectionBackgroundTiles{64 * 1024 * 1024};
+    std::unique_ptr<SnowCanvasRegionFilterScratch> m_selectionBackgroundBlurScratch;
+    int m_selectionBackgroundCacheBlurPercent = 0;
     QRect m_selectionBackgroundCacheViewport;
     qreal m_selectionBackgroundCacheDpr = 0;
     QTransform m_selectionBackgroundCacheTransform;

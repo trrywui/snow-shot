@@ -1,7 +1,12 @@
 #include "recordingwebcamcontrol.h"
 #include "snow_shot/presentation/components/canvasactiontoolbar.h"
+#include "snow_shot/presentation/components/icons/iconrenderutils.h"
 #include "snow_shot/presentation/components/icons/snowshoticons.h"
 #include "antd_icons.h"
+#include "theme/theme_manager.h"
+#ifdef Q_OS_MACOS
+#include "snow_shot/platform/screenshotnative.h"
+#endif
 
 #include <QApplication>
 #include <QEvent>
@@ -17,6 +22,8 @@
 #endif
 
 namespace {
+using snow_shot::presentation::components::CanvasActionToolbar;
+
 class ResizeButton final : public QToolButton {
   public:
     explicit ResizeButton(QWidget* parent) : QToolButton(parent) {
@@ -31,19 +38,22 @@ class ResizeButton final : public QToolButton {
         painter.setPen(Qt::NoPen);
         painter.setBrush(QColor(0, 0, 0, isDown() ? 210 : underMouse() ? 180 : 150));
         painter.drawEllipse(rect());
-        painter.translate(width() / 2.0, height() / 2.0);
-        painter.scale(width() / 32.0, height() / 32.0);
-        painter.setPen(QPen(Qt::white, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        painter.drawLine(QPointF(-6, 6), QPointF(6, -6));
-        painter.drawPolyline(QPolygonF{QPointF(0, -6), QPointF(6, -6), QPointF(6, 0)});
-        painter.drawPolyline(QPolygonF{QPointF(-6, 0), QPointF(-6, 6), QPointF(0, 6)});
+        const auto theme = adqt::theme::ThemeManager::instance().resolveTheme(this);
+        QColor ink = theme.colorTextLightSolid;
+        if (!isEnabled())
+            ink.setAlpha(theme.colorTextDisabled.alpha());
+        const int size = qRound(qMin(width(), height()) * 0.625);
+        painter.drawPixmap((width() - size) / 2, (height() - size) / 2,
+                           snow_shot::presentation::icons::renderTintedIconPixmap(
+                               adqt::icons::antd::outlined::ArrowsAlt(), QSize(size, size),
+                               devicePixelRatioF(), ink));
     }
 };
 } // namespace
 
 RecordingWebcamControl::RecordingWebcamControl(QWidget* parent)
     : QWidget(parent), m_resize(new ResizeButton(this)),
-      m_toolbar(new snow_shot::presentation::components::CanvasActionToolbar(this)) {
+      m_toolbar(new CanvasActionToolbar(CanvasActionToolbar::Role::Contextual, this)) {
     setObjectName(QStringLiteral("screenRecordingWebcamControl"));
     m_resize->setObjectName(QStringLiteral("screenRecordingWebcamResize"));
     setAttribute(Qt::WA_NoSystemBackground);
@@ -52,11 +62,13 @@ RecordingWebcamControl::RecordingWebcamControl(QWidget* parent)
     m_toolbar->setObjectName(QStringLiteral("screenRecordingWebcamOrientationToolbar"));
     m_toolbar->setWindowFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint |
                               Qt::NoDropShadowWindowHint);
+#ifdef Q_OS_MACOS
+    snow_shot::platform::configureControlledWindowGeometry(m_toolbar);
+#endif
     m_toolbar->setAttribute(Qt::WA_TranslucentBackground);
     m_toolbar->setAttribute(Qt::WA_ShowWithoutActivating);
     m_toolbar->setCursor(Qt::ArrowCursor);
-    auto* toolbar =
-        static_cast<snow_shot::presentation::components::CanvasActionToolbar*>(m_toolbar);
+    auto* toolbar = static_cast<CanvasActionToolbar*>(m_toolbar);
     const std::array<adqt::icons::IconRef, 4> icons{
         adqt::icons::antd::outlined::RotateRight(), adqt::icons::antd::outlined::RotateLeft(),
         snow_shot::presentation::icons::custom::outlined::FlipHorizontal(),

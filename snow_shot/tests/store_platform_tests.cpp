@@ -1,17 +1,22 @@
 #include "shell_context_menu_test_registry.h"
 #include "snow_shot/app/distribution.h"
+#include "snow_shot/app/singleinstancecoordinator.h"
 #include "snow_shot/platform/windows/administratorlaunch.h"
 #include "snow_shot/platform/windows/autostartregistration.h"
 #include "snow_shot/platform/windows/packagedcontextmenupreference.h"
 #include "snow_shot/storage/storagedirectorychange.h"
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <cstdlib>
 #include <iostream>
+#include <utility>
 
 namespace {
 void require(bool value, const char* message) {
@@ -20,12 +25,77 @@ void require(bool value, const char* message) {
         std::exit(1);
     }
 }
+
+void requireLockDirectoryUnavailable() {
+    using namespace snow_shot::app;
+    SingleInstanceCoordinator unavailable;
+    require(!SingleInstanceCoordinator::reservePrimaryLock() &&
+                unavailable.acquireOrForward({}).outcome == SingleInstanceOutcome::Failed,
+            "unavailable package storage cannot redirect either lock attempt elsewhere");
+}
+
+void storageChangesPreservePackageState() {
+    QTemporaryDir fixture;
+    const auto previousLocal = qgetenv("LOCALAPPDATA");
+    const auto restoreLocal = qScopeGuard([&] {
+        if (previousLocal.isNull())
+            qunsetenv("LOCALAPPDATA");
+        else
+            qputenv("LOCALAPPDATA", previousLocal);
+    });
+    require(fixture.isValid() && qputenv("LOCALAPPDATA", fixture.path().toUtf8()),
+            "isolate package state in a temporary directory");
+    snow_shot::storage::StorageDirectoryChangeOptions move;
+    move.source = snow_shot::app::distribution::writableDataDirectory();
+    require(move.source.startsWith(fixture.path() + u'/'), "use the isolated LocalState");
+    move.destination = fixture.filePath(QStringLiteral("custom"));
+    move.paths.defaultDirectory = move.source;
+    move.paths.executableDirectory = fixture.filePath(QStringLiteral("package/bin"));
+    const QDir local(move.source);
+    const QDir custom(move.destination);
+    move.paths.deviceStateDirectory = local.filePath(QStringLiteral(".snow-shot-device-state"));
+    auto locks = snow_shot::app::SingleInstanceCoordinator::reservePrimaryLock();
+    require(locks && locks.startup &&
+                QFileInfo(locks.ownership->fileName()).absolutePath() ==
+                    QDir(move.paths.deviceStateDirectory).filePath(QStringLiteral("runtime")),
+            "Store locks use a new runtime folder inside local device state");
+    const QStringList retained{QStringLiteral("context-menu-enabled"),
+                               QStringLiteral("mcp/snow-shot-mcp.json"),
+                               QStringLiteral("cache/clipboard/item")};
+    for (const auto& name : retained + QStringList{QStringLiteral("config.json")}) {
+        QFile file(local.filePath(name));
+        require(QDir().mkpath(QFileInfo(file).absolutePath()) && file.open(QIODevice::WriteOnly) &&
+                    file.write("1") == 1,
+                "create LocalState fixture");
+    }
+    require(snow_shot::storage::changeStorageDirectory(move).success &&
+                custom.exists(QStringLiteral("config.json")),
+            "Store data moves to a custom directory");
+    for (const auto& name : retained)
+        require(local.exists(name) && !custom.exists(name), "package state stays in LocalState");
+    std::swap(move.source, move.destination);
+    require(snow_shot::storage::changeStorageDirectory(move).success &&
+                local.exists(QStringLiteral("config.json")),
+            "Store data returns to LocalState alongside the package's runtime files");
+    for (const auto& name : retained)
+        require(local.exists(name), "return to default preserves package state");
+    require(QFile::exists(locks.ownership->fileName()) && QFile::exists(locks.startup->fileName()),
+            "both instance locks survive moving storage out of and back into LocalState");
+    locks = {};
+
+    require(qputenv("LOCALAPPDATA", local.filePath(QStringLiteral("config.json")).toUtf8()),
+            "use an existing file to block runtime directory creation");
+    requireLockDirectoryUnavailable();
+    require(qunsetenv("LOCALAPPDATA"), "simulate missing package storage");
+    requireLockDirectoryUnavailable();
+}
 } // namespace
 
 int main(int argc, char** argv) {
     QCoreApplication application(argc, argv);
     using namespace snow_shot::platform::windows;
     require(snow_shot::app::distribution::isStoreManaged(), "test must compile the Store policy");
+    storageChangesPreservePackageState();
     for (const auto state : {AutoStartState::Unavailable, AutoStartState::DisabledByUser,
                              AutoStartState::DisabledByPolicy, AutoStartState::EnabledByPolicy})
         require(!AutoStartRegistration::canChangeState(state),
@@ -100,6 +170,10 @@ int main(int argc, char** argv) {
     require(shell.change(prefs).success &&
                 packaged_context_menu::readPreference(preferencePath) == prefs,
             "every action persists its own visibility and key");
+    prefs.merge = true;
+    require(shell.change(prefs).success &&
+                packaged_context_menu::readPreference(preferencePath).grouped(),
+            "Store preferences publish the merged layout");
     const auto before = prefs;
     prefs.actions.fill('-');
     require(!shell.change(prefs, [] { return false; }).success &&
@@ -120,8 +194,9 @@ int main(int argc, char** argv) {
                     preference.actions[1] == (bytes.size() == 2 ? 'E' : '.'),
                 "legacy and image-only payloads preserve scope and optional access keys");
     }
-    for (const QByteArray bytes : {QByteArray(), QByteArray("invalid"), QByteArray("1Eextra"),
-                                   QByteArray("1&"), QByteArray("1e"), QByteArray("3E")}) {
+    for (const QByteArray bytes :
+         {QByteArray(), QByteArray("invalid"), QByteArray("1Eextra"), QByteArray("1&"),
+          QByteArray("1e"), QByteArray("3E"), QByteArray("1......X"), QByteArray("1......10")}) {
         require(malformed.open(QIODevice::WriteOnly) && malformed.write(bytes) == bytes.size(),
                 "create an invalid preference");
         malformed.close();

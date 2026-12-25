@@ -88,6 +88,10 @@
             <translation>失敗</translation>
         </message>
         <message>
+            <source>Get a new QR code</source>
+            <translation>重新取得二維碼</translation>
+        </message>
+        <message>
             <source>I have read and agree to the %1 and %2</source>
             <translation>我已閱讀並同意%1和%2</translation>
         </message>
@@ -705,6 +709,10 @@
             <translation>新增模型</translation>
         </message>
         <message>
+            <source>Allow reasoning when on. When off, disable reasoning or use the lowest supported effort</source>
+            <translation>開啟時允許模型推理。關閉時停用推理或使用模型支援的最低推理強度</translation>
+        </message>
+        <message>
             <source>Allow this model to convert images to Markdown and HTML</source>
             <translation>允許此模型將影像轉換為 Markdown 和 HTML</translation>
         </message>
@@ -773,8 +781,16 @@
             <translation>請輸入不含 /chat/completions 的基底 URL</translation>
         </message>
         <message>
-            <source>Explicitly enable or disable reasoning in model requests</source>
-            <translation>在模型請求中明確啟用或停用推理</translation>
+            <source>GLM</source>
+            <translation>GLM</translation>
+        </message>
+        <message>
+            <source>Gemini</source>
+            <translation>Gemini</translation>
+        </message>
+        <message>
+            <source>Kimi</source>
+            <translation>Kimi</translation>
         </message>
         <message>
             <source>Maximum simultaneous translation and image conversion requests for this model (1-16)</source>
@@ -868,10 +884,6 @@
             <translation>箭頭</translation>
         </message>
         <message>
-            <source>Bracket annotation</source>
-            <translation>括號標註</translation>
-        </message>
-        <message>
             <source>Brush</source>
             <translation>畫筆</translation>
         </message>
@@ -892,10 +904,6 @@
             <translation>橡皮擦</translation>
         </message>
         <message>
-            <source>Filter</source>
-            <translation>濾鏡</translation>
-        </message>
-        <message>
             <source>Hidden annotation toolbar tools</source>
             <translation>隱藏的標註工具列工具</translation>
         </message>
@@ -914,6 +922,10 @@
         <message>
             <source>Magnifier</source>
             <translation>放大鏡</translation>
+        </message>
+        <message>
+            <source>Mosaic</source>
+            <translation>馬賽克</translation>
         </message>
         <message>
             <source>No hidden tools</source>
@@ -946,6 +958,10 @@
         <message>
             <source>Spotlight</source>
             <translation>聚光燈</translation>
+        </message>
+        <message>
+            <source>Symbol annotation</source>
+            <translation>符號標註</translation>
         </message>
         <message>
             <source>Text</source>
@@ -990,10 +1006,6 @@
     <context>
         <name>GlobalMouseRow</name>
         <message>
-            <source>%1 + %2</source>
-            <translation>%1 + %2</translation>
-        </message>
-        <message>
             <source>Activation keys</source>
             <translation>啟用按鍵</translation>
         </message>
@@ -1002,32 +1014,55 @@
             <translation>取消</translation>
         </message>
         <message>
-            <source>Configure mouse combination for %1</source>
-            <translation>為%1設定滑鼠組合</translation>
-        </message>
-        <message>
-            <source>Mouse button</source>
-            <translation>滑鼠按鍵</translation>
-        </message>
-        <message>
-            <source>Mouse configuration for "%1"</source>
-            <translation>「%1」的滑鼠設定</translation>
+            <source>Mouse operation</source>
+            <translation>滑鼠操作</translation>
         </message>
         <message>
             <source>OK</source>
             <translation>確定</translation>
         </message>
         <message>
-            <source>Select a mouse button</source>
-            <translation>請選擇一個滑鼠按鍵</translation>
+            <source>Select a mouse operation</source>
+            <translation>請選擇滑鼠操作</translation>
         </message>
         <message>
             <source>Select at least one activation key</source>
             <translation>請至少選擇一個啟用按鍵</translation>
         </message>
         <message>
-            <source>This mouse combination is assigned to %1</source>
-            <translation>此滑鼠組合已由「%1」使用</translation>
+            <source>Set mouse operation for "%1"</source>
+            <translation>為「%1」設定滑鼠操作</translation>
+        </message>
+        <message>
+            <source>This mouse operation is assigned to %1</source>
+            <translation>此滑鼠操作已被「%1」占用</translation>
+        </message>
+    </context>
+    <context>
+        <name>ImageEditingToolbarEditorSettingsWidget</name>
+        <message>
+            <source>Drag tools here to hide them from the image editing toolbar</source>
+            <translation>將工具拖到此處，即可在影像編輯工具列中隱藏它們</translation>
+        </message>
+        <message>
+            <source>Drop beside a tool to create a position. Drop above a tool to stack it. The bottom tool stays on the main toolbar row</source>
+            <translation>拖放到工具旁可建立新位置；拖放到工具上方可將其堆疊。最下方的工具會保留在主工具列上</translation>
+        </message>
+        <message>
+            <source>Hidden image editing toolbar tools</source>
+            <translation>隱藏的影像編輯工具列工具</translation>
+        </message>
+        <message>
+            <source>Hidden tools</source>
+            <translation>隱藏的工具</translation>
+        </message>
+        <message>
+            <source>Image editing toolbar preview</source>
+            <translation>影像編輯工具列預覽</translation>
+        </message>
+        <message>
+            <source>No hidden tools</source>
+            <translation>沒有隱藏的工具</translation>
         </message>
     </context>
     <context>
@@ -1091,6 +1126,10 @@
             <translation>滑鼠操作</translation>
         </message>
         <message>
+            <source>Set mouse operation for "%1"</source>
+            <translation>為「%1」設定滑鼠操作</translation>
+        </message>
+        <message>
             <source>The mouse operation could not be saved.</source>
             <translation>無法儲存滑鼠操作。</translation>
         </message>
@@ -1099,12 +1138,12 @@
             <translation>未搭配修飾鍵的左鍵單擊已保留供選取使用</translation>
         </message>
         <message>
-            <source>This gesture is assigned to %1</source>
-            <translation>此手勢已由「%1」使用</translation>
+            <source>This mouse operation is assigned to %1</source>
+            <translation>此滑鼠操作已被「%1」占用</translation>
         </message>
         <message>
-            <source>Unmodified right clicks are reserved for Go back one step</source>
-            <translation>未搭配修飾鍵的右鍵點擊已保留給「返回上一步」</translation>
+            <source>Without modifiers, right-button single-click and double-click are reserved for "Go back one step"</source>
+            <translation>未按修飾鍵時，按一下或按兩下滑鼠右鍵均保留給「返回上一步」</translation>
         </message>
     </context>
     <context>
@@ -1122,6 +1161,14 @@
             <translation>標註模式</translation>
         </message>
         <message>
+            <source>Apply crop</source>
+            <translation>套用裁剪</translation>
+        </message>
+        <message>
+            <source>Cancel crop</source>
+            <translation>取消裁剪</translation>
+        </message>
+        <message>
             <source>Cancel screenshot</source>
             <translation>取消截圖</translation>
         </message>
@@ -1130,16 +1177,16 @@
             <translation>滑鼠穿透</translation>
         </message>
         <message>
-            <source>Close</source>
-            <translation>關閉</translation>
-        </message>
-        <message>
             <source>Close all windows</source>
             <translation>關閉所有視窗</translation>
         </message>
         <message>
             <source>Close other windows</source>
             <translation>關閉其他視窗</translation>
+        </message>
+        <message>
+            <source>Close window</source>
+            <translation>關閉視窗</translation>
         </message>
         <message>
             <source>Command</source>
@@ -1218,10 +1265,6 @@
             <translation>鎖定模式</translation>
         </message>
         <message>
-            <source>Menu</source>
-            <translation>選單</translation>
-        </message>
-        <message>
             <source>Middle-button double-click</source>
             <translation>中鍵雙擊</translation>
         </message>
@@ -1248,6 +1291,14 @@
         <message>
             <source>None</source>
             <translation>無</translation>
+        </message>
+        <message>
+            <source>Not set</source>
+            <translation>未設定</translation>
+        </message>
+        <message>
+            <source>Open window menu</source>
+            <translation>開啟視窗選單</translation>
         </message>
         <message>
             <source>Option</source>
@@ -1334,12 +1385,8 @@
             <translation>縮圖模式</translation>
         </message>
         <message>
-            <source>Unset</source>
-            <translation>未設定</translation>
-        </message>
-        <message>
-            <source>Windows</source>
-            <translation>Windows</translation>
+            <source>Win</source>
+            <translation>Win</translation>
         </message>
         <message>
             <source>Zoom</source>
@@ -1445,6 +1492,18 @@
         <message>
             <source>Hidden wheel menu tools</source>
             <translation>輪盤選單的隱藏工具</translation>
+        </message>
+        <message>
+            <source>Large</source>
+            <translation>大</translation>
+        </message>
+        <message>
+            <source>Medium</source>
+            <translation>中</translation>
+        </message>
+        <message>
+            <source>Small</source>
+            <translation>小</translation>
         </message>
         <message>
             <source>Wheel menu preview</source>
@@ -1606,6 +1665,10 @@
         <message>
             <source>Hidden tools</source>
             <translation>隱藏的工具</translation>
+        </message>
+        <message>
+            <source>Image editing</source>
+            <translation>影像編輯</translation>
         </message>
         <message>
             <source>LaTeX formula recognition</source>
@@ -1826,6 +1889,10 @@
             <translation>加入遮罩以醒目顯示文字辨識結果</translation>
         </message>
         <message>
+            <source>Add screenshot region</source>
+            <translation>新增截圖區域</translation>
+        </message>
+        <message>
             <source>Adjust MP4 quality and file size</source>
             <translation>調整 MP4 畫質與檔案大小</translation>
         </message>
@@ -1974,6 +2041,14 @@
             <translation>應用程式快速鍵</translation>
         </message>
         <message>
+            <source>Applies to</source>
+            <translation>適用情境</translation>
+        </message>
+        <message>
+            <source>Applies to all screenshots copied to the clipboard</source>
+            <translation>適用於所有複製到剪貼簿的螢幕截圖</translation>
+        </message>
+        <message>
             <source>Applies to all three skins. Overlay fills each surface and crops the edges. Contain shows the whole image</source>
             <translation>適用於三種佈景。覆蓋模式填滿各個介面並裁剪邊緣，適應模式顯示完整影像</translation>
         </message>
@@ -1982,12 +2057,16 @@
             <translation>適用於從螢幕截圖視窗固定到螢幕的截圖</translation>
         </message>
         <message>
-            <source>Applies to standard, scrolling, monitor, and focused-window captures</source>
-            <translation>適用於一般截圖、捲動截圖、目前顯示器截圖和焦點視窗截圖</translation>
-        </message>
-        <message>
             <source>Applies when Copy current view copies an image</source>
             <translation>在「複製目前檢視」複製影像時執行</translation>
+        </message>
+        <message>
+            <source>Applies when Normal screenshot is selected</source>
+            <translation>選取「一般截圖」時生效</translation>
+        </message>
+        <message>
+            <source>Apply crop</source>
+            <translation>套用裁剪</translation>
         </message>
         <message>
             <source>Apply to recognized text when editing or copying</source>
@@ -2008,6 +2087,10 @@
         <message>
             <source>Ask for confirmation when using the cancel screenshot shortcut</source>
             <translation>使用「取消截圖」快速鍵時要求確認</translation>
+        </message>
+        <message>
+            <source>Audio quality</source>
+            <translation>音訊品質</translation>
         </message>
         <message>
             <source>Auto</source>
@@ -2050,6 +2133,10 @@
             <translation>自動儲存（焦點視窗）</translation>
         </message>
         <message>
+            <source>Auto-save (Last screenshot selection)</source>
+            <translation>自動儲存（上一次截圖的選取範圍）</translation>
+        </message>
+        <message>
             <source>Auto-save (Normal)</source>
             <translation>自動儲存（一般截圖）</translation>
         </message>
@@ -2083,11 +2170,11 @@
         </message>
         <message>
             <source>Automatically disable when a focused fullscreen window exists</source>
-            <translation>存在焦點全螢幕視窗時自動停用</translation>
+            <translation>焦點視窗全螢幕時自動停用</translation>
         </message>
         <message>
-            <source>Automatically exit screen recording after the recording is saved</source>
-            <translation>儲存錄製內容後自動退出螢幕錄製</translation>
+            <source>Automatically downscale exported screenshots based on the display scale factor. Enabling this option will blur the image, so use it with caution</source>
+            <translation>根據顯示器縮放比例自動縮小匯出的截圖。啟用後將導致影像模糊，請謹慎啟用</translation>
         </message>
         <message>
             <source>Automatically select newly created elements</source>
@@ -2130,8 +2217,8 @@
             <translation>備份設定</translation>
         </message>
         <message>
-            <source>Balance encoding speed against compression efficiency</source>
-            <translation>平衡編碼速度與壓縮效率</translation>
+            <source>Balance encoding speed against compression efficiency. Some hardware encoders use the same settings for multiple presets</source>
+            <translation>平衡編碼速度與壓縮效率。部分硬體編碼器的多個預設會使用相同的參數</translation>
         </message>
         <message>
             <source>Barcode recognition</source>
@@ -2166,6 +2253,10 @@
             <translation>邊框顏色</translation>
         </message>
         <message>
+            <source>Border width</source>
+            <translation>邊框寬度</translation>
+        </message>
+        <message>
             <source>Bottom center</source>
             <translation>底部置中</translation>
         </message>
@@ -2176,10 +2267,6 @@
         <message>
             <source>Bottom right</source>
             <translation>右下角</translation>
-        </message>
-        <message>
-            <source>Bracket annotation</source>
-            <translation>括號標註</translation>
         </message>
         <message>
             <source>Browse</source>
@@ -2194,16 +2281,24 @@
             <translation>畫筆</translation>
         </message>
         <message>
-            <source>Brush filter</source>
-            <translation>畫筆濾鏡</translation>
-        </message>
-        <message>
             <source>Brush highlight</source>
             <translation>畫筆醒目提示</translation>
         </message>
         <message>
+            <source>Brush mosaic</source>
+            <translation>畫筆馬賽克</translation>
+        </message>
+        <message>
+            <source>Button size</source>
+            <translation>按鈕大小</translation>
+        </message>
+        <message>
             <source>Cancel</source>
             <translation>取消</translation>
+        </message>
+        <message>
+            <source>Cancel crop</source>
+            <translation>取消裁剪</translation>
         </message>
         <message>
             <source>Cancel screenshot</source>
@@ -2234,6 +2329,10 @@
             <translation>擷取並複製目前的焦點視窗</translation>
         </message>
         <message>
+            <source>Capture and copy the selection from the last screenshot, or the focused window if the selection is unavailable</source>
+            <translation>擷取並複製上一次選取範圍，若無法使用則擷取目前的焦點視窗</translation>
+        </message>
+        <message>
             <source>Capture backend</source>
             <translation>擷取後端</translation>
         </message>
@@ -2243,7 +2342,7 @@
         </message>
         <message>
             <source>Capture every monitor and copy the monitor under the pointer</source>
-            <translation>擷取所有顯示器並複製指標所在的顯示器</translation>
+            <translation>擷取所有顯示器並複製滑鼠指標所在的顯示器</translation>
         </message>
         <message>
             <source>Capture interface</source>
@@ -2418,6 +2517,10 @@
             <translation>選擇截圖、固定到螢幕與螢幕錄製工具列大小</translation>
         </message>
         <message>
+            <source>Choose the size of the wheel menu buttons and icons</source>
+            <translation>選擇輪盤選單中按鈕和圖示的大小</translation>
+        </message>
+        <message>
             <source>Choose the source language or detect it automatically</source>
             <translation>選擇來源語言或自動偵測</translation>
         </message>
@@ -2456,6 +2559,10 @@
         <message>
             <source>Choose when to play the shutter sound</source>
             <translation>選擇在哪些截圖情境播放快門聲</translation>
+        </message>
+        <message>
+            <source>Choose when to show the captured mouse cursor by default</source>
+            <translation>選擇預設顯示所擷取滑鼠游標的情境</translation>
         </message>
         <message>
             <source>Choose where images are written for automatic save and copy-file actions</source>
@@ -2511,7 +2618,7 @@
         </message>
         <message>
             <source>Click, wheel, and drag actions for pinned windows</source>
-            <translation>釘選視窗的點擊、滾輪和拖曳操作</translation>
+            <translation>固定到螢幕視窗的點擊、滾輪和拖曳操作</translation>
         </message>
         <message>
             <source>Click-through</source>
@@ -2526,12 +2633,28 @@
             <translation>剪貼簿內容</translation>
         </message>
         <message>
+            <source>Close</source>
+            <translation>關閉</translation>
+        </message>
+        <message>
             <source>Close all windows</source>
             <translation>關閉所有視窗</translation>
         </message>
         <message>
             <source>Close other windows</source>
             <translation>關閉其他視窗</translation>
+        </message>
+        <message>
+            <source>Close recording window</source>
+            <translation>關閉錄製視窗</translation>
+        </message>
+        <message>
+            <source>Close the recording controls when export starts</source>
+            <translation>開始匯出時關閉錄製控制項</translation>
+        </message>
+        <message>
+            <source>Close the screenshot window after selection and finish the action in the background</source>
+            <translation>選取範圍後，自動關閉截圖介面並在背景完成動作</translation>
         </message>
         <message>
             <source>Close window</source>
@@ -2590,8 +2713,8 @@
             <translation>設定標註工具和截圖標註工具列</translation>
         </message>
         <message>
-            <source>Configure mouse combinations for screenshot actions</source>
-            <translation>設定截圖操作的滑鼠組合</translation>
+            <source>Configure global mouse actions for screenshots, screen recording, and the wheel menu</source>
+            <translation>設定全域滑鼠，用於截圖、螢幕錄製和開啟輪盤選單</translation>
         </message>
         <message>
             <source>Configure proxy use for network requests</source>
@@ -2699,7 +2822,7 @@
         </message>
         <message>
             <source>Copy the confirmed screenshot selection to the clipboard</source>
-            <translation>將確認的截圖選取範圍複製到剪貼簿</translation>
+            <translation>將已確認的截圖選取範圍複製到剪貼簿</translation>
         </message>
         <message>
             <source>Copy the full translation result as an image when no text is selected</source>
@@ -2778,6 +2901,10 @@
             <translation>自訂浮動工具列中的工具</translation>
         </message>
         <message>
+            <source>Customize the image editing action toolbar</source>
+            <translation>自訂影像編輯操作工具列</translation>
+        </message>
+        <message>
             <source>Customize the main interface, toolbar rows and custom tray menu</source>
             <translation>自訂主介面、工具列與自訂系統匣選單</translation>
         </message>
@@ -2834,12 +2961,12 @@
             <translation>不透明度減少 10%</translation>
         </message>
         <message>
-            <source>Decrease scale by 10%</source>
-            <translation>縮放比例減少 10%</translation>
+            <source>Decrease playback speed</source>
+            <translation>降低播放速度</translation>
         </message>
         <message>
-            <source>Decrease speed</source>
-            <translation>降低速度</translation>
+            <source>Decrease scale by 10%</source>
+            <translation>縮放比例減少 10%</translation>
         </message>
         <message>
             <source>Default</source>
@@ -2966,10 +3093,6 @@
             <translation>在辨識和翻譯結果旁顯示原始影像</translation>
         </message>
         <message>
-            <source>Display translated text in the original image</source>
-            <translation>在原始影像中顯示翻譯後的文字</translation>
-        </message>
-        <message>
             <source>Distance annotation</source>
             <translation>距離標註</translation>
         </message>
@@ -2982,12 +3105,12 @@
             <translation>自動下載</translation>
         </message>
         <message>
-            <source>Downscale copied and saved screenshots. Auto preserves selections spanning displays with different scaling factors</source>
-            <translation>縮小複製和儲存的截圖。自動模式保留跨越不同縮放比例顯示器的選取範圍</translation>
-        </message>
-        <message>
             <source>Drag annotation tools to reorder them or stack them in the same toolbar position</source>
             <translation>拖曳標註工具可重新排序，或將它們堆疊在同一個工具列位置</translation>
+        </message>
+        <message>
+            <source>Drag from a blank area to select text in a rectangle</source>
+            <translation>從空白區域拖曳可框選文字</translation>
         </message>
         <message>
             <source>Drag pinned tools to reorder them or stack them in the same toolbar position</source>
@@ -3004,6 +3127,10 @@
         <message>
             <source>Drag tools to reorder, group, or hide them on the floating toolbar</source>
             <translation>拖曳工具可調整浮動工具列中的順序、分組或隱藏工具</translation>
+        </message>
+        <message>
+            <source>Drag tools to reorder, stack, or hide them on the image editing toolbar</source>
+            <translation>拖曳工具可在影像編輯工具列中調整順序、堆疊或隱藏工具</translation>
         </message>
         <message>
             <source>Draw a dashed crosshair at the pointer while guides are enabled</source>
@@ -3030,8 +3157,12 @@
             <translation>將工具拖曳到輪盤扇區以調整版面配置</translation>
         </message>
         <message>
-            <source>Duplicate latest region</source>
-            <translation>複製最新選取範圍</translation>
+            <source>Duplicate the most recently added region at the pointer</source>
+            <translation>在滑鼠指標處複製最近新增的區域</translation>
+        </message>
+        <message>
+            <source>Each group's main button shows the active tool's icon and tooltip. When the group has no active tool, it shows the first item in its popover.</source>
+            <translation>群組主按鈕會顯示目前工具的圖示和工具提示。群組內沒有選取的工具時，主按鈕會顯示彈出面板中的第一個項目。</translation>
         </message>
         <message>
             <source>Edit images</source>
@@ -3074,10 +3205,6 @@
             <translation>編碼預設</translation>
         </message>
         <message>
-            <source>End recording</source>
-            <translation>結束螢幕錄製</translation>
-        </message>
-        <message>
             <source>Enter an HTTP or HTTPS address. Changes apply immediately. Clear to use the default server</source>
             <translation>輸入 HTTP 或 HTTPS 位址。變更立即生效。清空可使用預設伺服器</translation>
         </message>
@@ -3096,6 +3223,10 @@
         <message>
             <source>Eraser</source>
             <translation>橡皮擦</translation>
+        </message>
+        <message>
+            <source>Excluded actions</source>
+            <translation>排除的動作</translation>
         </message>
         <message>
             <source>Execution order</source>
@@ -3126,6 +3257,10 @@
             <translation>匯出設定</translation>
         </message>
         <message>
+            <source>Export encoding preset</source>
+            <translation>匯出編碼預設</translation>
+        </message>
+        <message>
             <source>Export logs</source>
             <translation>匯出記錄</translation>
         </message>
@@ -3134,8 +3269,8 @@
             <translation>將辨識結果匯出為影像</translation>
         </message>
         <message>
-            <source>Export recording</source>
-            <translation>匯出螢幕錄製</translation>
+            <source>Export recording content</source>
+            <translation>匯出錄製內容</translation>
         </message>
         <message>
             <source>Export settings</source>
@@ -3164,10 +3299,6 @@
         <message>
             <source>Fill style</source>
             <translation>填滿樣式</translation>
-        </message>
-        <message>
-            <source>Filter</source>
-            <translation>濾鏡</translation>
         </message>
         <message>
             <source>Fix bottom-left corner</source>
@@ -3210,8 +3341,8 @@
             <translation>焦點視窗</translation>
         </message>
         <message>
-            <source>Focused window and current display</source>
-            <translation>焦點視窗和目前顯示器</translation>
+            <source>Follow guide visibility</source>
+            <translation>跟隨輔助線顯示狀態</translation>
         </message>
         <message>
             <source>Follow mouse movement</source>
@@ -3294,10 +3425,6 @@
             <translation>全域滑鼠</translation>
         </message>
         <message>
-            <source>Global mouse gestures</source>
-            <translation>全域滑鼠手勢</translation>
-        </message>
-        <message>
             <source>Global shortcuts</source>
             <translation>全域快速鍵</translation>
         </message>
@@ -3308,6 +3435,10 @@
         <message>
             <source>Group recognized text before translating</source>
             <translation>翻譯前整理辨識出的文字</translation>
+        </message>
+        <message>
+            <source>Group two or more checked actions in a submenu in the classic File Explorer context menu</source>
+            <translation>在檔案總管的傳統右鍵選單中，將兩個以上勾選的動作合併到同一個子選單</translation>
         </message>
         <message>
             <source>H.264</source>
@@ -3354,6 +3485,10 @@
             <translation>隱藏其他視窗</translation>
         </message>
         <message>
+            <source>Hide the mask and hints while selecting an area</source>
+            <translation>框選時隱藏遮罩和提示</translation>
+        </message>
+        <message>
             <source>Hide the toolbar near the left or right screen edge. Hover over the edge control to show it again</source>
             <translation>工具列靠近螢幕左邊緣或右邊緣時自動隱藏。將滑鼠停留在邊緣控制項上可再次顯示工具列</translation>
         </message>
@@ -3368,6 +3503,10 @@
         <message>
             <source>High</source>
             <translation>高</translation>
+        </message>
+        <message>
+            <source>Highest</source>
+            <translation>最高</translation>
         </message>
         <message>
             <source>Highlight</source>
@@ -3386,6 +3525,10 @@
             <translation>圖示</translation>
         </message>
         <message>
+            <source>Ignore image processing on export</source>
+            <translation>匯出時忽略影像處理</translation>
+        </message>
+        <message>
             <source>Image and document files</source>
             <translation>影像與文件檔案</translation>
         </message>
@@ -3396,6 +3539,14 @@
         <message>
             <source>Image editing</source>
             <translation>影像編輯</translation>
+        </message>
+        <message>
+            <source>Image editing action toolbar</source>
+            <translation>影像編輯操作工具列</translation>
+        </message>
+        <message>
+            <source>Image editing toolbar settings</source>
+            <translation>影像編輯工具列設定</translation>
         </message>
         <message>
             <source>Image export</source>
@@ -3418,6 +3569,10 @@
             <translation>影像格式</translation>
         </message>
         <message>
+            <source>Image processing options</source>
+            <translation>影像處理選項</translation>
+        </message>
+        <message>
             <source>Image quality</source>
             <translation>影像品質</translation>
         </message>
@@ -3426,8 +3581,20 @@
             <translation>影像辨識</translation>
         </message>
         <message>
+            <source>Image rendering</source>
+            <translation>影像算繪</translation>
+        </message>
+        <message>
+            <source>Image sampling for pinned content and scaled exports</source>
+            <translation>固定內容與縮放匯出時的影像取樣方式</translation>
+        </message>
+        <message>
             <source>Image save directory</source>
             <translation>影像儲存目錄</translation>
+        </message>
+        <message>
+            <source>Image scaling effect</source>
+            <translation>影像縮放效果</translation>
         </message>
         <message>
             <source>Image size</source>
@@ -3482,12 +3649,12 @@
             <translation>不透明度增加 10%</translation>
         </message>
         <message>
-            <source>Increase scale by 10%</source>
-            <translation>縮放比例增加 10%</translation>
+            <source>Increase playback speed</source>
+            <translation>提高播放速度</translation>
         </message>
         <message>
-            <source>Increase speed</source>
-            <translation>提高速度</translation>
+            <source>Increase scale by 10%</source>
+            <translation>縮放比例增加 10%</translation>
         </message>
         <message>
             <source>Input Monitoring</source>
@@ -3554,10 +3721,6 @@
             <translation>儲存後保持 Snow Shot 儲存對話方塊開啟，以顯示儲存結果</translation>
         </message>
         <message>
-            <source>Keep the first button of each toolbar group visible instead of the last used button</source>
-            <translation>工具列的每個群組一律顯示第一個按鈕，而不是上次使用的按鈕</translation>
-        </message>
-        <message>
             <source>Keep the recognition process running to avoid startup delays. Uses memory while idle</source>
             <translation>保持辨識程序執行以避免啟動延遲，閒置時會占用記憶體</translation>
         </message>
@@ -3568,6 +3731,10 @@
         <message>
             <source>Keyboard shortcuts used within Snow Shot tools</source>
             <translation>Snow Shot 工具內使用的鍵盤快速鍵</translation>
+        </message>
+        <message>
+            <source>Korean V5</source>
+            <translation>韓語 V5</translation>
         </message>
         <message>
             <source>Landscape A4</source>
@@ -3584,6 +3751,10 @@
         <message>
             <source>Language, startup and updates</source>
             <translation>語言、啟動與更新</translation>
+        </message>
+        <message>
+            <source>Last screenshot selection</source>
+            <translation>上一次截圖的選取範圍</translation>
         </message>
         <message>
             <source>Last used tool</source>
@@ -3750,12 +3921,20 @@
             <translation>選單選項</translation>
         </message>
         <message>
+            <source>Merge Windows context menu items</source>
+            <translation>合併 Windows 右鍵選單項目</translation>
+        </message>
+        <message>
             <source>Microphone</source>
             <translation>麥克風</translation>
         </message>
         <message>
             <source>Middle mouse button action</source>
             <translation>滑鼠中鍵動作</translation>
+        </message>
+        <message>
+            <source>Minimal mode</source>
+            <translation>簡潔模式</translation>
         </message>
         <message>
             <source>Minimum confidence required to switch to the secondary target language</source>
@@ -3778,6 +3957,10 @@
             <translation>顯示器中央輔助線顏色</translation>
         </message>
         <message>
+            <source>Mosaic</source>
+            <translation>馬賽克</translation>
+        </message>
+        <message>
             <source>Mouse actions for the current selection or smart selection preview</source>
             <translation>目前選取區域或智慧選取預覽的滑鼠操作</translation>
         </message>
@@ -3787,7 +3970,7 @@
         </message>
         <message>
             <source>Mouse gestures for screenshots and pinned windows</source>
-            <translation>擷取畫面與釘選視窗的滑鼠手勢</translation>
+            <translation>截圖和固定到螢幕視窗的滑鼠操作</translation>
         </message>
         <message>
             <source>Mouse operations</source>
@@ -3851,15 +4034,11 @@
         </message>
         <message>
             <source>Next recording area</source>
-            <translation>下一個錄製區域</translation>
+            <translation>下一次錄製區域</translation>
         </message>
         <message>
             <source>Next screenshot history</source>
             <translation>下一筆截圖歷史</translation>
-        </message>
-        <message>
-            <source>Next selection area</source>
-            <translation>下一個選取範圍</translation>
         </message>
         <message>
             <source>Next selection type</source>
@@ -3914,6 +4093,10 @@
             <translation>僅在顯示時</translation>
         </message>
         <message>
+            <source>Opacity</source>
+            <translation>不透明度</translation>
+        </message>
+        <message>
             <source>Open a canvas on the current display or toggle click-through</source>
             <translation>在目前顯示器上開啟畫布或切換滑鼠穿透</translation>
         </message>
@@ -3962,12 +4145,16 @@
             <translation>在主視窗開啟固定到螢幕管理頁面</translation>
         </message>
         <message>
+            <source>Open the plain-text editor first when this setting is off</source>
+            <translation>關閉此設定時，先開啟純文字編輯器</translation>
+        </message>
+        <message>
             <source>Open the screenshot history page in the main window</source>
             <translation>在主視窗開啟截圖歷史</translation>
         </message>
         <message>
             <source>Open the wheel menu at the pointer</source>
-            <translation>在指標位置開啟輪盤選單</translation>
+            <translation>在滑鼠指標位置開啟輪盤選單</translation>
         </message>
         <message>
             <source>OpenAI-compatible Chat Completions</source>
@@ -3980,10 +4167,6 @@
         <message>
             <source>Original</source>
             <translation>原始</translation>
-        </message>
-        <message>
-            <source>Original image translation</source>
-            <translation>原圖翻譯</translation>
         </message>
         <message>
             <source>Other</source>
@@ -4015,7 +4198,7 @@
         </message>
         <message>
             <source>Pause or resume configured global mouse gestures</source>
-            <translation>暫停或恢復已設定的全域滑鼠手勢</translation>
+            <translation>暫停或恢復全域滑鼠</translation>
         </message>
         <message>
             <source>Pause the selected inputs while a matching focused window occupies an entire monitor</source>
@@ -4043,7 +4226,7 @@
         </message>
         <message>
             <source>Pin clipboard content to screen</source>
-            <translation>將剪貼簿內容固定到螢幕</translation>
+            <translation>固定剪貼簿內容到螢幕</translation>
         </message>
         <message>
             <source>Pin images, supported files, formatted text, or HTML from the clipboard to the screen</source>
@@ -4051,7 +4234,7 @@
         </message>
         <message>
             <source>Pin selected files to screen</source>
-            <translation>將選取的檔案固定到螢幕</translation>
+            <translation>固定選取的檔案到螢幕</translation>
         </message>
         <message>
             <source>Pin selected image or document files from File Explorer or the desktop to the screen</source>
@@ -4063,11 +4246,11 @@
         </message>
         <message>
             <source>Pin selection to screen</source>
-            <translation>將選取範圍固定到螢幕</translation>
+            <translation>固定選取範圍到螢幕</translation>
         </message>
         <message>
             <source>Pin the confirmed screenshot selection to the screen</source>
-            <translation>將確認的截圖選取範圍固定到螢幕</translation>
+            <translation>將已確認的截圖選取範圍固定到螢幕</translation>
         </message>
         <message>
             <source>Pin to screen</source>
@@ -4080,6 +4263,10 @@
         <message>
             <source>Pin to screen (Focused window)</source>
             <translation>固定到螢幕（焦點視窗）</translation>
+        </message>
+        <message>
+            <source>Pin to screen (Last screenshot selection)</source>
+            <translation>固定到螢幕（上一次截圖的選取範圍）</translation>
         </message>
         <message>
             <source>Pin to screen (Normal)</source>
@@ -4162,12 +4349,16 @@
             <translation>固定到螢幕視窗快速鍵</translation>
         </message>
         <message>
-            <source>Play / pause</source>
-            <translation>播放 / 暫停</translation>
-        </message>
-        <message>
             <source>Play saved GIF, APNG, and WebP recordings repeatedly</source>
             <translation>循環播放儲存的 GIF、APNG 和 WebP 錄製檔案</translation>
+        </message>
+        <message>
+            <source>Play shutter sound on export</source>
+            <translation>匯出時播放快門聲</translation>
+        </message>
+        <message>
+            <source>Play/pause</source>
+            <translation>播放/暫停</translation>
         </message>
         <message>
             <source>Portrait A4</source>
@@ -4203,15 +4394,11 @@
         </message>
         <message>
             <source>Previous recording area</source>
-            <translation>上一個錄製區域</translation>
+            <translation>上一次錄製區域</translation>
         </message>
         <message>
             <source>Previous screenshot history</source>
             <translation>上一筆截圖歷史</translation>
-        </message>
-        <message>
-            <source>Previous selection area</source>
-            <translation>上一個選取範圍</translation>
         </message>
         <message>
             <source>Previous selection type</source>
@@ -4258,6 +4445,10 @@
             <translation>快速來回拖曳固定到螢幕的視窗，以顯示目前群組中已隱藏的固定到螢幕視窗；如果沒有隱藏的視窗，則隱藏其他固定到螢幕視窗</translation>
         </message>
         <message>
+            <source>Re-encode MP4 video to save space</source>
+            <translation>重新編碼 MP4 影片以節省空間</translation>
+        </message>
+        <message>
             <source>Real-time</source>
             <translation>即時</translation>
         </message>
@@ -4279,7 +4470,7 @@
         </message>
         <message>
             <source>Recognize global mouse gestures while you use other apps</source>
-            <translation>在使用其他應用程式時辨識全域滑鼠手勢</translation>
+            <translation>在其他應用程式中使用全域滑鼠</translation>
         </message>
         <message>
             <source>Recognize text</source>
@@ -4291,11 +4482,11 @@
         </message>
         <message>
             <source>Recognize text in the confirmed screenshot selection</source>
-            <translation>辨識確認的截圖選取範圍中的文字</translation>
+            <translation>辨識已確認的截圖選取範圍中的文字</translation>
         </message>
         <message>
             <source>Recognize text, copy it to the clipboard, and end the screenshot session</source>
-            <translation>辨識文字，將辨識結果複製到剪貼簿並結束截圖</translation>
+            <translation>辨識文字，將結果複製到剪貼簿並結束截圖</translation>
         </message>
         <message>
             <source>Recognized text and language tools</source>
@@ -4346,12 +4537,16 @@
             <translation>螢幕錄製工具列</translation>
         </message>
         <message>
-            <source>Rectangle filter</source>
-            <translation>矩形濾鏡</translation>
-        </message>
-        <message>
             <source>Rectangle highlight</source>
             <translation>矩形醒目提示</translation>
+        </message>
+        <message>
+            <source>Rectangle mosaic</source>
+            <translation>矩形馬賽克</translation>
+        </message>
+        <message>
+            <source>Rectangular text selection when text is displayed</source>
+            <translation>顯示文字時允許框選文字</translation>
         </message>
         <message>
             <source>Redo</source>
@@ -4390,8 +4585,8 @@
             <translation>重設畫布</translation>
         </message>
         <message>
-            <source>Reset speed</source>
-            <translation>重設速度</translation>
+            <source>Reset playback speed</source>
+            <translation>重設播放速度</translation>
         </message>
         <message>
             <source>Reset transform</source>
@@ -4440,6 +4635,14 @@
         <message>
             <source>Restore last closed window</source>
             <translation>還原上次關閉的視窗</translation>
+        </message>
+        <message>
+            <source>Restore last selection</source>
+            <translation>還原上一次選取範圍</translation>
+        </message>
+        <message>
+            <source>Restore next selection</source>
+            <translation>還原下一次選取範圍</translation>
         </message>
         <message>
             <source>Restore original screen colors</source>
@@ -4530,6 +4733,10 @@
             <translation>截圖上傳後執行</translation>
         </message>
         <message>
+            <source>Run screenshot actions in the background</source>
+            <translation>在背景執行截圖動作</translation>
+        </message>
+        <message>
             <source>Runs after a successful manual cloud upload</source>
             <translation>手動上傳至雲端成功後執行</translation>
         </message>
@@ -4548,6 +4755,10 @@
         <message>
             <source>Runs when AirDrop confirms sharing</source>
             <translation>在 AirDrop 確認分享成功後執行</translation>
+        </message>
+        <message>
+            <source>Russian V5</source>
+            <translation>俄語 V5</translation>
         </message>
         <message>
             <source>Save as file</source>
@@ -4570,20 +4781,24 @@
             <translation>儲存位置、剪貼簿行為、歷史與清理</translation>
         </message>
         <message>
-            <source>Save system audio and microphone audio as separate MP4 tracks for independent editing. Most players play one track at a time</source>
-            <translation>將系統音訊和麥克風音訊儲存為獨立的 MP4 音軌，以便分別編輯。大多數播放器一次只播放一個音軌</translation>
+            <source>Save system audio and microphone audio as separate MP4 or M4A tracks for independent editing. Most players play one track at a time</source>
+            <translation>將系統音訊和麥克風音訊儲存為 MP4 或 M4A 檔案中的獨立音軌，方便分別編輯。大多數播放器一次只播放一條音軌</translation>
         </message>
         <message>
             <source>Save the confirmed screenshot selection to a file</source>
-            <translation>將確認的截圖選取範圍儲存為檔案</translation>
+            <translation>將已確認的截圖選取範圍儲存為檔案</translation>
         </message>
         <message>
             <source>Save the confirmed screenshot selection to the configured folder</source>
-            <translation>將確認的截圖選取範圍儲存到設定的資料夾</translation>
+            <translation>將已確認的截圖選取範圍儲存到設定的資料夾</translation>
         </message>
         <message>
             <source>Saved screenshots</source>
             <translation>已儲存的截圖</translation>
+        </message>
+        <message>
+            <source>Scale</source>
+            <translation>縮放</translation>
         </message>
         <message>
             <source>Scale down to 28.6% (350%)</source>
@@ -4870,6 +5085,10 @@
             <translation>設定截圖選取範圍的邊框顏色</translation>
         </message>
         <message>
+            <source>Set the border width of pinned windows in logical pixels</source>
+            <translation>設定固定到螢幕視窗的邊框寬度，單位為邏輯像素</translation>
+        </message>
+        <message>
             <source>Set the color and opacity outside the screenshot selection</source>
             <translation>設定截圖選取範圍外區域的顏色與不透明度</translation>
         </message>
@@ -4918,24 +5137,28 @@
             <translation>設定固定到螢幕的截圖取得焦點時的陰影顏色</translation>
         </message>
         <message>
+            <source>Set the target bitrate for each MP4 or M4A audio track</source>
+            <translation>設定每條 MP4 或 M4A 音軌的目標位元率</translation>
+        </message>
+        <message>
             <source>Set the zoom percentage levels used by the mouse wheel</source>
             <translation>設定滑鼠滾輪使用的縮放百分比級距</translation>
         </message>
         <message>
-            <source>Set up to two keys for this pinned window action</source>
+            <source>Set up to two shortcuts for this pinned window action</source>
             <translation>為此固定到螢幕視窗操作設定最多兩個快速鍵</translation>
         </message>
         <message>
-            <source>Set up to two keys for this recording action</source>
+            <source>Set up to two shortcuts for this recording action</source>
             <translation>為此螢幕錄製操作設定最多兩個快速鍵</translation>
         </message>
         <message>
-            <source>Set up to two keys for this screenshot action</source>
-            <translation>為此截圖操作設定最多兩個按鍵</translation>
+            <source>Set up to two shortcuts for this screenshot action</source>
+            <translation>為此截圖操作設定最多兩個快速鍵</translation>
         </message>
         <message>
-            <source>Set up to two keys for this screenshot annotation tool</source>
-            <translation>為此截圖標註工具設定最多兩個按鍵</translation>
+            <source>Set up to two shortcuts for this screenshot annotation tool</source>
+            <translation>為此截圖標註工具設定最多兩個快速鍵</translation>
         </message>
         <message>
             <source>Settings</source>
@@ -4970,6 +5193,14 @@
             <translation>截圖視窗和固定到螢幕視窗共用的影像匯出設定</translation>
         </message>
         <message>
+            <source>Sharp</source>
+            <translation>銳利</translation>
+        </message>
+        <message>
+            <source>Sharp keeps pixel edges crisp when enlarging. Both modes smooth reductions</source>
+            <translation>銳利模式在放大時保留清晰的像素邊緣。兩種模式在縮小時皆使用平滑取樣</translation>
+        </message>
+        <message>
             <source>Shortcut hint opacity</source>
             <translation>快速鍵提示不透明度</translation>
         </message>
@@ -4991,7 +5222,7 @@
         </message>
         <message>
             <source>Shortcut keys for screenshot tools and cursor movement</source>
-            <translation>截圖工具與游標移動的快速鍵</translation>
+            <translation>截圖工具與滑鼠指標移動的快速鍵</translation>
         </message>
         <message>
             <source>Show a button in the text recognition toolbar that sends recognized text to the translation page</source>
@@ -5078,12 +5309,12 @@
             <translation>在新建立的固定到螢幕視窗中顯示邊框</translation>
         </message>
         <message>
-            <source>Show the captured mouse cursor by default in new normal screenshots</source>
-            <translation>在新的一般截圖中預設顯示擷取的滑鼠游標</translation>
-        </message>
-        <message>
             <source>Show the floating toolbar on the desktop</source>
             <translation>在桌面上顯示浮動工具列</translation>
+        </message>
+        <message>
+            <source>Show the recording format and audio source states in the recording region</source>
+            <translation>在錄製區域內顯示錄製格式和音訊來源狀態</translation>
         </message>
         <message>
             <source>Show the shadow on new pinned windows</source>
@@ -5094,12 +5325,12 @@
             <translation>顯示編輯選取範圍工具的子工具列</translation>
         </message>
         <message>
-            <source>Show the video format and microphone and system audio status in the center of the motion preview area</source>
-            <translation>在動效預覽區域中央顯示影片格式以及麥克風和系統音訊狀態</translation>
-        </message>
-        <message>
             <source>Show toolbar</source>
             <translation>顯示工具列</translation>
+        </message>
+        <message>
+            <source>Show translation on the original image by default</source>
+            <translation>預設在原圖上顯示翻譯結果</translation>
         </message>
         <message>
             <source>Show window buttons</source>
@@ -5108,6 +5339,10 @@
         <message>
             <source>Shutter sound notification</source>
             <translation>快門聲音通知</translation>
+        </message>
+        <message>
+            <source>Silent execution</source>
+            <translation>靜默執行</translation>
         </message>
         <message>
             <source>Skin blur level</source>
@@ -5148,6 +5383,10 @@
         <message>
             <source>Smart selection</source>
             <translation>智慧選取</translation>
+        </message>
+        <message>
+            <source>Smooth</source>
+            <translation>平滑</translation>
         </message>
         <message>
             <source>Snow Shot</source>
@@ -5239,7 +5478,7 @@
         </message>
         <message>
             <source>Start a screen recording from a confirmed selection</source>
-            <translation>從確認的選取範圍開始螢幕錄製</translation>
+            <translation>從已確認的截圖選取範圍開始螢幕錄製</translation>
         </message>
         <message>
             <source>Start a screen recording, or stop and copy the current recording</source>
@@ -5298,8 +5537,16 @@
             <translation>描邊顏色預設</translation>
         </message>
         <message>
+            <source>Subtract screenshot region</source>
+            <translation>減去截圖區域</translation>
+        </message>
+        <message>
             <source>Switch window group</source>
             <translation>切換視窗群組</translation>
+        </message>
+        <message>
+            <source>Symbol annotation</source>
+            <translation>符號標註</translation>
         </message>
         <message>
             <source>Sync tool colors</source>
@@ -5411,7 +5658,11 @@
         </message>
         <message>
             <source>Toggle always on top for the window under the cursor</source>
-            <translation>切換滑鼠游標下視窗的置頂狀態</translation>
+            <translation>切換滑鼠指標所在視窗的置頂狀態</translation>
+        </message>
+        <message>
+            <source>Toggle automatic disabling in fullscreen windows</source>
+            <translation>切換全螢幕自動停用</translation>
         </message>
         <message>
             <source>Toggle automatic disabling of the selected inputs in fullscreen windows. This shortcut stays active while automatic disabling is enabled</source>
@@ -5419,7 +5670,7 @@
         </message>
         <message>
             <source>Toggle cursor visibility</source>
-            <translation>切換游標顯示</translation>
+            <translation>切換滑鼠指標顯示</translation>
         </message>
         <message>
             <source>Toggle global/relative coordinates</source>
@@ -5435,7 +5686,7 @@
         </message>
         <message>
             <source>Toggle whether the window under the cursor stays above other windows</source>
-            <translation>切換滑鼠游標下的視窗是否永遠顯示於其他視窗之上</translation>
+            <translation>切換滑鼠指標所在的視窗是否永遠顯示於其他視窗之上</translation>
         </message>
         <message>
             <source>Tool positions</source>
@@ -5482,6 +5733,14 @@
             <translation>右上角</translation>
         </message>
         <message>
+            <source>Transform</source>
+            <translation>變換</translation>
+        </message>
+        <message>
+            <source>Transform includes rotation and both flips</source>
+            <translation>變換包含旋轉、水平翻轉和垂直翻轉</translation>
+        </message>
+        <message>
             <source>Translate selected text</source>
             <translation>翻譯選取文字</translation>
         </message>
@@ -5495,7 +5754,7 @@
         </message>
         <message>
             <source>Translate text in the confirmed screenshot selection</source>
-            <translation>翻譯已確認截圖選取範圍中的文字</translation>
+            <translation>翻譯已確認的截圖選取範圍中的文字</translation>
         </message>
         <message>
             <source>Translation</source>
@@ -5594,6 +5853,10 @@
             <translation>上傳至雲端（焦點視窗）</translation>
         </message>
         <message>
+            <source>Upload to cloud (Last screenshot selection)</source>
+            <translation>上傳至雲端（上一次截圖的選取範圍）</translation>
+        </message>
+        <message>
             <source>Upload to cloud (Normal)</source>
             <translation>上傳至雲端（一般截圖）</translation>
         </message>
@@ -5611,7 +5874,7 @@
         </message>
         <message>
             <source>Use global mouse gestures, select individual window elements, and translate selected text</source>
-            <translation>使用全域滑鼠手勢、選取視窗內的個別元素，以及翻譯選取的文字</translation>
+            <translation>使用全域滑鼠、選取視窗內的個別元素，以及翻譯選取的文字</translation>
         </message>
         <message>
             <source>Use one letter (A–Z) or digit (0–9) when the classic Windows context menu is open</source>
@@ -5628,6 +5891,10 @@
         <message>
             <source>Use system proxy</source>
             <translation>使用系統代理</translation>
+        </message>
+        <message>
+            <source>Use the standard screenshot interface for these actions</source>
+            <translation>這些動作仍使用一般截圖介面</translation>
         </message>
         <message>
             <source>Use the theme background until customized. Reset text style to restore it</source>
@@ -5676,10 +5943,6 @@
         <message>
             <source>Video quality</source>
             <translation>影片畫質</translation>
-        </message>
-        <message>
-            <source>Video recording</source>
-            <translation>影片錄製</translation>
         </message>
         <message>
             <source>Video save directory</source>
@@ -5798,7 +6061,7 @@
         </message>
         <message>
             <source>Global mouse actions need access to: %1</source>
-            <translation>全域滑鼠操作需要以下權限：%1</translation>
+            <translation>全域滑鼠需要以下權限：%1</translation>
         </message>
         <message>
             <source>Go to settings</source>
@@ -5962,10 +6225,6 @@
             <translation>已被其他應用程式或動作使用</translation>
         </message>
         <message>
-            <source>Assigned to %1</source>
-            <translation>已由「%1」使用</translation>
-        </message>
-        <message>
             <source>Cancel</source>
             <translation>取消</translation>
         </message>
@@ -5982,20 +6241,12 @@
             <translation>此平台不支援全域快速鍵</translation>
         </message>
         <message>
-            <source>Key configuration for "%1"</source>
-            <translation>「%1」的按鍵設定</translation>
-        </message>
-        <message>
             <source>No configured shortcut is available
 %1
 Change the shortcut and try again</source>
             <translation>沒有可用的已設定快速鍵
 %1
 請變更快速鍵後再試一次</translation>
-        </message>
-        <message>
-            <source>Not configured</source>
-            <translation>未設定</translation>
         </message>
         <message>
             <source>Not set</source>
@@ -6024,6 +6275,14 @@ Change the shortcut and try again</source>
         <message>
             <source>Registration failed</source>
             <translation>註冊失敗</translation>
+        </message>
+        <message>
+            <source>Set access key for "%1"</source>
+            <translation>為「%1」設定存取鍵</translation>
+        </message>
+        <message>
+            <source>Set shortcut for "%1"</source>
+            <translation>為「%1」設定快速鍵</translation>
         </message>
         <message>
             <source>Some shortcuts are unavailable
@@ -6097,6 +6356,10 @@ Unavailable: %2</source>
             <translation>正在移轉儲存資料</translation>
         </message>
         <message>
+            <source>The default directory already contains %1. Snow Shot cannot merge existing data</source>
+            <translation>預設目錄中已有 %1，Snow Shot 無法合併現有資料</translation>
+        </message>
+        <message>
             <source>The destination does not have enough writable disk space</source>
             <translation>目標目錄沒有足夠的可寫入磁碟空間</translation>
         </message>
@@ -6107,6 +6370,10 @@ Unavailable: %2</source>
         <message>
             <source>The new storage directory is active, but some old files could not be removed: %1</source>
             <translation>新儲存目錄已啟用，但部分舊檔案無法刪除：%1</translation>
+        </message>
+        <message>
+            <source>The saved storage directory does not match the current directory</source>
+            <translation>已儲存的儲存目錄與目前的目錄不符</translation>
         </message>
         <message>
             <source>The saved storage directory selection could not be read</source>
@@ -6310,6 +6577,10 @@ Unavailable: %2</source>
         <message>
             <source>Removing old files — %1/%2</source>
             <translation>正在刪除舊檔案 — %1/%2</translation>
+        </message>
+        <message>
+            <source>Restore default directory</source>
+            <translation>還原預設目錄</translation>
         </message>
         <message>
             <source>Scanning…</source>
@@ -6552,11 +6823,11 @@ Unavailable: %2</source>
         <name>snow_shot::presentation::GlobalMouseManager</name>
         <message>
             <source>Allow Snow Shot in System Settings &gt; Privacy &amp; Security &gt; Accessibility to use global mouse gestures</source>
-            <translation>請在「系統設定 &gt; 隱私權與安全性 &gt; 輔助使用」中允許 Snow Shot，以使用全域滑鼠手勢</translation>
+            <translation>請在「系統設定 &gt; 隱私權與安全性 &gt; 輔助使用」中允許 Snow Shot，以使用全域滑鼠</translation>
         </message>
         <message>
             <source>Allow Snow Shot in System Settings &gt; Privacy &amp; Security &gt; Input Monitoring to use global mouse gestures</source>
-            <translation>請在「系統設定 &gt; 隱私權與安全性 &gt; 輸入監控」中允許 Snow Shot，以使用全域滑鼠手勢</translation>
+            <translation>請在「系統設定 &gt; 隱私權與安全性 &gt; 輸入監控」中允許 Snow Shot，以使用全域滑鼠</translation>
         </message>
         <message>
             <source>Checking global mouse permissions...</source>
@@ -6564,11 +6835,11 @@ Unavailable: %2</source>
         </message>
         <message>
             <source>Global mouse gestures are paused while this session is inactive</source>
-            <translation>目前工作階段處於非作用中狀態，全域滑鼠手勢已暫停</translation>
+            <translation>目前工作階段處於非作用中狀態，全域滑鼠已暫停</translation>
         </message>
         <message>
             <source>Global mouse gestures are ready</source>
-            <translation>全域滑鼠手勢已就緒</translation>
+            <translation>全域滑鼠已就緒</translation>
         </message>
         <message>
             <source>Global mouse input is unavailable (error %1)</source>
@@ -6628,12 +6899,12 @@ Unavailable: %2</source>
             <translation>部分自訂 API 設定無效，已被忽略</translation>
         </message>
         <message>
-            <source>The mouse operation is already assigned</source>
-            <translation>此滑鼠操作已指派給其他動作</translation>
+            <source>This context menu access key is already assigned</source>
+            <translation>此右鍵選單存取鍵已被占用</translation>
         </message>
         <message>
-            <source>This context menu shortcut is already assigned</source>
-            <translation>此右鍵選單快捷鍵已被使用</translation>
+            <source>This mouse operation is already assigned</source>
+            <translation>此滑鼠操作已被占用</translation>
         </message>
     </context>
 </TS>

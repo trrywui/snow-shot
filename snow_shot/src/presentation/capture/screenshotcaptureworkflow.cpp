@@ -18,6 +18,7 @@
 #include <QSet>
 
 #include <algorithm>
+#include <chrono>
 #include <utility>
 
 #if defined(Q_OS_WIN) || defined(_WIN32)
@@ -53,30 +54,47 @@ void traceDisplay(const char* event, quint64 requestId, qsizetype index,
          {QStringLiteral("height"), display.logicalRect.height()},
          {QStringLiteral("scale"), display.backingScale}});
 }
+
+// Allow one foreground selector query (QueryControl::foreground) in parallel with capture.
+constexpr auto kInitialSelectionWait = std::chrono::milliseconds(168);
+
+bool hasGuiApplication() {
+    return qobject_cast<QGuiApplication*>(QCoreApplication::instance()) != nullptr;
+}
+
+QString captureFailedMessage() {
+    return QCoreApplication::translate("ScreenshotController", "The screen could not be captured");
+}
 } // namespace
 
 ScreenshotCaptureWorkflow::ScreenshotCaptureWorkflow(ScreenshotCaptureWorkflowContext context)
     : m_startup(std::make_shared<ScreenshotStartupContext>()), m_context(std::move(context)),
       m_state(m_context.state) {
+    m_initialSelectionWait.setSingleShot(true);
+    m_initialSelectionWait.setTimerType(Qt::PreciseTimer);
+    m_initialSelectionWait.callOnTimeout([this] {
+        SNOW_SHOT_CAPTURE_PERF_MILESTONE("selector.initial_wait_expired");
+        showCapturePresentationWhenReady(m_state.sessionId);
+    });
     m_context.runtime.setEventSink(this);
     m_context.displaySession.startup = m_startup;
 }
 
 ScreenshotCaptureWorkflow::~ScreenshotCaptureWorkflow() {
+    m_initialSelectionWait.stop();
     completeRecapture(false);
     m_context.runtime.setEventSink(nullptr);
     m_context.displaySession.startup.reset();
 }
 
 void ScreenshotCaptureWorkflow::prewarmResources() {
-    if (m_state.captureInProgress || !m_context.interaction.inactive()) {
+    if (m_state.sessionState != ScreenshotSessionState::IdleCold || m_state.captureInProgress ||
+        !m_context.interaction.inactive()) {
         return;
     }
-    if (m_state.sessionState == ScreenshotSessionState::IdlePrepared) {
-        return;
-    }
-
-    initializeIdleResources(0);
+    SNOW_SHOT_CAPTURE_PERF_MILESTONE("idle.kernel_prepare_started");
+    initializeResources(NextUse::Idle);
+    SNOW_SHOT_CAPTURE_PERF_MILESTONE("idle.kernel_prepared");
 }
 
 bool ScreenshotCaptureWorkflow::suppressCaptureToolbar() const {
@@ -86,6 +104,7 @@ bool ScreenshotCaptureWorkflow::suppressCaptureToolbar() const {
 void ScreenshotCaptureWorkflow::enableCaptureToolbar() {
     if (!m_state.presentationSuppressed) {
         m_toolbarVisibility = ToolbarVisibility::ShowAfterSelection;
+        m_context.displaySession.minimalMode = false;
     }
 }
 
@@ -107,21 +126,27 @@ void ScreenshotCaptureWorkflow::startCapture(StartMode mode, ToolbarPreparation 
         traceCapture("capture.start_ignored", m_state, *m_startup, "capture_suspended");
         return;
     }
-    m_context.captureStarting(presentation == PresentationMode::Visible);
+    if (!m_state.idle() && !m_state.active())
+        return;
+    m_context.captureStarting(presentation != PresentationMode::Silent);
     const QPoint initialCursorGlobalPosition = m_context.cursorPosition();
-    completeRecapture(false);
-    if (m_deferredExportCleanup) {
-        completeDeferredExportCleanup();
-    }
-    bool reusePriorCleanup = false;
     const bool coldStart = m_state.sessionState == ScreenshotSessionState::IdleCold;
+    if (m_state.active()) {
+        endCapture(ScreenshotCaptureEndReason::Restart,
+                   ScreenshotCaptureFocusDisposition::KeepCurrent);
+    } else if (m_state.sessionState == ScreenshotSessionState::IdlePendingExport) {
+        releaseCaptureResources(NextUse::Capture);
+    }
+    if (!m_state.idle())
+        return;
     SNOW_SHOT_CAPTURE_PERF_BEGIN("overlay", 0, 0);
     SNOW_SHOT_CAPTURE_PERF_MILESTONE("workflow.start");
     SNOW_SHOT_CAPTURE_PERF_COUNTER("workflow.cold_start", coldStart ? 1 : 0);
-    if (m_state.sessionState != ScreenshotSessionState::IdleCold &&
-        m_state.sessionState != ScreenshotSessionState::IdlePrepared) {
-        cleanupActiveSessionForRestart();
-        reusePriorCleanup = true;
+    if (coldStart)
+        initializeResources(NextUse::Capture);
+    if (m_state.sessionState != ScreenshotSessionState::IdlePrepared) {
+        SNOW_SHOT_CAPTURE_PERF_FINISH(false);
+        return;
     }
     if (!m_context.runtime.captureWorkerCreated()) {
         m_context.runtime.ensureCaptureWorker();
@@ -131,6 +156,7 @@ void ScreenshotCaptureWorkflow::startCapture(StartMode mode, ToolbarPreparation 
     m_toolbarPreparation = toolbarPreparation;
     m_toolbarVisibility = toolbarVisibility;
     m_state.presentationSuppressed = presentation == PresentationMode::Silent;
+    m_context.displaySession.minimalMode = presentation == PresentationMode::Minimal;
     m_state.restoreOriginalScreenColors = m_context.restoreOriginalScreenColors();
     m_state.captureCursor = true;
     m_context.displaySession.cursorVisible = m_context.showCursor();
@@ -138,11 +164,6 @@ void ScreenshotCaptureWorkflow::startCapture(StartMode mode, ToolbarPreparation 
     m_state.sessionState = ScreenshotSessionState::Capturing;
     m_state.captureInProgress = true;
     clearCapturePresentationReadiness();
-    if (coldStart && !reusePriorCleanup) {
-        resetCaptureModels();
-        resetCanvasRuntimeState();
-    }
-    m_captureModelsClean = false;
     m_context.restoreSelectionPreferences();
     m_context.interaction.beginCapture();
     m_context.intelligentSelection.beginCaptureSession(mode == StartMode::ExternalDrag
@@ -191,200 +212,217 @@ bool ScreenshotCaptureWorkflow::recaptureInProgress() const {
 }
 
 void ScreenshotCaptureWorkflow::handleInitialSmartSelectionResolved(quint64 sessionId) {
-    if (sessionId != m_state.sessionId || m_initialSmartSelectionPendingSessionId != sessionId) {
+    if (sessionId != m_state.sessionId || !m_initialSelectionWait.isActive()) {
         return;
     }
 
     SNOW_SHOT_CAPTURE_PERF_MILESTONE("selector.initial_resolved");
-    m_initialSmartSelectionResolvedSessionId = sessionId;
+    m_initialSelectionWait.stop();
     showCapturePresentationWhenReady(sessionId);
 }
 
-void ScreenshotCaptureWorkflow::cancelCapture(ScreenshotCaptureFocusDisposition focus) {
-    traceCapture("capture.cancelled", m_state, *m_startup, "cancel_requested");
-    m_context.captureEnding(focus);
-    SNOW_SHOT_CAPTURE_PERF_MILESTONE("workflow.cancel_requested");
-    SNOW_SHOT_CAPTURE_PERF_FINISH(false);
-    // Termination callbacks can reset visible tools and recognition UI. Conceal the
-    // session before any teardown, not just before the canvas document is cleared.
-    m_context.runtime.hideOverlayWindowsImmediately(m_context.displaySession);
-    m_context.runtime.cancelActiveCapture();
-    completeRecapture(false);
-    if (m_context.captureTerminated) {
-        m_context.captureTerminated();
-    }
-    ++m_state.sessionId;
-    m_state.sessionState = ScreenshotSessionState::Releasing;
-    m_state.captureInProgress = false;
-    resetCaptureModels();
-    resetCanvasRuntimeState();
-    finishCaptureSession();
-    m_context.captureEnded();
-    scheduleLayoutRefresh();
+void ScreenshotCaptureWorkflow::failCaptureForDisplayChange() {
+    ++m_layoutRevision;
+    failCapture(QCoreApplication::translate("ScreenshotController",
+                                            "The display configuration changed during capture"));
 }
 
-void ScreenshotCaptureWorkflow::cancelCaptureForExport() {
-    m_context.captureEnding(ScreenshotCaptureFocusDisposition::KeepCurrent);
-    *m_startup = {};
+void ScreenshotCaptureWorkflow::failCapture(const QString& message) {
+    const auto failedSession = m_state.sessionId;
+    m_context.captureFailed(message);
+    if (failedSession == m_state.sessionId)
+        cancelCapture();
+}
+
+void ScreenshotCaptureWorkflow::cancelCapture(ScreenshotCaptureFocusDisposition focus) {
+    if (m_state.active())
+        traceCapture("capture.cancelled", m_state, *m_startup, "cancel_requested");
+    endCapture(ScreenshotCaptureEndReason::Cancel, focus);
+}
+
+void ScreenshotCaptureWorkflow::finishCaptureForExport(ScreenshotCaptureFocusDisposition focus,
+                                                       std::optional<quint64> deferredGeneration) {
     SNOW_SHOT_PIN_PERF_SCOPE("cleanup.cancel_capture_for_export");
-    SNOW_SHOT_CAPTURE_PERF_MILESTONE("workflow.export_cancel_requested");
-    SNOW_SHOT_PIN_PERF_MILESTONE("cleanup.export_cancel_started");
+    endCapture(ScreenshotCaptureEndReason::Export, focus, deferredGeneration);
+}
+
+void ScreenshotCaptureWorkflow::endCapture(ScreenshotCaptureEndReason reason,
+                                           ScreenshotCaptureFocusDisposition focus,
+                                           std::optional<quint64> deferredGeneration) {
+    if (!m_state.active())
+        return;
+
+    // Publish both retirement and the export token before any reentrant callback.
+    m_state.sessionState = ScreenshotSessionState::Releasing;
+    m_deferredExportGeneration = deferredGeneration;
+    ++m_state.sessionId;
+    m_state.captureInProgress = false;
+    clearCapturePresentationReadiness();
+    *m_startup = {};
+
+    if (deferredGeneration) {
+        SNOW_SHOT_CAPTURE_PERF_MILESTONE("workflow.export_cancel_requested");
+        SNOW_SHOT_PIN_PERF_MILESTONE("cleanup.export_cancel_started");
+    } else {
+        SNOW_SHOT_CAPTURE_PERF_MILESTONE("workflow.cancel_requested");
+        SNOW_SHOT_CAPTURE_PERF_FINISH(false);
+    }
+
+    // A restart retains the original invocation's focus restoration target.
+    if (reason == ScreenshotCaptureEndReason::Cancel ||
+        reason == ScreenshotCaptureEndReason::Export)
+        m_context.captureEnding(focus);
+    m_context.presentation.endInteractions();
+    completeRecapture(false);
+    {
+        SNOW_SHOT_PIN_PERF_SCOPE("cleanup.hide_overlays_immediately");
+        m_context.runtime.hideOverlayWindowsImmediately(m_context.displaySession);
+    }
+    SNOW_SHOT_PIN_PERF_MILESTONE("controller.presentation_hidden");
     {
         SNOW_SHOT_PIN_PERF_SCOPE("cleanup.cancel_active_capture");
         m_context.runtime.cancelActiveCapture();
     }
-    completeRecapture(false);
     if (m_context.captureTerminated) {
         SNOW_SHOT_PIN_PERF_SCOPE("cleanup.capture_terminated");
-        m_context.captureTerminated();
+        m_context.captureTerminated(reason);
     }
-    ++m_state.sessionId;
-    m_state.sessionState = ScreenshotSessionState::Releasing;
-    m_state.captureInProgress = false;
-    resetCaptureModels();
-    finishCaptureSession(true);
-    m_context.captureEnded();
-    scheduleLayoutRefresh();
+    {
+        SNOW_SHOT_PIN_PERF_SCOPE("cleanup.finish_capture_session");
+        resetCaptureModels();
+        m_context.displaySession.minimalMode = false;
+        m_context.runtime.releaseColorPicker();
+        m_context.releaseCaptureHistory();
+    }
+    if (reason == ScreenshotCaptureEndReason::Shutdown ||
+        m_state.sessionState == ScreenshotSessionState::Shutdown) {
+        destroyRuntime();
+        return;
+    }
+
+    const bool restarting = reason == ScreenshotCaptureEndReason::Restart;
+    if (m_deferredExportGeneration)
+        m_state.sessionState = ScreenshotSessionState::IdlePendingExport;
+    else
+        releaseCaptureResources(restarting ? NextUse::Capture : NextUse::Idle);
+
+    if (!restarting && m_state.idle()) {
+        scheduleLayoutRefresh();
+        m_context.captureEnded();
+    }
 }
 
 void ScreenshotCaptureWorkflow::clearCapturePresentationReadiness() {
     m_preparedPresentationSessionId = 0;
     m_capturedPresentationSessionId = 0;
-    m_initialSmartSelectionPendingSessionId = 0;
-    m_initialSmartSelectionResolvedSessionId = 0;
+    m_initialSelectionWait.stop();
     m_visiblePresentationSessionId = 0;
 }
 
 void ScreenshotCaptureWorkflow::resetCaptureModels() {
-    clearCapturePresentationReadiness();
-
     m_context.interaction.reset();
     m_context.selection.reset();
     m_context.intelligentSelection.reset();
-    m_context.runtime.resetColorPicker();
     if (m_context.presentation.resetPresentation) {
         m_context.presentation.resetPresentation();
     }
-    m_captureModelsClean = true;
 }
 
-void ScreenshotCaptureWorkflow::clearDisplays() {
-    *m_startup = {};
-    clearCapturePresentationReadiness();
-    m_context.runtime.clearDisplays(m_context.displaySession);
-    m_context.displaySession.cursorAvailable = false;
-    m_context.displaySession.cursorVisible = false;
-    m_context.geometry.clear();
+void ScreenshotCaptureWorkflow::initializeResources(NextUse next) {
+    m_state.sessionState = ScreenshotSessionState::Prewarming;
+    // Native preparation is opportunistic. Only a clean document permits reuse.
+    if (next == NextUse::Idle)
+        m_context.runtime.prepareAsync();
+    resetCaptureModels();
+    finishResourceTransition(resetCanvasRuntimeState(), next);
 }
 
-void ScreenshotCaptureWorkflow::finishCaptureSession(bool deferExportCleanup) {
-    SNOW_SHOT_PIN_PERF_SCOPE("cleanup.finish_capture_session");
-    m_context.runtime.releaseColorPicker();
-    m_context.releaseCaptureHistory();
-    if (deferExportCleanup) {
-        SNOW_SHOT_PIN_PERF_SCOPE("cleanup.hide_overlays_immediately");
-        m_context.runtime.hideOverlayWindowsImmediately(m_context.displaySession);
-    } else {
-        {
-            SNOW_SHOT_PIN_PERF_SCOPE("cleanup.release_selector_cache");
-            m_context.runtime.releaseSelectorCache();
-        }
-        {
-            SNOW_SHOT_PIN_PERF_SCOPE("cleanup.hide_overlays");
-            m_context.runtime.hideOverlayWindows(m_context.displaySession);
-        }
-        m_context.runtime.releaseSelectionPreviewCache();
-        if (m_context.presentation.hideToolbar) {
-            SNOW_SHOT_PIN_PERF_SCOPE("cleanup.hide_toolbar");
-            m_context.presentation.hideToolbar();
-        }
-        {
-            SNOW_SHOT_PIN_PERF_SCOPE("cleanup.clear_displays");
-            clearDisplays();
-        }
-        {
-            SNOW_SHOT_PIN_PERF_SCOPE("cleanup.reset_runtime");
-            m_context.runtime.resetForNewCapture(m_context.displaySession);
-        }
-        {
-            SNOW_SHOT_PIN_PERF_SCOPE("cleanup.prewarm_overlay_pool");
-            prewarmOverlayPool();
-        }
-        m_deferredExportCleanup = false;
-    }
-    if (deferExportCleanup) {
-        m_deferredExportCleanup = true;
-    }
-    m_state.sessionState = ScreenshotSessionState::IdlePrepared;
-}
-
-void ScreenshotCaptureWorkflow::completeDeferredExportCleanup() {
-    if (!m_deferredExportCleanup) {
-        return;
-    }
-    SNOW_SHOT_PIN_PERF_SCOPE("cleanup.deferred_export_cleanup");
+void ScreenshotCaptureWorkflow::releaseCaptureResources(NextUse next) {
+    m_state.sessionState = ScreenshotSessionState::Releasing;
+    m_deferredExportGeneration.reset();
+    bool canvasReady;
     {
         SNOW_SHOT_PIN_PERF_SCOPE("cleanup.release_selector_cache");
         m_context.runtime.releaseSelectorCache();
     }
     {
-        SNOW_SHOT_PIN_PERF_SCOPE("cleanup.clear_displays");
-        clearDisplays();
-    }
-    {
-        SNOW_SHOT_PIN_PERF_SCOPE("cleanup.reset_runtime");
-        m_context.runtime.resetForNewCapture(m_context.displaySession);
-    }
-    m_context.runtime.releaseSelectionPreviewCache();
-    if (!m_canvasRuntimeClean) {
         SNOW_SHOT_PIN_PERF_SCOPE("cleanup.reset_canvas_runtime");
-        resetCanvasRuntimeState();
-    }
-    if (m_context.presentation.hideToolbar) {
-        SNOW_SHOT_PIN_PERF_SCOPE("cleanup.hide_toolbar");
-        m_context.presentation.hideToolbar();
+        canvasReady = resetCanvasRuntimeState();
     }
     {
-        SNOW_SHOT_PIN_PERF_SCOPE("cleanup.prewarm_overlay_pool");
-        prewarmOverlayPool();
+        SNOW_SHOT_PIN_PERF_SCOPE("cleanup.release_overlays");
+        m_context.runtime.releaseCaptureResources(m_context.displaySession);
     }
-    m_deferredExportCleanup = false;
-    m_state.sessionState = ScreenshotSessionState::IdlePrepared;
+    m_context.displaySession.cursorAvailable = false;
+    m_context.displaySession.cursorVisible = false;
+    m_context.geometry.clear();
+    finishResourceTransition(canvasReady, next);
+}
+
+void ScreenshotCaptureWorkflow::finishResourceTransition(bool canvasReady, NextUse next) {
+    const bool rejected = !canvasReady && next == NextUse::Capture;
+    if (m_state.sessionState != ScreenshotSessionState::Shutdown) {
+        if (canvasReady && next == NextUse::Idle) {
+            prewarmOverlayPool();
+        } else if (rejected) {
+            // Balance the admitted request's activity and focus hooks. No new session
+            // owns the canvas, so there is nothing to hide or release a second time.
+            m_context.captureFailed(captureFailedMessage());
+            m_context.captureEnding(ScreenshotCaptureFocusDisposition::RestorePrevious);
+            if (m_context.captureTerminated)
+                m_context.captureTerminated(ScreenshotCaptureEndReason::Cancel);
+        }
+    }
+    if (m_state.sessionState == ScreenshotSessionState::Shutdown) {
+        destroyRuntime();
+        return;
+    }
+    m_state.sessionState =
+        canvasReady ? ScreenshotSessionState::IdlePrepared : ScreenshotSessionState::IdleCold;
+    if (rejected)
+        m_context.captureEnded();
+}
+
+void ScreenshotCaptureWorkflow::completeDeferredExportCleanup(quint64 generation) {
+    if (m_deferredExportGeneration != generation)
+        return;
+    // A nested event loop may finish the export before endCapture returns. Leave
+    // the release to that stack frame until the last consumer has detached.
+    if (m_state.sessionState == ScreenshotSessionState::Releasing) {
+        m_deferredExportGeneration.reset();
+        return;
+    }
+    if (m_state.sessionState == ScreenshotSessionState::IdlePendingExport) {
+        SNOW_SHOT_PIN_PERF_SCOPE("cleanup.deferred_export_cleanup");
+        releaseCaptureResources(NextUse::Idle);
+    }
 }
 
 void ScreenshotCaptureWorkflow::destroyDisplayPool() {
+    m_deferredExportGeneration.reset();
     clearCapturePresentationReadiness();
     m_context.runtime.destroyDisplayPool(m_context.displaySession);
-    m_context.displaySession.clear();
     m_context.geometry.clear();
 }
 
-void ScreenshotCaptureWorkflow::cleanupActiveSessionForRestart() {
-    if (m_deferredExportCleanup) {
-        completeDeferredExportCleanup();
+void ScreenshotCaptureWorkflow::shutdown() {
+    if (m_state.sessionState == ScreenshotSessionState::Shutdown)
+        return;
+    if (m_state.active()) {
+        endCapture(ScreenshotCaptureEndReason::Shutdown,
+                   ScreenshotCaptureFocusDisposition::KeepCurrent);
+    } else if (m_state.idle()) {
+        destroyRuntime();
+    } else {
+        // The transition in progress owns the runtime until its callbacks return.
+        m_state.sessionState = ScreenshotSessionState::Shutdown;
     }
-    m_context.runtime.cancelActiveCapture();
-    completeRecapture(false);
-    if (m_context.captureTerminated) {
-        m_context.captureTerminated();
-    }
-    ++m_state.sessionId;
-    m_state.sessionState = ScreenshotSessionState::Releasing;
-    m_state.captureInProgress = false;
-    m_context.runtime.releaseSelectorCache();
-    resetCaptureModels();
-    m_context.runtime.releaseColorPicker();
-    m_context.runtime.hideOverlayWindows(m_context.displaySession);
-    m_context.runtime.releaseSelectionPreviewCache();
-    if (m_context.presentation.hideToolbar) {
-        m_context.presentation.hideToolbar();
-    }
-    clearDisplays();
-    m_context.runtime.resetForNewCapture(m_context.displaySession);
-    resetCanvasRuntimeState();
 }
 
-void ScreenshotCaptureWorkflow::destroyUiSelectorService() {
+void ScreenshotCaptureWorkflow::destroyRuntime() {
+    m_state.sessionState = ScreenshotSessionState::Shutdown;
+    destroyDisplayPool();
+    shutdownCaptureWorker();
     m_context.runtime.destroySelectorService();
 }
 
@@ -399,8 +437,7 @@ void ScreenshotCaptureWorkflow::handleDisplayConfigurationChanged() {
     if (m_startup->phase == ScreenshotStartupContext::Phase::Preparing ||
         (m_startMode == StartMode::ExternalDrag &&
          (m_state.captureInProgress || m_context.interaction.dragging()))) {
-        ++m_layoutRevision;
-        cancelCapture();
+        failCaptureForDisplayChange();
         return;
     }
     handleDisplayRecovery();
@@ -415,9 +452,9 @@ void ScreenshotCaptureWorkflow::handleDisplayRecovery() {
 }
 
 void ScreenshotCaptureWorkflow::scheduleLayoutRefresh() {
-    if (m_appliedLayoutRevision == m_layoutRevision || m_layoutRefreshInFlight ||
-        m_captureSuspended || m_state.captureInProgress || m_recaptureInProgress ||
-        !m_context.runtime.captureWorkerCreated()) {
+    if ((!m_state.idle() && !m_state.active()) || m_appliedLayoutRevision == m_layoutRevision ||
+        m_layoutRefreshInFlight || m_captureSuspended || m_state.captureInProgress ||
+        m_recaptureInProgress || !m_context.runtime.captureWorkerCreated()) {
         return;
     }
     m_layoutRefreshInFlight = m_layoutRevision;
@@ -431,17 +468,11 @@ void ScreenshotCaptureWorkflow::scheduleLayoutRefresh() {
 
 void ScreenshotCaptureWorkflow::beginCapturePreparation(quint64 sessionId,
                                                         std::function<void()> beforeAcquisition) {
-    if (!m_context.runtime.captureWorkerCreated()) {
-        m_context.runtime.ensureCaptureWorker();
-    }
     const bool cursorVisible = m_context.displaySession.cursorVisible;
     const bool preCapturePrepared =
         m_context.runtime.preparePreCaptureOverlayWindows(m_context.displaySession);
     m_context.displaySession.cursorVisible = cursorVisible;
     m_context.displaySession.cursorAvailable = false;
-    if (m_context.refreshCanvasCreationStyles) {
-        m_context.refreshCanvasCreationStyles();
-    }
     m_context.displaySession.forEachActiveDisplay(
         [this](qsizetype slot, const CapturedDisplayModel& display) {
             traceDisplay("capture.qt_layout", m_state.sessionId, slot, display);
@@ -513,17 +544,19 @@ void ScreenshotCaptureWorkflow::finishCapturePreparation(const ScreenshotCapture
     }
     if (!result.succeeded || result.displays.isEmpty()) {
         traceCapture("capture.rejected", m_state, *m_startup, "native_capture_failed");
-        if (!result.errorMessage.isEmpty()) {
-            qWarning("Screenshot capture failed: %s", qPrintable(result.errorMessage));
+        if (result.failure.silent()) {
+            cancelCapture();
+            return;
         }
-        cancelCapture();
+        if (!result.failure.detail.isEmpty())
+            qWarning("Screenshot capture failed: %s", qPrintable(result.failure.detail));
+        failCapture(captureFailedMessage());
         return;
     }
 
     if (!m_startup->displays || result.displays.size() != m_startup->displays->size()) {
         traceCapture("capture.rejected", m_state, *m_startup, "display_count_mismatch");
-        ++m_layoutRevision;
-        cancelCapture();
+        failCaptureForDisplayChange();
         return;
     }
     QSet<QString> attached;
@@ -536,7 +569,7 @@ void ScreenshotCaptureWorkflow::finishCapturePreparation(const ScreenshotCapture
                                             });
             if (found == result.displays.cend() || attached.contains(display.stableId) ||
                 !startupFrameMatchesDisplay(display, *found) ||
-                (QGuiApplication::instance() &&
+                (hasGuiApplication() &&
                  (!display.screen || display.screen->geometry() != display.logicalRect))) {
                 layoutMatches = false;
                 return;
@@ -549,8 +582,7 @@ void ScreenshotCaptureWorkflow::finishCapturePreparation(const ScreenshotCapture
         });
     if (!layoutMatches || attached.size() != result.displays.size()) {
         traceCapture("capture.rejected", m_state, *m_startup, "frame_layout_mismatch");
-        ++m_layoutRevision;
-        cancelCapture();
+        failCaptureForDisplayChange();
         return;
     }
     m_appliedLayoutRevision = std::max(m_appliedLayoutRevision, result.layoutRevision);
@@ -560,7 +592,6 @@ void ScreenshotCaptureWorkflow::finishCapturePreparation(const ScreenshotCapture
     m_context.runtime.applyDisplayModels(m_context.displaySession);
     if (sessionId != m_state.sessionId)
         return;
-    m_canvasRuntimeClean = false;
     if (m_context.presentation.updateOverlayState) {
         m_context.presentation.updateOverlayState();
     }
@@ -578,6 +609,10 @@ void ScreenshotCaptureWorkflow::finishRecapturePreparation(const ScreenshotCaptu
     if (!m_recaptureInProgress || result.requestId != m_recaptureRequestId) {
         return;
     }
+    if (result.failure.silent()) {
+        completeRecapture(false);
+        return;
+    }
 
     const bool validResult =
         result.succeeded && !result.displays.isEmpty() &&
@@ -587,9 +622,9 @@ void ScreenshotCaptureWorkflow::finishRecapturePreparation(const ScreenshotCaptu
     if (!validResult) {
         if (result.succeeded)
             ++m_layoutRevision;
-        completeRecapture(false, result.errorMessage.isEmpty()
+        completeRecapture(false, result.failure.detail.isEmpty()
                                      ? QStringLiteral("Screenshot recapture returned invalid data")
-                                     : result.errorMessage);
+                                     : result.failure.detail);
         return;
     }
 
@@ -644,19 +679,17 @@ void ScreenshotCaptureWorkflow::showCapturePresentationWhenReady(quint64 session
         !m_context.displaySession.hasActiveDisplays()) {
         return;
     }
-    if (m_initialSmartSelectionPendingSessionId == sessionId &&
-        m_initialSmartSelectionResolvedSessionId != sessionId) {
+    if (m_initialSelectionWait.isActive()) {
         return;
     }
 
-    if (QGuiApplication::instance() &&
+    if (hasGuiApplication() &&
         std::any_of(
             m_startup->qtDisplays.cbegin(), m_startup->qtDisplays.cend(), [](const auto& d) {
                 return !d.screen || d.screen->geometry() != d.logicalRect ||
                        ScreenshotGeometryMapper::physicalRectForScreen(*d.screen) != d.physicalRect;
             })) {
-        ++m_layoutRevision;
-        cancelCapture();
+        failCaptureForDisplayChange();
         return;
     }
     m_visiblePresentationSessionId = sessionId;
@@ -668,9 +701,8 @@ void ScreenshotCaptureWorkflow::showCapturePresentationWhenReady(quint64 session
     }
     SNOW_SHOT_CAPTURE_PERF_MILESTONE("presentation.reveal_begin");
 
-    // The desktop frame and initial smart-selection result have both arrived.
-    // Reveal only this complete first frame, avoiding a visible selection jump
-    // while keeping capture and selection work fully asynchronous.
+    // Give fast selections a stable first frame. After the deadline the selector can
+    // still update the visible overlay through its normal hover path.
     // A global-mouse drag is already in progress when this frame arrives, so
     // reveal it frame-paced: the first paint runs as a queued update instead of
     // a synchronous commit, letting paced drag updates interleave ahead of it.
@@ -683,8 +715,10 @@ void ScreenshotCaptureWorkflow::showCapturePresentationWhenReady(quint64 session
     // View generations protect individual windows, not this workflow's continuation.
     if (sessionId != m_state.sessionId)
         return;
+#ifdef Q_OS_WIN
     SNOW_SHOT_CAPTURE_PERF_FLUSH_COMPOSITION();
     SNOW_SHOT_CAPTURE_PERF_MILESTONE("presentation.composited");
+#endif
     SNOW_SHOT_CAPTURE_PERF_FINISH(true);
     m_startup->phase = ScreenshotStartupContext::Phase::Revealed;
     traceCapture("capture.presented", m_state, *m_startup,
@@ -750,12 +784,13 @@ void ScreenshotCaptureWorkflow::enterOverlaySelectionModeAtCursor() {
     }
 
     if (!m_context.runtime.selectorHitTestInFlight()) {
-        m_initialSmartSelectionPendingSessionId = m_state.sessionId;
-        if (m_context.runtime.updateSelectorSelectionAt(m_startup->physicalPosition)) {
-            return;
+        const quint64 sessionId = m_state.sessionId;
+        m_initialSelectionWait.start(kInitialSelectionWait);
+        if (!m_context.runtime.updateSelectorSelectionAt(m_startup->physicalPosition) &&
+            sessionId == m_state.sessionId) {
+            m_initialSelectionWait.stop();
+            showCapturePresentationWhenReady(sessionId);
         }
-        m_initialSmartSelectionPendingSessionId = 0;
-        showCapturePresentationWhenReady(m_state.sessionId);
     }
 }
 
@@ -763,7 +798,16 @@ void ScreenshotCaptureWorkflow::handleLayoutReady(const ScreenshotCaptureLayout&
     if (layout.requestId != m_state.sessionId || !m_state.captureInProgress || m_startup->displays)
         return;
     StartupDisplayMatchFailure matchFailure = StartupDisplayMatchFailure::None;
-    const auto fail = [this, &layout, &matchFailure] {
+    const auto matched = matchStartupDisplays(
+        m_startup->qtDisplays, m_startup->qtDisplaySlots, layout.displays,
+        [](const CapturedDisplayModel& qt) {
+            if (!hasGuiApplication())
+                return true;
+            return qt.screen && qt.screen->geometry() == qt.logicalRect &&
+                   ScreenshotGeometryMapper::physicalRectForScreen(*qt.screen) == qt.physicalRect;
+        },
+        &matchFailure);
+    if (!matched) {
         snow_shot::diagnostics::logEvent(
             QStringLiteral("snow_shot.capture_trace"),
             QStringLiteral("capture.layout_match_failed"),
@@ -788,20 +832,7 @@ void ScreenshotCaptureWorkflow::handleLayoutReady(const ScreenshotCaptureLayout&
             }
         }
         traceCapture("capture.rejected", m_state, *m_startup, "startup_layout_mismatch");
-        ++m_layoutRevision;
-        cancelCapture();
-    };
-    const auto matched = matchStartupDisplays(
-        m_startup->qtDisplays, m_startup->qtDisplaySlots, layout.displays,
-        [](const CapturedDisplayModel& qt) {
-            if (QGuiApplication::instance() == nullptr)
-                return true;
-            return qt.screen && qt.screen->geometry() == qt.logicalRect &&
-                   ScreenshotGeometryMapper::physicalRectForScreen(*qt.screen) == qt.physicalRect;
-        },
-        &matchFailure);
-    if (!matched) {
-        fail();
+        failCaptureForDisplayChange();
         return;
     }
     QVector<CapturedDisplayModel> resolved;
@@ -839,6 +870,13 @@ void ScreenshotCaptureWorkflow::handleLayoutReady(const ScreenshotCaptureLayout&
     m_startup->nativeDisplayId = owner->nativeDisplayId;
     m_startup->physicalPosition = m_context.geometry.physicalPositionForLogicalPoint(
         m_context.displaySession, m_startup->logicalPosition);
+    // Read and apply tool defaults while the worker acquires pixels. A synchronous
+    // layout reply must also see the current styles before preparing the canvas.
+    if (m_context.refreshCanvasCreationStyles) {
+        m_context.refreshCanvasCreationStyles();
+        if (layout.requestId != m_state.sessionId || !m_state.captureInProgress)
+            return;
+    }
     if (!m_state.presentationSuppressed)
         m_context.runtime.prepareColorPickerSurface(m_context.displaySession);
     if (!m_state.presentationSuppressed && m_startMode != StartMode::ExternalDrag &&
@@ -859,12 +897,6 @@ void ScreenshotCaptureWorkflow::handleLayoutReady(const ScreenshotCaptureLayout&
         if (!m_state.presentationSuppressed && m_state.captureInProgress &&
             layout.requestId == m_state.sessionId)
             m_context.runtime.prepareOverlayBackingStores(m_context.displaySession);
-    }
-}
-
-void ScreenshotCaptureWorkflow::handleCapturePrepared(quint64, bool ok) {
-    if (ok && m_state.sessionState == ScreenshotSessionState::IdleCold) {
-        m_state.sessionState = ScreenshotSessionState::IdlePrepared;
     }
 }
 
@@ -893,44 +925,20 @@ void ScreenshotCaptureWorkflow::handleLayoutRefreshed(quint64 refreshId, bool ok
 }
 
 void ScreenshotCaptureWorkflow::prewarmOverlayPool() {
-    const int screenCount = std::max(1, QGuiApplication::instance() != nullptr
-                                            ? static_cast<int>(QGuiApplication::screens().size())
-                                            : 0);
+    SNOW_SHOT_PIN_PERF_SCOPE("cleanup.prewarm_overlay_pool");
+    const int screenCount =
+        std::max(1, hasGuiApplication() ? static_cast<int>(QGuiApplication::screens().size()) : 0);
     m_context.runtime.prewarmDisplayPool(m_context.displaySession, screenCount);
 }
 
-void ScreenshotCaptureWorkflow::initializeIdleResources(quint64 requestId) {
-    SNOW_SHOT_CAPTURE_PERF_MILESTONE("idle.kernel_prepare_started");
-    m_context.runtime.prepareAsync(requestId);
-    if (!m_captureModelsClean) {
-        resetCaptureModels();
+bool ScreenshotCaptureWorkflow::resetCanvasRuntimeState() {
+    if (m_context.runtime.clearDocumentPreservingViewports() ||
+        m_context.runtime.resetCanvasRuntime() ||
+        m_context.runtime.clearDocumentPreservingViewports()) {
+        return true;
     }
-    m_context.runtime.resetForNewCapture(m_context.displaySession);
-    if (!m_canvasRuntimeClean) {
-        resetCanvasRuntimeState();
-    }
-    if (m_context.presentation.hideToolbar) {
-        m_context.presentation.hideToolbar();
-    }
-    prewarmOverlayPool();
-    m_state.sessionState = ScreenshotSessionState::IdlePrepared;
-    SNOW_SHOT_CAPTURE_PERF_MILESTONE("idle.kernel_prepared");
-}
-
-void ScreenshotCaptureWorkflow::resetCanvasRuntimeState() {
-    if (m_context.runtime.clearDocumentPreservingViewports()) {
-        m_context.runtime.clearOverlayCanvases(m_context.displaySession);
-        m_canvasRuntimeClean = true;
-        return;
-    }
-    if (!m_context.runtime.resetCanvasRuntime() &&
-        !m_context.runtime.clearDocumentPreservingViewports()) {
-        qWarning("Failed to reset screenshot canvas runtime");
-        m_canvasRuntimeClean = false;
-        return;
-    }
-    m_context.runtime.clearOverlayCanvases(m_context.displaySession);
-    m_canvasRuntimeClean = true;
+    qWarning("Failed to reset screenshot canvas runtime");
+    return false;
 }
 
 bool ScreenshotCaptureWorkflow::capturePresentationPrepared(quint64 sessionId) const {

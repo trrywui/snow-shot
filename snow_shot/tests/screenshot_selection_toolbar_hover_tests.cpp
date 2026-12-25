@@ -1,9 +1,17 @@
+#include "antd_icons.h"
+#include "physical_key_test_support.h"
 #include "screenshotselectiontoolbarwidgets.h"
+#include "snow_draw_qt/snow_canvas_cursor.h"
+#include "snow_shot/presentation/components/overlayslider.h"
+#include "snow_shot/presentation/screenshotselectionlimits.h"
 #include "snow_shot/presentation/screenshotselectiontoolbarwidget.h"
 #include "snow_shot/presentation/screenshottoolbarcommands.h"
+#include "snow_shot/presentation/wheeladjustmentcursor.h"
 #include "snow_shot/presentation/windowshortcutmanager.h"
 #include "theme/theme_manager.h"
+#include "widgets/popover.h"
 #include "widgets/select.h"
+#include "widgets/slider.h"
 
 #include <QApplication>
 #include <QAbstractEventDispatcher>
@@ -69,13 +77,16 @@ class NoOpSelectionToolbarCommands final : public ScreenshotSelectionToolbarComm
         lastAdjustment = {minDx, minDy, maxDx, maxDy};
         ++interactionCount;
     }
-    void adjustSelectionEffectsFromWheel(int, int) override {
+    void adjustSelectionEffectsFromWheel(int radius, int width) override {
+        effectWheelEdits.emplace_back(radius, width);
         ++interactionCount;
     }
-    void setSelectionCornerRadiusFromToolbar(int) override {
+    void setSelectionCornerRadiusFromToolbar(int value) override {
+        radiusEdits.push_back(value);
         ++interactionCount;
     }
-    void setSelectionEffectWidthFromToolbar(int) override {
+    void setSelectionEffectWidthFromToolbar(int value) override {
+        widthEdits.push_back(value);
         ++interactionCount;
     }
     void setSelectionToolbarHovered(bool hovered) override {
@@ -90,6 +101,9 @@ class NoOpSelectionToolbarCommands final : public ScreenshotSelectionToolbarComm
     }
 
     std::vector<int> lastAdjustment;
+    std::vector<int> radiusEdits;
+    std::vector<int> widthEdits;
+    std::vector<QPoint> effectWheelEdits;
     int interactionCount = 0;
     int lockToggleCount = 0;
     int resizeModalCount = 0;
@@ -139,8 +153,8 @@ class AspectRatioTranslator final : public QTranslator {
         if (QByteArray(source) == "Aspect ratio presets") {
             return QStringLiteral("Translated ratio presets");
         }
-        if (QByteArray(source) == "Previous selection") {
-            return QStringLiteral("Translated previous selection");
+        if (QByteArray(source) == "Last selection") {
+            return QStringLiteral("Translated last selection");
         }
         return {};
     }
@@ -173,10 +187,13 @@ void sendHide(QWidget* widget) {
     QCoreApplication::sendEvent(widget, &event);
 }
 
-QImage renderWidget(QWidget* widget, QWidget::RenderFlags flags = QWidget::DrawWindowBackground |
-                                                                  QWidget::DrawChildren) {
+QImage renderWidget(QWidget* widget,
+                    QWidget::RenderFlags flags = QWidget::DrawWindowBackground |
+                                                 QWidget::DrawChildren,
+                    qreal dpr = 1.0) {
     require(widget != nullptr, "render target should exist");
-    QImage image(widget->size(), QImage::Format_ARGB32_Premultiplied);
+    QImage image(widget->size() * dpr, QImage::Format_ARGB32_Premultiplied);
+    image.setDevicePixelRatio(dpr);
     image.fill(Qt::transparent);
     QPainter painter(&image);
     widget->render(&painter, QPoint(), QRegion(), flags);
@@ -626,6 +643,153 @@ void selectionToolbarLabelsFollowApplicationFontFamily() {
     }
 }
 
+void wheelCursorPreservesArtworkAndHotspotAtEachScale() {
+    using snow_shot::presentation::wheelAdjustmentCursor;
+    for (const qreal dpr : {1.0, 1.25, 1.5, 1.75, 2.0}) {
+        const QCursor cursor = wheelAdjustmentCursor(dpr);
+        const QImage image = cursor.pixmap().toImage();
+        const QCursor corner = snowCanvasCornerRadiusCursor(dpr);
+        require(cursor.shape() == Qt::BitmapCursor && cursor.hotSpot() == corner.hotSpot() &&
+                    image.devicePixelRatio() == dpr && image.size() == QSize(32, 32) * dpr,
+                "wheel cursor must preserve its logical size and pointer tip across scales");
+        const QRect pointer(QPoint(), QSize(16, 16) * dpr);
+        require(image.copy(pointer) == corner.pixmap().toImage().copy(pointer),
+                "wheel and corner adjustments must share the pointer artwork");
+        const auto sample = [&](qreal x, qreal y) {
+            return image.pixelColor(qFloor(x * dpr), qFloor(y * dpr));
+        };
+        // At 1x the rounded tread ends partially cover the adjacent wheel pixels.
+        const auto wheel = sample(21, 20.5);
+        const auto tread = sample(23, 20.5);
+        require(sample(23, 13).alpha() > 200 && sample(23, 28).alpha() > 200 &&
+                    wheel.alpha() > 200 && tread.value() > wheel.value() + 80 &&
+                    sample(31, 31).alpha() == 0,
+                "the wheel must have light tread, two direction marks and a transparent surround");
+        require(cursor == wheelAdjustmentCursor(dpr),
+                "wheel controls on the same display must reuse the cursor");
+    }
+
+    QWidget control;
+    snow_shot::presentation::installWheelAdjustmentCursor(&control);
+    const qreal dpr = control.devicePixelRatioF();
+    control.setCursor(wheelAdjustmentCursor(dpr + 1));
+    QEvent scaleChanged(QEvent::DevicePixelRatioChange);
+    QApplication::sendEvent(&control, &scaleChanged);
+    require(control.cursor() == wheelAdjustmentCursor(dpr),
+            "the cursor must refresh when a control changes displays");
+    control.setEnabled(false);
+    require(control.cursor().shape() == Qt::ArrowCursor,
+            "disabling a control must release its wheel cursor");
+    control.setCursor(Qt::ForbiddenCursor);
+    QApplication::sendEvent(&control, &scaleChanged);
+    require(control.cursor().shape() == Qt::ForbiddenCursor,
+            "changing displays must preserve a control's own disabled cursor");
+    control.setEnabled(true);
+    require(control.cursor() == wheelAdjustmentCursor(dpr),
+            "enabling a control must restore the cursor for its current display");
+}
+
+void selectionToolbarCursorsFollowEditAvailability() {
+    using Mode = ScreenshotSelectionToolbarWidget::DisplayMode;
+    NoOpSelectionToolbarCommands commands;
+    ScreenshotSelectionToolbarWidget toolbar(commands);
+    const QRect selection(80, 70, 317, 181);
+    toolbar.setSelectionState(selection, false, 0, 0);
+    const auto field = [&](const char* name) -> QLabel* {
+        for (QLabel* label : toolbar.findChildren<QLabel*>()) {
+            if (label->accessibleName() == QLatin1String(name)) {
+                return label;
+            }
+        }
+        require(false, "selection toolbar field missing");
+        return nullptr;
+    };
+    auto* x = field("X coordinate");
+    auto* y = field("Y coordinate");
+    auto* width = field("Width");
+    auto* height = field("Height");
+    auto* radius = field("Corner radius");
+    auto* shadow = field("Shadow width");
+    auto* lock = field("Lock selection aspect ratio");
+    const QList<QLabel*> fields{x, y, width, height, radius, shadow};
+    const auto wheel = snow_shot::presentation::wheelAdjustmentCursor(toolbar.devicePixelRatioF());
+    const auto press = [](QWidget* target) {
+        const QPoint local = target->rect().center();
+        QMouseEvent event(QEvent::MouseButtonPress, local, target->mapToGlobal(local),
+                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(target, &event);
+    };
+    const auto checkState = [&](const QList<QLabel*>& adjustable) {
+        for (auto* label : fields) {
+            const bool editable = adjustable.contains(label);
+            require(label->cursor() == (editable ? wheel : QCursor(Qt::ArrowCursor)),
+                    "each field must advertise only available wheel adjustments");
+            const int before = commands.interactionCount;
+            const QPoint local = label->rect().center();
+            QWheelEvent event(local, label->mapToGlobal(local), {}, QPoint(0, 120), Qt::NoButton,
+                              Qt::NoModifier, Qt::NoScrollPhase, false);
+            QApplication::sendEvent(label, &event);
+            require(commands.interactionCount == before + (editable ? 1 : 0),
+                    "a field must dispatch one command exactly when its wheel cursor is shown");
+        }
+        const bool resizable = adjustable.contains(width);
+        require(lock->cursor().shape() == (resizable ? Qt::PointingHandCursor : Qt::ArrowCursor),
+                "only resizable selections must advertise the aspect ratio lock");
+        const int toggles = commands.lockToggleCount;
+        press(lock);
+        require(commands.lockToggleCount == toggles + (resizable ? 1 : 0) &&
+                    commands.resizeModalCount == 0,
+                "a lock press must respect resize capability and never open the resize dialog");
+    };
+
+    checkState(fields);
+    toolbar.setCornerRadiusApplicable(false);
+    checkState({x, y, width, height, shadow});
+    toolbar.setCornerRadiusApplicable(true);
+    toolbar.setPointerInteractionEnabled(false);
+    checkState({});
+    toolbar.setPointerInteractionEnabled(true);
+    checkState(fields);
+    toolbar.setEnabled(false);
+    checkState({});
+    toolbar.setEnabled(true);
+    checkState(fields);
+    toolbar.setSelectionEditCapabilities(true, false);
+    checkState({x, y, radius, shadow});
+    QEvent scaleChanged(QEvent::DevicePixelRatioChange);
+    QApplication::sendEvent(width, &scaleChanged);
+    x->setCursor(snow_shot::presentation::wheelAdjustmentCursor(x->devicePixelRatioF() + 1));
+    QApplication::sendEvent(x, &scaleChanged);
+    checkState({x, y, radius, shadow});
+    toolbar.setSelectionEditCapabilities(false, false);
+    checkState({});
+    press(width);
+    require(commands.resizeModalCount == 0,
+            "a read-only selection must not open the resize dialog");
+
+    struct CursorChanges final : QObject {
+        int count = 0;
+        bool eventFilter(QObject*, QEvent* event) override {
+            if (event->type() == QEvent::CursorChange) {
+                ++count;
+            }
+            return false;
+        }
+    } changes;
+    for (auto* label : fields) {
+        label->installEventFilter(&changes);
+    }
+    lock->installEventFilter(&changes);
+    toolbar.setSelectionState(selection, false, 0, 0, Mode::SizeOnly);
+    toolbar.setSelectionEditCapabilities(true, true);
+    require(changes.count == 0, "unchanged read-only cursors must not receive cursor changes");
+    checkState({});
+    toolbar.setSelectionState(selection, false, 0, 0, Mode::Full);
+    checkState(fields);
+    press(width);
+    require(commands.resizeModalCount == 1, "editing must restore the resize dialog");
+}
+
 void selectionToolbarUsesCanvasUnitsForEditingAndSmartSelection() {
     NoOpSelectionToolbarCommands commands;
     QWidget host;
@@ -828,7 +992,7 @@ QModelIndex optionIndex(adqt::widgets::AdSelect* select, const QString& value) {
     auto* model = select->view()->model();
     for (int row = 0; row < model->rowCount(); ++row) {
         const QModelIndex index = model->index(row, 0);
-        if (index.data(select->valueRole()) == value) {
+        if (index.data(adqt::widgets::AdSelect::DefaultValueRole) == value) {
             return index;
         }
     }
@@ -868,6 +1032,230 @@ void prepareRatioPointerFixture(QWidget& host, adqt::widgets::AdSelect* select,
     sendLeave(select);
     select->hidePopup();
     commands.popupVisibility.clear();
+}
+
+void requireSmoothSliderCapsule(adqt::widgets::AdPopover* popup) {
+    QWidget* surface = popup->surfaceWidget();
+    QWidget* editor = popup->contentWidget();
+    auto* body = surface->findChild<QWidget*>(QStringLiteral("adpopover-popup"));
+    require(body != nullptr, "the slider popover must have a content host");
+    const QRegion contentMask = body->mask();
+    const QPoint origin = editor->mapTo(surface, QPoint());
+    for (const qreal dpr : {1.0, 1.25, 1.5, 2.0}) {
+        const QImage actual = renderWidget(surface, QWidget::DrawChildren, dpr);
+        body->clearMask();
+        const QImage unclipped = renderWidget(surface, QWidget::DrawChildren, dpr);
+        body->setMask(contentMask);
+        require(actual == unclipped, "the content mask must preserve the antialiased capsule edge");
+
+        const QColor fill = actual.pixelColor((origin + QPoint(editor->width() / 2, 2)) * dpr);
+        require(fill.alpha() > 0 && fill.alpha() < 255 && fill.lightness() < 128,
+                "the popup surface must preserve the slider's translucent dark background");
+        const QPoint corner = origin * dpr;
+        require(actual.pixelColor(corner).alpha() < fill.alpha() / 4,
+                "the slider capsule must leave the outer corner clear");
+        bool hasPartialCoverage = false;
+        for (int y = corner.y(); y < corner.y() + qRound(editor->height() / 2.0 * dpr); ++y) {
+            // The left padding is free of slider and icon pixels.
+            for (int x = corner.x(); x < corner.x() + qRound(12 * dpr); ++x) {
+                const int alpha = qAlpha(actual.pixel(x, y));
+                hasPartialCoverage |= alpha > fill.alpha() / 4 && alpha < fill.alpha() * 3 / 4;
+            }
+        }
+        require(hasPartialCoverage, "the rounded edge must contain partially covered pixels");
+    }
+}
+
+void selectionEffectSliderPopoversFollowTheirControls() {
+    using adqt::widgets::AdPopover;
+    using adqt::widgets::AdSlider;
+    using namespace snow_shot::presentation;
+    NoOpSelectionToolbarCommands commands;
+    QWidget host(nullptr, Qt::FramelessWindowHint);
+    host.move(QApplication::primaryScreen()->availableGeometry().topLeft());
+    host.resize(640, 300);
+    ScreenshotSelectionToolbarWidget toolbar(commands, &host);
+    const QRect selection(50, 50, 320, 180);
+    toolbar.prewarm();
+    toolbar.setSelectionState(selection, false, 12, 7);
+    toolbar.moveContentTo(QPoint(24, 120));
+    const auto field = [&](const char* name) -> QLabel* {
+        for (QLabel* label : toolbar.findChildren<QLabel*>()) {
+            if (label->accessibleName() == QLatin1String(name))
+                return label;
+        }
+        return nullptr;
+    };
+    auto* radius = field("Corner radius");
+    auto* width = field("Shadow width");
+    require(radius && width && !radius->findChild<AdPopover*>() && !width->findChild<AdPopover*>(),
+            "prewarming and setting the selection must leave both effect popovers unallocated");
+    toolbar.setSelectionEditCapabilities(false, false);
+    toolbar.setCornerRadiusApplicable(false);
+    host.show();
+    host.raise();
+    toolbar.show();
+    QCoreApplication::processEvents();
+    const auto click = [](QWidget* widget) {
+        const QPoint local = widget->rect().center();
+        const QPoint global = widget->mapToGlobal(local);
+        QMouseEvent press(QEvent::MouseButtonPress, local, global, Qt::LeftButton, Qt::LeftButton,
+                          Qt::NoModifier);
+        QApplication::sendEvent(widget, &press);
+        QMouseEvent release(QEvent::MouseButtonRelease, local, global, Qt::LeftButton, Qt::NoButton,
+                            Qt::NoModifier);
+        QApplication::sendEvent(widget, &release);
+    };
+    toolbar.setSelectionEditCapabilities(true, true);
+    sendEnter(radius);
+    click(radius);
+    require(!radius->findChild<AdPopover*>(), "a custom region must not create a radius slider");
+    toolbar.setCornerRadiusApplicable(true);
+    sendEnter(radius);
+    QPointer<AdPopover> radiusPopup = radius->findChild<AdPopover*>();
+    require(radiusPopup && radiusPopup->isVisible() && !width->findChild<AdPopover*>(),
+            "hovering the radius must create only its own popover");
+    const auto checkEditor = [&](AdPopover* popup, QLabel* trigger, int value, int maximum) {
+        auto* editor = popup->contentWidget();
+        auto* slider = editor ? editor->findChild<AdSlider*>() : nullptr;
+        require(slider && slider->value() == value && slider->minimum() == 0 &&
+                    slider->maximum() == maximum && slider->singleStep() == 1 &&
+                    slider->accessibleName() == trigger->accessibleName(),
+                "the slider must reflect the field's name, current value and integer limits");
+        require(editor->size() == QSize(152, 32) && slider->size() == QSize(96, 24) &&
+                    !popup->arrowVisible() && popup->placement() == AdPopover::Placement::Top &&
+                    editor->mapToGlobal(editor->rect().bottomLeft()).y() <
+                        trigger->mapToGlobal(QPoint()).y(),
+                "the click-through slider capsule must open above the triggering field");
+        requireSmoothSliderCapsule(popup);
+        require(
+            toolbar.containsInteractiveGlobalPoint(slider->mapToGlobal(slider->rect().center())) &&
+                commands.toolbarHovered && !commands.popupVisibility.empty() &&
+                commands.popupVisibility.back(),
+            "the popover must count as toolbar input and retain the selection preview");
+        return slider;
+    };
+    QPointer<AdSlider> radiusSlider =
+        checkEditor(radiusPopup, radius, 12, kScreenshotSelectionCornerRadiusMax);
+    const auto* radiusEditor = dynamic_cast<snow_shot::presentation::components::OverlaySlider*>(
+        radiusPopup->contentWidget());
+    const auto expectedIcon = snow_shot::presentation::icons::renderTintedIconPixmap(
+        adqt::icons::antd::outlined::RadiusSetting(), QSize(18, 18),
+        radiusPopup->contentWidget()->devicePixelRatioF(), Qt::white);
+    require(radiusEditor && !expectedIcon.isNull() &&
+                radiusEditor->iconLabel()->pixmap().toImage() == expectedIcon.toImage(),
+            "the corner radius popover uses the Ant Design RadiusSetting icon");
+    const auto wheel = [](QWidget* widget, const QPoint& pixels, const QPoint& angle) {
+        const QPoint local = widget->rect().center();
+        QWheelEvent event(local, widget->mapToGlobal(local), pixels, angle, Qt::NoButton,
+                          Qt::NoModifier, Qt::ScrollUpdate, false);
+        QApplication::sendEvent(widget, &event);
+        require(event.isAccepted(), "the effect slider must consume vertical wheel input");
+    };
+    const auto radiusFeedback =
+        QObject::connect(radiusSlider, &AdSlider::valueChanged, &toolbar, [&](double value) {
+            toolbar.setSelectionState(selection, false, qRound(value), 7);
+        });
+    const int initialLabelWidth = radius->width();
+    const QPoint trackOrigin = radiusSlider->mapToGlobal(QPoint());
+    const QPoint trackCenter = radiusSlider->rect().center();
+    const QPoint pressed = radiusSlider->mapToGlobal(trackCenter);
+    QMouseEvent press(QEvent::MouseButtonPress, trackCenter, pressed, Qt::LeftButton,
+                      Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(radiusSlider, &press);
+    const int pressedRadius = qRound(radiusSlider->value());
+    require(radiusSlider->sliderDown() &&
+                commands.radiusEdits == std::vector<int>({pressedRadius}) &&
+                radius->width() > initialLabelWidth && commands.widthEdits.empty(),
+            "pressing the track must apply the new radius and widen its label during the drag");
+    radiusPopup->refreshPopupLayout();
+    require(radiusSlider->mapToGlobal(QPoint()) == trackOrigin,
+            "the slider track must stay in place when its trigger grows during a drag");
+    const QPoint moved = pressed + QPoint(1, 0);
+    QMouseEvent move(QEvent::MouseMove, radiusSlider->mapFromGlobal(moved), moved, Qt::NoButton,
+                     Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(radiusSlider, &move);
+    require(commands.radiusEdits.size() == 2 && commands.radiusEdits.back() > pressedRadius,
+            "dragging right after the label grows must continue to increase the radius");
+    QMouseEvent release(QEvent::MouseButtonRelease, radiusSlider->mapFromGlobal(moved), moved,
+                        Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(radiusSlider, &release);
+    QObject::disconnect(radiusFeedback);
+    require(!radiusSlider->sliderDown() && radiusSlider->mapToGlobal(QPoint()) != trackOrigin,
+            "releasing the slider must align the popup with the resized trigger again");
+    wheel(radiusSlider, QPoint(), QPoint(0, -120));
+    toolbar.setSelectionState(selection, false, 25, 4);
+    require(radiusSlider->value() == 25 && commands.radiusEdits.size() == 2,
+            "external selection updates must move the thumb without sending another edit");
+    click(width);
+    QPointer<AdPopover> widthPopup = width->findChild<AdPopover*>();
+    require(widthPopup && widthPopup->isVisible() && !radiusPopup->isVisible() &&
+                commands.resizeModalCount == 0,
+            "clicking width must switch directly from the radius popover to the width popover");
+    QPointer<AdSlider> widthSlider =
+        checkEditor(widthPopup, width, 4, kScreenshotSelectionShadowWidthMax);
+    wheel(widthSlider, QPoint(0, 5), QPoint());
+    require(commands.effectWheelEdits == std::vector<QPoint>({QPoint(-1, 0), QPoint(0, 1)}) &&
+                commands.widthEdits.empty(),
+            "angle and pixel wheel input must adjust only the effect under the pointer");
+    widthSlider->setValue(31);
+    require(commands.widthEdits == std::vector<int>({31}) && commands.radiusEdits.size() == 2,
+            "the width slider must dispatch only the effect width");
+    toolbar.setBorderType(ScreenshotSelectionBorderType::Border);
+    toolbar.setSelectionState(selection, false, 25, 6);
+    require(widthSlider->accessibleName() == QStringLiteral("Border width") &&
+                widthPopup->surfaceWidget()->accessibleName() == widthSlider->accessibleName() &&
+                widthSlider->value() == 6 && commands.widthEdits.size() == 1,
+            "the open width slider must follow the active border type and its stored width");
+    toolbar.setPointerInteractionEnabled(false);
+    require(!widthPopup->isVisible() && !commands.toolbarHovered &&
+                !commands.popupVisibility.back(),
+            "a selection drag must immediately dismiss its width popover and release input");
+    toolbar.setPointerInteractionEnabled(true);
+    toolbar.setSelectionEditCapabilities(false, false);
+    click(radius);
+    require(!radiusPopup->isVisible(), "read-only selections must not open effect sliders");
+    toolbar.setSelectionEditCapabilities(true, true);
+    toolbar.moveContentTo(QPoint(24, 0));
+    click(radius);
+    require(radiusPopup->isVisible() && radiusPopup->contentWidget()->mapToGlobal(QPoint()).y() >
+                                            radius->mapToGlobal(radius->rect().bottomLeft()).y(),
+            "the popover must flip below its field when there is no room above the toolbar");
+    const QPoint thumb = radiusSlider->rect().center();
+    QMouseEvent drag(QEvent::MouseButtonPress, thumb, radiusSlider->mapToGlobal(thumb),
+                     Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(radiusSlider, &drag);
+    require(radiusSlider->sliderDown(), "the radius slider must accept a drag");
+    QEvent ungrab(QEvent::UngrabMouse);
+    QApplication::sendEvent(radiusSlider, &ungrab);
+    require(!radiusSlider->sliderDown() && !radiusPopup->anchorGlobalRect(),
+            "losing the mouse grab must end the drag and release the track");
+    QApplication::sendEvent(radiusSlider, &drag);
+    require(radiusSlider->sliderDown(), "the slider must accept a new drag after losing its grab");
+    toolbar.setCornerRadiusApplicable(false);
+    require(!radiusPopup->isVisible() && !radiusSlider->sliderDown() &&
+                !radiusPopup->anchorGlobalRect(),
+            "changing to a custom region must dismiss the radius popover and release its track");
+    toolbar.setCornerRadiusApplicable(true);
+    click(width);
+
+    const auto editsBeforeTeardown = commands.widthEdits;
+    QMetaObject::invokeMethod(
+        widthSlider, [widthSlider] { widthSlider->setValue(20); }, Qt::QueuedConnection);
+    toolbar.releaseCapturePopups();
+    require(!radiusPopup && !widthPopup && !commands.popupVisibility.back(),
+            "capture teardown must retire both popovers and release screenshot input");
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    require(!radiusSlider && !widthSlider && commands.widthEdits == editsBeforeTeardown,
+            "capture teardown must destroy both sliders and discard queued edits");
+    toolbar.resetForNewCapture();
+    toolbar.setSelectionState(selection, false, 3, 0);
+    click(radius);
+    radiusPopup = radius->findChild<AdPopover*>();
+    require(radiusPopup && radiusPopup->contentWidget()->findChild<AdSlider*>()->value() == 3 &&
+                !width->findChild<AdPopover*>(),
+            "the next capture must lazily open a fresh slider at its own value");
 }
 
 void prepareRatioKeyboardFixture(QWidget& host, adqt::widgets::AdSelect* select,
@@ -1081,7 +1469,7 @@ void selectionQuickSetsApplyFullParamsAndRefreshOnOpen() {
     select->showPopup();
     QCoreApplication::processEvents();
     const auto options = select->options();
-    require(options.size() == 10 && options[0].value == QStringLiteral("selection:previous") &&
+    require(options.size() == 12 && options[0].value == QStringLiteral("selection:previous") &&
                 !options[0].disabled && options[0].group == QStringLiteral("Selection presets") &&
                 options[1].label == QStringLiteral("Saved 640 x 360") &&
                 options[1].group == options[0].group &&
@@ -1103,7 +1491,7 @@ void selectionQuickSetsApplyFullParamsAndRefreshOnOpen() {
     select->showPopup();
     QCoreApplication::processEvents();
     const QModelIndex previousIndex = optionIndex(select, QStringLiteral("selection:previous"));
-    require(previousIndex.isValid(), "Previous selection must remain selectable");
+    require(previousIndex.isValid(), "Last selection must remain selectable");
     view->setCurrentIndex(previousIndex);
     const QPointF position(view->visualRect(previousIndex).center());
     QMouseEvent press(QEvent::MouseButtonPress, position, position,
@@ -1119,7 +1507,7 @@ void selectionQuickSetsApplyFullParamsAndRefreshOnOpen() {
                 commands.appliedParams[1] == previous &&
                 commands.appliedParams[1].region == previous.region &&
                 select->currentValue() == QStringLiteral("16:9"),
-            "clicking Previous selection must preserve compound geometry and all effects");
+            "clicking Last selection must preserve compound geometry and all effects");
 
     commands.quickSets.previous.reset();
     commands.quickSets.presets = {{QStringLiteral("Replacement"), saved}};
@@ -1131,7 +1519,7 @@ void selectionQuickSetsApplyFullParamsAndRefreshOnOpen() {
                 !optionIndex(select, QStringLiteral("selection:previous"))
                      .flags()
                      .testFlag(Qt::ItemIsEnabled),
-            "each open must reflect the latest stored presets and disable missing Previous");
+            "each open must refresh the presets and disable an unavailable last selection");
     select->hidePopup();
 }
 
@@ -1222,17 +1610,19 @@ void aspectRatioSelectSynchronizesWithoutDispatchingCommands() {
     using Preset = ScreenshotSelectionAspectRatioPreset;
     const QStringList expectedLabels = {QStringLiteral("Free"), QStringLiteral("1:1"),
                                         QStringLiteral("3:2"),  QStringLiteral("4:3"),
-                                        QStringLiteral("16:9"), QStringLiteral("2:3"),
-                                        QStringLiteral("3:4"),  QStringLiteral("9:16")};
+                                        QStringLiteral("16:9"), QStringLiteral("16:10"),
+                                        QStringLiteral("2:3"),  QStringLiteral("3:4"),
+                                        QStringLiteral("9:16"), QStringLiteral("10:16")};
     const auto options = select->options();
     require(options.size() == expectedLabels.size() + 1 &&
-                options[0].label == QStringLiteral("Previous selection") && options[0].disabled &&
+                options[0].label == QStringLiteral("Last selection") && options[0].disabled &&
                 options[0].group == QStringLiteral("Selection presets"),
-            "unavailable Previous selection must lead the selection preset group");
+            "unavailable Last selection must lead the selection preset group");
     for (qsizetype index = 0; index < expectedLabels.size(); ++index) {
         require(options[index + 1].label == expectedLabels[index] &&
+                    (index == 0 || options[index + 1].value == expectedLabels[index]) &&
                     options[index + 1].group == QStringLiteral("Aspect ratio presets"),
-                "aspect-ratio option order or group changed");
+                "aspect-ratio option order, identifier or group changed");
     }
     require(select->currentValue() == QStringLiteral("free") && select->currentText() == "Free",
             "new captures must default to Free");
@@ -1321,10 +1711,10 @@ void aspectRatioSelectSynchronizesWithoutDispatchingCommands() {
                 select->accessibleName() == "Translated aspect ratio" &&
                 select->width() > initialSelectWidth,
             "language changes must retranslate Free, accessibility, and measured trigger width");
-    require(select->options()[0].label == "Translated previous selection" &&
+    require(select->options()[0].label == "Translated last selection" &&
                 select->options()[0].group == "Translated selection presets" &&
                 select->options()[1].group == "Translated ratio presets",
-            "language changes must retranslate both popup groups and Previous selection");
+            "language changes must retranslate both popup groups and Last selection");
     require(select->options()[5].label == "16:9" && select->options()[1].value == "free",
             "language changes must preserve ratio labels and stable option identifiers");
     toolbar.setSelectionState(selection, true, 4, 2,
@@ -1432,6 +1822,12 @@ void aspectRatioPopupOwnsInputAndEndsWithToolbarLifecycle() {
             "the dropdown must preserve the toolbar preview while its menu owns the pointer");
     auto* view = select->view();
     require(view != nullptr && view->window()->isVisible(), "ratio popup list must be visible");
+    const QRect firstRow = view->visualRect(view->model()->index(0, 0));
+    const QRect lastRatio = view->visualRect(optionIndex(select, QStringLiteral("10:16")));
+    require(
+        firstRow.isValid() && lastRatio.isValid() &&
+            view->viewport()->visibleRegion().boundingRect().contains(firstRow.united(lastRatio)),
+        "the default popup should show the entire preset list without scrolling");
     require(toolbar.containsInteractiveGlobalPoint(view->mapToGlobal(view->rect().center())),
             "ratio popup must count as screenshot UI for magnifier suppression");
     require(!toolbar.containsInteractiveGlobalPoint(host.mapToGlobal(QPoint(799, 399))),
@@ -1446,13 +1842,13 @@ void aspectRatioPopupOwnsInputAndEndsWithToolbarLifecycle() {
         QCoreApplication::processEvents();
         view = select->view();
     }
-    view->setCurrentIndex(optionIndex(select, QStringLiteral("16:9")));
+    view->setCurrentIndex(optionIndex(select, QStringLiteral("10:16")));
     QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
     QApplication::sendEvent(view, &enter);
     QCoreApplication::processEvents();
     require(commands.selectedPresets ==
                     std::vector<ScreenshotSelectionAspectRatioPreset>{
-                        ScreenshotSelectionAspectRatioPreset::Landscape16x9} &&
+                        ScreenshotSelectionAspectRatioPreset::Portrait10x16} &&
                 !select->popupVisible(),
             "Enter must apply one selected preset and dismiss the dropdown");
     require(QApplication::focusWidget() == &host,
@@ -1518,7 +1914,8 @@ void aspectRatioPopupSuspendsScreenshotShortcutsThroughDismissal() {
     int cancellationCount = 0;
     WindowShortcutManager::Binding cancel;
     cancel.id = QStringLiteral("cancel_screenshot");
-    cancel.keyCombinations = {QKeyCombination(Qt::NoModifier, Qt::Key_Escape)};
+    cancel.shortcuts = {
+        snow_shot::shortcuts::resolveShortcut(QKeyCombination(Qt::NoModifier, Qt::Key_Escape))};
     cancel.priority = WindowShortcutManager::StandardPriority::WindowCommand;
     cancel.activationTrigger = WindowShortcutManager::Binding::ActivationTrigger::Release;
     cancel.activate = [&cancellationCount](const auto&) {
@@ -1539,18 +1936,18 @@ void aspectRatioPopupSuspendsScreenshotShortcutsThroughDismissal() {
     select->showPopup();
     QCoreApplication::processEvents();
     require(suspension != 0, "opening the ratio menu must suspend screenshot shortcuts");
-    QKeyEvent press(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+    PhysicalKeyEvent press(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
     QApplication::sendEvent(select->view(), &press);
     require(!select->popupVisible() && cancellationCount == 0,
             "the opening Escape press must dismiss only the dropdown");
     QCoreApplication::processEvents();
-    QKeyEvent release(QEvent::KeyRelease, Qt::Key_Escape, Qt::NoModifier);
+    PhysicalKeyEvent release(QEvent::KeyRelease, Qt::Key_Escape, Qt::NoModifier);
     QApplication::sendEvent(&host, &release);
     require(cancellationCount == 0 && commands.popupVisibility == std::vector<bool>({true, false}),
             "the dropdown dismissal release must not cancel the screenshot");
-    QKeyEvent nextPress(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+    PhysicalKeyEvent nextPress(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
     QApplication::sendEvent(&host, &nextPress);
-    QKeyEvent nextRelease(QEvent::KeyRelease, Qt::Key_Escape, Qt::NoModifier);
+    PhysicalKeyEvent nextRelease(QEvent::KeyRelease, Qt::Key_Escape, Qt::NoModifier);
     QApplication::sendEvent(&host, &nextRelease);
     require(cancellationCount == 1,
             "after dropdown dismissal the next screenshot shortcut must work normally");
@@ -1805,6 +2202,7 @@ int main(int argc, char* argv[]) {
         return 0;
     }
     if (arguments.contains(QStringLiteral("--popup-regression-tests"))) {
+        selectionEffectSliderPopoversFollowTheirControls();
         aspectRatioPopupRecoversFromHoverMovement();
         aspectRatioTriggerInputStaysWithSelect();
         selectionQuickSetRefreshReleasesPreviousOptionsModel();
@@ -1819,10 +2217,13 @@ int main(int argc, char* argv[]) {
     valueLabelCentersIconsAtEveryRenderScale();
     selectionToolbarInputSurfaceMatchesInteractivePanel();
     selectionToolbarLabelsFollowApplicationFontFamily();
+    wheelCursorPreservesArtworkAndHotspotAtEachScale();
+    selectionToolbarCursorsFollowEditAvailability();
     selectionToolbarUsesCanvasUnitsForEditingAndSmartSelection();
     smartSelectionDefersHiddenFieldsUntilEditing();
     smartSelectionToolbarIsClickThroughAcrossCaptureLifecycles();
     smartSelectionToolbarShedsNativeWindowForcedByNativeSiblingEmbed();
+    selectionEffectSliderPopoversFollowTheirControls();
     aspectRatioSelectSynchronizesWithoutDispatchingCommands();
     aspectRatioPopupFollowsPointerHover();
     aspectRatioPopupRecoversFromHoverMovement();

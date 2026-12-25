@@ -15,11 +15,13 @@
 #include "snow_shot/presentation/settings/settingsbackend.h"
 #include "snow_shot/presentation/settings/settingsruntimesession.h"
 #include "snow_shot/presentation/components/settingspagewidget.h"
+#include "snow_shot/presentation/components/standalonetranslationwindow.h"
 #include "snow_shot/presentation/styles/thememanager.h"
 #include "snow_shot/presentation/translationpagecontroller.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/settingsadapters.h"
-#include "snow_shot/shortcuts/shortcutdisplayservice.h"
+#include "snow_shot/presentation/shortcutdisplaytext.h"
+#include "shortcut_layout_test_support.h"
 #include "snow_shot/translation/fasttranslation.h"
 #include "snow_shot/translation/translationlanguages.h"
 #include "widgets/button.h"
@@ -42,6 +44,7 @@
 #include <QEnterEvent>
 #include <QFileInfo>
 #include <QFontDatabase>
+#include <QImage>
 #include <QInputMethodEvent>
 #include <QKeyEvent>
 #include <QMimeData>
@@ -50,7 +53,9 @@
 #include <QSet>
 #include <QScrollBar>
 #include <QTemporaryDir>
+#include <QTextDocument>
 #include <QTranslator>
+#include <QWheelEvent>
 #include <algorithm>
 #include <memory>
 
@@ -104,8 +109,8 @@ void additionalLanguageSelectors() {
     settings::BuiltInSettingsBackend backend(shortcuts);
     backend.setTranslationService(&service);
     settings::SettingsRuntimeSession runtime(settings::builtInSettingsRegistry(), backend);
-    auto* modal = snow_shot::presentation::createScreenshotTranslationSettingsDialog(service, &page,
-                                                                                     &page, {});
+    auto* modal =
+        snow_shot::presentation::createScreenshotTranslationSettingsDialog(service, &page, &page);
     const QList<AdSelect*> selectors{
         child<AdSelect>(page, "translationSourceLanguage"),
         child<AdSelect>(page, "translationTargetLanguage"),
@@ -234,8 +239,8 @@ void sharedServiceSelectors() {
     require(runtime.state(QStringLiteral("translation.secondary-target-language")).acceptedValue ==
                 QStringLiteral("en"),
             "generated settings shows shared secondary default");
-    auto* modal = snow_shot::presentation::createScreenshotTranslationSettingsDialog(service, &page,
-                                                                                     &page, {});
+    auto* modal =
+        snow_shot::presentation::createScreenshotTranslationSettingsDialog(service, &page, &page);
     int sharedEdits = 0;
     int sharedCommits = 0;
     const auto watchSharedFields = [&](AdModal* editor) {
@@ -385,8 +390,8 @@ void sharedServiceSelectors() {
                 service.preferences().languageDetectionConfidenceThreshold == 80,
             "cancelling a model draft must not commit it or replace shared preferences");
     sharedEdits = 0;
-    modal = snow_shot::presentation::createScreenshotTranslationSettingsDialog(service, &page,
-                                                                               &page, {});
+    modal =
+        snow_shot::presentation::createScreenshotTranslationSettingsDialog(service, &page, &page);
     watchSharedFields(modal);
     child<AdSelect>(*modal->contentWidget(), "screenshotTranslationService")
         ->setCurrentValue(QStringLiteral("specialist"));
@@ -444,8 +449,8 @@ void screenshotSettingsPreserveFastTranslationDuringDiscovery() {
     require(service.savePreferences(preferences), "save Fast Translation before opening settings");
 
     QWidget owner;
-    auto* modal = snow_shot::presentation::createScreenshotTranslationSettingsDialog(
-        service, &owner, &owner, {});
+    auto* modal =
+        snow_shot::presentation::createScreenshotTranslationSettingsDialog(service, &owner, &owner);
     waitUntil([&] { return server.fastCatalogRequests == 1; }, "hold Fast Translation discovery");
     child<AdSelect>(*modal->contentWidget(), "screenshotTranslationTargetLanguage")
         ->setCurrentValue(QStringLiteral("ja"));
@@ -494,7 +499,7 @@ void screenshotSettingsGeometry() {
         SettingsGeometryObserver observer;
         qApp->installEventFilter(&observer);
         auto* modal = snow_shot::presentation::createScreenshotTranslationSettingsDialog(
-            service, &owner, &owner, {});
+            service, &owner, &owner);
         // Drain successive layout and paint requests, including requests posted by a first paint.
         for (int i = 0; i < 8; ++i)
             flushEvents();
@@ -505,7 +510,8 @@ void screenshotSettingsGeometry() {
                 "screenshot settings body fits its content without vertical blank space");
         const auto labels = body->findChildren<QLabel*>(QStringLiteral("ad-form-item-label"));
         require(labels.size() == 6 &&
-                    labels.at(5)->text() == QStringLiteral("Original image translation") &&
+                    labels.at(5)->text() ==
+                        QStringLiteral("Show translation on the original image by default") &&
                     !body->findChild<QWidget*>(
                         QStringLiteral("screenshotTranslationCopyResultsAsImage")),
                 "screenshot settings excludes the main-settings-only image copy option");
@@ -556,8 +562,7 @@ void screenshotSettingsProviderLifetime() {
                                                                           QLocale::English);
     QWidget owner;
     const QPointer<adqt::widgets::AdModal> modal =
-        snow_shot::presentation::createScreenshotTranslationSettingsDialog(service, &owner, &owner,
-                                                                           {});
+        snow_shot::presentation::createScreenshotTranslationSettingsDialog(service, &owner, &owner);
     auto* body = modal->contentWidget();
     auto* retry = child<AdButton>(*body, "screenshotTranslationSettingsRetry");
     client.reset();
@@ -757,8 +762,187 @@ void selectedTextNavigation() {
                 child<AdTextEdit>(*page, "translationSourceText")->toPlainText() ==
                     QStringLiteral("third selection"),
             "handoff creates a new translation page after navigation disposed the previous one");
+    card->setCurrentRoute(QStringLiteral("/global-hotkeys"));
+    window.hide();
+    window.beginSelectedTextTranslation();
+    page = card->translationPage();
+    require(window.isVisible() && page &&
+                child<AdTextEdit>(*page, "translationSourceText")->toPlainText().isEmpty(),
+            "the main translation route becomes visible with capture pending");
+    window.finishSelectedTextTranslation(QStringLiteral("pending selection"));
+    require(card->translationPage() == page &&
+                child<AdTextEdit>(*page, "translationSourceText")->toPlainText() ==
+                    QStringLiteral("pending selection"),
+            "finish a selection capture in the same main page");
+    window.beginSelectedTextTranslation();
+    card->setCurrentRoute(QStringLiteral("/"));
+    window.finishSelectedTextTranslation(QStringLiteral("discarded selection"));
+    require(card->currentRoute() == QStringLiteral("/") && !card->translationPage(),
+            "finishing a capture leaves later main-window navigation in place");
+    window.beginSelectedTextTranslation();
+    window.showMinimized();
+    window.showNormal();
+    window.finishSelectedTextTranslation(QStringLiteral("minimized selection"));
+    require(child<AdTextEdit>(*card->translationPage(), "translationSourceText")
+                ->toPlainText()
+                .isEmpty(),
+            "minimizing the awaiting main page invalidates its handoff");
     window.close();
     qunsetenv("SNOW_SHOT_API_BASE_URL");
+}
+
+void translationTextZoom() {
+    namespace storage = snow_shot::storage;
+    const auto& fontSizeKey = storage::TranslationPageSettings::textFontSizeKey;
+    auto& configuration = storage::ApplicationStorage::instance().configuration();
+    require(configuration.setValue(fontSizeKey, 0), "start with the theme's translation size");
+    Server server;
+    SnowShotApiClient client(server.url());
+    snow_shot::presentation::GlobalShortcutManager shortcuts;
+    settings::BuiltInSettingsBackend backend(shortcuts);
+    settings::SettingsRuntimeSession runtime(settings::builtInSettingsRegistry(), backend);
+    MainWindow window(settings::builtInSettingsRegistry(), runtime, nullptr, &client);
+    window.setAttribute(Qt::WA_DeleteOnClose, false);
+    window.openTranslationPage();
+    auto* page = child<TranslationPageWidget>(window, "translationPage");
+    auto* source = child<AdTextEdit>(*page, "translationSourceText");
+    auto* result = child<AdTextEdit>(*page, "translationResultText");
+
+    const auto wheel = [](QWidget* receiver, Qt::KeyboardModifiers modifiers, int angle,
+                          int pixels = 0) {
+        const QPoint position = receiver->rect().center();
+        QWheelEvent event(position, receiver->mapToGlobal(position), QPoint(0, pixels),
+                          QPoint(0, angle), Qt::NoButton, modifiers, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(receiver, &event);
+        flushEvents();
+    };
+    const auto size = [](const AdTextEdit* editor) {
+        return editor->document()->defaultFont().pixelSize();
+    };
+    const auto placeholderHeight = [](AdTextEdit& editor) {
+        const QString placeholder = editor.placeholderText();
+        const int cursorWidth = editor.cursorWidth();
+        editor.setCursorWidth(0);
+        const QImage withPlaceholder = editor.viewport()->grab().toImage();
+        editor.QTextEdit::setPlaceholderText({});
+        const QImage withoutPlaceholder = editor.viewport()->grab().toImage();
+        editor.QTextEdit::setPlaceholderText(placeholder);
+        editor.setCursorWidth(cursorWidth);
+        require(!withPlaceholder.isNull() && withPlaceholder.size() == withoutPlaceholder.size(),
+                "render the empty editor with and without its placeholder");
+        int top = withPlaceholder.height();
+        int bottom = -1;
+        for (int y = 0; y < withPlaceholder.height(); ++y) {
+            for (int x = 0; x < withPlaceholder.width(); ++x) {
+                if (withPlaceholder.pixel(x, y) != withoutPlaceholder.pixel(x, y)) {
+                    top = std::min(top, y);
+                    bottom = y;
+                    break;
+                }
+            }
+        }
+        return std::max(0, bottom - top + 1);
+    };
+    flushEvents();
+    const int originalSourcePlaceholder = placeholderHeight(*source);
+    const int originalResultPlaceholder = placeholderHeight(*result);
+    require(originalSourcePlaceholder > 0 && originalResultPlaceholder > 0,
+            "both empty translation editors paint a placeholder");
+    wheel(source->viewport(), Qt::ControlModifier, 120 * 12);
+    require(placeholderHeight(*source) > originalSourcePlaceholder &&
+                placeholderHeight(*result) > originalResultPlaceholder,
+            "wheel zoom enlarges both rendered placeholders");
+    require(configuration.setValue(fontSizeKey, 0), "restore theme sizing after placeholder zoom");
+    flushEvents();
+    require(placeholderHeight(*source) == originalSourcePlaceholder &&
+                placeholderHeight(*result) == originalResultPlaceholder,
+            "resetting zoom restores both placeholder sizes");
+
+    source->insertPlainText(QStringLiteral("Source text\n").repeated(150));
+    source->selectAll();
+    const int originalSize = size(source);
+    const int originalHeight = source->sizeHint().height();
+    auto* scroll = page->findChild<AdScrollArea*>();
+    auto* scrollbar = scroll->verticalScrollBar();
+    flushEvents();
+    scrollbar->setValue(0);
+    wheel(scroll->viewport(), Qt::NoModifier, -120);
+    require(scrollbar->value() > 0 && size(source) == originalSize &&
+                configuration.value(fontSizeKey).toInt() == 0,
+            "an unmodified wheel scrolls with the theme's text size");
+
+    const auto selection = source->textCursor().selectedText();
+    const auto undoSteps = source->document()->availableUndoSteps();
+    wheel(source->viewport(), Qt::ControlModifier, 120);
+    require(size(source) == originalSize + 1 && size(result) == size(source) &&
+                configuration.value(fontSizeKey).toInt() == size(source) &&
+                source->sizeHint().height() > originalHeight,
+            "zooming on the source increases both document fonts and editor heights");
+    require(source->textCursor().selectedText() == selection && !selection.isEmpty(),
+            "text zoom preserves source selection");
+    require(source->document()->availableUndoSteps() == undoSteps,
+            "text zoom preserves source undo history");
+
+    snow_shot::presentation::StandaloneTranslationWindow standalone(&client);
+    standalone.showTranslation(QStringLiteral("Standalone source"), qApp->primaryScreen());
+    auto* modal = child<AdModal>(standalone, "standalone-translation-modal");
+    auto* standaloneResult = child<AdTextEdit>(*modal->contentWidget(), "translationResultText");
+    auto* standaloneSource = child<AdTextEdit>(*modal->contentWidget(), "translationSourceText");
+    require(size(standaloneSource) == size(source) && size(standaloneResult) == size(source),
+            "standalone opens with the size chosen in the main window");
+    wheel(standaloneResult->viewport(), Qt::ControlModifier, 0, 8);
+    require(size(standaloneSource) == originalSize + 2 && size(result) == size(standaloneResult),
+            "precise wheel movement in the result updates both open pages");
+
+    wheel(standaloneSource->viewport(), Qt::ControlModifier, 120 * 50);
+    require(size(source) == storage::TranslationPageSettings::maximumTextFontSize,
+            "zoom remains within the upper bound");
+    wheel(standaloneResult->viewport(), Qt::ControlModifier, -120 * 50);
+    require(size(source) == storage::TranslationPageSettings::minimumTextFontSize,
+            "zoom remains within the lower bound");
+    standalone.close();
+    flushEvents();
+    standalone.showTranslation(QStringLiteral("Reopen standalone"), qApp->primaryScreen());
+    require(size(child<AdTextEdit>(*modal->contentWidget(), "translationResultText")) ==
+                size(source),
+            "reopening standalone restores the saved size");
+    standalone.close();
+    flushEvents();
+
+    child<AdButton>(*page, "translationActions")->click();
+    QPointer<AdContextMenu> menu = visibleTranslationActionsMenu(*page);
+    require(menu != nullptr, "open the translation shortcut hints");
+    auto* hint = child<QAction>(*menu, "translationZoomHint");
+#ifdef Q_OS_MACOS
+    const QString chord = QStringLiteral("⌘");
+#else
+    const QString chord = QStringLiteral("Ctrl");
+#endif
+    require(hint->isEnabled() &&
+                hint->text() == QStringLiteral("Zoom text (%1+Mouse wheel)").arg(chord),
+            "the enabled hint names the native modifier");
+    QTranslator translator;
+    require(translator.load(QStringLiteral("snow_shot_zh_CN.qm"),
+                            QStringLiteral(SNOW_SHOT_TEST_TRANSLATIONS_DIR)),
+            "load the localized zoom hint");
+    QCoreApplication::installTranslator(&translator);
+    QEvent languageChange(QEvent::LanguageChange);
+    QApplication::sendEvent(page, &languageChange);
+    require(hint->text() == QStringLiteral("缩放文本（%1+鼠标滚轮）").arg(chord),
+            "the open shortcut hint retranslates");
+    QCoreApplication::removeTranslator(&translator);
+    const int previousSize = size(source);
+    const auto savedSize = configuration.value(fontSizeKey);
+    hint->trigger();
+    flushEvents();
+    require(size(source) == previousSize && size(result) == previousSize &&
+                configuration.value(fontSizeKey) == savedSize,
+            "triggering the zoom hint preserves both fonts and the saved preference");
+    if (menu) {
+        menu->dismissPopup();
+    }
+    require(configuration.setValue(fontSizeKey, 0), "restore theme sizing");
+    require(size(source) == originalSize, "the default setting restores the theme's text size");
 }
 
 void editorAndShortcutBehavior() {
@@ -868,18 +1052,26 @@ void editorAndShortcutBehavior() {
     key(&owner, Qt::Key_C, Qt::ControlModifier);
     require(QApplication::clipboard()->text() == result->toPlainText(),
             "active page shortcuts also work with focus outside its editors");
-#ifdef Q_OS_MACOS
     QApplication::clipboard()->setText(QStringLiteral("physical copy sentinel"));
-    QKeyEvent wrongCopy(QEvent::KeyPress, Qt::Key_C, Qt::ControlModifier, 1, 9, 0);
+    QKeyEvent wrongCopy(QEvent::KeyPress, Qt::Key_C, Qt::ControlModifier, 0x2f, 9, 0);
     QApplication::sendEvent(&owner, &wrongCopy);
     require(QApplication::clipboard()->text() == QStringLiteral("physical copy sentinel"),
             "a C legend at physical V must not trigger result copy");
-    QKeyEvent physicalCopy(QEvent::KeyPress, Qt::Key_Q, Qt::ControlModifier, 1, 8, 0);
+    QKeyEvent physicalCopy(QEvent::KeyPress, Qt::Key_Q, Qt::ControlModifier, 0x2e, 8, 0);
     QApplication::sendEvent(&owner, &physicalCopy);
     require(QApplication::clipboard()->text() == result->toPlainText(),
             "physical C must copy the result across layout changes");
-#endif
-    result->selectAll();
+    QApplication::clipboard()->setText(QStringLiteral("before selection"));
+    for (auto* editor : {source, result}) {
+        editor->setFocus();
+        editor->moveCursor(QTextCursor::End);
+        QKeyEvent nativeSelectAll(QEvent::KeyPress, Qt::Key_A, Qt::ControlModifier, 0x10, 12, 0);
+        QApplication::sendEvent(editor, &nativeSelectAll);
+        require(editor->textCursor().hasSelection() && owner.closeCount == 0 &&
+                    QApplication::clipboard()->text() == QStringLiteral("before selection"),
+                "native Select All in either editor must win over physical Copy and Close");
+    }
+    source->moveCursor(QTextCursor::End);
     const QString selected = result->textCursor().selectedText();
     server.delta(0, QStringLiteral("世界！\n\nSecond paragraph."));
     waitUntil([&]() { return result->toPlainText().contains(QStringLiteral("Second")); },
@@ -905,8 +1097,9 @@ void editorAndShortcutBehavior() {
     waitUntil([&]() { return menu && menu->isPopupVisible(); }, "trigger reveals actions");
     require(menu->geometry().bottom() < floating->mapToGlobal(QPoint()).y(),
             "translation actions open above the floating trigger");
-    require(menu->triggerWidget() == floating && menu->actions().size() == 2,
-            "translation uses the shared two-action context menu");
+    require(menu->triggerWidget() == floating && menu->actions().size() == 3 &&
+                child<QAction>(*menu, "translationZoomHint")->isEnabled(),
+            "translation uses the shared context menu with an enabled zoom hint");
     QEvent leave(QEvent::Leave);
     QApplication::sendEvent(floating, &leave);
     QCursor::setPos(menu->mapToGlobal(menu->actionGeometry(copy).center()));
@@ -1154,8 +1347,10 @@ void navigationThemesLanguagesAndGeometry() {
                         "load complete translation catalog");
                 QCoreApplication::installTranslator(&translator);
                 flushEvents();
-                const QString copyCloseShortcut = snow_shot::shortcuts::formatShortcutDisplayText(
-                    snow_shot::shortcuts::bindingFromPortableText(QStringLiteral("Ctrl+Q")));
+                const auto copyCloseShortcut = [] {
+                    return snow_shot::presentation::formatShortcutDisplayText(
+                        {QStringLiteral("Ctrl+Q")});
+                };
                 child<AdButton>(*page, "translationActions")->click();
                 auto* copyAction = child<QAction>(*page, "translationCopy");
                 auto* copyCloseAction = child<QAction>(*page, "translationCopyAndClose");
@@ -1170,17 +1365,22 @@ void navigationThemesLanguagesAndGeometry() {
                     return translated;
                 };
                 require(copyCloseAction->text() ==
-                            expectedMenuText("Copy and close (%1)").arg(copyCloseShortcut),
+                            expectedMenuText("Copy and close (%1)").arg(copyCloseShortcut()),
                         "floating actions retranslate immediately");
                 copyAction->setText(QStringLiteral("stale copy legend"));
                 copyCloseAction->setText(QStringLiteral("stale copy-and-close legend"));
-                snow_shot::shortcuts::ShortcutDisplayService::instance().refresh();
-                const QString copyShortcut = snow_shot::shortcuts::formatShortcutDisplayText(
-                    snow_shot::shortcuts::bindingFromPortableText(QStringLiteral("Ctrl+C")));
-                require(copyAction->text() == expectedMenuText("Copy (%1)").arg(copyShortcut) &&
-                            copyCloseAction->text() ==
-                                expectedMenuText("Copy and close (%1)").arg(copyCloseShortcut),
-                        "a keyboard-layout refresh must update fixed translation shortcuts");
+                const QString copyShortcut =
+                    snow_shot::presentation::formatShortcutDisplayText({QStringLiteral("Ctrl+C")});
+                snow_shot::shortcuts::ShortcutDisplayServiceTestAccess::switchLayouts(
+                    Qt::Key_Q, QStringLiteral("A"), [&](const QString& legend) {
+                        const auto close = copyCloseShortcut();
+                        require(close.endsWith(legend) &&
+                                    copyAction->text() ==
+                                        expectedMenuText("Copy (%1)").arg(copyShortcut) &&
+                                    copyCloseAction->text() ==
+                                        expectedMenuText("Copy and close (%1)").arg(close),
+                                "translation actions must follow the physical Q position");
+                    });
                 for (const bool collapsed : {false, true}) {
                     sidebar->setCollapsed(collapsed);
                     for (const QSize size : {QSize(900, 640), QSize(512, 316), QSize(1200, 900)}) {
@@ -1521,6 +1721,7 @@ int main(int argc, char** argv) {
         screenshotSettingsProviderLifetime();
         selectedTextHandoff();
         selectedTextNavigation();
+        translationTextZoom();
         editorContentGeometry();
         languageDropdowns();
         selectorContentGeometry();

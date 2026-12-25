@@ -4,8 +4,12 @@
 //! edges. Native pixels and enlarged axes keep their original point samples.
 use super::NearestResizePlan;
 use rayon::prelude::*;
+use snow_media::geometry::PixelRect;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
+
+#[cfg(target_arch = "x86_64")]
+mod fixed;
 
 /// Reusable, deterministic RGBA filter for screen-recording backgrounds.
 /// Each shrinking axis integrates the complete source-pixel area covered by
@@ -42,6 +46,13 @@ impl RecordingResizePlan {
         self.source == source && self.output == output
     }
 
+    /// Let the live recorder budget workers before allocating the first frame.
+    /// Specialized reductions do not incur the general filter's row passes.
+    pub fn uses_general_area(source: (u32, u32), output: (u32, u32)) -> bool {
+        (source.0 > output.0 || source.1 > output.1)
+            && matches!(AreaKernel::new(source, output), AreaKernel::General)
+    }
+
     /// Resize tightly packed RGBA pixels into caller-owned reusable storage.
     /// Panics when either slice does not match the plan dimensions.
     pub fn resize_into(&self, source: &[u8], output: &mut [u8]) {
@@ -58,13 +69,39 @@ impl RecordingResizePlan {
         self.resize_with_pool(source, output, Some(pool));
     }
 
-    fn resize_with_pool(&self, source: &[u8], output: &mut [u8], pool: Option<&rayon::ThreadPool>) {
+    pub(crate) fn offline_pool(&self, cores: usize) -> Option<rayon::ThreadPool> {
+        let area = self.area.as_ref()?;
+        let source_pixels = u64::from(self.source.0) * u64::from(self.source.1);
+        let output_pixels = u64::from(self.output.0) * u64::from(self.output.1);
+        // The general area filter benefits from two workers on large reductions.
+        // Leave the specialized half-size filter serial so it can share bandwidth with encoding.
+        if !cfg!(windows)
+            || cores < 6
+            || matches!(area.kernel, AreaKernel::Half)
+            || source_pixels < 1920 * 1080
+            || output_pixels < 1280 * 720
+        {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new().num_threads(2).build().ok()
+    }
+
+    pub(crate) fn resize_with_pool(
+        &self,
+        source: &[u8],
+        output: &mut [u8],
+        pool: Option<&rayon::ThreadPool>,
+    ) {
         self.validate_buffers(source, output);
         if let Some(area) = &self.area {
             // The general filter performs several weighted samples per pixel;
             // it benefits from bounded workers at smaller outputs than the
             // memory-bound half-size kernel.
-            let parallel_pixels = if area.half { 1_000_000 } else { 262_144 };
+            let parallel_pixels = if matches!(area.kernel, AreaKernel::Half) {
+                1_000_000
+            } else {
+                262_144
+            };
             let parallel = pool.is_some()
                 && self.output.0 as usize * self.output.1 as usize >= parallel_pixels
                 && self.output.1 >= 256;
@@ -129,6 +166,55 @@ impl RecordingResizePlan {
         }
     }
 
+    /// Filter a premultiplied overlay as if it occupied a transparent source canvas.
+    /// Use the desktop's sample grid so fractional scaling cannot shift the glyphs.
+    /// This runs on caption changes and only visits intersecting output footprints.
+    pub(crate) fn resize_overlay(
+        &self,
+        pixels: &[u8],
+        (width, height): (u32, u32),
+        (x, y): (i32, i32),
+    ) -> (Vec<u8>, PixelRect) {
+        let plan = self.area.as_ref().expect("recording downscale");
+        let columns = plan
+            .x
+            .damage_range(x.max(0) as usize..(x + width as i32).max(0) as usize);
+        let rows = plan
+            .y
+            .damage_range(y.max(0) as usize..(y + height as i32).max(0) as usize);
+        let rect = PixelRect {
+            x: columns.start as u32,
+            y: rows.start as u32,
+            width: columns.len() as u32,
+            height: rows.len() as u32,
+        };
+        let mut result = Vec::with_capacity(rows.len() * columns.len() * 4);
+        for row in &plan.y.spans[rows] {
+            for col in &plan.x.spans[columns.clone()] {
+                let mut sums = [0u64; 4];
+                for (j, &wy) in plan.y.weights[row.weights.clone()].iter().enumerate() {
+                    let dy = (row.first + j) as i32 - y;
+                    if !(0..height as i32).contains(&dy) {
+                        continue;
+                    }
+                    for (i, &wx) in plan.x.weights[col.weights.clone()].iter().enumerate() {
+                        let dx = (col.first + i) as i32 - x;
+                        if !(0..width as i32).contains(&dx) {
+                            continue;
+                        }
+                        let offset = (dy as usize * width as usize + dx as usize) * 4;
+                        let weight = u64::from(wx) * u64::from(wy);
+                        for c in 0..4 {
+                            sums[c] += weight * u64::from(pixels[offset + c]);
+                        }
+                    }
+                }
+                result.extend(sums.map(|sum| plan.average.round(sum)));
+            }
+        }
+        (result, rect)
+    }
+
     /// Toggle the pixel-equivalent 2:1 area kernel for benchmark comparisons.
     #[cfg(any(test, feature = "bench-experiments"))]
     pub fn set_bench_half_specialization(&mut self, enabled: bool) {
@@ -152,13 +238,36 @@ fn rgba_len(size: (u32, u32)) -> usize {
     length
 }
 
+#[derive(Clone, Copy, Debug)]
+enum AreaKernel {
+    General,
+    Half,
+    #[cfg(target_arch = "x86_64")]
+    Fixed(fixed::Filter),
+}
+
+impl AreaKernel {
+    fn new(source: (u32, u32), output: (u32, u32)) -> Self {
+        if u64::from(source.0) == u64::from(output.0) * 2
+            && u64::from(source.1) == u64::from(output.1) * 2
+        {
+            return Self::Half;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(filter) = fixed::Filter::new(source, output) {
+            return Self::Fixed(filter);
+        }
+        Self::General
+    }
+}
+
 #[derive(Clone, Debug)]
 struct AreaResizePlan {
     source_stride: usize,
     x: AxisPlan,
     y: AxisPlan,
     average: AreaAverage,
-    half: bool,
+    kernel: AreaKernel,
     // Each call leases its own row buffers, including concurrent calls through
     // cloned plans. The cache contains no pixels valid for a subsequent frame.
     workspaces: Arc<Mutex<Vec<AreaWorkspace>>>,
@@ -176,8 +285,7 @@ impl AreaResizePlan {
             x,
             y,
             average: AreaAverage::new(denominator),
-            half: u64::from(source.0) == u64::from(output.0) * 2
-                && u64::from(source.1) == u64::from(output.1) * 2,
+            kernel: AreaKernel::new(source, output),
             workspaces: Arc::default(),
             #[cfg(any(test, feature = "bench-experiments"))]
             half_specialization: true,
@@ -237,10 +345,9 @@ impl AreaResizePlan {
         output: &mut [u8],
         workspace: &mut AreaWorkspace,
     ) {
+        let half = matches!(self.kernel, AreaKernel::Half);
         #[cfg(any(test, feature = "bench-experiments"))]
-        let half = self.half && self.half_specialization;
-        #[cfg(not(any(test, feature = "bench-experiments")))]
-        let half = self.half;
+        let half = half && self.half_specialization;
         let stride = self.x.spans.len() * 4;
         if half {
             for (dy, output) in output.chunks_exact_mut(stride).enumerate() {
@@ -258,6 +365,15 @@ impl AreaResizePlan {
         }
 
         if let Some(reciprocal) = self.average.reciprocal32 {
+            // Full rows start on a block boundary. Rectangles can begin or end
+            // inside a block and use the general coverage table instead.
+            #[cfg(target_arch = "x86_64")]
+            if columns == (0..self.x.spans.len())
+                && let AreaKernel::Fixed(filter) = self.kernel
+            {
+                filter.resize_rows(self, source, first_y, output);
+                return;
+            }
             self.resize_rows_narrow(
                 source,
                 first_y,
@@ -1034,8 +1150,10 @@ impl AxisPlan {
         }
     }
 
-    #[cfg(any(test, feature = "bench-experiments"))]
     fn damage_range(&self, damage: Range<usize>) -> Range<usize> {
+        if damage.is_empty() {
+            return 0..0;
+        }
         let first = self
             .spans
             .partition_point(|span| span.first + span.weights.len() <= damage.start);
@@ -1047,6 +1165,63 @@ impl AxisPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipped_overlay_uses_the_same_footprints_as_a_transparent_canvas() {
+        let (width, height) = (19, 13);
+        let pixels: Vec<_> = (0..width * height * 4)
+            .map(|i| (i * 17 % 251) as u8)
+            .collect();
+        for (w, h, dw, dh) in [
+            (64, 48, 32, 24),
+            (74, 46, 50, 30),
+            (36, 22, 2, 2),
+            (12, 8, 8, 6),
+            (32, 8, 24, 8),
+        ] {
+            let plan = RecordingResizePlan::new(w, h, dw, dh);
+            for (x, y) in [
+                (3, 5),
+                (-7, 2),
+                (-23, 6),
+                (2, 22),
+                (21, -5),
+                (0, 0),
+                (64, 40),
+            ] {
+                let mut full = vec![0; rgba_len((w, h))];
+                for j in 0..h as i32 {
+                    for i in 0..w as i32 {
+                        let (sx, sy) = (i - x, j - y);
+                        if (0..width as i32).contains(&sx) && (0..height as i32).contains(&sy) {
+                            let src = (sy as usize * width as usize + sx as usize) * 4;
+                            let dst = (j as usize * w as usize + i as usize) * 4;
+                            full[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
+                        }
+                    }
+                }
+                let mut expected = vec![0; rgba_len((dw, dh))];
+                plan.resize_into(&full, &mut expected);
+                let (
+                    scaled,
+                    PixelRect {
+                        x: dx,
+                        y: dy,
+                        width: sw,
+                        height: sh,
+                    },
+                ) = plan.resize_overlay(&pixels, (width, height), (x, y));
+                let mut actual = vec![0; expected.len()];
+                for j in 0..sh {
+                    let start = ((dy + j) * dw + dx) as usize * 4;
+                    let row = sw as usize * 4;
+                    let src = j as usize * row;
+                    actual[start..start + row].copy_from_slice(&scaled[src..src + row]);
+                }
+                assert_eq!(actual, expected, "{w}x{h} to {dw}x{dh} at ({x},{y})");
+            }
+        }
+    }
 
     fn coverage(sample: u32, destination: u32, source: u32, output: u32) -> u64 {
         if output >= source {
@@ -1547,6 +1722,47 @@ mod tests {
     }
 
     #[test]
+    fn worker_planning_distinguishes_general_reductions_from_copy_and_fixed_filters() {
+        let general = RecordingResizePlan::uses_general_area;
+        assert!(!general((1920, 1080), (1920, 1080)));
+        assert!(!general((1280, 720), (1920, 1080)));
+        assert!(!general((2160, 3840), (1080, 1920)));
+        assert!(general((3712, 2088), (2560, 1440)));
+        assert!(general((3840, 2159), (2560, 1440)));
+        for (input, output) in [
+            ((2160, 3840), (1440, 2560)),
+            ((2560, 1440), (1920, 1080)),
+            ((3840, 2160), (1280, 720)),
+        ] {
+            assert_eq!(general(input, output), !cfg!(target_arch = "x86_64"));
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn fixed_area_reductions_require_exact_axes_and_preserve_every_phase() {
+        for (n, d) in [(2, 3), (3, 4), (1, 3)] {
+            for blocks in 1..=11 {
+                let input = (blocks * d, 3 * d);
+                let output = (blocks * n, 3 * n);
+                assert!(fixed::Filter::new(input, output).is_some());
+                assert!(fixed::Filter::new((input.0 + 1, input.1), output).is_none());
+                assert!(fixed::Filter::new(input, (output.0, output.1 + 1)).is_none());
+                let plan = RecordingResizePlan::new(input.0, input.1, output.0, output.1);
+                let source: Vec<_> = (0..input.0 * input.1 * 4 + 1)
+                    .map(|i| [0, 255, (i * 37) as u8, (i * 131) as u8][i as usize % 4])
+                    .collect();
+                let expected = area_reference(&source[1..], input, output);
+                let mut actual = vec![0xa5; expected.len() + 2];
+                let end = actual.len() - 1;
+                plan.resize_into(&source[1..], &mut actual[1..end]);
+                assert_eq!(&actual[1..end], expected, "{input:?} -> {output:?}");
+                assert_eq!((actual[0], actual[end]), (0xa5, 0xa5));
+            }
+        }
+    }
+
+    #[test]
     fn area_reciprocal_matches_division_at_rounding_boundaries_and_extreme_weights() {
         let denominators = (2..=1024).chain([
             8_294_400,
@@ -1608,6 +1824,38 @@ mod tests {
     }
 
     #[test]
+    fn fixed_ratio_damage_preserves_untouched_columns_and_vertical_phase() {
+        for (n, d) in [(2, 3), (3, 4), (1, 3)] {
+            let input = (5 * d, 4 * d);
+            let output = (5 * n, 4 * n);
+            let plan = RecordingResizePlan::new(input.0, input.1, output.0, output.1);
+            let source: Vec<_> = (0..input.0 * input.1 * 4).map(|i| (i * 59) as u8).collect();
+            let filtered = area_reference(&source, input, output);
+            for y in 0..input.1 {
+                // Exercise both a full row and a strip crossing a block boundary.
+                for (x, width) in [(0, input.0), (d - 1, 2)] {
+                    let mut actual = vec![0xa5; filtered.len()];
+                    plan.resize_source_rect_into(&source, &mut actual, (x, y, width, 1));
+                    for row in 0..output.1 {
+                        for col in 0..output.0 {
+                            let offset = ((row * output.0 + col) * 4) as usize;
+                            let intersects = coverage(y, row, input.1, output.1) != 0
+                                && (x..x + width)
+                                    .any(|src| coverage(src, col, input.0, output.0) != 0);
+                            let expected = if intersects {
+                                &filtered[offset..offset + 4]
+                            } else {
+                                &[0xa5; 4][..]
+                            };
+                            assert_eq!(&actual[offset..offset + 4], expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn damage_recomputes_every_intersecting_filter_footprint() {
         for (sw, sh, dw, dh) in [
             (17, 9, 8, 4),
@@ -1652,6 +1900,10 @@ mod tests {
         for (sw, sh, dw, dh) in [
             (3840, 2160, 1920, 1080),
             (2160, 3840, 1080, 1920),
+            // The second worker starts in the middle of a coverage cycle.
+            (1545, 789, 1030, 526),
+            (1376, 708, 1032, 531),
+            (3075, 795, 1025, 265),
             (2561, 1441, 1920, 1080),
             (1920, 1080, 1920, 1080),
             (1919, 1079, 959, 539),
@@ -1664,6 +1916,25 @@ mod tests {
             plan.resize_into_with_pool(&source, &mut parallel, &pool);
             assert_eq!(parallel, serial);
         }
+
+        let general = RecordingResizePlan::new(2561, 1441, 1920, 1080);
+        assert_eq!(
+            general
+                .offline_pool(12)
+                .map(|pool| pool.current_num_threads()),
+            if cfg!(windows) { Some(2) } else { None }
+        );
+        assert!(general.offline_pool(4).is_none());
+        assert!(
+            RecordingResizePlan::new(3840, 2160, 1920, 1080)
+                .offline_pool(12)
+                .is_none()
+        );
+        assert!(
+            RecordingResizePlan::new(1920, 1080, 640, 360)
+                .offline_pool(12)
+                .is_none()
+        );
     }
 
     #[test]

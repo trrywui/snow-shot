@@ -23,8 +23,8 @@
     <context>
         <name>ScreenshotAutoFilterController</name>
         <message>
-            <source>Region identification failed. Try auto filter again</source>
-            <translation>区域识别失败。请再次尝试自动滤镜</translation>
+            <source>Region identification failed. Try auto mosaic again</source>
+            <translation>区域识别失败。请再次尝试自动马赛克</translation>
         </message>
     </context>
     <context>
@@ -34,8 +34,24 @@
             <translation>请在“系统设置 &gt; 隐私与安全性 &gt; 自动化”中允许 Snow Shot 访问访达，然后重试</translation>
         </message>
         <message>
+            <source>Barcode content copied to clipboard</source>
+            <translation>条形码内容已复制到剪贴板</translation>
+        </message>
+        <message>
             <source>Cancel</source>
             <translation>取消</translation>
+        </message>
+        <message>
+            <source>Capture UI during scrolling screenshots</source>
+            <translation>滚动截图时捕获界面</translation>
+        </message>
+        <message>
+            <source>Copy and end screenshot</source>
+            <translation>复制并结束截图</translation>
+        </message>
+        <message>
+            <source>Copy recognized text and end screenshot</source>
+            <translation>复制识别出的文本并结束截图</translation>
         </message>
         <message>
             <source>Could not insert the annotation template</source>
@@ -48,6 +64,10 @@
         <message>
             <source>Could not recapture the screen</source>
             <translation>无法重新截取屏幕</translation>
+        </message>
+        <message>
+            <source>Document copied to clipboard</source>
+            <translation>文档已复制到剪贴板</translation>
         </message>
         <message>
             <source>Exit</source>
@@ -66,16 +86,68 @@
             <translation>读取访达中选中文件的请求超时，请重试</translation>
         </message>
         <message>
+            <source>HTML copied to clipboard</source>
+            <translation>HTML 已复制到剪贴板</translation>
+        </message>
+        <message>
+            <source>Hide interface</source>
+            <translation>隐藏界面</translation>
+        </message>
+        <message>
+            <source>Image too large. Processing stopped</source>
+            <translation>尺寸过大，已停止处理</translation>
+        </message>
+        <message>
+            <source>I’m using Remote Desktop</source>
+            <translation>我正在使用远程桌面</translation>
+        </message>
+        <message>
+            <source>LaTeX formula copied to clipboard</source>
+            <translation>LaTeX 公式已复制到剪贴板</translation>
+        </message>
+        <message>
             <source>Live window display could not be initialized</source>
             <translation>无法初始化窗口实时显示</translation>
+        </message>
+        <message>
+            <source>Markdown copied to clipboard</source>
+            <translation>Markdown 已复制到剪贴板</translation>
+        </message>
+        <message>
+            <source>No HTML content recognized</source>
+            <translation>未识别到 HTML 内容</translation>
+        </message>
+        <message>
+            <source>No LaTeX formula recognized</source>
+            <translation>未识别到 LaTeX 公式</translation>
+        </message>
+        <message>
+            <source>No Markdown content recognized</source>
+            <translation>未识别到 Markdown 内容</translation>
+        </message>
+        <message>
+            <source>No barcode recognized</source>
+            <translation>未识别到条形码</translation>
         </message>
         <message>
             <source>No capturable window was found in the selection</source>
             <translation>选区内未找到可捕获的窗口</translation>
         </message>
         <message>
+            <source>No document recognized</source>
+            <translation>未识别到文档</translation>
+        </message>
+        <message>
             <source>No recognition result is available to copy</source>
             <translation>没有可复制的识别结果</translation>
+        </message>
+        <message>
+            <source>No table recognized</source>
+            <translation>未识别到表格</translation>
+        </message>
+        <message>
+            <source>No text recognized</source>
+            <translation>未识别到文字</translation>
         </message>
         <message>
             <source>Preparing cloud upload...</source>
@@ -90,6 +162,18 @@
             <translation>保存截图</translation>
         </message>
         <message>
+            <source>Screenshot copied to clipboard</source>
+            <translation>截图已复制到剪贴板</translation>
+        </message>
+        <message>
+            <source>Screenshot pinned to screen</source>
+            <translation>截图已固定到屏幕</translation>
+        </message>
+        <message>
+            <source>Screenshot saved</source>
+            <translation>截图已保存</translation>
+        </message>
+        <message>
             <source>Scrolling capture stopped because the display configuration changed. Select the region again</source>
             <translation>显示器配置已更改，滚动截图已停止。请重新选择区域</translation>
         </message>
@@ -100,6 +184,14 @@
         <message>
             <source>Smart selection is using window mode. Enable Accessibility access in screenshot settings to select window elements</source>
             <translation>智能选择正在使用窗口模式。请在截图设置中启用辅助功能权限，以选择窗口元素</translation>
+        </message>
+        <message>
+            <source>Table copied to clipboard</source>
+            <translation>表格已复制到剪贴板</translation>
+        </message>
+        <message>
+            <source>Text copied to clipboard</source>
+            <translation>文本已复制到剪贴板</translation>
         </message>
         <message>
             <source>The clipboard content could not be pinned</source>
@@ -126,12 +218,24 @@
             <translation>将剪贴板内容固定到屏幕的队列已满</translation>
         </message>
         <message>
+            <source>The current selection may capture the screenshot toolbar or the scrolling screenshot thumbnail preview. Exclude these elements from the scrolling screenshot? If you’re using Remote Desktop, excluding them may make them disappear from your view and prevent you from using them.</source>
+            <translation>当前选区可能会捕获截图工具栏或滚动截图的缩略图预览。要从滚动截图中排除这些元素吗？如果你正在使用远程桌面，排除后可能无法看到或使用这些元素。</translation>
+        </message>
+        <message>
+            <source>The display configuration changed during capture</source>
+            <translation>截图期间显示器配置发生了变化</translation>
+        </message>
+        <message>
             <source>The dropped content could not be opened</source>
             <translation>无法打开拖放的内容</translation>
         </message>
         <message>
             <source>The dropped content could not be queued</source>
             <translation>无法将拖放的内容加入队列</translation>
+        </message>
+        <message>
+            <source>The pin window could not be opened</source>
+            <translation>无法打开固定截图窗口</translation>
         </message>
         <message>
             <source>The pinned window could not be restored</source>
@@ -146,12 +250,20 @@
             <translation>无法保存识别结果：%1</translation>
         </message>
         <message>
+            <source>The screen could not be captured</source>
+            <translation>无法捕获屏幕</translation>
+        </message>
+        <message>
             <source>The screenshot clipboard operation could not be started</source>
             <translation>无法启动截图剪贴板操作</translation>
         </message>
         <message>
-            <source>The screenshot could not be copied: %1</source>
-            <translation>无法复制截图：%1</translation>
+            <source>The screenshot could not be copied to the clipboard</source>
+            <translation>无法将截图复制到剪贴板</translation>
+        </message>
+        <message>
+            <source>The screenshot could not be opened in Image editing</source>
+            <translation>无法在图像编辑中打开截图</translation>
         </message>
         <message>
             <source>The screenshot could not be pinned</source>
@@ -160,6 +272,10 @@
         <message>
             <source>The screenshot could not be prepared for saving</source>
             <translation>无法准备要保存的截图</translation>
+        </message>
+        <message>
+            <source>The screenshot could not be saved</source>
+            <translation>无法保存截图</translation>
         </message>
         <message>
             <source>The screenshot could not be saved: %1</source>
@@ -178,16 +294,28 @@
             <translation>无法准备滚动截图</translation>
         </message>
         <message>
+            <source>The selected screenshot could not be pinned</source>
+            <translation>无法将所选截图固定到屏幕</translation>
+        </message>
+        <message>
             <source>This screenshot cannot be pinned</source>
             <translation>此截图无法固定到屏幕</translation>
         </message>
         <message>
-            <source>Uploaded to cloud. Link copied to clipboard</source>
-            <translation>已上传到云端，链接已复制到剪贴板</translation>
+            <source>Translation results copied to clipboard</source>
+            <translation>翻译结果已复制到剪贴板</translation>
+        </message>
+        <message>
+            <source>Unable to save scrolling screenshot settings</source>
+            <translation>无法保存滚动截图设置</translation>
         </message>
         <message>
             <source>Uploading to cloud... %1%</source>
             <translation>正在上传到云端… %1%</translation>
+        </message>
+        <message>
+            <source>With this option enabled, starting text recognition in the screenshot window will immediately end the current screenshot session. Once recognition is complete, the recognized text will be copied to the clipboard. You can change this behavior later under “Auto execute after text recognition” in the screenshot settings.</source>
+            <translation>启用此选项后，在截图窗口中启动文本识别会立即结束本次截图。识别完成后，识别出的文本将复制到剪贴板。你可以稍后在截图设置的“文本识别后自动执行”中更改此行为。</translation>
         </message>
         <message>
             <source>Your current screenshot will be discarded</source>
@@ -281,6 +409,14 @@
             <translation>边框</translation>
         </message>
         <message>
+            <source>Border X-axis offset</source>
+            <translation>边框 X 轴偏移</translation>
+        </message>
+        <message>
+            <source>Border Y-axis offset</source>
+            <translation>边框 Y 轴偏移</translation>
+        </message>
+        <message>
             <source>Border color</source>
             <translation>边框颜色</translation>
         </message>
@@ -325,6 +461,10 @@
             <translation>高度（点）</translation>
         </message>
         <message>
+            <source>Last selection</source>
+            <translation>上一次选区</translation>
+        </message>
+        <message>
             <source>Lock aspect ratio</source>
             <translation>锁定宽高比</translation>
         </message>
@@ -341,10 +481,6 @@
             <translation>预设名称</translation>
         </message>
         <message>
-            <source>Previous selection</source>
-            <translation>上一个选区</translation>
-        </message>
-        <message>
             <source>Quick set</source>
             <translation>快速设置</translation>
         </message>
@@ -355,6 +491,14 @@
         <message>
             <source>Shadow</source>
             <translation>阴影</translation>
+        </message>
+        <message>
+            <source>Shadow X-axis offset</source>
+            <translation>阴影 X 轴偏移</translation>
+        </message>
+        <message>
+            <source>Shadow Y-axis offset</source>
+            <translation>阴影 Y 轴偏移</translation>
         </message>
         <message>
             <source>Shadow color</source>
@@ -398,6 +542,14 @@
     </context>
     <context>
         <name>ScreenshotSelectionToolbarWidget</name>
+        <message>
+            <source>10:16</source>
+            <translation>10:16</translation>
+        </message>
+        <message>
+            <source>16:10</source>
+            <translation>16:10</translation>
+        </message>
         <message>
             <source>16:9</source>
             <translation>16:9</translation>
@@ -451,6 +603,10 @@
             <translation>高度</translation>
         </message>
         <message>
+            <source>Last selection</source>
+            <translation>上一次选区</translation>
+        </message>
+        <message>
             <source>Lock selection aspect ratio</source>
             <translation>锁定选区宽高比</translation>
         </message>
@@ -461,10 +617,6 @@
         <message>
             <source>Pixels</source>
             <translation>像素</translation>
-        </message>
-        <message>
-            <source>Previous selection</source>
-            <translation>上一个选区</translation>
         </message>
         <message>
             <source>Selection aspect ratio</source>
@@ -518,8 +670,16 @@
             <translation>删除选中元素</translation>
         </message>
         <message>
+            <source>Draw from center</source>
+            <translation>从中心绘制</translation>
+        </message>
+        <message>
             <source>Draw straight line</source>
             <translation>绘制直线</translation>
+        </message>
+        <message>
+            <source>Duplicate latest region</source>
+            <translation>复制最近添加的区域</translation>
         </message>
         <message>
             <source>Endpoint snapping</source>
@@ -544,10 +704,6 @@
         <message>
             <source>Scale from center</source>
             <translation>从中心缩放</translation>
-        </message>
-        <message>
-            <source>Selection aspect ratio snap</source>
-            <translation>选区宽高比吸附</translation>
         </message>
         <message>
             <source>Switch color format</source>

@@ -1,4 +1,5 @@
 #include "snow_shot/platform/windows/windowchrome.h"
+#include "snow_shot/platform/windowcaptureexclusion.h"
 
 #include <QApplication>
 #include <QCoreApplication>
@@ -142,6 +143,19 @@ void nativeCaptionControlHitsAreSuppressed() {
     }
 }
 
+void foregroundActivationPreservesMaximizedWindow() {
+    QWidget window;
+    window.showMaximized();
+    flushEvents();
+    const HWND hwnd = toNativeHwnd(window.winId());
+    require(IsZoomed(hwnd) != 0, "the native window must start maximized");
+
+    snow_shot::platform::windows::bringWindowToForeground(&window);
+    flushEvents();
+    require(IsZoomed(hwnd) != 0 && window.isMaximized(),
+            "foreground activation must preserve the native and Qt maximized states");
+}
+
 void customMaximizePressUsesVisibleButtonGeometry() {
     QWidget window(nullptr, Qt::Window | Qt::FramelessWindowHint);
     window.resize(420, 280);
@@ -226,6 +240,10 @@ void captureExclusionCapabilityAndNativeVisibilityAreReported() {
     flushEvents();
     require(window.isVisible() && snow_shot::platform::windows::isNativeWindowVisible(&window),
             "shown capture windows must be visible to both Qt and Windows");
+    const auto handle = window.internalWinId();
+    require(snow_shot::platform::disableWindowTransitionsForCapture(&window) &&
+                window.internalWinId() == handle && window.isVisible(),
+            "DWM must disable transitions on the visible capture window without replacing it");
 
     window.hide();
     flushEvents();
@@ -272,6 +290,10 @@ void layeredWindowInputTransparencyPreservesNativeState() {
 
 int main(int argc, char** argv) {
     QApplication application(argc, argv);
+    if (application.arguments().contains(QStringLiteral("--foreground-activation-only"))) {
+        foregroundActivationPreservesMaximizedWindow();
+        return 0;
+    }
     {
         QWidget titleBar;
         QToolButton maximize(&titleBar);

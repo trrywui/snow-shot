@@ -2,6 +2,7 @@
 #define SNOW_SHOT_APP_EDITION_H
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QString>
 
 #ifndef SNOW_SHOT_EDITION_MINI
@@ -48,6 +49,13 @@ inline constexpr bool latexRecognition = SNOW_SHOT_ENABLE_LATEX_RECOGNITION != 0
 inline constexpr bool textTranslation = SNOW_SHOT_ENABLE_TEXT_TRANSLATION != 0;
 inline constexpr bool apiConfiguration = SNOW_SHOT_ENABLE_API_CONFIGURATION != 0;
 inline constexpr bool extendedFeatures = SNOW_SHOT_ENABLE_EXTENDED_FEATURES != 0;
+
+[[nodiscard]] inline QString personalDataDirectory() {
+    if constexpr (!isMacOS14Personal)
+        return {};
+    const auto path = qEnvironmentVariable("SNOW_SHOT_PERSONAL_DATA_DIR");
+    return path.isEmpty() ? QString() : QDir::cleanPath(path);
+}
 
 [[nodiscard]] inline QString productName() {
     return isMini ? QCoreApplication::translate("EditionMetadata", "Snow Shot Mini")

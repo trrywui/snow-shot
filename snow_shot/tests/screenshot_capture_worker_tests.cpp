@@ -32,6 +32,7 @@
 
 struct SnowCaptureDesktopLayoutImpl {
     uint32_t displayId = 1;
+    size_t displayCount = 1;
 };
 
 struct SnowCaptureDesktopSessionImpl {
@@ -39,6 +40,7 @@ struct SnowCaptureDesktopSessionImpl {
     bool prepared = false;
     QVector<std::uint32_t> excludedWindowIds;
     uint32_t cachedDisplayId = 1;
+    size_t cachedDisplayCount = 1;
 };
 
 struct SnowCaptureFrameLeaseImpl {
@@ -166,7 +168,7 @@ capture(ScreenshotCaptureWorker& worker, bool restoreColors = false, bool captur
 
 void recaptureExclusionsReplaceSessionAndDoNotLeak() {
     ScreenshotCaptureWorker worker;
-    worker.prepare(1, {});
+    worker.prepare();
     const int before = created;
     const QVector<std::uint32_t> windows{101, 202};
     require(capture(worker, false, false, {}, windows).succeeded && capturedWindowIds == windows &&
@@ -263,7 +265,7 @@ void captureLogRecordsActualBackendPerDisplay(const QString& logDirectory) {
 void changedModeReplacesPrewarmedSession() {
     setMode("dxgi");
     ScreenshotCaptureWorker worker;
-    worker.prepare(1, {});
+    worker.prepare();
     require(preparedBackend == backendFor("dxgi"), "DXGI session was not prewarmed");
     setMode("gdi");
     requireBackend(worker, backendFor("gdi"));
@@ -295,7 +297,7 @@ void allModeTransitionsApplyWithoutRestart() {
 void autoModeKeepsTheSessionWhenTheNativeBackendChanges() {
     setMode("auto");
     ScreenshotCaptureWorker worker;
-    worker.prepare(1, {});
+    worker.prepare();
     require(preparedBackend == SNOW_CAPTURE_SCREENSHOT_BACKEND_DISPLAY_AUTO,
             "Auto must be passed through during prewarming");
     const int previousCreated = created;
@@ -339,9 +341,9 @@ void cursorCaptureAppliesAcrossBackendChanges() {
 void preparationAndLayoutRefreshUseCurrentMode() {
     setMode("dxgi");
     ScreenshotCaptureWorker worker;
-    worker.prepare(1, {});
+    worker.prepare();
     setMode("gdi");
-    worker.prepare(2, {});
+    worker.prepare();
     require(preparedBackend == backendFor("gdi"),
             "preparation reused a session with an obsolete backend");
     setMode("wgc");
@@ -362,7 +364,7 @@ void failedReplacementDoesNotCaptureWithOldBackend() {
     failCreation = true;
     const auto failed = capture(worker);
     failCreation = false;
-    require(!failed.succeeded && !failed.errorMessage.isEmpty() && failed.displays.isEmpty(),
+    require(!failed.succeeded && !failed.failure.detail.isEmpty() && failed.displays.isEmpty(),
             "failed backend replacement was not reported");
     require(captured == previousCaptured, "failed replacement captured with the stale backend");
     requireBackend(worker, backendFor("gdi"));
@@ -385,7 +387,7 @@ void displayRecoveryMovesPreparationOffTheHotkey() {
     before = layoutRefreshes;
     const int beforeCapturing = preparations;
     require(capture(worker, false, false, {}, {}, 10).succeeded && layoutRefreshes == before + 1 &&
-                preparations == beforeCapturing + 1,
+                preparations == beforeCapturing,
             "a newer display change must force another layout snapshot");
     require(capture(worker, false, false, {}, {}, 10).succeeded && layoutRefreshes == before + 1,
             "successive captures of an applied revision must reuse the session layout");
@@ -456,7 +458,7 @@ void nativeLayoutTracePreservesIdsAndOriginalErrors() {
 
 void displayWakeRefreshesLayoutBeforeCapture() {
     ScreenshotCaptureWorker worker;
-    worker.prepare(1, {});
+    worker.prepare();
     const int initialCaptures = captured;
     const int initialRefreshes = layoutRefreshes;
     actualDisplayId = 43; // Same count, dimensions, position and scale; only the ID changes.
@@ -487,7 +489,7 @@ void displayWakeRefreshesLayoutBeforeCapture() {
 
 void firstCaptureValidatesAnIdChangedAfterSuccessfulWakeRefresh() {
     ScreenshotCaptureWorker worker;
-    worker.prepare(1, {});
+    worker.prepare();
     actualDisplayId = 2077749241;
     worker.refreshLayout(17, {});
     // December 3/4 failures: same revision, count, size and scale after a successful refresh.
@@ -507,7 +509,7 @@ void firstCaptureValidatesAnIdChangedAfterSuccessfulWakeRefresh() {
 
 void failedPreflightRefreshPreservesTheErrorWithoutPublishingALayout() {
     ScreenshotCaptureWorker worker;
-    worker.prepare(1, {});
+    worker.prepare();
     actualDisplayId = 69734406;
     failLayoutRefresh = true;
     const int capturesBefore = captured;
@@ -516,7 +518,8 @@ void failedPreflightRefreshPreservesTheErrorWithoutPublishingALayout() {
     failLayoutRefresh = false;
     require(!failed.succeeded && failed.displays.isEmpty() && captured == capturesBefore &&
                 publishedLayouts == layoutsBefore &&
-                failed.errorMessage == QStringLiteral("injected native layout refresh failure"),
+                failed.failure.kind == snow_shot::CaptureFailure::Kind::Other &&
+                failed.failure.detail == QStringLiteral("injected native layout refresh failure"),
             "failed preflight refresh must preserve the native error without pixels or a layout");
     require(capture(worker).succeeded, "a later user request can recover after the native error");
     actualDisplayId = 1;
@@ -524,7 +527,7 @@ void failedPreflightRefreshPreservesTheErrorWithoutPublishingALayout() {
 
 void aStillStaleRefreshDoesNotAcquireFramesOrLoop() {
     ScreenshotCaptureWorker worker;
-    worker.prepare(1, {});
+    worker.prepare();
     actualDisplayId = 2;
     refreshedDisplayId = 1;
     const int capturesBefore = captured;
@@ -534,7 +537,8 @@ void aStillStaleRefreshDoesNotAcquireFramesOrLoop() {
     refreshedDisplayId.reset();
     require(!failed.succeeded && failed.displays.isEmpty() && captured == capturesBefore &&
                 publishedLayouts == layoutsBefore && layoutRefreshes == refreshesBefore + 1 &&
-                failed.errorMessage.contains(QStringLiteral("Refreshed desktop layout")),
+                failed.failure.failed() &&
+                failed.failure.detail.contains(QStringLiteral("Refreshed desktop layout")),
             "an inconsistent refreshed layout must fail without acquiring pixels or looping");
     const auto next = capture(worker);
     require(next.succeeded && next.displays.first().nativeDisplayId == 2,
@@ -544,7 +548,7 @@ void aStillStaleRefreshDoesNotAcquireFramesOrLoop() {
 
 void unavailableSystemDisplaysDoNotValidateTheCache() {
     ScreenshotCaptureWorker worker;
-    worker.prepare(1, {});
+    worker.prepare();
     for (const bool empty : {false, true}) {
         failDisplayQuery = !empty;
         emptyDisplayList = empty;
@@ -554,7 +558,8 @@ void unavailableSystemDisplaysDoNotValidateTheCache() {
         const auto failed = capture(worker);
         require(!failed.succeeded && failed.displays.isEmpty() && captured == capturesBefore &&
                     publishedLayouts == layoutsBefore && layoutRefreshes == refreshesBefore &&
-                    failed.errorMessage.contains(QStringLiteral("CGError")),
+                    failed.failure.failed() &&
+                    failed.failure.detail.contains(QStringLiteral("CGError")),
                 "failed or empty system queries must not accept a cache or enumerate blindly");
     }
     failDisplayQuery = false;
@@ -562,11 +567,30 @@ void unavailableSystemDisplaysDoNotValidateTheCache() {
     require(capture(worker).succeeded, "system query failure must not poison the next request");
 }
 
+void firstCaptureRechecksExternalDisplayCountAfterWake() {
+    ScreenshotCaptureWorker worker;
+    worker.refreshLayout(18, {});
+    const int capturesBefore = captured;
+    const int refreshesBefore = layoutRefreshes;
+    secondDisplayBackend = SNOW_CAPTURE_BACKEND_SCREEN_CAPTURE_KIT;
+    const auto connected = capture(worker, false, false, {}, {}, 18);
+    require(connected.succeeded && connected.displays.size() == 2 &&
+                connected.displays.last().nativeDisplayId == 2 && captured == capturesBefore + 1 &&
+                layoutRefreshes == refreshesBefore + 1,
+            "the first screenshot must include a newly attached display without retrying");
+    secondDisplayBackend.reset();
+    const auto disconnected = capture(worker, false, false, {}, {}, 18);
+    require(disconnected.succeeded && disconnected.displays.size() == 1 &&
+                disconnected.displays.first().nativeDisplayId == 1 &&
+                captured == capturesBefore + 2 && layoutRefreshes == refreshesBefore + 2,
+            "disconnecting the second display must refresh even when the first ID is unchanged");
+}
+
 void displayEnumerationOrderDoesNotInvalidateTheCache() {
     ScreenshotCaptureWorker worker;
     secondDisplayBackend = SNOW_CAPTURE_BACKEND_SCREEN_CAPTURE_KIT;
     reverseDisplayOrder = true;
-    worker.prepare(1, {});
+    worker.prepare();
     const int refreshesBefore = layoutRefreshes;
     const auto result = capture(worker);
     reverseDisplayOrder = false;
@@ -596,7 +620,7 @@ void failedPreparationRebuildsSessionForCapture() {
     ScreenshotCaptureWorker worker;
     const int before = created;
     failPreparation = true;
-    worker.prepare(1, {});
+    worker.prepare();
     failPreparation = false;
     require(capture(worker).succeeded && created == before + 2,
             "capture must replace the session after failed preparation");
@@ -613,7 +637,7 @@ void failedResetRebuildsSessionForNextCapture() {
     failCapture = false;
     failReset = false;
     require(!failed.succeeded &&
-                failed.errorMessage == QStringLiteral("injected native capture failure") &&
+                failed.failure.detail == QStringLiteral("injected native capture failure") &&
                 created == before && captured == beforeCapture + 1,
             "failed capture must report its original error and finish the request");
     require(capture(worker).succeeded && created == before + 1,
@@ -645,7 +669,7 @@ void failedCaptureIsReportedBeforeSessionTeardownCompletes() {
 
     require(result.requestId == request.requestId && result.purpose == request.purpose &&
                 !result.succeeded &&
-                result.errorMessage == QStringLiteral("injected native capture failure"),
+                result.failure.detail == QStringLiteral("injected native capture failure"),
             "the original capture failure must reach the coordinator while teardown is blocked");
 }
 
@@ -779,13 +803,13 @@ SnowCaptureDesktopLayout*
 snow_capture_desktop_session_layout_snapshot(SnowCaptureDesktopSession* session, uint8_t refresh) {
     if (refresh && !snow_capture_desktop_session_refresh_layout(session))
         return nullptr;
-    return new SnowCaptureDesktopLayout{session->cachedDisplayId};
+    return new SnowCaptureDesktopLayout{session->cachedDisplayId, session->cachedDisplayCount};
 }
 void snow_capture_desktop_layout_destroy(SnowCaptureDesktopLayout* layout) {
     delete layout;
 }
-size_t snow_capture_desktop_layout_count(const SnowCaptureDesktopLayout*) {
-    return secondDisplayBackend ? 2 : 1;
+size_t snow_capture_desktop_layout_count(const SnowCaptureDesktopLayout* layout) {
+    return layout->displayCount;
 }
 uint8_t snow_capture_desktop_layout_display(const SnowCaptureDesktopLayout* layout, size_t index,
                                             SnowCaptureDisplayDescriptor* d) {
@@ -807,8 +831,11 @@ uint8_t snow_capture_desktop_layout_display(const SnowCaptureDesktopLayout* layo
 SnowCaptureScreenshotResult*
 snow_capture_desktop_session_capture_with_layout(SnowCaptureDesktopSession* session,
                                                  const SnowCaptureScreenshotRequest* request,
-                                                 const SnowCaptureDesktopLayout*) {
-    return snow_capture_desktop_session_capture(session, request);
+                                                 const SnowCaptureDesktopLayout* layout) {
+    auto* result = snow_capture_desktop_session_capture(session, request);
+    if (result)
+        result->displayId = layout->displayId;
+    return result;
 }
 
 SnowCaptureDesktopSession*
@@ -822,6 +849,7 @@ snow_capture_desktop_session_create(const SnowCaptureDesktopSessionConfig* confi
     }
     ++created;
     auto* session = new SnowCaptureDesktopSession{*config, false, {}};
+    session->cachedDisplayCount = secondDisplayBackend ? 2 : 1;
     for (size_t index = 0; index < config->exclusions.window_count; ++index) {
         session->excludedWindowIds.push_back(config->exclusions.windows[index]);
     }
@@ -863,8 +891,16 @@ uint8_t snow_capture_desktop_session_refresh_layout(SnowCaptureDesktopSession* s
         return 0;
     }
     session->cachedDisplayId = refreshedDisplayId.value_or(actualDisplayId);
+    session->cachedDisplayCount = secondDisplayBackend ? 2 : 1;
     return 1;
 }
+
+#ifdef Q_OS_WIN
+uint8_t
+snow_capture_desktop_session_refresh_layout_for_capture(SnowCaptureDesktopSession* session) {
+    return snow_capture_desktop_session_refresh_layout(session);
+}
+#endif
 
 uint8_t snow_capture_desktop_session_recover(SnowCaptureDesktopSession* session) {
     return snow_capture_desktop_session_refresh_layout(session) &&
@@ -998,6 +1034,10 @@ const char* snow_capture_last_error_message() {
     return lastError;
 }
 
+SnowCaptureErrorStatus snow_capture_last_error_status() {
+    return SNOW_CAPTURE_ERROR_OTHER;
+}
+
 SnowCaptureCancellationToken* snow_capture_cancellation_token_create() {
     return new SnowCaptureCancellationToken;
 }
@@ -1036,6 +1076,7 @@ int main(int argc, char** argv) {
     failedPreflightRefreshPreservesTheErrorWithoutPublishingALayout();
     aStillStaleRefreshDoesNotAcquireFramesOrLoop();
     unavailableSystemDisplaysDoNotValidateTheCache();
+    firstCaptureRechecksExternalDisplayCountAfterWake();
     displayEnumerationOrderDoesNotInvalidateTheCache();
 #endif
     failedReplacementDoesNotCaptureWithOldBackend();

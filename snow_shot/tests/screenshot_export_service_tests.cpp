@@ -9,14 +9,17 @@
 #include "snow_shot/runtime/runtimeactivitytracker.h"
 #include "snowimageqtcodec.h"
 
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 
 #include <QApplication>
 #include <QPainter>
 #include <QBuffer>
 #include <QEventLoop>
 #include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMouseEvent>
 #include <QObject>
 #include <QTimer>
@@ -24,6 +27,7 @@
 #include <QScopeGuard>
 #include <QColorSpace>
 
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <utility>
@@ -409,6 +413,41 @@ void fractionalDpiExportsPreserveCapturePixels() {
     }
 }
 
+void selectionWorkerPreservesAngleTypography() {
+    const QSize size(600, 360);
+    const QRect frame(QPoint(), size);
+    ExportFixture fixture(false, size);
+    require(fixture.isValid(), "angle export fixture could not initialize");
+    SnowCanvasWidget canvas(fixture.runtime());
+    canvas.resize(size);
+    canvas.show();
+    QCoreApplication::processEvents();
+    require(canvas.setViewportCamera(300.0, 180.0, 1.0), "angle camera setup failed");
+    const auto annotation = QByteArrayLiteral(
+        R"({"version":1,"operations":[{"type":"angle","points":[[500,180],[300,180],[300,60]],"style":{"stroke_width":8}}]})");
+    require(!fixture.runtime().applyAnnotationTransaction(annotation).isEmpty(),
+            "create an angle with a large label");
+    const QList<CanvasExportSource> sources{{fixture.displaySnapshot(), frame}};
+    const auto original = fixture.runtime().renderToImage(frame, size, sources);
+    const QFont font = canvas.font();
+    QFont spaced = font;
+    spaced.setLetterSpacing(QFont::AbsoluteSpacing, 5.0);
+    canvas.setFont(spaced);
+    const auto preview = fixture.runtime().renderToImage(frame, size, sources);
+    require(!preview.isNull() && !hasSamePixels(original, preview),
+            "the preview font must affect the angle label");
+    const auto saved = waitForResult(
+        [&](QObject* receiver, auto callback) {
+            const bool scheduled =
+                fixture.service().requestSelectionResult(frame, {}, receiver, std::move(callback));
+            canvas.setFont(font);
+            return scheduled;
+        },
+        [](QImage image) { return image; });
+    require(hasSamePixels(saved, preview),
+            "the worker must use the angle label font captured with the selection");
+}
+
 void pinnedSelectionPreservesFiltersAfterUndoRedo() {
     for (const auto tool : {SnowCanvasTool::RectangleFilter, SnowCanvasTool::PenFilter}) {
         for (const auto type : {SnowCanvasFilterType::Mosaic, SnowCanvasFilterType::GaussianBlur,
@@ -654,8 +693,11 @@ void compoundExportsPreserveAnnotationsInGaps() {
             require(pin && hasSamePixels(clipboard, result) &&
                         hasSamePixels(waitForPinnedResult(fixture.service(), *pin), result),
                     "copy and pin must preserve the same gap annotations");
-            for (int opacity : {0, 50, 100}) {
+            for (const auto& [opacity, blur] :
+                 {std::pair{0, 0}, std::pair{50, 0}, std::pair{100, 0}, std::pair{0, 65},
+                  std::pair{50, 65}, std::pair{100, 65}}) {
                 style.backgroundOpacityPercent = opacity;
+                style.backgroundBlurPercent = blur;
                 style.shadowWidth = 2;
                 style.cornerRadius = 3;
                 require(fixture.runtime().undo(), "hide annotations for capture reference");
@@ -678,6 +720,20 @@ void compoundExportsPreserveAnnotationsInGaps() {
                 require(
                     hasSamePixels(actual, expected),
                     "annotations must blend once over styled captures and stop at their bounds");
+                if (opacity == 50 && blur != 0) {
+                    const auto blurredClipboard = waitForResult(
+                        [&](QObject* receiver, auto callback) {
+                            return fixture.service().requestSelectionClipboard(
+                                selection, style, receiver, std::move(callback));
+                        },
+                        [](ScreenshotSelectionClipboardResult value) { return value.image; });
+                    const auto blurredPin =
+                        fixture.service().preparePinnedSelection(selection, style);
+                    require(blurredPin && hasSamePixels(blurredClipboard, actual) &&
+                                hasSamePixels(waitForPinnedResult(fixture.service(), *blurredPin),
+                                              actual),
+                            "copy, pin and export must preserve the same blurred background");
+                }
             }
         }
     }
@@ -766,6 +822,69 @@ void exportWorkerReleasesSharedDerivedContours() {
     }
 }
 
+void flattenedExportsIgnoreOversizedHistory() {
+    ExportFixture fixture;
+    require(fixture.isValid(), "oversized history export fixture must initialize");
+    auto& runtime = fixture.runtime();
+    auto& service = fixture.service();
+    QJsonArray points;
+    for (int i = 0; i < 8192; ++i)
+        points.append(QJsonArray{10.0 + double(i) / 8192 * 50.0, 30.0 + std::sin(i * 0.07) * 20.0});
+    const auto stroke =
+        QJsonDocument(QJsonObject{{QStringLiteral("version"), 1},
+                                  {QStringLiteral("operations"),
+                                   QJsonArray{QJsonObject{
+                                       {QStringLiteral("type"), QStringLiteral("freehand")},
+                                       {QStringLiteral("points"), points}}}}})
+            .toJson(QJsonDocument::Compact);
+    // The deleted strokes remain in the undo history and exceed the full-session limit.
+    for (int round = 0; round < 24; ++round) {
+        require(!runtime.applyAnnotationTransaction(stroke).isEmpty(),
+                "create a historical stroke");
+        SnowCanvasRuntimeEditor editor(runtime);
+        require(editor.deleteAllElements(), "delete the historical stroke");
+    }
+    const auto annotation = QByteArrayLiteral(
+        R"({"version":1,"operations":[{"type":"rectangle","bounds":[12,14,16,10],"style":{"fill":[255,0,255,255],"stroke":[0,0,0,0]}}]})");
+    require(!runtime.applyAnnotationTransaction(annotation).isEmpty(),
+            "commit a visible annotation");
+    require(runtime.serializeDocumentSession().isEmpty() &&
+                !runtime.serializeDocumentSnapshot().isEmpty(),
+            "fixture exceeds the full-session limit with a small current document");
+
+    const QRect selection(5, 6, 40, 30);
+    const auto capture = fixture.displaySnapshot();
+    const auto expected =
+        runtime.renderToImage(selection, selection.size(), {{capture, QRectF(capture.rect())}});
+    require(!expected.isNull() && !hasSamePixels(expected, capture.copy(selection)),
+            "reference image must include the current annotation");
+
+    const auto saved = waitForResult(
+        [&](QObject* receiver, auto callback) {
+            return service.requestSelectionResult(selection, {}, receiver, std::move(callback));
+        },
+        [](QImage image) { return image; });
+    require(hasSamePixels(saved, expected),
+            "image export preserves annotations with large history");
+
+    const auto copied = waitForResult(
+        [&](QObject* receiver, auto callback) {
+            return service.requestSelectionClipboard(selection, {}, receiver, std::move(callback));
+        },
+        [](ScreenshotSelectionClipboardResult result) {
+            require(result.isValid(),
+                    "clipboard export prepares a valid payload with large history");
+            return std::move(result.image);
+        });
+    require(hasSamePixels(copied, expected),
+            "clipboard export preserves annotations with large history");
+
+    const auto pin = service.preparePinnedSelection(selection, {});
+    require(pin.has_value(), "prepare the flattened pin request");
+    require(hasSamePixels(waitForPinnedResult(service, *pin), expected),
+            "flattened pin preserves annotations with large history");
+}
+
 void exportWorkerReleasesDocumentSnapshotsBeforeCompletion() {
     ExportFixture fixture;
     const QRect selection(0, 0, 40, 30);
@@ -838,9 +957,14 @@ void exportWorkerReleasesDocumentSnapshotsBeforeCompletion() {
 void clipboardPlacementMatchesDirectPin() {
     for (const bool points : {false, true}) {
         ExportFixture fixture(points);
-        for (const int shadow : {0, 4}) {
+        for (const auto& [type, width] : {std::pair{ScreenshotSelectionBorderType::Shadow, 0},
+                                          std::pair{ScreenshotSelectionBorderType::Shadow, 4},
+                                          std::pair{ScreenshotSelectionBorderType::Border, 4}}) {
             ScreenshotResultStyle style;
-            style.shadowWidth = shadow;
+            style.borderType = type;
+            style.shadowWidth = style.borderWidth = width;
+            style.shadowOffset = QPoint(-12, 7);
+            style.borderOffset = QPoint(11, -8);
             style.cornerRadius = 6;
             QPainterPath ellipse;
             ellipse.addEllipse(QRectF(0, 0, 20, 15));
@@ -874,6 +998,15 @@ void clipboardPlacementMatchesDirectPin() {
                     return value.image;
                 });
             require(received && !result.isNull(), "clipboard placement export must complete");
+            const auto saved = waitForResult(
+                [&](QObject* receiver, auto callback) {
+                    return fixture.service().requestSelectionResult(selection, style, receiver,
+                                                                    std::move(callback));
+                },
+                [](QImage image) { return image; });
+            const auto pinned = waitForPinnedResult(fixture.service(), *direct);
+            require(hasSamePixels(saved, result) && hasSamePixels(saved, pinned),
+                    "copy, save and pin must share a shifted effect's placement and pixels");
         }
     }
 }
@@ -883,8 +1016,10 @@ QImage compactedReference(SnowCanvasRuntime& runtime, const QRect& selection, co
                           const ScreenshotResultStyle& style, qreal scale,
                           ScreenshotLayoutCompaction options) {
     const auto full = runtime.renderToImage(selection, pixels, sources);
-    const auto plan = makeScreenshotLayoutCompactionPlan(*style.region, pixels, scale, options,
-                                                         qRound(style.effectWidth() * scale));
+    auto outputStyle = ScreenshotResultCompositor::scaledStyle(style, scale);
+    const auto plan =
+        makeScreenshotLayoutCompactionPlan(*style.region, pixels, scale, options,
+                                           outputStyle.effectWidth(), outputStyle.effectOffset());
     require(plan.isValid(), "reference plan");
     QImage content(plan.outputSize, QImage::Format_ARGB32_Premultiplied);
     content.fill(Qt::transparent);
@@ -895,7 +1030,6 @@ QImage compactedReference(SnowCanvasRuntime& runtime, const QRect& selection, co
         for (const auto& tile : plan.tiles)
             painter.drawImage(tile.destination, full, tile.source);
     painter.end();
-    auto outputStyle = ScreenshotResultCompositor::scaledStyle(style, scale);
     outputStyle = compactedScreenshotResultStyle(outputStyle, plan);
     const auto background =
         renderScreenshotSelectionBackground(sources, selection, pixels, outputStyle, &plan);
@@ -912,17 +1046,22 @@ void compactionOutputsAgree() {
         QRegion geometry(QRect(0, 0, 8, 20));
         geometry += QRect(20, 0, 10, 20);
         ScreenshotResultStyle style{3, 2, QColor(0, 0, 0, 160), ScreenshotRegionGeometry(geometry)};
-        for (int percent : {0, 50, 100}) {
+        for (const auto& [percent, offset] :
+             {std::pair{0, QPoint()}, std::pair{50, QPoint()}, std::pair{100, QPoint()},
+              std::pair{50, QPoint(5, -6)}}) {
             style.backgroundOpacityPercent = percent;
+            style.shadowOffset = offset;
+            // Each 2-pixel shadow adds 4x4 when centered, or 7x8 at (+5, -6).
+            const QSize logicalPadding = offset.isNull() ? QSize(4, 4) : QSize(7, 8);
             for (int spacing : {0, 4, 20}) {
                 const ScreenshotLayoutCompaction options{true, spacing};
                 const auto expected = compactedReference(
                     fixture.runtime(), selection,
                     screenshotSelectionRenderedPixelSize(selection.size(), backing), sources, style,
                     backing, options);
-                const int shadow = qRound(style.effectWidth() * backing);
-                require(expected.size() == QSize(qRound((18 + spacing) * backing) + 4 * shadow,
-                                                 qRound(20 * backing) + 2 * shadow),
+                const QSize windowSize(18 + spacing + 2 * logicalPadding.width(),
+                                       20 + logicalPadding.height());
+                require(expected.size() == windowSize * backing,
                         "export spacing must separate the full rendered shadow footprints");
                 const auto saved = waitForResult(
                     [&](QObject* receiver, auto callback) {
@@ -935,7 +1074,7 @@ void compactionOutputsAgree() {
                 const auto request =
                     fixture.service().preparePinnedSelection(selection, style, options);
                 require(request && request->layoutPlan && request->layoutPlan->changed &&
-                            request->initialWindowSize == QSize(26 + spacing, 24) &&
+                            request->initialWindowSize == windowSize &&
                             request->contentCanvasRect.topLeft() == selection.topLeft(),
                         "pin metadata must use compacted bounds at the original selection origin");
                 const auto pinned = waitForPinnedResult(fixture.service(), *request);
@@ -994,7 +1133,16 @@ void compactionAcrossMixedDpiSources() {
         display.imageSourceCanvasRect = display.physicalRect;
         display.image = patternedImage(QSize(40, 30) * (i + 1), 7 + i);
         display.screen = QGuiApplication::primaryScreen();
-        sources.append({display.image, display.imageSourceCanvasRect});
+        QImage expected = display.image;
+        if (i == 0) {
+            display.cursorPixelRect = QRect(12, 12, 4, 4);
+            display.cursorPatch = display.image.copy(display.cursorPixelRect);
+            display.cursorPatch.setPixelColor(1, 1, Qt::black);
+            display.image.setPixelColor(13, 13, Qt::white);
+            expected.setPixelColor(13, 13, Qt::black);
+            displays.cursorVisible = true;
+        }
+        sources.append({expected, display.imageSourceCanvasRect});
         displays.appendDisplay(std::move(display));
     }
     ScreenshotGeometryMapper geometry;
@@ -1111,6 +1259,8 @@ void editablePinSnapshotsRetainCoordinatesAndHistory() {
             ScreenshotExportService service({displays, runtime, geometry});
             const QRect selection(origin + QPoint(10, 5), QSize(60, 45));
             ScreenshotResultStyle style{3, 4, Qt::black};
+            style.shadowOffset = QPoint(11, -5);
+            style.borderOffset = QPoint(-9, 6);
             style.region = ScreenshotRegionGeometry(QRegion(0, 0, 20, 45) + QRect(40, 0, 20, 45));
             if (origin.x() > 0) {
                 style.borderType = ScreenshotSelectionBorderType::Border;
@@ -1185,6 +1335,7 @@ int main(int argc, char** argv) {
     selectionClipboardSnapshotsExportSettings();
     fractionalDpiExportsPreserveCapturePixels();
     exportWorkerReleasesSharedDerivedContours();
+    flattenedExportsIgnoreOversizedHistory();
     exportWorkerReleasesDocumentSnapshotsBeforeCompletion();
     compoundExportsSnapshotTheirGeometry();
     compoundExportsPreserveAnnotationsInGaps();
@@ -1192,6 +1343,7 @@ int main(int argc, char** argv) {
     styledClipboardResultRetainsPngTransparency();
     selectionClipboardPreservesEffects();
     pinnedSelectionMaterializesCompositedImage();
+    selectionWorkerPreservesAngleTypography();
     pinnedSelectionPreservesFiltersAfterUndoRedo();
     std::cout << "All screenshot export service tests passed\n";
     return EXIT_SUCCESS;

@@ -240,24 +240,31 @@ void screenshotSoundPersistsAndResets(settings::BuiltInSettingsBackend& backend,
                                       const QString& configurationPath) {
     constexpr auto binding =
         settings::SettingsMultiSelectBinding::ScreenshotShutterSoundNotification;
-    const QVariantList defaults{QStringLiteral("direct_capture")};
-    const QVariantList normal{QStringLiteral("normal_screenshot")};
-    require(backend.multiSelectValue(binding) == defaults &&
-                backend.applyMultiSelectValue(binding, normal),
-            "Mini shutter sound must default to direct capture and allow normal screenshots");
+    constexpr auto exportBinding =
+        settings::SettingsSwitchBinding::ScreenshotPlayShutterSoundOnExport;
+    const QVariantList defaults{QStringLiteral("current_monitor"), QStringLiteral("focused_window"),
+                                QStringLiteral("repeat_last_capture")};
+    const QVariantList selected{QStringLiteral("normal_screenshot"),
+                                QStringLiteral("focused_window")};
+    require(backend.multiSelectValue(binding) == defaults && !backend.switchValue(exportBinding) &&
+                backend.applyMultiSelectValue(binding, selected) &&
+                backend.applySwitchValue(exportBinding, true),
+            "Mini defaults to all direct captures and supports independent shutter settings");
     require(storage::ApplicationStorage::instance().configuration().flushNow().success,
             "Mini shutter sound setting must be flushable");
     storage::ConfigurationStore reloaded(configurationPath, true, true, 60000);
     require(reloaded.value(QStringLiteral("screenshot/shutter_sound_notification"))
-                    .toVariant()
-                    .toList() == normal,
-            "Mini shutter sound selection must survive a reload");
+                        .toVariant()
+                        .toList() == selected &&
+                reloaded.value(QStringLiteral("screenshot/play_shutter_sound_on_export")) == true,
+            "Mini shutter sound settings must survive a reload");
     require(backend.resetSection(settings::SettingsSectionReset::ScreenshotCapture) &&
-                backend.multiSelectValue(binding) == normal,
-            "Mini system screenshot reset must preserve the shutter sound selection");
+                backend.multiSelectValue(binding) == selected && backend.switchValue(exportBinding),
+            "Mini system screenshot reset must preserve the shutter sound settings");
     require(backend.resetSection(settings::SettingsSectionReset::ScreenshotSettings) &&
-                backend.multiSelectValue(binding) == defaults,
-            "Mini screenshot interaction reset must restore the shutter sound default");
+                backend.multiSelectValue(binding) == defaults &&
+                !backend.switchValue(exportBinding),
+            "Mini screenshot interaction reset must restore the shutter sound defaults");
 }
 
 void screenshotBehaviorReset(settings::BuiltInSettingsBackend& backend) {
@@ -299,7 +306,8 @@ void recognitionOptInResets(settings::BuiltInSettingsBackend& backend) {
             "Mini recognition reset must restore resident OCR off");
     namespace layout = presentation::toolbar_layout;
     for (const auto kind : {storage::ScreenshotToolbarLayoutKind::ActionTools,
-                            storage::ScreenshotToolbarLayoutKind::PinnedActionTools}) {
+                            storage::ScreenshotToolbarLayoutKind::PinnedActionTools,
+                            storage::ScreenshotToolbarLayoutKind::ImageEditingActionTools}) {
         const auto original = backend.toolbarLayout(kind);
         require(original.hidden.contains(QStringLiteral("text-recognition")),
                 "Mini toolbars initially hide manual OCR");
@@ -317,6 +325,8 @@ void recognitionOptInResets(settings::BuiltInSettingsBackend& backend) {
         }
         const auto reset = kind == storage::ScreenshotToolbarLayoutKind::ActionTools
                                ? settings::SettingsSectionReset::ScreenshotActionToolbar
+                           : kind == storage::ScreenshotToolbarLayoutKind::ImageEditingActionTools
+                               ? settings::SettingsSectionReset::ImageEditingActionToolbar
                                : settings::SettingsSectionReset::PinToScreenToolbar;
         require(backend.resetSection(reset) &&
                     backend.toolbarLayout(kind).hidden.contains(QStringLiteral("text-recognition")),

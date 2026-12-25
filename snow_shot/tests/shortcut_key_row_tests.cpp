@@ -1,8 +1,10 @@
 #include "snow_shot/storage/settingsadapters.h"
 #include "physical_key_test_support.h"
+#include "shortcut_layout_test_support.h"
 #include "snow_shot/presentation/components/shortcutkeyrow.h"
 #include "snow_shot/presentation/components/formfields.h"
 #include "snow_shot/presentation/windowshortcutmanager.h"
+#include "snow_shot/presentation/wheeladjustmentcursor.h"
 #include "snow_shot/shortcuts/shortcutdisplayservice.h"
 #include "snow_shot/shortcuts/menuaccesskey.h"
 
@@ -168,7 +170,7 @@ void sharedShortcutFieldTracksDraftAndCommitsOnAcceptance() {
         QString translate(const char* context, const char* source, const char*,
                           int) const override {
             if (QByteArray(context) == QByteArrayLiteral("ShortcutKeyRow")) {
-                if (QByteArray(source) == QByteArrayLiteral("Key configuration for \"%1\"")) {
+                if (QByteArray(source) == QByteArrayLiteral("Set shortcut for \"%1\"")) {
                     return QStringLiteral("Translated shortcut configuration: %1");
                 }
                 if (QByteArray(source) == QByteArrayLiteral("OK")) {
@@ -181,7 +183,7 @@ void sharedShortcutFieldTracksDraftAndCommitsOnAcceptance() {
             if (QByteArray(context) != QByteArrayLiteral("QObject")) {
                 return {};
             }
-            if (QByteArray(source) == QByteArrayLiteral("Add key configuration")) {
+            if (QByteArray(source) == QByteArrayLiteral("Add shortcut")) {
                 return QStringLiteral("Translated add key");
             }
             if (QByteArray(source) ==
@@ -462,7 +464,8 @@ void displayRefreshUpdatesTheSettingsRowAndOpenEditor() {
     const auto scheme = styles::ThemeManager::instance().themeColorScheme();
     ShortcutKeyRowConfig config;
     config.title = QStringLiteral("Screenshot");
-    config.shortcuts = {binding(QStringLiteral("Ctrl+F1"))};
+    config.validationScope = ShortcutKeyRowConfig::ValidationScope::ScreenshotShortcut;
+    config.shortcuts = {binding(QStringLiteral("W"))};
     config.showRegistrationStatus = false;
 
     ShortcutKeyRow row(config, scheme.metricAlias,
@@ -473,27 +476,43 @@ void displayRefreshUpdatesTheSettingsRowAndOpenEditor() {
     auto* shortcutButton =
         row.findChild<adqt::widgets::AdButton*>(QStringLiteral("shortcutKeyButton"));
     require(shortcutButton != nullptr, "the settings shortcut button must exist");
-    shortcutButton->setText(QStringLiteral("stale shortcut legend"));
-    shortcut_domain::ShortcutDisplayService::instance().refresh();
-    require(shortcutButton->text() == displayText(QStringLiteral("Ctrl+F1")),
-            "a keyboard-layout refresh must update the settings row legend");
-
     shortcutButton->click();
     QApplication::processEvents();
-    auto* editorButton =
-        row.findChild<adqt::widgets::AdButton*>(QStringLiteral("shortcutConfigKeyButton"));
     auto* modal = row.findChild<adqt::widgets::AdModal*>();
-    require(editorButton != nullptr && modal != nullptr,
-            "the open shortcut editor must expose its recorded binding");
-    editorButton->setText(QStringLiteral("stale editor legend"));
-    shortcut_domain::ShortcutDisplayService::instance().refresh();
-    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-    editorButton =
-        row.findChild<adqt::widgets::AdButton*>(QStringLiteral("shortcutConfigKeyButton"));
-    require(editorButton != nullptr &&
-                editorButton->text() == displayText(QStringLiteral("Ctrl+F1")),
-            "a keyboard-layout refresh must rebuild legends in an open shortcut editor");
+    require(modal != nullptr, "the shortcut editor must open");
+    shortcut_domain::ShortcutDisplayServiceTestAccess::switchLayouts(
+        Qt::Key_W, QStringLiteral("Z"), [&](const QString& legend) {
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            auto* editorButton =
+                row.findChild<adqt::widgets::AdButton*>(QStringLiteral("shortcutConfigKeyButton"));
+            require(shortcutButton->text() == legend && editorButton &&
+                        editorButton->text() == legend,
+                    "the settings row and open editor must both follow the active layout");
+        });
     modal->reject();
+    QApplication::processEvents();
+}
+
+void unavailableShortcutsRemainVisibleInSettings() {
+    const auto scheme = styles::ThemeManager::instance().themeColorScheme();
+    ShortcutKeyRowConfig config;
+    config.validationScope = ShortcutKeyRowConfig::ValidationScope::ScreenshotShortcut;
+    config.shortcuts = {shortcut_domain::unavailableForeignShortcut()};
+    config.showRegistrationStatus = false;
+    ShortcutKeyRow row(config, scheme.metricAlias,
+                       styles::buildMainWindowComponentMetricToken(scheme));
+    row.show();
+    QApplication::processEvents();
+    auto* button = row.findChild<adqt::widgets::AdButton*>(QStringLiteral("shortcutKeyButton"));
+    require(button && button->text() == QStringLiteral("W (unavailable)"),
+            "settings distinguish an unavailable saved shortcut from an unassigned one");
+    button->click();
+    QApplication::processEvents();
+    auto* editor =
+        row.findChild<adqt::widgets::AdButton*>(QStringLiteral("shortcutConfigKeyButton"));
+    require(editor && editor->isEnabled() && editor->text() == button->text(),
+            "an unavailable binding remains identifiable and editable");
+    row.findChild<adqt::widgets::AdModal*>()->reject();
     QApplication::processEvents();
 }
 
@@ -1019,14 +1038,23 @@ void guideShortcutRecorderAcceptsStandaloneAlt() {
             "guide shortcut recorder must save standalone Alt");
 }
 
-void recorderCapturesMacPhysicalKeysAndRejectsPhysicalDuplicates() {
-#ifdef Q_OS_MACOS
+void recorderCapturesPhysicalKeysAndRejectsPhysicalDuplicates() {
+#ifdef Q_OS_WIN
+    constexpr auto platform = shortcut_domain::ShortcutPlatform::Windows;
+    constexpr quint32 c = 0x2e;
+    constexpr quint32 q = 0x10;
+#else
+    constexpr auto platform = shortcut_domain::ShortcutPlatform::MacOS;
+    constexpr quint32 c = 8;
+    constexpr quint32 q = 12;
+#endif
     const styles::ThemeColorScheme scheme = styles::ThemeManager::instance().themeColorScheme();
     ShortcutKeyRowConfig config;
     config.title = QStringLiteral("Screenshot");
     config.maxShortcutCount = 2;
+    config.validationScope = ShortcutKeyRowConfig::ValidationScope::ScreenshotShortcut;
     shortcut_domain::ShortcutBinding existing{QStringLiteral("Ctrl+C")};
-    existing.physicalKeys.insert(shortcut_domain::ShortcutPlatform::MacOS, 8);
+    existing.physicalKeys.insert(platform, c);
     auto reserved = existing;
     reserved.portableText = QStringLiteral("Ctrl+Q");
     require(snow_shot::storage::ScreenshotShortcutSettings::isReservedShortcut(reserved) &&
@@ -1034,9 +1062,12 @@ void recorderCapturesMacPhysicalKeysAndRejectsPhysicalDuplicates() {
                     QStringLiteral("copy_to_clipboard"), reserved),
             "physical C must remain reserved for copy regardless of its recorded legend");
     reserved.portableText = QStringLiteral("Ctrl+C");
-    reserved.physicalKeys[shortcut_domain::ShortcutPlatform::MacOS] = 12;
+    reserved.physicalKeys[platform] = q;
     require(!snow_shot::storage::ScreenshotShortcutSettings::isReservedShortcut(reserved),
             "a C legend at physical Q must not reserve the copy position");
+    require(!snow_shot::storage::ScreenshotShortcutSettings::isReservedShortcut(
+                shortcut_domain::ShortcutBinding{QStringLiteral("Num+.")}),
+            "the keypad decimal key must remain distinct from the reserved period key");
 
     config.shortcuts = {existing};
     int validations = 0;
@@ -1058,7 +1089,7 @@ void recorderCapturesMacPhysicalKeysAndRejectsPhysicalDuplicates() {
     add->click();
     QApplication::processEvents();
 
-    PhysicalKeyEvent duplicate(QEvent::KeyPress, Qt::Key_Q, Qt::ControlModifier, 8, 8, 0);
+    PhysicalKeyEvent duplicate(QEvent::KeyPress, Qt::Key_Q, Qt::ControlModifier, c, c, 0);
     QCoreApplication::sendEvent(content, &duplicate);
     QApplication::processEvents();
     const auto keyButtons =
@@ -1071,13 +1102,11 @@ void recorderCapturesMacPhysicalKeysAndRejectsPhysicalDuplicates() {
                     QStringLiteral("invalid"),
             "runtime-identical physical positions must be rejected before backend validation");
 
-    PhysicalKeyEvent replacement(QEvent::KeyPress, Qt::Key_Q, Qt::ControlModifier, 12, 12, 0);
+    PhysicalKeyEvent replacement(QEvent::KeyPress, Qt::Key_Q, Qt::ControlModifier, q, q, 0);
     QCoreApplication::sendEvent(content, &replacement);
     QApplication::processEvents();
-    require(validations == 1 &&
-                captured.physicalKeys.value(shortcut_domain::ShortcutPlatform::MacOS, 128) == 12,
-            "recording must replace the binding and attach the current macOS virtual key");
-#endif
+    require(validations == 1 && captured.physicalKeys.value(platform) == q,
+            "recording must replace the binding and attach the current physical key");
 }
 
 void globalRecorderRestoresRegistrationOnEveryExitPath() {
@@ -1365,6 +1394,21 @@ void printScreenRecordingPreservesEventOrderAndLifecycle() {
 }
 
 void applicationEnterRecorderUnifiesBothKeys() {
+#ifdef Q_OS_WIN
+    using Policy = shortcut_domain::ShortcutPolicy;
+    const auto all = QStringLiteral("Meta+Ctrl+Alt+Shift+");
+    require(
+        displayText(all + QStringLiteral("F8")) == QStringLiteral("Win+Ctrl+Alt+Shift+F8") &&
+            displayText(all + QStringLiteral("Return")) ==
+                QStringLiteral("Win+Ctrl+Alt+Shift+Enter") &&
+            shortcut_domain::formatShortcutDisplayText({all + QStringLiteral("Num+Enter")},
+                                                       Policy::Application) ==
+                QStringLiteral("Win+Ctrl+Alt+Shift+Enter") &&
+            displayText(QStringLiteral("Num+Enter")) == QStringLiteral("Num+Enter") &&
+            displayText(QStringLiteral("Meta++")) == QStringLiteral("Win++") &&
+            displayText(QStringLiteral("Num++")) == QStringLiteral("Num++"),
+        "Windows shortcut legends keep the main key, native keypad and platform modifier order");
+#endif
     using Scope = ShortcutKeyRowConfig::ValidationScope;
     for (const auto scope : {Scope::ScreenshotShortcut, Scope::DrawingShortcut,
                              Scope::PinnedWindowShortcut, Scope::RecordingShortcut}) {
@@ -1561,6 +1605,13 @@ void contextMenuRecorderAcceptsOnlyOneLogicalCharacter() {
     };
     open();
     auto* modal = row.findChild<adqt::widgets::AdModal*>();
+    auto* prompt =
+        row.findChild<adqt::widgets::AdButton*>(QStringLiteral("shortcutConfigKeyButton"));
+    require(modal &&
+                modal->windowTitle() ==
+                    QStringLiteral("Set access key for \"Edit with Snow Shot\"") &&
+                prompt && prompt->text() == QStringLiteral("Press a letter or digit"),
+            "menu access keys have a distinct title and input prompt");
     const std::array invalidKeys{
         QKeyCombination(Qt::ControlModifier, Qt::Key_E),
         QKeyCombination(Qt::ShiftModifier, Qt::Key_E),
@@ -1931,7 +1982,8 @@ void cancellingDuplicateScreenshotShortcutReleasesKeyboard() {
     int activations = 0;
     for (const Qt::Key key : {Qt::Key_F3, Qt::Key_A, Qt::Key_Escape}) {
         shortcuts::WindowShortcutManager::Binding binding;
-        binding.keyCombinations = {QKeyCombination(Qt::NoModifier, key)};
+        binding.shortcuts = {
+            snow_shot::shortcuts::resolveShortcut(QKeyCombination(Qt::NoModifier, key))};
         binding.activate = [&activations](const auto&) {
             ++activations;
             return true;
@@ -2006,6 +2058,10 @@ void drawingRecorderUsesLocalValidationLanguage() {
 
     auto* configContent = row.findChild<QWidget*>(QStringLiteral("shortcutConfigContent"));
     require(configContent != nullptr, "drawing shortcut recorder should be created");
+    auto* prompt =
+        row.findChild<adqt::widgets::AdButton*>(QStringLiteral("shortcutConfigKeyButton"));
+    require(prompt && prompt->text() == QStringLiteral("Press a shortcut"),
+            "the normal recorder accepts complete shortcuts");
     PhysicalKeyEvent duplicateEvent(QEvent::KeyPress, Qt::Key_S, Qt::NoModifier);
     QCoreApplication::sendEvent(configContent, &duplicateEvent);
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
@@ -2020,8 +2076,7 @@ void drawingRecorderUsesLocalValidationLanguage() {
             keyButton->property("shortcutValidationState").toString() ==
                 QStringLiteral("invalid") &&
             validationInfo->accessibleName() == QStringLiteral("Invalid annotation shortcut") &&
-            validationInfo->tooltipText().contains(
-                QStringLiteral("already assigned to another annotation tool")) &&
+            validationInfo->tooltipText().contains(QStringLiteral("S is already assigned")) &&
             !validationInfo->tooltipText().contains(QStringLiteral("Windows global shortcut")) &&
             keyButton->accessibleDescription() == validationInfo->tooltipText(),
         "drawing shortcut conflicts must use local validation and accessibility wording");
@@ -2034,7 +2089,8 @@ void shortcutConflictCanBeClearedWithoutAcceptingDraft() {
     using shortcuts::ShortcutConflictOwner;
     const ShortcutConflictOwner owner{QStringLiteral("drawing_shortcuts/line")};
     ShortcutConflictOwner currentOwner = owner;
-    const auto occupied = binding(QStringLiteral("S"));
+    const auto occupied = shortcut_domain::recordApplicationShortcut(
+        PhysicalKeyEvent(QEvent::KeyPress, Qt::Key_S, Qt::NoModifier));
     QString validated;
     bool rejectWrite = false;
     int clearAttempts = 0;
@@ -2078,13 +2134,13 @@ void shortcutConflictCanBeClearedWithoutAcceptingDraft() {
     content->window()->activateWindow();
     content->setFocus();
     PrintScreenRecordingSession::flush();
-    QKeyEvent press(QEvent::KeyPress, Qt::Key_S, Qt::NoModifier);
+    PhysicalKeyEvent press(QEvent::KeyPress, Qt::Key_S, Qt::NoModifier);
     QApplication::sendEvent(content, &press);
     auto* feedback =
         modal->contentWidget()->findChild<QLabel*>(QStringLiteral("ad-form-item-explain"));
     require(feedback &&
-                feedback->text().contains(QStringLiteral("assigned to Line &lt;tool&gt;")) &&
-                feedback->text().endsWith(QStringLiteral("Unregister</a>")) &&
+                feedback->text().startsWith(QStringLiteral("S is assigned to Line &lt;tool&gt;")) &&
+                feedback->text().endsWith(QStringLiteral("Unbind</a>")) &&
                 !modal->acceptButton()->isEnabled() && QWidget::keyboardGrabber() != content,
             "a named conflict uses accessible link feedback while keeping the recording invalid");
 
@@ -2092,7 +2148,7 @@ void shortcutConflictCanBeClearedWithoutAcceptingDraft() {
          {std::tuple{Qt::Key_Tab, Qt::NoModifier, "Tab"},
           std::tuple{Qt::Key_Tab, Qt::ShiftModifier, "Shift+Tab"},
           std::tuple{Qt::Key_Shift, Qt::ShiftModifier, "Shift"}}) {
-        QKeyEvent replacement(QEvent::KeyPress, key, modifiers);
+        PhysicalKeyEvent replacement(QEvent::KeyPress, key, modifiers);
         QApplication::sendEvent(content, &replacement);
         require(validated == QString::fromLatin1(expected) && content->hasFocus() &&
                     modal->acceptButton()->isEnabled(),
@@ -2107,21 +2163,24 @@ void shortcutConflictCanBeClearedWithoutAcceptingDraft() {
     constexpr auto controlKey = Qt::Key_Control;
     constexpr auto controlModifier = Qt::ControlModifier;
 #endif
-    QKeyEvent controlPress(QEvent::KeyPress, controlKey, controlModifier);
-    QKeyEvent controlRelease(QEvent::KeyRelease, controlKey, Qt::NoModifier);
+    PhysicalKeyEvent controlPress(QEvent::KeyPress, controlKey, controlModifier);
+    PhysicalKeyEvent controlRelease(QEvent::KeyRelease, controlKey, Qt::NoModifier);
     QApplication::sendEvent(content, &controlPress);
     require(content->hasFocus(), "starting a Control chord must leave input with the recorder");
-    QKeyEvent chord(QEvent::KeyPress, Qt::Key_F8, controlModifier);
+    PhysicalKeyEvent chord(QEvent::KeyPress, Qt::Key_F8, controlModifier);
     QApplication::sendEvent(content, &chord);
     QApplication::sendEvent(content, &controlRelease);
     require(content->hasFocus() && modal->acceptButton()->isEnabled(),
             "a Control chord must record without moving focus to the action");
     QApplication::sendEvent(content, &press);
+    const QString conflictText = feedback->text();
     QApplication::sendEvent(content, &controlPress);
     QApplication::sendEvent(content, &controlRelease);
-    require(feedback->hasFocus() && clearAttempts == 0,
-            "tapping Control must focus the Unregister link without activating it");
+    require(content->hasFocus() && feedback->text() == conflictText &&
+                !modal->acceptButton()->isEnabled() && clearAttempts == 0,
+            "tapping Control must leave focus and the conflict with the recorder");
 
+    feedback->setFocus();
     QKeyEvent unregister(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
     currentOwner = QStringLiteral("drawing_shortcuts/arrow");
     QApplication::sendEvent(feedback, &unregister);
@@ -2133,7 +2192,7 @@ void shortcutConflictCanBeClearedWithoutAcceptingDraft() {
     rejectWrite = true;
     QApplication::sendEvent(feedback, &unregister);
     require(clearAttempts == 1 && !modal->acceptButton()->isEnabled() &&
-                feedback->text().contains(QStringLiteral("could not be cleared")),
+                feedback->text().contains(QStringLiteral("Could not remove this binding")),
             "a failed write retains the conflict and explains the failure");
     rejectWrite = false;
     QApplication::sendEvent(feedback, &unregister);
@@ -2180,7 +2239,7 @@ void savedGlobalConflictExposesActionInStatusPopup() {
     auto* trigger =
         row.findChild<InfoTooltipIcon*>(QStringLiteral("shortcutRegistrationStatusTooltipTrigger"));
     require(trigger &&
-                trigger->tooltipText().contains(QStringLiteral("Assigned to Copy to clipboard")),
+                trigger->tooltipText().contains(QStringLiteral("is assigned to Copy to clipboard")),
             "the status tooltip names the occupying action");
     QKeyEvent open(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
     QApplication::sendEvent(trigger, &open);
@@ -2189,7 +2248,7 @@ void savedGlobalConflictExposesActionInStatusPopup() {
             "the registration status icon opens its interactive popup");
     auto* message = popover->contentWidget()->findChild<QLabel*>(
         QStringLiteral("shortcutRegistrationConflictMessage"));
-    require(message && message->text().contains(QStringLiteral("Unregister</a>")) &&
+    require(message && message->text().contains(QStringLiteral("Unbind</a>")) &&
                 QMetaObject::invokeMethod(message, "linkActivated",
                                           Q_ARG(QString, QStringLiteral("0"))) &&
                 cleared && !row.findChild<adqt::widgets::AdModal*>(),
@@ -2215,6 +2274,8 @@ void compactTitleAndKeyButtonStylesMatchReference() {
     auto* titleLabel = row.findChild<QLabel*>(QStringLiteral("shortcutTitleLabel"));
     auto* shortcutButton =
         row.findChild<adqt::widgets::AdButton*>(QStringLiteral("shortcutKeyButton"));
+    const auto expectedShortcut = shortcut_domain::formatShortcutDisplayText(
+        config.shortcuts.front(), shortcut_domain::ShortcutPolicy::Application);
     require(titleLabel != nullptr && titleLabel->text() == QStringLiteral("Shape tool:") &&
                 titleLabel->font().pixelSize() == scheme.metricAlias.fontSize &&
                 titleLabel->font().weight() == QFont::Normal && shortcutButton != nullptr &&
@@ -2225,7 +2286,7 @@ void compactTitleAndKeyButtonStylesMatchReference() {
                 shortcutButton->buttonStyle() == adqt::widgets::AdButton::ButtonStyle::Outline &&
                 shortcutButton->accentRole() == adqt::widgets::AdButton::AccentRole::Neutral &&
                 shortcutButton->height() == scheme.metricAlias.controlHeight &&
-                shortcutButton->text() == displayText(QStringLiteral("Ctrl+Shift+S")),
+                shortcutButton->text() == expectedShortcut,
             "compact shortcut titles and key buttons must match the reference presentation");
 
     const QString originalText = shortcutButton->text();
@@ -2312,8 +2373,9 @@ void adjustableDelayUsesWheelAndClampsRange() {
                 delayUnderline != nullptr && row.delaySeconds() == 3 && titleShowsDefaultDelay &&
                 row.toolTip() == QStringLiteral("Delay: 3 seconds") &&
                 row.cursor().shape() == Qt::PointingHandCursor &&
-                delayTitleLabel->cursor().shape() == Qt::SplitVCursor &&
-                shortcutButton->cursor().shape() != Qt::SplitVCursor &&
+                delayTitleLabel->cursor() ==
+                    snow_shot::presentation::wheelAdjustmentCursor(row.devicePixelRatioF()) &&
+                shortcutButton->cursor() != delayTitleLabel->cursor() &&
                 !delayUnderline->isVisible(),
             "only the delay title must advertise vertical scrolling before hover");
 
@@ -2341,6 +2403,15 @@ void adjustableDelayUsesWheelAndClampsRange() {
                 changeSignals == 0,
             "scrolling over the shortcut button must not change the configured delay");
 
+    const auto wheelCursor = delayTitleLabel->cursor();
+    row.setEnabled(false);
+    sendWheel(delayTitleLabel, 120);
+    require(delayTitleLabel->cursor() != wheelCursor && row.delaySeconds() == 3 &&
+                persistedDelay == 3 && setterCalls == 0 && changeSignals == 0,
+            "a disabled delay title must neither advertise nor process wheel adjustments");
+    row.setEnabled(true);
+    require(delayTitleLabel->cursor() == wheelCursor,
+            "enabling the row must restore the delay title's wheel cursor");
     require(sendWheel(delayTitleLabel, 120), "the delay title must consume handled wheel events");
     require(row.delaySeconds() == 4 && persistedDelay == 4 && setterCalls == 1 &&
                 changeSignals == 1,
@@ -2424,12 +2495,13 @@ int main(int argc, char** argv) {
     keyDisplayUsesCanonicalLabels();
     sharedShortcutFieldTracksDraftAndCommitsOnAcceptance();
     displayRefreshUpdatesTheSettingsRowAndOpenEditor();
+    unavailableShortcutsRemainVisibleInSettings();
     actionRowBordersRetainEqualThicknessAtFractionalScale();
     statusPresentationUsesSemanticTokens();
     disabledStatusPreservesKeysAndRetranslates();
     recorderAcceptsOnlyBackendSupportedShortcuts();
     guideShortcutRecorderAcceptsStandaloneAlt();
-    recorderCapturesMacPhysicalKeysAndRejectsPhysicalDuplicates();
+    recorderCapturesPhysicalKeysAndRejectsPhysicalDuplicates();
     globalRecorderRestoresRegistrationOnEveryExitPath();
     globalRecorderSuspensionSurvivesTransientModalHide();
     printScreenReleaseFollowsPlatformPolicy();

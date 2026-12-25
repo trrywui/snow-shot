@@ -2,6 +2,7 @@
 #define SNOW_SHOT_PRESENTATION_SCREENSHOTRECOGNITIONWINDOW_H
 
 #include "snow_shot/presentation/screenshotrecognitioncopy.h"
+#include "snow_shot/presentation/screenshottranslationdocument.h"
 #include "snow_shot/presentation/screenshotclipboardservice.h"
 #include "snow_shot/presentation/screenshotselectiongeometry.h"
 #include "snow_shot/presentation/screenshotocrtextlayer.h"
@@ -42,7 +43,7 @@ class QTextBrowser;
 class QTextEdit;
 class QTimer;
 class ScreenshotTableDocument;
-class ScreenshotLatexRenderer;
+class RecognitionCompanionController;
 class QUrl;
 class ScreenshotFormattedTextLayer;
 class ScreenshotImageConversionView;
@@ -164,11 +165,15 @@ class ScreenshotRecognitionWindow final : public QWidget {
                            std::function<void()>)>
             copy{};
         std::function<void()> cancelCopy{};
+        ScreenshotOcrTextLayer::TextColorChanged textColorChanged{};
     };
     [[nodiscard]] AttachmentToken attachSession(QObject* owner, SessionCallbacks callbacks);
     [[nodiscard]] bool ownsAttachment(const QObject* owner, AttachmentToken token) const;
     void detachSession(const QObject* owner, AttachmentToken token);
+    [[nodiscard]] QColor ocrTextColor() const;
+    [[nodiscard]] ScreenshotRecognitionImageSnapshot ocrImageSnapshot() const;
     [[nodiscard]] QImage translationDocumentImage() const;
+    [[nodiscard]] ScreenshotTranslationDocumentStyle translationDocumentStyle() const;
     void setTextHighlighting(bool enabled, const QColor& maskColor);
     void setOcrPresentation(
         std::shared_ptr<ScreenshotOcrPresentation> presentation,
@@ -183,14 +188,13 @@ class ScreenshotRecognitionWindow final : public QWidget {
     void setTextSelectionFocusPreserver(std::function<bool(QWidget*)> predicate);
     // Only the active result page contributes a selection; no selection returns null.
     [[nodiscard]] std::unique_ptr<QMimeData> textSelectionClipboardMimeData() const;
-    void updateOcrText(int lineIndex, const QString& text, bool streaming = false);
-    void updateOcrTexts(const QVector<ScreenshotOcrTextUpdate>& updates);
-    void updateOcrColors();
+    void updateOcrText(int lineIndex, const QString& text);
+    void refreshOcrLines(const QVector<int>& indices);
+    void updateOcrColors(const QVector<int>& lineIndices);
     void clearOcrPresentation();
     [[nodiscard]] std::optional<ScreenshotRecognitionImageSnapshot>
     imageSnapshot(QImage image, const QRectF& canvasRect, QImage filteredImage,
-                  const QRectF& filteredCanvasRect, const ScreenshotResultStyle& style,
-                  bool includeHiddenContent = false) const;
+                  const QRectF& filteredCanvasRect, bool includeHiddenContent = false) const;
     // The backdrop must not contain textAnnotations: canvas-text pages compose them once
     // after recognition content and before output opacity. Other result pages ignore them.
     [[nodiscard]] QImage
@@ -247,7 +251,12 @@ class ScreenshotRecognitionWindow final : public QWidget {
     [[nodiscard]] std::unique_ptr<QMimeData> previewClipboardMimeData() const;
     [[nodiscard]] std::unique_ptr<QMimeData> tableSelectionClipboardMimeData() const;
     [[nodiscard]] bool isOcrBackgroundAt(const QPointF& localPosition) const;
+    enum class TextHit { None, Background, Text };
+    [[nodiscard]] TextHit textHitAt(const QPointF& localPosition) const;
+    [[nodiscard]] bool ocrTextVisible() const;
+    void setBoxSelectionAllowed(bool allowed);
     [[nodiscard]] bool boxSelectionEnabled() const;
+    [[nodiscard]] bool hasBoxSelectableText(bool translatedOnly) const;
     [[nodiscard]] bool lineBoxSelectionActive() const;
     void cancelLineBoxSelection();
 
@@ -273,13 +282,13 @@ class ScreenshotRecognitionWindow final : public QWidget {
 
   private:
     friend struct ScreenshotRecognitionWindowTestAccess;
+    friend class RecognitionCompanionController;
     void populateOcrContextMenu(adqt::widgets::AdContextMenu& menu);
     void populateTextEditorContextMenu(adqt::widgets::AdContextMenu& menu);
     [[nodiscard]] bool requestCopy(ScreenshotRecognitionCopy intent);
     ScreenshotClipboardCommitHandle m_previewCommit;
     [[nodiscard]] bool commandAttachmentMatches(const QObject* owner, AttachmentToken token) const;
     [[nodiscard]] bool translationCopyActive() const;
-    [[nodiscard]] ScreenshotRecognitionImageSnapshot ocrImageSnapshot() const;
     void showTextEditorWithOwner(QTextDocument* document,
                                  std::shared_ptr<QTextDocument> documentOwner, bool readOnly,
                                  bool streaming, bool preserveLatexPreview = false);
@@ -293,16 +302,10 @@ class ScreenshotRecognitionWindow final : public QWidget {
     void notifyTextSelectionChanged();
     void cancelPointerTextSelection();
     void updateTextEditorSpinGeometry();
-    void updateOriginalImagePreview();
-    void destroyOriginalImagePreview();
-    void observeOriginalImagePreviewHost();
     [[nodiscard]] bool companionPreviewEnabled() const;
 #if SNOW_SHOT_ENABLE_LATEX_RECOGNITION
-    void prepareLatexPreview(ScreenshotOriginalImagePreviewState& state);
-    void scheduleLatexPreview();
     [[nodiscard]] QString currentLatexSource() const;
     [[nodiscard]] QString currentLatexSource(int selectionStart, int selectionEnd) const;
-    [[nodiscard]] QString latexPreviewStatus() const;
 #endif
     void installSelectionResizeEventFilters(QWidget* widget);
 
@@ -319,55 +322,16 @@ class ScreenshotRecognitionWindow final : public QWidget {
     cursorForSelectionResize(ScreenshotSelectionDragMode dragMode);
 
     ScreenshotRecognitionWindowActions m_actions;
-    QPointer<ScreenshotOriginalImagePreviewWindow> m_originalImagePreview;
-    QPointer<QWidget> m_originalImagePreviewHost;
-    QPointer<QWidget> m_originalImagePreviewTransientOwner;
+    std::unique_ptr<RecognitionCompanionController> m_companion;
 #ifdef Q_OS_WIN
     QPointer<QWidget> m_screenshotToolbar;
 #endif
-    QPointer<QWindow> m_originalImagePreviewHostHandle;
-    QVector<QMetaObject::Connection> m_originalImagePreviewConnections;
-    std::function<std::optional<ScreenshotOriginalImagePreviewState>()>
-        m_originalImagePreviewProvider;
-    std::function<QWidget*()> m_originalImagePreviewAboveSiblingProvider;
-    QImage m_originalImagePreviewSource;
-    QRectF m_originalImagePreviewCanvasRect;
-    bool m_originalImagePreviewEnabled = false;
-    bool m_originalImagePreviewPreferLeft = false;
-    bool m_originalImagePreviewSuppressed = false;
-    bool m_originalImagePreviewRefreshPending = false;
-    bool m_originalImagePreviewStaysOnTop = true;
 #if SNOW_SHOT_ENABLE_LATEX_RECOGNITION
-    struct LatexRenderKey {
-        QString source;
-        QSize size;
-        qreal dpr = 0;
-        QColor foreground;
-
-        [[nodiscard]] bool operator==(const LatexRenderKey& other) const {
-            return source == other.source && size == other.size && qFuzzyCompare(dpr, other.dpr) &&
-                   foreground == other.foreground;
-        }
-    };
     bool m_latexPreviewEnabled = false;
     bool m_latexStreaming = false;
     QPointer<QTextDocument> m_latexDocument;
     std::function<QString()> m_latexSource;
     QMetaObject::Connection m_latexDocumentConnection;
-    ScreenshotLatexRenderer* m_latexRenderer = nullptr;
-    QTimer* m_latexPreviewTimer = nullptr;
-    QImage m_latexPreviewImage;
-    LatexRenderKey m_latexValidKey;
-    LatexRenderKey m_latexPendingKey;
-    LatexRenderKey m_latexFallbackAttemptKey;
-    QString m_latexRequestedSource;
-    QSize m_latexRequestedSize;
-    QColor m_latexRequestedForeground;
-    qreal m_latexRequestedDpr = 0;
-    quint64 m_latexRequestToken = 0;
-    int m_latexPreviewError = 0;
-    bool m_latexRenderPending = false;
-    bool m_latexFallbackPending = false;
 #endif
     std::unique_ptr<snow_shot::presentation::WindowShortcutManager> m_ownedShortcutManager;
     snow_shot::presentation::WindowShortcutManager* m_shortcutManager = nullptr;
@@ -418,6 +382,7 @@ class ScreenshotRecognitionWindow final : public QWidget {
     std::function<bool(QObject*, QEvent*)> m_embeddedPointerEventHandler;
     bool m_selectionResizeActive = false;
     bool m_selectionOnly = false;
+    bool m_boxSelectionAllowed = true;
     bool m_textSelectionPointerActive = false;
     std::function<bool(QWidget*)> m_textSelectionFocusPreserver;
     mutable ScreenshotTextSelectionSnapshot m_cachedTextSelectionSnapshot;

@@ -2,18 +2,21 @@
 #define SNOW_SHOT_PRESENTATION_SCREENSHOTOVERLAYCOORDINATOR_H
 
 #include "snow_shot/presentation/screenshotselectiondisplayunit.h"
+#include "snow_shot/presentation/screenshotcursorpatch.h"
+#include "snow_shot/presentation/screenshotscrollingtypes.h"
 #include "snow_shot/presentation/screenshottypes.h"
 #include "snow_shot/presentation/screenshotselectiongeometry.h"
 #include "snow_shot/presentation/screenshotselectorworkflowports.h"
 #include "snow_shot/presentation/screenshotoverlaycanvaspresenter.h"
 #include "snow_shot/presentation/screenshotoverlaypool.h"
 #include "snow_shot/presentation/screenshotoverlayuihost.h"
-#include "snow_draw_engine_qt/snow_canvas_types.h"
+#include "snow_draw_qt/snow_canvas_types.h"
 
 #include <QColor>
 #include <QImage>
 #include <QPoint>
 #include <QPointF>
+#include <QPointer>
 #include <QRect>
 #include <QRectF>
 #include <QVector>
@@ -21,6 +24,7 @@
 #include <cstdint>
 #include <optional>
 
+class CanvasStatusReadout;
 class ScreenshotColorPickerWindow;
 class ScreenshotDisplaySession;
 class ScreenshotOverlayEventSink;
@@ -45,10 +49,8 @@ class ScreenshotOverlayCoordinator final : public ScreenshotOverlayExclusionPort
                                 ScreenshotSelectionToolbarCommandSink& selectionToolbarCommands);
 
     void prewarmDisplayPool(ScreenshotDisplaySession& displaySession, int displayCount);
-    void clearOverlayCanvases(const ScreenshotDisplaySession& displaySession) const;
-    void clearDisplays(ScreenshotDisplaySession& displaySession);
+    void releaseCaptureResources(ScreenshotDisplaySession& displaySession);
     void destroyDisplayPool(ScreenshotDisplaySession& displaySession);
-    void resetForNewCapture(ScreenshotDisplaySession& displaySession);
     void prepareDisplayModels(ScreenshotDisplaySession& displaySession);
     void prepareOverlayBackingStores(const ScreenshotDisplaySession& displaySession);
     void applyDisplayModels(ScreenshotDisplaySession& displaySession);
@@ -60,15 +62,17 @@ class ScreenshotOverlayCoordinator final : public ScreenshotOverlayExclusionPort
     void showOverlayWindows(const ScreenshotDisplaySession& displaySession,
                             ScreenshotOverlayShowMode mode);
     void hideOverlayWindowsImmediately(const ScreenshotDisplaySession& displaySession);
-    void hideOverlayWindows(const ScreenshotDisplaySession& displaySession);
     void updateOverlayState(const ScreenshotDisplaySession& displaySession,
                             const ScreenshotSelectionVisualState& selectionState,
                             bool intelligentSelecting, bool manualSelecting, bool dragging,
                             bool updateCursors = true);
-    void setScrollingCaptureMode(const ScreenshotDisplaySession& displaySession, bool enabled);
+    void setScrollingCaptureMode(const ScreenshotDisplaySession& displaySession,
+                                 std::optional<QRect> viewport);
+    void setScrollingSelectionMoveHint(const ScreenshotDisplaySession& displaySession,
+                                       const QRectF& canvasSelection);
     void setScrollingResultPreview(const ScreenshotDisplaySession& displaySession,
                                    const QImage& image, const QRectF& canvasRect,
-                                   std::optional<Qt::Orientation> cropGuide = std::nullopt);
+                                   const ScreenshotScrollingCropGuides& cropGuides = {});
     void clearScrollingResultPreview(const ScreenshotDisplaySession& displaySession);
     void updateOverlayCursors(const ScreenshotDisplaySession& displaySession, bool selecting,
                               bool dragging) const;
@@ -96,7 +100,8 @@ class ScreenshotOverlayCoordinator final : public ScreenshotOverlayExclusionPort
     void setCanvasTool(const ScreenshotDisplaySession& displaySession, SnowCanvasTool tool);
     void refreshCanvasCreationStyles(const ScreenshotDisplaySession& displaySession,
                                      const SnowCanvasStyleDefaults& defaults) const;
-    [[nodiscard]] bool resetEditingState(const ScreenshotDisplaySession& displaySession) const;
+    [[nodiscard]] bool resetEditingState(const ScreenshotDisplaySession& displaySession,
+                                         bool preserveTool = false) const;
     [[nodiscard]] bool tryCurrentRectangleStyle(const ScreenshotDisplaySession& displaySession,
                                                 SnowCanvasShapeStyle* outStyle) const;
     SnowCanvasShapeStyle
@@ -144,13 +149,12 @@ class ScreenshotOverlayCoordinator final : public ScreenshotOverlayExclusionPort
     void releaseColorPicker();
     ScreenshotColorPickerWindow* colorPicker() const;
     void sampleColorPicker(const QImage& image, const QRect& physicalRect,
-                           const QPoint& physicalPoint, const QImage& cursorPatch = {},
-                           const QRect& cursorPixelRect = {});
+                           const QPoint& physicalPoint, const ScreenshotCursorPatch& cursor = {});
     void updateColorPicker(ScreenshotOverlayWindow* overlay, const QImage& image,
                            const QRect& physicalRect, const QPoint& physicalPoint,
                            const QPointF& localPosition,
                            const ScreenshotCoordinateDisplayValues& displayValues,
-                           const QImage& cursorPatch = {}, const QRect& cursorPixelRect = {});
+                           const ScreenshotCursorPatch& cursor = {});
     void hideColorPicker();
     void setColorPickerCenterGuideLineColor(const QColor& color, bool adaptive = true);
     void updateShortcutHints(ScreenshotOverlayWindow* overlay,
@@ -185,13 +189,12 @@ class ScreenshotOverlayCoordinator final : public ScreenshotOverlayExclusionPort
   private:
     void clearOverlayCanvas(ScreenshotOverlayWindow* overlay) const;
     void detachOverlayTransientUi(ScreenshotOverlayWindow* overlay);
-    void flushDeferredOverlayMaintenance(const ScreenshotDisplaySession& displaySession);
 
     ScreenshotOverlayUiHost m_uiHost;
+    QPointer<CanvasStatusReadout> m_scrollingMoveHint;
     QPoint m_colorPickerInitialCursorGlobalPosition;
     ScreenshotOverlayPool m_overlayPool;
     ScreenshotOverlayCanvasPresenter m_canvasPresenter;
-    bool m_overlayMaintenancePending = false;
     quint64 m_presentationRevision = 0;
 };
 

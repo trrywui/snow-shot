@@ -9,7 +9,7 @@
 #include "snow_shot/presentation/screenshotgeometry.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/settingsadapters.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 #include "../src/presentation/recording/recordingcountdownoverlay.h"
 #include "../src/presentation/recording/recordingregiondraghandle.h"
 #include "../src/presentation/recording/recordingregioninputrouter.h"
@@ -48,7 +48,7 @@
 #include "safe_area_test_support.h"
 #include <stdexcept>
 #endif
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
 
 #include <cstdlib>
 #include <atomic>
@@ -160,19 +160,19 @@ struct RegionMouseInput {
         QTimer::singleShot(0, QAbstractEventDispatcher::instance(), [callback] {
             require(callback(-1, WM_MOUSEMOVE, 0) == 17,
                     "unhandled mouse input must retain the next hook's result");
+            if (instance->sendButton) {
+                MSLLHOOKSTRUCT button{};
+                button.pt = {100, 120};
+                require(callback(HC_ACTION, WM_LBUTTONDOWN, reinterpret_cast<LPARAM>(&button)) ==
+                            17,
+                        "the region observer must forward button events");
+            }
             for (const POINT point :
                  {POINT{20, 30}, POINT{-40, -50}, POINT{-2147483647, 2147483647}}) {
                 MSLLHOOKSTRUCT input{};
                 input.pt = point;
                 require(callback(HC_ACTION, WM_MOUSEMOVE, reinterpret_cast<LPARAM>(&input)) == 17,
                         "observing movement must never consume system input");
-            }
-            if (instance->sendButton) {
-                MSLLHOOKSTRUCT button{};
-                button.pt = {100, 120};
-                require(callback(HC_ACTION, WM_LBUTTONDOWN, reinterpret_cast<LPARAM>(&button)) ==
-                            17,
-                        "the movement observer must forward button events");
             }
             instance->observed.release();
         });
@@ -244,7 +244,7 @@ void regionObservationNeverWaitsForTheGui() {
                         "coalesced routing must retain the newest signed desktop coordinates");
                 ++deliveries;
             },
-            input.api(), RecordingRegionInputRouter::Events::Movement);
+            input.api());
         // Deliberately do not pump the GUI: this represents lazy settings creation
         // or any other synchronous UI work while the recording region is editable.
         require(input.observed.tryAcquire(1, 1000),
@@ -376,13 +376,15 @@ bool imageHasVisiblePixel(const QImage& image) {
     return false;
 }
 
-QImage renderWidget(QWidget& widget, qreal scale = 1.0) {
+QImage renderWidget(QWidget& widget, qreal scale = 1.0,
+                    QWidget::RenderFlags flags = QWidget::DrawWindowBackground |
+                                                 QWidget::DrawChildren) {
     QImage image(QSize(qCeil(widget.width() * scale), qCeil(widget.height() * scale)),
                  QImage::Format_RGBA8888);
     image.setDevicePixelRatio(scale);
     image.fill(Qt::transparent);
     QPainter painter(&image);
-    widget.render(&painter);
+    widget.render(&painter, QPoint(), QRegion(), flags);
     return image;
 }
 
@@ -443,7 +445,8 @@ void recordingBorderInput(bool native) {
         };
         std::unique_ptr<MacMouseDrag> drag;
         if (native) {
-            // WindowServer commits the preceding frame change asynchronously.
+            // Interior pixels pass through until the pointer enters the resize band.
+            macPostMove(start);
             QElapsedTimer timer;
             timer.start();
             while (!macWindowReceivesPoint(&area, start) && timer.elapsed() < 1000) {
@@ -632,26 +635,39 @@ void geometryAndTransparentCanvasFollowThePhysicalSelection() {
     ScreenRecordingAreaWindow area;
     const QRect physical = testRecordingRegion();
     area.setRecordingRegion(physical);
+#ifdef Q_OS_MACOS
+    // Cocoa can create the surface before the recording controls are shown.
+    static_cast<void>(area.winId());
+    area.windowHandle()->setGeometry(QRect(0, 0, 260, 180));
+#endif
     area.show();
     QCoreApplication::processEvents();
 
 #ifdef Q_OS_MACOS
-    const auto expected =
-        snow_shot::presentation::recording::screenRecordingAreaFrameGeometry(QRectF(physical), 1.0);
+    require(area.recordingRegion() == physical,
+            "showing the native surface must preserve the requested desktop rectangle");
+    const auto expected = snow_shot::presentation::recording::screenRecordingAreaWindowGeometry(
+        QRectF(physical), 1.0);
 #else
     QScreen* screen = ScreenshotGeometryMapper::screenForPhysicalRect(physical);
     const QRectF logical = ScreenshotGeometryMapper::logicalRectFForPhysicalRect(physical, screen);
-    const auto expected = snow_shot::presentation::recording::screenRecordingAreaFrameGeometry(
+    const auto expected = snow_shot::presentation::recording::screenRecordingAreaWindowGeometry(
         logical, screen != nullptr ? screen->devicePixelRatio() : 1.0);
 #endif
     require(area.geometry() == expected.windowGeometry &&
                 area.canvasGeometry() == expected.selectionRect.toAlignedRect(),
             "recording canvas should exactly cover the logical capture selection");
     require(area.canvas() != nullptr && !area.canvas()->clearBackgroundEnabled() &&
-                !area.canvas()->wheelZoomEnabled() && area.canvas()->canvasContentVisible(),
-            "recording canvas should render transparently without viewport wheel transforms");
+                area.canvas()->canvasContentVisible(),
+            "recording canvas should render transparently");
     require(!imageHasVisiblePixel(renderWidget(*area.canvas())),
             "an empty recording canvas should remain fully transparent");
+    const auto camera = area.canvas()->canvasToViewTransform();
+    QWheelEvent wheel(QPointF(20, 20), QPointF(20, 20), QPoint(), QPoint(0, 120), Qt::NoButton,
+                      Qt::NoModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(area.canvas(), &wheel);
+    require(area.canvas()->canvasToViewTransform() == camera,
+            "wheel input must leave the recording canvas aligned with the capture area");
 }
 
 #ifdef Q_OS_WIN
@@ -876,9 +892,12 @@ void annotationsPersistAcrossStatesAndClearOnlyForANewRegion() {
 
 class FollowWindowEvents final : public QObject {
   public:
+    int moves = 0;
     int resizes = 0;
     QRegion painted;
     bool eventFilter(QObject*, QEvent* event) override {
+        if (event->type() == QEvent::Move)
+            ++moves;
         if (event->type() == QEvent::Resize)
             ++resizes;
         if (event->type() == QEvent::Paint)
@@ -886,6 +905,47 @@ class FollowWindowEvents final : public QObject {
         return false;
     }
 };
+
+void followModeKeepsTheSameWindowAndPaintedBorder() {
+    ScreenRecordingAreaWindow area;
+    const QRect initial = testRecordingRegion();
+    const QRect selected(initial.topLeft() + QPoint(1, 3), QSize(321, 241));
+    area.setRecordingRegion(selected);
+    area.setInputMode(ScreenRecordingAreaWindow::InputMode::RegionEditing);
+    area.show();
+    QCoreApplication::processEvents();
+    const QRect geometry = area.geometry();
+    const QRect canvas = area.canvasGeometry();
+    const qreal scale = area.devicePixelRatioF();
+    const QImage initialImage = renderWidget(area, scale, QWidget::DrawWindowBackground);
+    FollowWindowEvents events;
+    area.installEventFilter(&events);
+    const auto verify = [&] {
+        require(area.geometry() == geometry && events.moves == 0 && events.resizes == 0 &&
+                    area.devicePixelRatioF() == scale && area.recordingRegion() == selected &&
+                    area.captureViewport() == selected && area.canvasGeometry() == canvas,
+                "a mode change at the same crop must retain the window and canvas geometry");
+        const QImage image = renderWidget(area, scale, QWidget::DrawWindowBackground);
+        for (int y = 0; y < image.height(); ++y) {
+            for (int x = 0; x < image.width(); ++x) {
+                require((qAlpha(image.pixel(x, y)) > 127) ==
+                            (qAlpha(initialImage.pixel(x, y)) > 127),
+                        "all four painted edges must cover the same pixels across mode changes");
+            }
+        }
+    };
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        area.setFollowCaptureActive(true);
+        area.setCaptureViewport(selected, area.screen());
+        area.setRecordingState(ScreenshotToolPalette::RecordingState::Recording);
+        QCoreApplication::processEvents();
+        verify();
+        area.setFollowCaptureActive(false);
+        area.setRecordingState(ScreenshotToolPalette::RecordingState::Idle);
+        QCoreApplication::processEvents();
+        verify();
+    }
+}
 
 void followPanningKeepsItsBackingSize() {
     ScreenRecordingAreaWindow area;
@@ -907,6 +967,14 @@ void followPanningKeepsItsBackingSize() {
         require(area.captureViewport() == viewport && area.recordingRegion() == selected,
                 "stable border backing must retain the captured viewport and original selection");
     }
+    const QRectF settled = area.captureViewport();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::UpdateRequest);
+    events.painted = {};
+    for (int tick = 0; tick < 12; ++tick)
+        area.setCaptureViewport(settled);
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::UpdateRequest);
+    require(events.resizes == 0 && events.painted.isEmpty(),
+            "repeated settled guide positions schedule no resize or paint");
     area.setCaptureViewport(QRectF(selected.topLeft(), QSizeF(180.5, 120.25)));
     QCoreApplication::processEvents();
     require(area.size() != initial && events.resizes > 0,
@@ -959,6 +1027,9 @@ void followGeometryNotificationsPreserveViewport() {
     area.setRecordingRegion(selected);
     area.setFollowCaptureActive(true);
     area.show();
+    QCoreApplication::processEvents();
+    QScreen* const originalScreen = area.screen();
+    const QRect originalGeometry = area.geometry();
     for (QScreen* target : QGuiApplication::screens()) {
 #ifdef Q_OS_MACOS
         const QRect bounds = target->geometry();
@@ -968,7 +1039,7 @@ void followGeometryNotificationsPreserveViewport() {
         const qreal scale = target->devicePixelRatio();
 #endif
         const QRectF viewport(QPointF(bounds.center()) - QPointF(40.25, 30.5), QSizeF(80.5, 60.75));
-        area.setCaptureViewport(viewport);
+        area.setCaptureViewport(viewport, target);
         QCoreApplication::processEvents();
         QCoreApplication::sendPostedEvents(nullptr, QEvent::UpdateRequest);
         QCoreApplication::processEvents();
@@ -1002,6 +1073,12 @@ void followGeometryNotificationsPreserveViewport() {
         }
 #endif
     }
+    area.setFollowCaptureActive(false);
+    QCoreApplication::processEvents();
+    require(
+        area.screen() == originalScreen && area.geometry() == originalGeometry &&
+            area.captureViewport() == selected && area.recordingRegion() == selected,
+        "restoring the selection after display changes restores its screen and window geometry");
 }
 
 void followViewportPreservesSelectionAndCanvas() {
@@ -1093,9 +1170,9 @@ void resizeHitTargetsStraddleTheSelection() {
     QCoreApplication::processEvents();
     const QRectF selection = area.selectionRect();
     const QRect editingGeometry = area.geometry();
-    require(area.recordingRegion() == initial &&
+    require(editingGeometry == passiveGeometry && area.recordingRegion() == initial &&
                 selection.translated(area.pos()) == desktopSelection,
-            "opening the resize band must preserve the capture size and desktop position");
+            "enabling the resize band must preserve the window and capture geometry");
     require(QRectF(editingGeometry).contains(desktopSelection.adjusted(-6, -6, 6, 6)),
             "the recording window must cover the entire outer resize band");
     const QPoint center = selection.center().toPoint();
@@ -1520,7 +1597,7 @@ void countdownUsesThePausedBorderAndCentersItsIndicator() {
     const QRectF logical = ScreenshotGeometryMapper::logicalRectFForPhysicalRect(physical, screen);
     const qreal scale = screen != nullptr ? screen->devicePixelRatio() : 1.0;
 #endif
-    const auto frame = recording::screenRecordingAreaFrameGeometry(logical, scale);
+    const auto frame = recording::screenRecordingAreaWindowGeometry(logical, scale);
     const auto border = recording::screenRecordingAreaBorderGeometry(
         frame.frameRect, frame.selectionRect, frame.paddingWidth, scale);
     const auto borderColor = [&area](const QPointF& position) {
@@ -2230,10 +2307,19 @@ void trimmingFreezesSizeAndMakesThePreviewDraggable() {
     area.setTrimming(true);
     area.show();
     QCoreApplication::processEvents();
-    auto* handle = area.findChild<QWidget*>(QStringLiteral("screenRecordingRegionDragHandle"));
-    require(handle == nullptr || !handle->isVisible(),
-            "trim preview must not show the region drag handle");
-    const QSize original = area.recordingRegion().size();
+    auto* handle = area.findChild<RecordingRegionDragHandle*>(
+        QStringLiteral("screenRecordingRegionDragHandle"));
+    require(handle && handle->isVisible(), "trim preview must show the region drag handle");
+    const auto requireHandlePosition = [&] {
+        const QRectF selection = area.selectionRect();
+        const QRectF button = handle->geometry();
+        const QPointF gap = selection.bottomRight() - button.bottomRight();
+        require(selection.contains(button) && gap.x() < button.width() / 2 &&
+                    gap.y() < button.height() / 2 &&
+                    area.childAt(handle->geometry().center()) == handle,
+                "the move button must be a mouse target at the bottom-right of the preview");
+    };
+    requireHandlePosition();
     const QSize windowSize = area.size();
     area.resize(windowSize + QSize(50, 50));
     require(area.size() == windowSize && area.minimumSize() == area.maximumSize(),
@@ -2250,14 +2336,38 @@ void trimmingFreezesSizeAndMakesThePreviewDraggable() {
 #endif
     require(ScreenRecordingAreaWindowTestAccess::inputRegion(area) == QRegion(area.rect()),
             "preview owns its whole area for dragging");
+    require(!ScreenRecordingAreaWindowTestAccess::observing(area),
+            "trim preview does not need a mouse observer");
     for (auto point : {area.rect().topLeft(), area.rect().bottomRight(), area.rect().center()})
         require(!ScreenRecordingAreaWindowTestAccess::edges(area, point),
                 "trim preview has no resize hit targets");
-    const QPoint from = area.recordingRegion().center();
-    ScreenRecordingAreaWindowTestAccess::beginDrag(area, from, {});
-    ScreenRecordingAreaWindowTestAccess::drag(area, from + QPoint(30, 20));
-    ScreenRecordingAreaWindowTestAccess::finish(area);
-    require(area.recordingRegion().size() == original, "preview dragging preserves its size");
+    const auto send = [](QWidget& target, QEvent::Type type, QPoint global, Qt::MouseButton changed,
+                         Qt::MouseButtons held) {
+        const QPoint local = target.mapFromGlobal(global);
+        QMouseEvent event(type, local, local, global, changed, held, Qt::NoModifier);
+        QCoreApplication::sendEvent(&target, &event);
+    };
+    const QPoint offset(24, 16);
+#ifdef Q_OS_MACOS
+    const QPoint delta = offset;
+#else
+    const QPoint delta = (QPointF(offset) * area.devicePixelRatioF()).toPoint();
+#endif
+    for (QWidget* target : {static_cast<QWidget*>(handle), static_cast<QWidget*>(&area)}) {
+        const QRect original = area.recordingRegion();
+        const QPoint start = target->mapToGlobal(target->rect().center());
+        send(*target, QEvent::MouseButtonPress, start, Qt::LeftButton, Qt::LeftButton);
+        require(area.regionInteractionActive() && QWidget::mouseGrabber() == target,
+                "both the handle and the preview surface must capture their own drags");
+        send(*target, QEvent::MouseMove, start + offset, Qt::NoButton, Qt::LeftButton);
+        require(area.recordingRegion() == original.translated(delta),
+                "dragging must move the preview without changing its size");
+        send(*target, QEvent::MouseButtonRelease, start + offset, Qt::LeftButton, Qt::NoButton);
+        require(!area.regionInteractionActive() && QWidget::mouseGrabber() != target &&
+                    area.recordingRegion() == original.translated(delta),
+                "releasing the drag must commit the preview position and release capture");
+        requireHandlePosition();
+    }
     require(!area.canvas()->isVisible(), "drawing surface is hidden during preview");
     QImage frame(32, 24, QImage::Format_RGBA8888);
     frame.fill(Qt::red);
@@ -2266,15 +2376,17 @@ void trimmingFreezesSizeAndMakesThePreviewDraggable() {
             "preview frame paints inside the recording area");
     area.setInputMode(ScreenRecordingAreaWindow::InputMode::RegionEditing);
     area.setTrimming(false);
-    handle = area.findChild<QWidget*>(QStringLiteral("screenRecordingRegionDragHandle"));
-    require(handle != nullptr && handle->isVisible(),
-            "leaving trim preview restores the region editing drag handle");
+    require(handle->isVisible() && ScreenRecordingAreaWindowTestAccess::observing(area),
+            "leaving trim preview restores regular region input routing");
     area.setTrimming(true);
-    require(!handle->isVisible(), "entering trim preview hides an existing region drag handle");
+    require(handle->isVisible() && !ScreenRecordingAreaWindowTestAccess::observing(area),
+            "entering trim preview keeps the handle and retires the observer");
     area.hide();
     area.show();
     QCoreApplication::processEvents();
-    require(!handle->isVisible(), "showing trim preview again must keep the drag handle hidden");
+    require(handle->isVisible(), "showing the trim preview again must restore the handle");
+    area.setAudioOnly(true);
+    require(!handle->isVisible(), "audio-only trim must hide the region drag handle");
 }
 
 namespace {
@@ -2670,6 +2782,7 @@ int main(int argc, char** argv) {
         }
 #endif
         followViewportPreservesSelectionAndCanvas();
+        followModeKeepsTheSameWindowAndPaintedBorder();
         followPanningKeepsItsBackingSize();
         followPanningRepaintsOnlyChangedBorderPixels();
         followGeometryNotificationsPreserveViewport();
@@ -2703,6 +2816,7 @@ int main(int argc, char** argv) {
             result = 77;
         } else {
             try {
+                MacCursorRestore restore;
                 recordingBorderInput(true);
             } catch (const std::exception& error) {
                 std::cerr << error.what() << '\n';
@@ -2742,6 +2856,7 @@ int main(int argc, char** argv) {
     wheelAndEscapeRespectDrawingOwnership();
     annotationsPersistAcrossStatesAndClearOnlyForANewRegion();
     followViewportPreservesSelectionAndCanvas();
+    followModeKeepsTheSameWindowAndPaintedBorder();
     followPanningKeepsItsBackingSize();
     followPanningRepaintsOnlyChangedBorderPixels();
     followGeometryNotificationsPreserveViewport();

@@ -47,7 +47,11 @@ Ordinary, delayed, fixed-region and smart selections share the editor, annotatio
 OCR/QR, clipboard, image export, autosave and history pipeline. Direct capture
 resolves the display under the pointer or an eligible window of the frontmost
 application before dispatching work. Window captures preserve transparency.
-Cursor-enabled snapshots request ScreenCaptureKit's embedded cursor once.
+Snow Shot samples the pointer before dispatch and requests clean pixels from
+ScreenCaptureKit. The sampled hotspot also selects the current monitor. Editable
+captures keep a small patch of final cursor pixels alongside the clean frame.
+Exports can insert that patch as they read each row. Standalone images can blend
+the cursor during acquisition. An unavailable cursor leaves the capture clean.
 
 The macOS canvas uses desktop **points**, with the desktop's minimum origin
 translated to (0, 0). Display adjacency, rotation, offsets and gaps are preserved.
@@ -196,8 +200,10 @@ guard. `--without-background-guard` is a test-only negative control.
 
 For hardware acceptance, leave Settings behind a browser and invoke both the ordinary
 capture shortcut followed by the scrolling toolbar action and the direct scrolling
-shortcut. Test manual/automatic scrolling, pause/resume, resize, recapture, cancellation,
-copy/save, and pinning. Settings must remain absent during capture and return behind
+shortcut. Test manual/automatic scrolling, pause/resume, recapture, cancellation,
+copy/save, and pinning. Start with a multi-region selection and verify that dragging a
+viewport edge passes through to the browser. Move the fixed-size viewport along its axis,
+then return to the editor and check that the original regions remain individually editable. Settings must remain absent during capture and return behind
 the browser afterward. Repeat across displays and fullscreen Spaces, checking that
 neither the active Space nor the main window's geometry/state changes. Also capture
 Settings while Snow Shot is initially foreground, and explicitly reopen it from the

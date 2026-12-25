@@ -3,7 +3,7 @@
 
 #include "snow_shot/presentation/mouseoperationinput.h"
 #include "snow_shot/presentation/screenshotscrollingtypes.h"
-
+#include "snow_shot/platform/windowpresentation.h"
 
 #include <QColor>
 #include <QJsonObject>
@@ -61,6 +61,7 @@ class ScreenshotOverlayWindow final : public QWidget {
     SnowCanvasWidget* canvas() const {
         return m_canvas;
     }
+    void confirmPendingCanvasDrag();
     // Display coordinates describe the canvas, independently of native frame padding.
     void setCaptureGeometry(const QRect& displayGeometry);
     [[nodiscard]] QRect captureGeometry() const;
@@ -77,6 +78,7 @@ class ScreenshotOverlayWindow final : public QWidget {
     void setSelectionCenterGuideLineColor(const QColor& color);
     void setSelectionGridGuide(const QRectF& bounds, const QColor& color);
     [[nodiscard]] QRectF screenshotSelection() const;
+    [[nodiscard]] std::optional<QPointF> selectionGuideCenter() const;
     void clearScreenshotGuideLines();
     void setScreenshotSelection(const QRectF& selection, bool handlesVisible, int cornerRadius,
                                 int shadowWidth = 0,
@@ -88,10 +90,6 @@ class ScreenshotOverlayWindow final : public QWidget {
                                      const QPointF& cursorGlobal = {});
     void setSelectionDraft(const QPainterPath& path, const QVector<QPointF>& vertices);
     void clearScreenshotSelection();
-    void setScreenshotSelectionRegion(const ScreenshotRegionGeometry& region,
-                                      const ScreenshotRegionGeometry& confirmed,
-                                      const QRectF& marquee, bool subtracting,
-                                      const QColor& danger);
     [[nodiscard]] bool hasScreenshotSelection() const;
     [[nodiscard]] bool screenshotSelectionHandlesVisible() const;
     void setScreenshotSelectionBorderVisible(bool visible);
@@ -105,22 +103,24 @@ class ScreenshotOverlayWindow final : public QWidget {
     void commitInitialSelectionCursor();
     void setCanvasClearBackgroundEnabled(bool enabled);
     [[nodiscard]] QJsonObject scrollingDiagnostics() const;
-    void setScrollingCaptureMode(bool enabled);
+    void setScrollingCaptureMode(bool enabled, const QRectF& viewport = {});
+    [[nodiscard]] QRect initialScrollingThumbnailGeometry(const QRect& localSelection,
+                                                          ScreenshotScrollingRecognitionMode mode,
+                                                          const QSize& viewportSize) const;
     void beginScrollingThumbnail(
         const QRect& localSelection,
         ScreenshotScrollingRecognitionMode mode = ScreenshotScrollingRecognitionMode::Vertical,
         const QSize& captureViewportSize = {});
-    void updateScrollingThumbnail(const QImage& previewImage, const QSize& sourceSize,
-                                  ScreenshotScrollingStitchChange change, int addedRows,
-                                  bool replacePreview = false, int replacedPreviewRows = 0);
+    void updateScrollingThumbnail(const ScreenshotScrollingPreviewUpdate& preview,
+                                  ScreenshotScrollingTrimRange trim);
     void reanchorScrollingThumbnail(const QRect& localSelection);
     void clearScrollingThumbnail();
     [[nodiscard]] QWidget* scrollingThumbnailWindow() const;
     [[nodiscard]] ScreenshotScrollingTrimRange scrollingThumbnailTrim() const;
-    void setScrollingTrimModel(std::shared_ptr<ScreenshotScrollingTrimRange> trim);
+    void setScrollingTrimRange(ScreenshotScrollingTrimRange trim);
     void setScrollingResultPreview(const QImage& image, const QRectF& canvasRect,
                                    bool showStatus = true,
-                                   std::optional<Qt::Orientation> cropGuide = std::nullopt);
+                                   const ScreenshotScrollingCropGuides& cropGuides = {});
     // Repaint the cleared surface before the controller resumes capture.
     void clearScrollingResultPreview();
 #if defined(SNOW_SHOT_BENCH_INTERNALS)
@@ -131,6 +131,11 @@ class ScreenshotOverlayWindow final : public QWidget {
     [[nodiscard]] ScreenshotBackingStorePreparationCounters
     backingStorePreparationCountersForTesting() const;
     [[nodiscard]] bool isBackingStorePreparationPendingForTesting() const;
+    [[nodiscard]] bool hasValidFullPreparationSampleForTesting() const {
+        const auto& counters = m_backingStorePreparationCounters;
+        return m_backingStorePreparationComplete && counters.completedPreparations == 1 &&
+               counters.canceledPreparations == 0 && counters.touchedBytes > 0;
+    }
 #endif
     // Allocate hidden raster pixels and fault in their pages in bounded event-loop slices.
     // Preparation never paints the screenshot, shows the window, or flushes its store.
@@ -138,24 +143,29 @@ class ScreenshotOverlayWindow final : public QWidget {
     void cancelBackingStorePreparation();
     void warmPresentationSurface();
     void showPreparedFrame(bool deferFirstPaint = false);
-    // Deferred reveal/focus work belongs to a presentation, not the pooled widget lifetime.
+    // A reservation covers deferred reveal and focus. A retired surface rejects all
+    // reservations until the pool restores it for another capture.
     [[nodiscard]] quint64 beginPresentation();
     [[nodiscard]] quint64 presentationGeneration() const;
     [[nodiscard]] bool isPresentationCurrent(quint64 generation) const;
     [[nodiscard]] bool showPreparedFrameForPresentation(quint64 generation,
                                                         bool deferFirstPaint = false);
     void setVisible(bool visible) override;
-    // Terminal hide: detach the compositor frame before hiding, even when native
-    // surface destruction must wait for an active export. Temporary hides use hide().
-    void hideForNativeSurfaceRelease();
-    // Release the native window and backing store while retaining the QObject,
-    // canvas, renderer, and signal wiring for the next capture.
+    // End input and painting before hiding. Export may still need the renderer.
+    void hideForCaptureEnd();
+    // Drop the frame and raster pixels, retaining the native window where supported.
+    void releasePresentationBuffers();
+    // Pool eviction must also destroy the native window before deferred deletion.
     void releaseNativeSurface();
-    // Recreate the native window and backing store after releaseNativeSurface().
+    // Low-priority prewarming lets input run before rebuilding a retired native window.
+    void prewarmNativeSurface();
+    // Enable painting and create a native window only if one is missing.
     void restoreNativeSurface();
 
   signals:
-    void scrollingThumbnailHoverChanged(const QRect& sourceRect, bool cropping);
+    void scrollingThumbnailHoverChanged(const QRect& sourceRect,
+                                        std::optional<int> draggedBoundary);
+    void scrollingThumbnailTrimBoundaryMoved(ScreenshotScrollingTrimEdge edge, int position);
 
   protected:
     bool event(QEvent* event) override;
@@ -185,6 +195,8 @@ class ScreenshotOverlayWindow final : public QWidget {
     void updateScrollingInputTransparency();
     void updateScrollingResultPreviewReadout();
     void retirePresentation();
+    void prepareForSurfaceRelease();
+    void prepareForSurfaceRestore();
     void continueBackingStorePreparation(quint64 generation);
     void postBackingStorePreparation();
 
@@ -207,9 +219,11 @@ class ScreenshotOverlayWindow final : public QWidget {
     bool m_canvasContentWasVisible = true;
     bool m_canvasClearBackgroundWasEnabled = true;
     bool m_canvasInteractionWasEnabled = true;
+    enum class PresentationState { Ready, Prewarming, Active, Retired };
+    PresentationState m_presentationState = PresentationState::Ready;
     quint64 m_presentationGeneration = 0;
-    bool m_presentationActive = false;
     bool m_showingPreparedFrame = false;
+    snow_shot::platform::RasterWindowPresentation m_windowPresentation{*this};
     quint64 m_backingStorePreparationGeneration = 0;
     QSize m_backingStorePreparationSize;
     QPointer<QScreen> m_backingStorePreparationScreen;

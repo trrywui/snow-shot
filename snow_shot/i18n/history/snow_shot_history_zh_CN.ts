@@ -13,6 +13,41 @@
         </message>
     </context>
     <context>
+        <name>HistoryBatchExport</name>
+        <message>
+            <source>Batch export finished</source>
+            <translation>批量导出完成</translation>
+        </message>
+        <message>
+            <source>Copy files to clipboard</source>
+            <translation>复制文件到剪贴板</translation>
+        </message>
+        <message>
+            <source>Exporting selected images…</source>
+            <translation>正在导出选中的图像…</translation>
+        </message>
+        <message>
+            <source>Save as file</source>
+            <translation>保存为文件</translation>
+        </message>
+        <message>
+            <source>Save selected images</source>
+            <translation>保存选中的图像</translation>
+        </message>
+        <message>
+            <source>Succeeded %1. Failed %2.</source>
+            <translation>成功 %1 项，失败 %2 项。</translation>
+        </message>
+        <message>
+            <source>The clipboard changed before the files could be copied</source>
+            <translation>文件复制完成前，剪贴板内容已更改</translation>
+        </message>
+        <message>
+            <source>The image could not be loaded</source>
+            <translation>无法加载图像</translation>
+        </message>
+    </context>
+    <context>
         <name>HistoryEntryWidget</name>
         <message>
             <source>%1 x %2 px</source>
@@ -73,6 +108,10 @@
         <message>
             <source>Image editing</source>
             <translation>图像编辑</translation>
+        </message>
+        <message>
+            <source>Last screenshot selection</source>
+            <translation>上一次截图选区</translation>
         </message>
         <message>
             <source>Loading preview…</source>
@@ -155,38 +194,26 @@
         </message>
     </context>
     <context>
-        <name>ImageEditingWindow</name>
+        <name>HistoryView</name>
         <message>
-            <source>%1 px</source>
-            <translation>%1 像素</translation>
+            <source>Grid</source>
+            <translation>网格</translation>
         </message>
         <message>
-            <source>Allow Snow Shot to access Finder in System Settings &gt; Privacy &amp; Security &gt; Automation, then try again</source>
-            <translation>请在“系统设置 &gt; 隐私与安全性 &gt; 自动化”中允许 Snow Shot 访问访达，然后重试</translation>
+            <source>List</source>
+            <translation>列表</translation>
         </message>
         <message>
-            <source>Could not read the selected image files. Please try again</source>
-            <translation>无法读取选中的图像文件，请重试</translation>
+            <source>Preview</source>
+            <translation>预览</translation>
         </message>
         <message>
-            <source>The editing content could not be prepared for export</source>
-            <translation>无法准备要导出的编辑内容</translation>
+            <source>Select entry from %1</source>
+            <translation>选择时间为 %1 的条目</translation>
         </message>
         <message>
-            <source>The file manager is unavailable. Open it and try again</source>
-            <translation>文件管理器不可用，请打开后重试</translation>
-        </message>
-        <message>
-            <source>The file manager took too long to return the selected files. Please try again</source>
-            <translation>文件管理器返回选中文件的时间过长，请重试</translation>
-        </message>
-        <message>
-            <source>The image could not be loaded</source>
-            <translation>无法加载图像</translation>
-        </message>
-        <message>
-            <source>The image is too large or there is not enough memory to load it</source>
-            <translation>图像过大，或内存不足，无法加载</translation>
+            <source>View mode</source>
+            <translation>视图模式</translation>
         </message>
     </context>
     <context>
@@ -718,6 +745,10 @@
             <translation>绿色</translation>
         </message>
         <message>
+            <source>Grid</source>
+            <translation>网格</translation>
+        </message>
+        <message>
             <source>Horizontal</source>
             <translation>水平</translation>
         </message>
@@ -762,6 +793,18 @@
             <translation>布局方向</translation>
         </message>
         <message>
+            <source>Layout style</source>
+            <translation>布局样式</translation>
+        </message>
+        <message>
+            <source>Layout type</source>
+            <translation>布局类型</translation>
+        </message>
+        <message>
+            <source>Masonry</source>
+            <translation>瀑布流</translation>
+        </message>
+        <message>
             <source>Original size</source>
             <translation>原始尺寸</translation>
         </message>
@@ -790,6 +833,10 @@
             <translation>百分比</translation>
         </message>
         <message>
+            <source>Percentage of the column width</source>
+            <translation>列宽的百分比</translation>
+        </message>
+        <message>
             <source>Percentage of the first image’s original height after rotation</source>
             <translation>第一张图像旋转后原始高度的百分比</translation>
         </message>
@@ -798,8 +845,8 @@
             <translation>所有图像旋转后最大原始高度的百分比</translation>
         </message>
         <message>
-            <source>Percentage of the grid cell width</source>
-            <translation>网格单元宽度的百分比</translation>
+            <source>Percentage of the row height</source>
+            <translation>行高的百分比</translation>
         </message>
         <message>
             <source>Percentage of the tallest image after sizing</source>
@@ -808,6 +855,10 @@
         <message>
             <source>Percentage of the widest image after sizing</source>
             <translation>调整尺寸后最宽图像宽度的百分比</translation>
+        </message>
+        <message>
+            <source>Pick color from preview</source>
+            <translation>从预览中拾取颜色</translation>
         </message>
         <message>
             <source>Pixels</source>
@@ -1867,6 +1918,14 @@ Files:
             <translation>焦点窗口</translation>
         </message>
         <message>
+            <source>Image editing</source>
+            <translation>图像编辑</translation>
+        </message>
+        <message>
+            <source>Last screenshot selection</source>
+            <translation>上一次截图选区</translation>
+        </message>
+        <message>
             <source>No matching screenshots</source>
             <translation>没有匹配的截图</translation>
         </message>
@@ -1889,6 +1948,10 @@ Files:
         <message>
             <source>Screenshot history</source>
             <translation>截图历史</translation>
+        </message>
+        <message>
+            <source>Screenshot preview</source>
+            <translation>截图预览</translation>
         </message>
         <message>
             <source>Select all</source>
@@ -1981,6 +2044,12 @@ Files:
             <source>Close</source>
             <translation>关闭</translation>
         </message>
+        <message numerus="yes">
+            <source>Close %n pinned window(s)?</source>
+            <translation>
+            <numerusform>关闭 %n 个固定到屏幕的窗口？</numerusform>
+        </translation>
+        </message>
         <message>
             <source>Close all windows</source>
             <translation>关闭所有窗口</translation>
@@ -1992,6 +2061,10 @@ Files:
         <message>
             <source>Close pinned window</source>
             <translation>关闭固定到屏幕窗口</translation>
+        </message>
+        <message>
+            <source>Close pinned windows</source>
+            <translation>关闭固定到屏幕的窗口</translation>
         </message>
         <message>
             <source>Close this pinned window?</source>
@@ -2031,6 +2104,12 @@ Files:
             <source>Copy to clipboard</source>
             <translation>复制到剪贴板</translation>
         </message>
+        <message numerus="yes">
+            <source>Could not close %n pinned window(s)</source>
+            <translation>
+            <numerusform>无法关闭 %n 个固定到屏幕的窗口</numerusform>
+        </translation>
+        </message>
         <message>
             <source>Current: %1%</source>
             <translation>当前：%1%</translation>
@@ -2063,13 +2142,31 @@ Files:
             <source>Destroy</source>
             <translation>销毁</translation>
         </message>
+        <message numerus="yes">
+            <source>Destroy %n pinned window(s)? This action cannot be undone</source>
+            <translation>
+            <numerusform>销毁 %n 个固定到屏幕的窗口？此操作无法撤销</numerusform>
+        </translation>
+        </message>
+        <message>
+            <source>Destroy displayed windows</source>
+            <translation>销毁已显示的窗口</translation>
+        </message>
         <message>
             <source>Destroy pinned window</source>
             <translation>销毁固定到屏幕窗口</translation>
         </message>
         <message>
+            <source>Destroy selected windows</source>
+            <translation>销毁所选窗口</translation>
+        </message>
+        <message>
             <source>Destroy this pinned window? This action cannot be undone</source>
             <translation>确定销毁此固定到屏幕窗口吗？此操作无法撤销</translation>
+        </message>
+        <message>
+            <source>Disable dragging to select text in a rectangle</source>
+            <translation>关闭拖动以框选文本</translation>
         </message>
         <message>
             <source>Disable hide at top</source>
@@ -2080,8 +2177,20 @@ Files:
             <translation>禁用锁定模式</translation>
         </message>
         <message>
+            <source>Disable rectangular text selection</source>
+            <translation>关闭拖动框选文本</translation>
+        </message>
+        <message>
             <source>Disable thumbnail mode</source>
             <translation>禁用缩略图模式</translation>
+        </message>
+        <message>
+            <source>Drag to move the window</source>
+            <translation>拖动以移动窗口</translation>
+        </message>
+        <message>
+            <source>Drag to select text in a rectangle</source>
+            <translation>拖动以框选文本</translation>
         </message>
         <message>
             <source>Enable annotation mode</source>
@@ -2154,6 +2263,10 @@ Files:
         <message>
             <source>Increase speed</source>
             <translation>提高速度</translation>
+        </message>
+        <message>
+            <source>Keep rectangular text selection</source>
+            <translation>保留拖动框选文本</translation>
         </message>
         <message>
             <source>Keep transparent</source>
@@ -2326,12 +2439,12 @@ Files:
             <translation>无法捕获窗口的当前内容</translation>
         </message>
         <message>
-            <source>The new content could not be loaded</source>
-            <translation>无法加载新内容</translation>
+            <source>The image could not be loaded</source>
+            <translation>无法加载图像</translation>
         </message>
         <message>
-            <source>The output directory could not be created</source>
-            <translation>无法创建输出目录</translation>
+            <source>The new content could not be loaded</source>
+            <translation>无法加载新内容</translation>
         </message>
         <message>
             <source>The pinned image copy could not be started</source>
@@ -2352,6 +2465,10 @@ Files:
         <message>
             <source>The pinned window could not be saved to history</source>
             <translation>无法将固定到屏幕窗口保存到历史记录</translation>
+        </message>
+        <message>
+            <source>The pinned windows could not be destroyed</source>
+            <translation>无法销毁固定到屏幕的窗口</translation>
         </message>
         <message>
             <source>The window changed while preparing the image. Please try again</source>
@@ -2397,6 +2514,22 @@ Files:
             <source>Window management</source>
             <translation>窗口管理</translation>
         </message>
+        <message>
+            <source>You can use %1 to force the window to move</source>
+            <translation>可以使用 %1 强制移动窗口</translation>
+        </message>
+        <message>
+            <source>“Show text” is active. Turn off rectangular text selection to use your configured mouse actions in blank areas?</source>
+            <translation>已开启“显示文本”。是否关闭矩形文本选择，以便在空白区域使用你设置的鼠标操作？</translation>
+        </message>
+        <message>
+            <source>“Show text” is currently active. By default, dragging from a blank area selects text within a rectangle. Would you prefer to move the window by dragging from a blank area instead?</source>
+            <translation>已开启“显示文本”。默认情况下，从空白区域拖动可框选文本。是否改为从空白区域拖动以移动窗口？</translation>
+        </message>
+        <message>
+            <source>“Show text” is currently active. By default, dragging from a blank area selects text within a rectangle. You can use %1 to force the window to move. Would you prefer to move the window by dragging from a blank area instead?</source>
+            <translation>已开启“显示文本”。默认情况下，从空白区域拖动可框选文本。使用 %1 可强制移动窗口。是否改为从空白区域拖动以移动窗口？</translation>
+        </message>
     </context>
     <context>
         <name>WindowGroupSwitcher</name>
@@ -2428,6 +2561,10 @@ Files:
     <context>
         <name>snow_shot::presentation::ImageEditingWindow</name>
         <message>
+            <source>%1 px</source>
+            <translation>%1 像素</translation>
+        </message>
+        <message>
             <source>Add images</source>
             <translation>添加图像</translation>
         </message>
@@ -2436,12 +2573,24 @@ Files:
             <translation>添加图像以开始图像编辑</translation>
         </message>
         <message>
+            <source>Allow Snow Shot to access Finder in System Settings &gt; Privacy &amp; Security &gt; Automation, then try again</source>
+            <translation>请在“系统设置 &gt; 隐私与安全性 &gt; 自动化”中允许 Snow Shot 访问访达，然后重试</translation>
+        </message>
+        <message>
+            <source>Choose a strip that does not cross a brush mosaic or a rotated mosaic</source>
+            <translation>请选择与画笔马赛克或旋转后的马赛克不相交的条带</translation>
+        </message>
+        <message>
             <source>Configure cloud upload before uploading an image</source>
             <translation>上传图像前请先配置云上传</translation>
         </message>
         <message>
             <source>Continue editing</source>
             <translation>继续编辑</translation>
+        </message>
+        <message>
+            <source>Could not read the selected image files. Please try again</source>
+            <translation>无法读取选中的图像文件，请重试</translation>
         </message>
         <message>
             <source>Discard changes</source>
@@ -2476,6 +2625,14 @@ Files:
             <translation>适应窗口</translation>
         </message>
         <message>
+            <source>Flip horizontally</source>
+            <translation>水平翻转</translation>
+        </message>
+        <message>
+            <source>Flip vertically</source>
+            <translation>垂直翻转</translation>
+        </message>
+        <message>
             <source>Image editing</source>
             <translation>图像编辑</translation>
         </message>
@@ -2500,12 +2657,40 @@ Files:
             <translation>打印功能不可用</translation>
         </message>
         <message>
+            <source>Reset transform</source>
+            <translation>重置变换</translation>
+        </message>
+        <message>
+            <source>Rotate clockwise by 90°</source>
+            <translation>顺时针旋转 90°</translation>
+        </message>
+        <message>
+            <source>Rotate counterclockwise by 90°</source>
+            <translation>逆时针旋转 90°</translation>
+        </message>
+        <message>
             <source>Save as file</source>
             <translation>保存为文件</translation>
         </message>
         <message>
+            <source>The editing content could not be prepared for export</source>
+            <translation>无法准备要导出的编辑内容</translation>
+        </message>
+        <message>
+            <source>The file manager is unavailable. Open it and try again</source>
+            <translation>文件管理器不可用，请打开后重试</translation>
+        </message>
+        <message>
+            <source>The file manager took too long to return the selected files. Please try again</source>
+            <translation>文件管理器返回选中文件的时间过长，请重试</translation>
+        </message>
+        <message>
             <source>The image could not be loaded</source>
             <translation>无法加载图像</translation>
+        </message>
+        <message>
+            <source>The image edit could not be applied</source>
+            <translation>无法应用图像编辑</translation>
         </message>
         <message>
             <source>The image is too large or there is not enough memory to load it</source>
@@ -2620,10 +2805,6 @@ Files:
             <translation>顶对齐</translation>
         </message>
         <message>
-            <source>Cancel</source>
-            <translation>取消</translation>
-        </message>
-        <message>
             <source>Center horizontally</source>
             <translation>水平居中</translation>
         </message>
@@ -2659,26 +2840,6 @@ Files:
             <source>Destroy</source>
             <translation>销毁</translation>
         </message>
-        <message numerus="yes">
-            <source>Destroy %n displayed window(s)? This action cannot be undone</source>
-            <translation>
-            <numerusform>要销毁已显示的 %n 个窗口吗？此操作无法撤销</numerusform>
-        </translation>
-        </message>
-        <message numerus="yes">
-            <source>Destroy %n selected window(s)? This action cannot be undone</source>
-            <translation>
-            <numerusform>销毁所选的 %n 个窗口？此操作无法撤销</numerusform>
-        </translation>
-        </message>
-        <message>
-            <source>Destroy displayed windows</source>
-            <translation>销毁已显示的窗口</translation>
-        </message>
-        <message>
-            <source>Destroy selected windows</source>
-            <translation>销毁所选窗口</translation>
-        </message>
         <message>
             <source>Distribute horizontally</source>
             <translation>水平分布</translation>
@@ -2696,8 +2857,8 @@ Files:
             <translation>图像拼接</translation>
         </message>
         <message>
-            <source>Lock</source>
-            <translation>锁定</translation>
+            <source>Lock mode</source>
+            <translation>锁定模式</translation>
         </message>
         <message>
             <source>New group</source>
@@ -2706,14 +2867,6 @@ Files:
         <message>
             <source>Save as file</source>
             <translation>保存为文件</translation>
-        </message>
-        <message>
-            <source>The displayed windows could not be destroyed</source>
-            <translation>无法销毁已显示的窗口</translation>
-        </message>
-        <message>
-            <source>The selected windows could not be destroyed</source>
-            <translation>无法销毁所选窗口</translation>
         </message>
         <message>
             <source>The selected windows could not be moved to the group</source>

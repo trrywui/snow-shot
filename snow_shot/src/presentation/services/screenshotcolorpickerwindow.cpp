@@ -21,7 +21,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <utility>
 
 namespace {
 constexpr int kPreviewScale = 12;
@@ -190,6 +189,7 @@ ScreenshotColorPickerWindow::ScreenshotColorPickerWindow(QWidget* parent)
             }
             m_panelBackground = panelBackground;
             m_panelTextColor = panelTextColor;
+            m_panelImage = {};
             update();
         };
     applyTheme(themeManager.themeColorScheme());
@@ -265,7 +265,6 @@ void ScreenshotColorPickerWindow::prepareNativeSurface() {
 void ScreenshotColorPickerWindow::resetForNewCapture() {
     m_captureImage = QImage();
     m_cursorPatch = {};
-    m_cursorPixelRect = {};
     m_physicalRect = QRect();
     m_previewImage = QImage();
     m_currentPhysicalPoint = QPoint();
@@ -278,20 +277,14 @@ void ScreenshotColorPickerWindow::resetForNewCapture() {
 }
 
 void ScreenshotColorPickerWindow::setCaptureImage(const QImage& image, const QRect& physicalRect,
-                                                  const QImage& cursorPatch,
-                                                  const QRect& cursorPixelRect) {
-    const bool validPatch = screenshotCaptureCursorPatchFits(image, cursorPatch, cursorPixelRect);
-    const QImage normalizedPatch = validPatch ? cursorPatch : QImage();
-    const QRect normalizedPixelRect = validPatch ? cursorPixelRect : QRect();
+                                                  const ScreenshotCursorPatch& cursor) {
+    const auto patch = cursor.fits(image) ? cursor : ScreenshotCursorPatch{};
     if (m_captureImage.cacheKey() == image.cacheKey() && m_physicalRect == physicalRect &&
-        m_cursorPatch.cacheKey() == normalizedPatch.cacheKey() &&
-        m_cursorPixelRect == normalizedPixelRect) {
+        m_cursorPatch.image.cacheKey() == patch.image.cacheKey() &&
+        m_cursorPatch.pixelRect == patch.pixelRect)
         return;
-    }
-
     m_captureImage = image;
-    m_cursorPatch = normalizedPatch;
-    m_cursorPixelRect = normalizedPixelRect;
+    m_cursorPatch = patch;
     m_physicalRect = physicalRect;
     m_hasCurrentColor = false;
     m_previewDirty = true;
@@ -307,28 +300,12 @@ void ScreenshotColorPickerWindow::updatePicker(
 
     const bool previewChanged =
         visible ? updatePreview(physicalPoint) : updateColorSample(physicalPoint);
-    auto values = displayValues.value_or(ScreenshotCoordinateDisplayValues{
-        QPointF(m_currentPhysicalPoint), ScreenshotSelectionDisplayUnit::PhysicalPixels, false});
-    // The readout uses whole pixels; subpixel changes do not invalidate text layout.
-    values.position = QPointF(std::round(values.position.x()), std::round(values.position.y()));
-    if (values.relativePosition) {
-        values.relativePosition = QPointF(std::round(values.relativePosition->x()),
-                                          std::round(values.relativePosition->y()));
-    }
+    setDisplayValues(displayValues.value_or(ScreenshotCoordinateDisplayValues{
+        QPointF(m_currentPhysicalPoint), ScreenshotSelectionDisplayUnit::PhysicalPixels, false}));
     if (!visible) {
-        if (m_displayValues != values) {
-            m_displayValues = values;
-            m_positionText.reset();
-        }
         hidePicker();
         return;
     }
-    const QString previousPositionText = currentPositionText();
-    if (m_displayValues != values) {
-        m_displayValues = values;
-        m_positionText.reset();
-    }
-    const bool coordinatesChanged = previousPositionText != currentPositionText();
     static_cast<void>(updatePosition(overlayLocalPosition));
 
     const bool wasVisible = isVisible();
@@ -336,17 +313,37 @@ void ScreenshotColorPickerWindow::updatePicker(
         show();
         raise();
     }
-    if (previewChanged || coordinatesChanged) {
+    if (previewChanged) {
         update();
+    }
+}
+
+QPointF ScreenshotColorPickerWindow::displayPosition() const {
+    return m_relativeCoordinates && m_displayValues.relativePosition
+               ? *m_displayValues.relativePosition
+               : m_displayValues.position;
+}
+
+void ScreenshotColorPickerWindow::setDisplayValues(ScreenshotCoordinateDisplayValues values) {
+    // The readout uses whole pixels. Keep both modes current, but only repaint the active one.
+    values.position = QPointF(std::round(values.position.x()), std::round(values.position.y()));
+    if (values.relativePosition) {
+        values.relativePosition = QPointF(std::round(values.relativePosition->x()),
+                                          std::round(values.relativePosition->y()));
+    }
+    const QPointF previous = displayPosition();
+    m_displayValues = values;
+    if (previous != displayPosition()) {
+        m_positionText.reset();
+        if (isVisible())
+            update();
     }
 }
 
 QString ScreenshotColorPickerWindow::currentPositionText() const {
     if (m_positionText)
         return *m_positionText;
-    const QPointF position = m_relativeCoordinates && m_displayValues.relativePosition
-                                 ? *m_displayValues.relativePosition
-                                 : m_displayValues.position;
+    const QPointF position = displayPosition();
     const QString x = QStringLiteral("X: %1").arg(screenshotSelectionDisplayValue(position.x()));
     const QString y = QStringLiteral("Y: %1").arg(screenshotSelectionDisplayValue(position.y()));
     m_positionText = x + QLatin1Char(' ') + y;
@@ -455,34 +452,26 @@ void ScreenshotColorPickerWindow::changeEvent(QEvent* event) {
     }
 }
 
-void ScreenshotColorPickerWindow::paintDecoration(QPainter& painter) {
-    const qreal dpr = painter.device()->devicePixelRatioF();
-    if (!m_decorationCache.isNull() && m_decorationSize == size() &&
-        qFuzzyCompare(m_decorationCache.devicePixelRatio(), dpr) &&
-        m_decorationBackground == m_panelBackground) {
-        painter.drawImage(QPointF(), m_decorationCache);
-        return;
-    }
+const QImage& ScreenshotColorPickerWindow::panelImage() {
+    // Only the preview, guides and readouts change with the pointer. Rasterize the
+    // translucent panel and shadow once per theme and physical surface size.
+    const qreal dpr = devicePixelRatioF();
+    const QSize pixels(qCeil(width() * dpr), qCeil(height() * dpr));
+    if (m_panelImage.size() == pixels && m_panelImage.devicePixelRatio() == dpr)
+        return m_panelImage;
 
-    QImage decoration(QSize(qCeil(width() * dpr), qCeil(height() * dpr)),
-                      QImage::Format_ARGB32_Premultiplied);
-    if (decoration.isNull()) {
-        paintPanelDecoration(painter, panelRect(), m_panelBackground);
-        return;
-    }
-    decoration.setDevicePixelRatio(dpr);
-    decoration.fill(Qt::transparent);
-    QPainter decorationPainter(&decoration);
-    decorationPainter.setRenderHint(QPainter::Antialiasing, true);
-    paintPanelDecoration(decorationPainter, panelRect(), m_panelBackground);
-    decorationPainter.end();
-    m_decorationCache = std::move(decoration);
-    m_decorationSize = size();
-    m_decorationBackground = m_panelBackground;
+    m_panelImage = QImage(pixels, QImage::Format_ARGB32_Premultiplied);
+    if (m_panelImage.isNull())
+        return m_panelImage;
+    m_panelImage.setDevicePixelRatio(dpr);
+    m_panelImage.fill(Qt::transparent);
+    QPainter painter(&m_panelImage);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    paintPanelDecoration(painter, panelRect(), m_panelBackground);
 #if defined(SNOW_SHOT_BENCH_INTERNALS)
     ++m_workCounters.decorationBuilds;
 #endif
-    painter.drawImage(QPointF(), m_decorationCache);
+    return m_panelImage;
 }
 
 void ScreenshotColorPickerWindow::paintEvent(QPaintEvent* event) {
@@ -490,8 +479,11 @@ void ScreenshotColorPickerWindow::paintEvent(QPaintEvent* event) {
 
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, true);
-    paintDecoration(painter);
-
+    const QImage& panel = panelImage();
+    if (panel.isNull())
+        paintPanelDecoration(painter, panelRect(), m_panelBackground);
+    else
+        painter.drawImage(QPoint(), panel);
     const QRectF preview = previewRect();
     const QPainterPath previewPath = topRoundedRectPath(preview, kPanelRadius);
     painter.save();
@@ -547,8 +539,7 @@ bool ScreenshotColorPickerWindow::updateColorSample(const QPoint& physicalPoint)
     m_currentPhysicalPoint = nextPhysicalPoint;
     // A same-point reveal must rebuild the neighborhood after hidden sampling.
     m_previewDirty = true;
-    const auto centerPixel =
-        screenshotCapturePixelAt(m_captureImage, m_cursorPatch, m_cursorPixelRect, imagePoint);
+    const auto centerPixel = m_cursorPatch.sample(m_captureImage, imagePoint);
     m_currentColor = QColor(centerPixel.red, centerPixel.green, centerPixel.blue, 255);
     m_hasCurrentColor = true;
 #if defined(SNOW_SHOT_BENCH_INTERNALS)
@@ -578,8 +569,8 @@ bool ScreenshotColorPickerWindow::updatePreview(const QPoint& physicalPoint) {
         for (int x = 0; x < kPreviewPickerSize; ++x) {
             const int sourceX = std::clamp(imageX + x - halfPicker, 0, maxImageX);
             const int sourceY = std::clamp(imageY + y - halfPicker, 0, maxImageY);
-            previewLine[x] = premultipliedArgb(screenshotCapturePixelAt(
-                m_captureImage, m_cursorPatch, m_cursorPixelRect, {sourceX, sourceY}));
+            previewLine[x] =
+                premultipliedArgb(m_cursorPatch.sample(m_captureImage, {sourceX, sourceY}));
         }
     }
 

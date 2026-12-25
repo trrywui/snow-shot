@@ -1,5 +1,6 @@
 //! Bounded, cancellable preview. A single worker owns every decoder and audio device.
-use crate::clip::{ClipSource, VideoReader};
+use crate::ExportFormat;
+use crate::clip::{ClipExportOutcome, ClipExportPlan, ClipSource, ClipVolume, VideoReader};
 use crate::error::{RecordingExportError, Result};
 use crate::tempo::RetimedAudioReader;
 use snow_core::cancellation::CancellationToken;
@@ -41,10 +42,13 @@ pub struct PreviewSnapshot {
     pub error: String,
 }
 
+#[derive(Clone)]
 struct Command {
     revision: u64,
     seek_revision: u64,
     speed: PlaybackSpeed,
+    format: ExportFormat,
+    volume: ClipVolume,
     position_us: u64,
     end_us: u64,
     playing: bool,
@@ -59,6 +63,7 @@ struct State {
 pub struct Playback {
     state: Arc<State>,
     worker: Option<JoinHandle<()>>,
+    has_video: bool,
 }
 
 impl Playback {
@@ -83,11 +88,14 @@ impl Playback {
         clock: impl Fn() -> Duration + Send + 'static,
         output: impl FnOnce() -> Option<Box<dyn AudioSink>> + Send + 'static,
     ) -> Result<Self> {
+        let has_video = source.canvas().0 != 0;
         let state = Arc::new(State {
             command: Mutex::new(Command {
                 revision: 1,
                 seek_revision: 1,
                 speed: PlaybackSpeed::default(),
+                format: source.config.format,
+                volume: ClipVolume::default(),
                 position_us: 0,
                 end_us: source.duration_us,
                 playing: false,
@@ -119,6 +127,7 @@ impl Playback {
         Ok(Self {
             state,
             worker: Some(worker),
+            has_video,
         })
     }
 
@@ -147,6 +156,28 @@ impl Playback {
         command.speed = speed;
         self.state.wake.notify_one();
         command.revision
+    }
+
+    /// Gain changes apply to the next bounded PCM block. A media switch also retires
+    /// queued sound and images on the worker, anchored at the current source position.
+    pub fn set_presentation(&self, format: ExportFormat, volume: ClipVolume) -> Result<u64> {
+        if !self.has_video && format != ExportFormat::M4a {
+            return Err(RecordingExportError::InvalidConfig(
+                "this recording has no video".into(),
+            ));
+        }
+        let mut command = self.state.command.lock().unwrap_or_else(|e| e.into_inner());
+        command.volume = volume;
+        if command.format.is_animated_image() != format.is_animated_image()
+            || (command.format == ExportFormat::M4a) != (format == ExportFormat::M4a)
+        {
+            command.cancellation.cancel();
+            command.cancellation = Default::default();
+            command.revision += 1;
+            self.state.wake.notify_one();
+        }
+        command.format = format;
+        Ok(command.revision)
     }
 
     pub fn snapshot(&self) -> PreviewSnapshot {
@@ -182,7 +213,8 @@ fn run(
     clock: &impl Fn() -> Duration,
     mut sink: Option<Box<dyn AudioSink>>,
 ) -> Result<()> {
-    let mut video = VideoReader::open(source.clone(), true)?;
+    let mut video = None;
+    let mut parked_sink = None;
     if source.config.audio.is_empty() {
         sink = None;
     }
@@ -211,24 +243,17 @@ fn run(
         if command.closed {
             return Ok(());
         }
-        let token = command.cancellation.clone();
-        let intent = (
-            command.revision,
-            command.seek_revision,
-            command.position_us,
-            command.end_us,
-            command.playing,
-            command.speed,
-        );
+        let intent = command.clone();
+        let token = &intent.cancellation;
         // Filesystem/decoder/filter/device work must never hold the GUI command lock.
         drop(command);
-        if intent.0 != revision {
-            revision = intent.0;
-            if intent.1 != seek_revision {
-                seek_revision = intent.1;
-                origin = intent.2.min(source.duration_us.saturating_sub(1));
-                end = intent.3.min(source.duration_us).max(origin + 1);
-                playing = intent.4;
+        if intent.revision != revision {
+            revision = intent.revision;
+            if intent.seek_revision != seek_revision {
+                seek_revision = intent.seek_revision;
+                origin = intent.position_us.min(source.duration_us.saturating_sub(1));
+                end = intent.end_us.min(source.duration_us).max(origin + 1);
+                playing = intent.playing;
             } else if playing {
                 // Freeze the precise old-rate source clock before clearing queued PCM.
                 let elapsed = sink.as_ref().map_or_else(
@@ -251,7 +276,7 @@ fn run(
                     .min(end);
                 playing = origin < end;
             }
-            speed = intent.5;
+            speed = intent.speed;
             started = clock();
             audio_advanced = started;
             audio_position = 0;
@@ -260,6 +285,18 @@ fn run(
             last_frame = None;
             if let Some(sink) = &mut sink {
                 sink.reset();
+            }
+            if intent.format.is_animated_image() {
+                if sink.is_some() {
+                    parked_sink = sink.take();
+                }
+            } else if sink.is_none() {
+                sink = parked_sink.take();
+            }
+            if intent.format == ExportFormat::M4a {
+                video = None;
+            } else if video.is_none() {
+                video = Some(VideoReader::open(source.clone(), true)?);
             }
             let opened = if sink.is_some() && playing {
                 RetimedAudioReader::open(
@@ -308,8 +345,10 @@ fn run(
         let frame = source.frame_at(at);
         let render = (|| -> Result<()> {
             if last_frame != Some(frame) {
-                video.read(source.boundary(frame), &token)?;
-                video.copy_rgba_buffer(&mut pixels)?;
+                if let Some(video) = &mut video {
+                    video.read(source.boundary(frame), token)?;
+                    video.copy_rgba_buffer(&mut pixels)?;
+                }
                 if last_frame.is_none() {
                     started = clock();
                     audio_advanced = started;
@@ -325,7 +364,7 @@ fn run(
                         let tracks = audio
                             .as_mut()
                             .expect("audio device reader")
-                            .read(pending_audio_frames, &token)?;
+                            .read_with_volume(pending_audio_frames, token, intent.volume)?;
                         for samples in tracks {
                             for (destination, sample) in mixed.iter_mut().zip(samples) {
                                 *destination = destination.saturating_add(*sample);
@@ -372,11 +411,13 @@ fn run(
                 origin
             };
             snapshot.playing = playing;
-            if last_frame != Some(frame) {
+            if video.is_some() && last_frame != Some(frame) {
                 // Swap an unshared retired buffer back into the decoder when possible.
                 let retired =
                     std::mem::replace(&mut snapshot.pixels, Arc::new(std::mem::take(&mut pixels)));
                 pixels = Arc::try_unwrap(retired).unwrap_or_default();
+            } else if video.is_none() && !snapshot.pixels.is_empty() {
+                snapshot.pixels = Default::default();
             }
             last_frame = Some(frame);
         }
@@ -394,6 +435,8 @@ pub struct ClipExportProgress {
     pub state: u32,
     pub percent: f32,
     pub error: String,
+    pub source_changed: bool,
+    pub outcome: Option<ClipExportOutcome>,
 }
 pub struct ClipExportTask {
     token: CancellationToken,
@@ -401,45 +444,65 @@ pub struct ClipExportTask {
     worker: Option<JoinHandle<()>>,
 }
 impl ClipExportTask {
-    pub fn start(
-        source: ClipSource,
-        range: snow_recording_model::TrimRange,
-        path: std::path::PathBuf,
-    ) -> Result<Self> {
-        Self::start_with_speed(source, range, path, PlaybackSpeed::default())
+    pub fn start_upgrade(plan: ClipExportPlan) -> Result<Self> {
+        Self::spawn(move |token, progress| {
+            plan.upgrade_original(token, progress)?;
+            Ok(ClipExportOutcome::ReusedSource)
+        })
     }
 
-    pub fn start_with_speed(
-        source: ClipSource,
-        range: snow_recording_model::TrimRange,
+    pub fn start_delivery(
+        plan: ClipExportPlan,
         path: std::path::PathBuf,
-        speed: PlaybackSpeed,
+        replace: bool,
+    ) -> Result<Self> {
+        Self::spawn(move |token, progress| plan.deliver(&path, replace, token, progress))
+    }
+
+    pub fn start_original_delivery(
+        plan: ClipExportPlan,
+        destination: Option<std::path::PathBuf>,
+    ) -> Result<Self> {
+        Self::spawn(move |token, progress| {
+            plan.deliver_original(destination.as_deref(), token, progress)
+        })
+    }
+
+    fn spawn(
+        export: impl FnOnce(&CancellationToken, &mut dyn FnMut(f32)) -> Result<ClipExportOutcome>
+        + Send
+        + 'static,
     ) -> Result<Self> {
         let token = CancellationToken::default();
         let worker_token = token.clone();
         let progress = Arc::new(Mutex::new(ClipExportProgress::default()));
         let shared = Arc::clone(&progress);
         let worker = std::thread::Builder::new()
-            .name("snow-recording-trim-export".into())
+            .name("snow-recording-clip-export".into())
             .spawn(move || {
                 snow_core::qos::apply_current_thread();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    source.export_with_speed(range, speed, &path, &worker_token, |percent| {
+                    export(&worker_token, &mut |percent| {
                         shared.lock().unwrap_or_else(|e| e.into_inner()).percent = percent;
                     })
                 }))
                 .unwrap_or_else(|_| {
-                    Err(RecordingExportError::Export("trim worker panicked".into()))
+                    Err(RecordingExportError::Export(
+                        "clip export worker panicked".into(),
+                    ))
                 });
                 let mut progress = shared.lock().unwrap_or_else(|e| e.into_inner());
                 match result {
-                    Ok(()) => {
+                    Ok(outcome) => {
                         progress.state = 1;
                         progress.percent = 100.0;
+                        progress.outcome = Some(outcome);
                     }
                     Err(RecordingExportError::ExportCanceled) => progress.state = 2,
                     Err(error) => {
                         progress.state = 3;
+                        progress.source_changed =
+                            matches!(error, RecordingExportError::SourceChanged);
                         progress.error = error.to_string();
                     }
                 }
@@ -472,10 +535,7 @@ impl Drop for ClipExportTask {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        ExportExecutionMode, ExportFormat, SoftwareH264Priority, StreamingEncoder,
-        StreamingEncoderConfig,
-    };
+    use crate::{ExportExecutionMode, ExportFormat, StreamingEncoder, StreamingEncoderConfig};
     use snow_recording_model::{VideoCodec, VideoEncodeConfig, VideoEncodingSpeed};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -484,28 +544,7 @@ mod tests {
     }
     fn fixture_with_audio(has_audio: bool) -> (tempfile::TempDir, ClipSource) {
         let directory = tempfile::tempdir().unwrap();
-        let config = StreamingEncoderConfig {
-            output_path: directory.path().join("preview.mp4"),
-            format: ExportFormat::Mp4,
-            width: 32,
-            height: 24,
-            fps: 10,
-            codec: VideoCodec::H264,
-            prefer_hardware_h264: false,
-            execution_mode: ExportExecutionMode::SoftwareOnly,
-            software_h264_priority: SoftwareH264Priority::X264First,
-            video: VideoEncodeConfig {
-                quality: 90,
-                speed: VideoEncodingSpeed::UltraFast,
-            },
-            encode_threads: 1,
-            audio: if has_audio {
-                vec![Default::default()]
-            } else {
-                Vec::new()
-            },
-            loop_animated_images: false,
-        };
+        let config = playback_config(directory.path(), ExportFormat::Mp4, has_audio);
         let mut encoder = StreamingEncoder::create(config.clone()).unwrap();
         for index in 0..10 {
             encoder
@@ -534,8 +573,34 @@ mod tests {
             }
         }
         encoder.finish_at_duration_ms(1000).unwrap();
-        let source = ClipSource::open(&config.output_path, Some(config.clone())).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
         (directory, source)
+    }
+    fn playback_config(
+        dir: &std::path::Path,
+        format: ExportFormat,
+        has_audio: bool,
+    ) -> StreamingEncoderConfig {
+        StreamingEncoderConfig {
+            output_path: dir.join(format!("preview.{}", format.file_extension())),
+            format,
+            width: 32,
+            height: 24,
+            fps: 10,
+            codec: VideoCodec::H264,
+            execution_mode: ExportExecutionMode::SoftwareOnly,
+            video: VideoEncodeConfig {
+                quality: 90,
+                speed: VideoEncodingSpeed::UltraFast,
+            },
+            encode_threads: 1,
+            audio: if has_audio {
+                vec![Default::default()]
+            } else {
+                Vec::new()
+            },
+            loop_animated_images: false,
+        }
     }
     fn wait(playback: &Playback, predicate: impl Fn(&PreviewSnapshot) -> bool) -> PreviewSnapshot {
         let deadline = Instant::now();
@@ -721,6 +786,110 @@ mod tests {
         wait(&playback, |_| audio.dropped.load(Ordering::SeqCst));
         clock.store(1_200_000, Ordering::SeqCst);
         wait(&playback, |s| !s.playing && s.position_us == 500_000);
+    }
+
+    #[test]
+    fn switching_export_media_keeps_playhead_and_applies_preview_volume() {
+        let (_directory, source) = fixture_with_audio(true);
+        let clock = Arc::new(AtomicU64::new(0));
+        let audio = Arc::new(SinkState::default());
+        let worker_clock = clock.clone();
+        let worker_audio = audio.clone();
+        let playback = Playback::open_with(
+            source,
+            move || Duration::from_micros(worker_clock.load(Ordering::SeqCst)),
+            move || Some(Box::new(FakeSink(worker_audio))),
+        )
+        .unwrap();
+        let mut reference = 0;
+        for percent in [100, 50, 200, 0] {
+            let paused = playback.seek(100_000, 800_000, false);
+            wait(&playback, |s| s.revision == paused && !s.playing);
+            playback
+                .set_presentation(
+                    ExportFormat::Mp4,
+                    ClipVolume::from_percent(percent).unwrap(),
+                )
+                .unwrap();
+            audio.peak.store(0, Ordering::SeqCst);
+            let playing = playback.seek(100_000, 800_000, true);
+            wait(&playback, |s| s.revision == playing && s.playing);
+            let peak = audio.peak.load(Ordering::SeqCst);
+            if percent == 100 {
+                reference = peak;
+                assert!(reference > 1000);
+            }
+            assert!(peak.abs_diff(reference * u64::from(percent) / 100) <= 1);
+        }
+        audio.played.store(960, Ordering::SeqCst);
+        wait(&playback, |s| s.position_us == 120_000);
+        let volume = ClipVolume::from_percent(150).unwrap();
+        let silent = playback
+            .set_presentation(ExportFormat::Gif, volume)
+            .unwrap();
+        wait(&playback, |s| {
+            s.revision == silent && s.playing && !s.pixels.is_empty()
+        });
+        assert_eq!(audio.written.load(Ordering::SeqCst), 0);
+        clock.store(100_000, Ordering::SeqCst);
+        wait(&playback, |s| s.position_us == 220_000);
+        let audio_only = playback
+            .set_presentation(ExportFormat::M4a, volume)
+            .unwrap();
+        wait(&playback, |s| {
+            s.revision == audio_only && s.position_us == 220_000 && s.playing && s.pixels.is_empty()
+        });
+        assert!(audio.written.load(Ordering::SeqCst) > 0);
+        let video = playback
+            .set_presentation(ExportFormat::Mp4, volume)
+            .unwrap();
+        wait(&playback, |s| {
+            s.revision == video && s.position_us == 220_000 && !s.pixels.is_empty()
+        });
+    }
+
+    #[test]
+    fn m4a_preview_seeks_and_plays_audio_only_on_the_device_clock() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = playback_config(directory.path(), ExportFormat::M4a, true);
+        let mut encoder = crate::streaming::AudioOnlyEncoder::create(&config).unwrap();
+        let samples: Vec<i16> = (0..48_000)
+            .flat_map(|i| {
+                let amplitude =
+                    (6000.0 * (i as f64 * std::f64::consts::TAU * 440.0 / 48_000.0).sin()) as i16;
+                [amplitude; 2]
+            })
+            .collect();
+        encoder
+            .push(&config.audio[0].track_id, 0, &samples)
+            .unwrap();
+        encoder.finish(1_000_000, None).unwrap();
+        let source = ClipSource::open(&config.output_path, config.clone()).unwrap();
+        let audio = Arc::new(SinkState::default());
+        let worker_audio = audio.clone();
+        let playback = Playback::open_with(
+            source,
+            || Duration::ZERO,
+            move || Some(Box::new(FakeSink(worker_audio))),
+        )
+        .unwrap();
+        let seek = playback.seek(120_000, 800_000, false);
+        let paused = wait(&playback, |s| s.revision == seek && !s.playing);
+        assert!(paused.pixels.is_empty());
+        assert_eq!(paused.position_us, 120_000);
+        for format in [ExportFormat::Mp4, ExportFormat::Gif] {
+            assert!(matches!(
+                playback.set_presentation(format, ClipVolume::from_percent(0).unwrap()),
+                Err(RecordingExportError::InvalidConfig(_))
+            ));
+        }
+        playback.set_speed(PlaybackSpeed::from_percent(200).unwrap());
+        let play = playback.seek(120_000, 800_000, true);
+        wait(&playback, |s| s.revision == play && s.playing);
+        assert!(audio.peak.load(Ordering::SeqCst) > 1000);
+        audio.played.store(960, Ordering::SeqCst);
+        let advanced = wait(&playback, |s| s.position_us == 160_000);
+        assert!(advanced.pixels.is_empty());
     }
 
     #[test]

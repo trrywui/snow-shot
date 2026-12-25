@@ -38,25 +38,25 @@ using adqt::widgets::AdDescriptions;
 AdDescriptions* addVariableSection(QVBoxLayout* layout) {
     auto* section = new AdDescriptions(layout->parentWidget());
     section->setBordered(true);
-    section->setSize(AdDescriptions::Size::Small);
+    section->setDescriptionSize(AdDescriptions::Size::Small);
     section->setColumn(1);
     AdDescriptions::ComponentTokens tokens;
     tokens.metrics.titleMarginBottom = 8;
     section->setComponentTokens(tokens);
     section->setSemanticStyleResolver([section](const AdDescriptions::ComponentTokenContext&) {
-        const auto theme = adqt::theme::ThemeManager::instance().resolve(section).theme;
+        const auto theme = adqt::theme::ThemeManager::instance().resolveTheme(section);
         AdDescriptions::SemanticStyles styles;
         QFont code = QFontDatabase::systemFont(QFontDatabase::FixedFont);
         code.setStyleHint(QFont::Monospace);
-        code.setPixelSize(qRound(theme.metrics.fontSize));
+        code.setPixelSize(qRound(theme.fontSize));
         styles.label.font = code;
-        styles.label.textColor = theme.palette.colorText;
-        styles.root.backgroundColor = theme.palette.colorBgElevated;
+        styles.label.textColor = theme.colorText;
+        styles.root.backgroundColor = theme.colorBgElevated;
         QFont heading = theme.appFont;
-        heading.setPixelSize(qRound(theme.metrics.fontSize));
+        heading.setPixelSize(qRound(theme.fontSize));
         heading.setWeight(QFont::DemiBold);
         styles.title.font = heading;
-        styles.extra.textColor = theme.palette.colorTextSecondary;
+        styles.extra.textColor = theme.colorTextSecondary;
         return styles;
     });
     layout->addWidget(section);
@@ -133,6 +133,8 @@ struct SettingsFormField::Impl {
             [&](const auto& payload) {
                 using Payload = std::decay_t<decltype(payload)>;
                 if constexpr (std::is_same_v<Payload, SettingsSelectDefinition>) {
+                    metadata.dangerAfterFirstSentence =
+                        payload.binding == SettingsSelectBinding::ScreenshotHiDpiImageScaling;
                     const auto handle = fields::select(metadata, {}, options);
                     field = handle.field;
                     editor = handle.editor;
@@ -160,6 +162,8 @@ struct SettingsFormField::Impl {
                 } else if constexpr (std::is_same_v<Payload, SettingsMultiSelectDefinition>) {
                     metadata.placeholder = payload.placeholder;
                     const auto handle = fields::multiSelect(metadata, {}, options);
+                    if (payload.fitPopupToContents)
+                        handle.editor->setPopupMatchSelectWidth(false);
                     field = handle.field;
                     editor = handle.editor;
                 } else if constexpr (std::is_same_v<Payload, SettingsSwitchDefinition>) {
@@ -183,8 +187,10 @@ struct SettingsFormField::Impl {
                         field = handle.field;
                         editor = handle.editor;
                     } else {
-                        // Keep drag previews local and apply only the completed adjustment.
-                        options.commitPolicy = fields::CommitPolicy::OnFinish;
+                        options.commitPolicy =
+                            payload.binding == SettingsSliderBinding::PinBorderWidth
+                                ? fields::CommitPolicy::Immediate
+                                : fields::CommitPolicy::OnFinish;
                         const auto handle = fields::slider(metadata, numberOptions, options);
                         field = handle.field;
                         editor = handle.editor;

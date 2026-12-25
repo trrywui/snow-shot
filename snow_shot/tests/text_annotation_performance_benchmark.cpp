@@ -2,7 +2,7 @@
 #include "snow_shot/presentation/screenshotexportartifact.h"
 #include "snow_shot/presentation/screenshotocrpresentation.h"
 #include "snow_shot/presentation/screenshottextannotationgeometry.h"
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
 #include <QApplication>
 #include <QAbstractTextDocumentLayout>
 #include <QElapsedTimer>
@@ -268,7 +268,7 @@ void viewportExport() {
                  R"({"version":1,"operations":[{"type":"rectangle","bounds":[15,15,10,10],"style":{"fill":[0,0,255,255],"stroke":[0,0,0,0]}}]})")
              .isEmpty(),
         "prepare ordinary canvas drawing for the unannotated export benchmark");
-    source.documentSession = runtime.serializeDocumentSession();
+    source.canvas = runtime.captureRenderSnapshot();
     source.textAnnotations = {};
     source.visibleCanvasRect = QRectF(0, 0, 3840, 2160);
     const double unannotated = medianMilliseconds([&] {

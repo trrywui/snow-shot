@@ -47,6 +47,8 @@ class CaptureHistoryRepository {
   public:
     virtual ~CaptureHistoryRepository() = default;
 
+    [[nodiscard]] static bool supportsImageSize(QSize size);
+
     [[nodiscard]] virtual QVector<CaptureHistoryRecord> records() const = 0;
     // Resolves the managed file or entry directory without reading payloads or repairing records.
     [[nodiscard]] virtual std::optional<QString> revealPath(const QString&) const {
@@ -82,6 +84,13 @@ class CaptureHistoryRepository {
     }
     [[nodiscard]] virtual std::optional<PreparedPngImage>
     loadResultPng(const CaptureHistoryRecord& record) const = 0;
+    // Exclusively creates a new staging file, validates it and removes it on failure.
+    // Read failures preserve the history record. The caller publishes the completed file.
+    [[nodiscard]] virtual StorageResult
+    copyResultPngPreservingRecord(const CaptureHistoryRecord&, const QString&,
+                                  const std::function<bool()>&) const {
+        return {};
+    }
     virtual void reportReadFailure(const CaptureHistoryRecord& record, const QString& reason) = 0;
     [[nodiscard]] virtual std::shared_future<StorageResult> remove(const QString& id) = 0;
     [[nodiscard]] virtual std::shared_future<StorageResult> removeMany(QVector<QString> ids) = 0;

@@ -389,12 +389,32 @@ void screenshotInteractionCatalog() {
     editablePinCatalog();
     const auto& catalog = settings::builtInSettingsRegistry().catalog();
     require(catalog.validationErrors().isEmpty(), "screenshot interaction settings must validate");
+    const auto* picker =
+        catalog.item({QStringLiteral("screenshots"), QStringLiteral("interface-screenshot"),
+                      QStringLiteral("interface.screenshot.color-picker-display-mode")});
+    require(picker && picker->configurationKey ==
+                          QStringLiteral("screenshot_ui/color_picker_display_mode"),
+            "the screenshot picker must use its existing configuration key");
+    const auto& pickerModes = std::get<settings::SettingsSelectDefinition>(picker->payload).options;
+    require(pickerModes.size() == 4 &&
+                pickerModes[0].value == QStringLiteral("hide_outside_selection") &&
+                pickerModes[0].label.translated() ==
+                    QStringLiteral("Hide when outside selection") &&
+                pickerModes[1].value == QStringLiteral("follow_guide_visibility") &&
+                pickerModes[1].label.translated() == QStringLiteral("Follow guide visibility") &&
+                pickerModes[2].value == QStringLiteral("always_show") &&
+                pickerModes[2].label.translated() == QStringLiteral("Always show") &&
+                pickerModes[3].value == QStringLiteral("always_hide") &&
+                pickerModes[3].label.translated() == QStringLiteral("Always hide") &&
+                storage::ConfigurationSchema::defaultValue(picker->configurationKey) ==
+                    pickerModes.front().value.toString(),
+            "picker choices must keep the original default and put Follow guide visibility second");
     const auto* functionPage = catalog.page(QStringLiteral("screenshots"));
     const auto* page = catalog.page(QStringLiteral("mouse-operations"));
     require(page && page->sections.size() == 2 &&
                 page->sections[0].id == QStringLiteral("screenshots") &&
                 page->sections[1].id == QStringLiteral("pin-to-screen") &&
-                page->sections[0].items.size() == 7 && page->sections[1].items.size() == 28,
+                page->sections[0].items.size() == 7 && page->sections[1].items.size() == 30,
             "mouse operations groups configurable actions in category order");
     for (const auto& section : page->sections) {
         require(section.itemLayout == settings::SettingsSectionItemLayout::TwoColumnGrid,
@@ -438,6 +458,55 @@ void screenshotInteractionCatalog() {
                 storage::ConfigurationSchema::defaultValue(smartSelection->configurationKey) ==
                     modes[0].value.toString(),
             "smart selection modes must preserve their order, labels, and default");
+}
+
+void exportTasksCatalog(const settings::SettingsSectionDefinition& taskSection) {
+    qsizetype visibleRows = 0;
+    for (const auto& row : storage::exportTaskRows) {
+#ifndef Q_OS_MACOS
+        if (row.trigger == storage::ExportTrigger::ScreenshotAirDrop ||
+            row.trigger == storage::ExportTrigger::PinnedAirDrop)
+            continue;
+#endif
+        const auto& item = taskSection.items.at(visibleRows++);
+        const auto& multi = std::get<settings::SettingsMultiSelectDefinition>(item.payload);
+        QStringList ids;
+        for (const auto& option : multi.options)
+            ids << option.value.toString();
+        QStringList expectedIds;
+        for (const auto& option : storage::exportTaskOptions(row.trigger))
+            expectedIds.append(option.id.toString());
+        const auto close = ids.indexOf(QStringLiteral("close"));
+        require((close >= 0) == row.key.startsWith(u"export_tasks/pinned_") &&
+                    (close < 0 ||
+                     (close == ids.size() - 1 &&
+                      multi.options.at(close).label.translated() == QStringLiteral("Close"))),
+                "Close is the last option for each visible pinned export trigger");
+        if (row.trigger == storage::ExportTrigger::ScreenshotCopy) {
+            const QStringList types{
+                QStringLiteral("Normal"), QStringLiteral("Scrolling screenshot"),
+                QStringLiteral("Focused window"), QStringLiteral("Last screenshot selection"),
+                QStringLiteral("Current monitor")};
+            QStringList labels;
+            for (const auto& option : multi.options)
+                labels.append(option.label.translated());
+            QStringList expected;
+            for (const auto& action : {QStringLiteral("Auto-save"), QStringLiteral("Pin to screen"),
+                                       QStringLiteral("Upload to cloud")}) {
+                expected.append(action);
+                for (const auto& type : types)
+                    expected.append(QStringLiteral("%1 (%2)").arg(action, type));
+            }
+            require(labels == expected,
+                    "copy task labels identify all capture types in action order");
+        }
+        require(item.configurationKey == row.key &&
+                    multi.binding == settings::exportTaskBinding(row.trigger) && ids == expectedIds,
+                "each action exposes its own ordered task selection");
+    }
+    require(visibleRows == taskSection.items.size() &&
+                taskSection.reset == settings::SettingsSectionReset::ExportTasks,
+            "the export tasks section has its own reset");
 }
 
 void builtInCatalogIsCompleteAndValid() {
@@ -719,12 +788,10 @@ void builtInCatalogIsCompleteAndValid() {
                 storage::ConfigurationSchema::defaultValue(selectionResizeMode->configurationKey)
                         .toString() == QStringLiteral("follow_mouse_movement"),
             "selection resize mode must offer both follow styles and default to mouse movement");
-    qsizetype sectionCount = 0;
     QSet<QString> itemIds;
     bool foundUpdates = false;
     QSet<QString> objectNames;
     for (const auto& page : catalog.pages()) {
-        sectionCount += page.sections.size();
         require(!page.id.isEmpty() && !page.route.isEmpty() && page.title.isValid() &&
                     page.description.isValid(),
                 "page metadata must be complete");
@@ -783,16 +850,6 @@ void builtInCatalogIsCompleteAndValid() {
             }
         }
     }
-#ifdef Q_OS_MACOS
-    require(sectionCount == 57, "macOS includes permissions and merged storage and desktop groups");
-#elif defined(Q_OS_WIN)
-    require(
-        sectionCount == 58,
-        "Windows includes the context menu shortcut category with capture and recording groups");
-#else
-    require(sectionCount == 57,
-            "catalog includes capture and recording groups with merged storage and desktop groups");
-#endif
     // Verify platform membership directly; shared features have their own binding and metadata
     // assertions, so adding one must not require maintaining an unrelated catalog-wide total.
     const QSet<QString> windowsOnlyItems{
@@ -800,6 +857,7 @@ void builtInCatalogIsCompleteAndValid() {
         QStringLiteral("system.restart-as-administrator"),
         QStringLiteral("system.context-menu-mode"),
         QStringLiteral("system.context-menu-options"),
+        QStringLiteral("system.context-menu-merge"),
         QStringLiteral("windows-context-menu-shortcut.pin_to_screen"),
         QStringLiteral("windows-context-menu-shortcut.pin_to_screen_and_annotate"),
         QStringLiteral("windows-context-menu-shortcut.stitch_images"),
@@ -969,22 +1027,21 @@ void builtInCatalogIsCompleteAndValid() {
                       QStringLiteral("screenshot.capture-cursor")});
     const auto* screenshotCaptureSection =
         catalog.section(QStringLiteral("screenshots"), QStringLiteral("screenshot-capture"));
-    require(
-        captureCursor != nullptr && screenshotCaptureSection != nullptr &&
-            screenshotCaptureSection->title.translated() == QStringLiteral("Capture content") &&
-            screenshotCaptureSection->items.size() == 2 &&
-            screenshotCaptureSection->items.at(0).id ==
-                QStringLiteral("screenshot.capture-cursor") &&
-            captureCursor->title.translated() == QStringLiteral("Show cursor") &&
-            captureCursor->description.translated() ==
-                QStringLiteral(
-                    "Show the captured mouse cursor by default in new normal screenshots") &&
-            captureCursor->configurationKey == QStringLiteral("screenshot/capture_cursor") &&
-            std::get<settings::SettingsSwitchDefinition>(captureCursor->payload).binding ==
-                settings::SettingsSwitchBinding::ScreenshotShowCursor &&
-            !storage::ConfigurationSchema::defaultValue(captureCursor->configurationKey).toBool(),
-        "cursor capture must remain an ordinary capture option in "
-        "Screenshot settings");
+    require(captureCursor != nullptr && screenshotCaptureSection != nullptr &&
+                screenshotCaptureSection->title.translated() == QStringLiteral("Capture content") &&
+                screenshotCaptureSection->items.size() == 2 &&
+                screenshotCaptureSection->items.at(0).id ==
+                    QStringLiteral("screenshot.capture-cursor") &&
+                captureCursor->title.translated() == QStringLiteral("Show cursor") &&
+                captureCursor->description.translated() ==
+                    QStringLiteral("Choose when to show the captured mouse cursor by default") &&
+                captureCursor->configurationKey == QStringLiteral("screenshot/capture_cursor") &&
+                std::get<settings::SettingsMultiSelectDefinition>(captureCursor->payload).binding ==
+                    settings::SettingsMultiSelectBinding::ScreenshotShowCursor &&
+                storage::ConfigurationSchema::defaultValue(captureCursor->configurationKey) ==
+                    QJsonArray{},
+            "cursor capture must remain an ordinary capture option in "
+            "Screenshot settings");
     const auto* scrollingUiCapture =
         catalog.item({QStringLiteral("screenshots"), QStringLiteral("screenshot-capture"),
                       QStringLiteral("screenshot.capture-ui-in-scrolling-screenshot")});
@@ -1033,9 +1090,9 @@ void builtInCatalogIsCompleteAndValid() {
             recordingCaptureSection->reset ==
                 settings::SettingsSectionReset::ScreenRecordingCapture &&
             recordingCaptureSection->items.size() == (recordingApiMode != nullptr ? 2 : 1) &&
-            recordingCaptureSection->items.at(0).id == recordingToolbarCapture->id &&
+            recordingCaptureSection->items.last().id == recordingToolbarCapture->id &&
             (recordingApiMode == nullptr ||
-             recordingCaptureSection->items.at(1).id == recordingApiMode->id) &&
+             recordingCaptureSection->items.first().id == recordingApiMode->id) &&
             recordingToolbarCapture->title.translated() ==
                 QStringLiteral("Capture toolbar during recording") &&
             recordingToolbarCapture->configurationKey ==
@@ -1104,10 +1161,20 @@ void builtInCatalogIsCompleteAndValid() {
     require(screenshotSettings != nullptr && shutterItem != screenshotSettings->items.cend() &&
                 screenshotSound == nullptr,
             "screenshot settings must expose only the combined shutter sound field");
-    const auto confirmItem = std::next(shutterItem);
+    const auto shutterOnExport = std::next(shutterItem);
+    require(shutterOnExport != screenshotSettings->items.cend() &&
+                shutterOnExport->id == QStringLiteral("screenshot.play-shutter-sound-on-export") &&
+                shutterOnExport->title.translated() ==
+                    QStringLiteral("Play shutter sound on export") &&
+                shutterOnExport->configurationKey ==
+                    QStringLiteral("screenshot/play_shutter_sound_on_export") &&
+                std::get<settings::SettingsSwitchDefinition>(shutterOnExport->payload).binding ==
+                    settings::SettingsSwitchBinding::ScreenshotPlayShutterSoundOnExport,
+            "the shutter sound export switch must immediately follow the scenario selection");
+    const auto confirmItem = std::next(shutterOnExport);
     require(confirmItem != screenshotSettings->items.cend() &&
                 confirmItem->id == QStringLiteral("screenshot.confirm-before-exiting-via-shortcut"),
-            "shortcut exit confirmation must immediately follow the shutter sound notification");
+            "shortcut exit confirmation must immediately follow the shutter sound export switch");
     const auto qrItem = std::next(confirmItem);
     require(qrItem != screenshotSettings->items.cend() &&
                 qrItem->id == QStringLiteral("screenshot.auto-recognize-qr-code") &&
@@ -1185,7 +1252,8 @@ void builtInCatalogIsCompleteAndValid() {
                                             QStringLiteral("translation-settings"),
                                             QStringLiteral("translation.original-image")});
     require(translation != nullptr &&
-                translation->title.translated() == QStringLiteral("Original image translation") &&
+                translation->title.translated() ==
+                    QStringLiteral("Show translation on the original image by default") &&
                 translation->configurationKey ==
                     QStringLiteral("screenshot_translation/original_image_translation") &&
                 std::get<settings::SettingsSwitchDefinition>(translation->payload).binding ==
@@ -1243,6 +1311,24 @@ void builtInCatalogIsCompleteAndValid() {
                 std::get<settings::SettingsSliderDefinition>(videoQuality->payload).binding ==
                     settings::SettingsSliderBinding::ScreenRecordingVideoQuality,
             "Function settings must expose the MP4 quality slider");
+    const auto& recordingItems = catalog
+                                     .section(QStringLiteral("screen-recording"),
+                                              QStringLiteral("screen-recording-settings"))
+                                     ->items;
+    const auto videoQualityPosition =
+        std::find_if(recordingItems.cbegin(), recordingItems.cend(),
+                     [&](const auto& item) { return item.id == videoQuality->id; });
+    require(!itemIds.contains(QStringLiteral("screen-recording.mouse-effects-frame-rate")),
+            "mouse effects frame rate belongs only in the effect settings dialog");
+    require(std::distance(videoQualityPosition, recordingItems.cend()) >= 3 &&
+                std::next(videoQualityPosition)->configurationKey ==
+                    QStringLiteral("screen_recording/audio_quality") &&
+                std::next(videoQualityPosition, 2)->configurationKey ==
+                    QStringLiteral("screen_recording/separate_audio_tracks") &&
+                storage::ConfigurationSchema::defaultValue(
+                    std::next(videoQualityPosition)->configurationKey)
+                        .toString() == QStringLiteral("high"),
+            "audio quality and separate tracks immediately follow video quality");
     const auto& encodingPresetOptions =
         std::get<settings::SettingsSelectDefinition>(encodingPreset->payload).options;
     require(encodingPresetOptions.size() == 5 &&
@@ -1316,6 +1402,10 @@ void builtInCatalogIsCompleteAndValid() {
         firstToolbarGroupButton != nullptr &&
             firstToolbarGroupButton->configurationKey ==
                 QStringLiteral("drawing/always_show_first_toolbar_group_button") &&
+            firstToolbarGroupButton->description.translated() ==
+                QStringLiteral("Each group's main button shows the active tool's icon and tooltip. "
+                               "When the group has no active tool, it shows the first item in its "
+                               "popover.") &&
             std::get<settings::SettingsSwitchDefinition>(firstToolbarGroupButton->payload)
                     .binding ==
                 settings::SettingsSwitchBinding::DrawingAlwaysShowFirstToolbarGroupButton &&
@@ -1449,45 +1539,7 @@ void builtInCatalogIsCompleteAndValid() {
                 tiffFormat->label.translated() == QStringLiteral("TIFF"),
             "automatic image output must offer the canonical TIFF format");
 
-    const auto& taskSection = storagePage->sections.at(1);
-    qsizetype visibleRows = 0;
-    for (const auto& row : storage::exportTaskRows) {
-#ifndef Q_OS_MACOS
-        if (row.trigger == storage::ExportTrigger::ScreenshotAirDrop ||
-            row.trigger == storage::ExportTrigger::PinnedAirDrop)
-            continue;
-#endif
-        const auto& item = taskSection.items.at(visibleRows++);
-        const auto& multi = std::get<settings::SettingsMultiSelectDefinition>(item.payload);
-        QStringList ids;
-        for (const auto& option : multi.options)
-            ids << option.value.toString();
-        QStringList expectedIds;
-        for (const auto& option : storage::exportTaskOptions(row.trigger))
-            expectedIds.append(option.id.toString());
-        if (row.trigger == storage::ExportTrigger::ScreenshotCopy) {
-            const QStringList types{
-                QStringLiteral("Normal"), QStringLiteral("Scrolling screenshot"),
-                QStringLiteral("Focused window"), QStringLiteral("Current monitor")};
-            QStringList labels;
-            for (const auto& option : multi.options)
-                labels.append(option.label.translated());
-            QStringList expected;
-            for (const auto& action : {QStringLiteral("Auto-save"), QStringLiteral("Pin to screen"),
-                                       QStringLiteral("Upload to cloud")}) {
-                expected.append(action);
-                for (const auto& type : types)
-                    expected.append(QStringLiteral("%1 (%2)").arg(action, type));
-            }
-            require(labels == expected, "copy task labels identify all four types in action order");
-        }
-        require(item.configurationKey == row.key &&
-                    multi.binding == settings::exportTaskBinding(row.trigger) && ids == expectedIds,
-                "each action exposes its own ordered task selection");
-    }
-    require(visibleRows == taskSection.items.size() &&
-                taskSection.reset == settings::SettingsSectionReset::ExportTasks,
-            "the export tasks section has its own reset");
+    exportTasksCatalog(storagePage->sections.at(1));
 
     const auto* configurationSection =
         catalog.section(QStringLiteral("files-history"), QStringLiteral("storage-status"));
@@ -1617,10 +1669,12 @@ void builtInCatalogIsCompleteAndValid() {
                 modelType->configurationKey == QStringLiteral("text_recognition/model_type") &&
                 modelTypeSelect != nullptr &&
                 modelTypeSelect->binding == settings::SettingsSelectBinding::OcrModelType &&
-                modelTypeSelect->options.size() == 3 &&
+                modelTypeSelect->options.size() == 5 &&
                 modelTypeSelect->options.at(0).value == QStringLiteral("extra_small") &&
                 modelTypeSelect->options.at(1).value == QStringLiteral("small") &&
-                modelTypeSelect->options.at(2).value == QStringLiteral("medium"),
+                modelTypeSelect->options.at(2).value == QStringLiteral("medium") &&
+                modelTypeSelect->options.at(3).value == QStringLiteral("russian_v5") &&
+                modelTypeSelect->options.at(4).value == QStringLiteral("korean_v5"),
             "System settings must expose the ordered OCR model and processing controls");
     require(
         textDetectionProcessing != nullptr &&
@@ -1657,7 +1711,8 @@ void builtInCatalogIsCompleteAndValid() {
                               QStringLiteral("system.mcp-status")}) == nullptr,
             "MCP controls must live together below Core, outside General");
     const QStringList modelLabels{QStringLiteral("Ultra small V6"), QStringLiteral("Small V6"),
-                                  QStringLiteral("Medium V6")};
+                                  QStringLiteral("Medium V6"), QStringLiteral("Russian V5"),
+                                  QStringLiteral("Korean V5")};
     for (qsizetype index = 0; index < modelLabels.size(); ++index) {
         require(modelTypeSelect->options.at(index).label.translated() == modelLabels.at(index),
                 "OCR model labels must distinguish model generation and size");
@@ -1772,25 +1827,30 @@ void builtInCatalogIsCompleteAndValid() {
          "screenshot_shortcuts/select_next_previously_selected_area"},
         {15, "screenshot-shortcut.duplicate_latest_region",
          "screenshot_shortcuts/duplicate_latest_region"},
-        {16, "screenshot-shortcut.toggle_cursor_visibility",
+        {16, "screenshot-shortcut.add_screenshot_region",
+         "screenshot_shortcuts/add_screenshot_region"},
+        {17, "screenshot-shortcut.subtract_screenshot_region",
+         "screenshot_shortcuts/subtract_screenshot_region"},
+        {18, "screenshot-shortcut.toggle_cursor_visibility",
          "screenshot_shortcuts/toggle_cursor_visibility"},
-        {17, "screenshot-shortcut.recapture", "screenshot_shortcuts/recapture"},
-        {18, "screenshot-shortcut.copy_color", "screenshot_shortcuts/copy_color"},
-        {19, "screenshot-shortcut.toggle_coordinate_mode",
+        {19, "screenshot-shortcut.recapture", "screenshot_shortcuts/recapture"},
+        {20, "screenshot-shortcut.copy_color", "screenshot_shortcuts/copy_color"},
+        {21, "screenshot-shortcut.toggle_coordinate_mode",
          "screenshot_shortcuts/toggle_coordinate_mode"},
-        {20, "screenshot-shortcut.toggle_guides", "screenshot_shortcuts/toggle_guides"},
-        {21, "screenshot-shortcut.pin_to_screen", "screenshot_shortcuts/pin_to_screen"},
-        {22, "screenshot-shortcut.pin_window_to_screen",
+        {22, "screenshot-shortcut.toggle_guides", "screenshot_shortcuts/toggle_guides"},
+        {23, "screenshot-shortcut.pin_to_screen", "screenshot_shortcuts/pin_to_screen"},
+        {24, "screenshot-shortcut.pin_window_to_screen",
          "screenshot_shortcuts/pin_window_to_screen"},
-        {23, "screenshot-shortcut.video_recording", "screenshot_shortcuts/video_recording"},
-        {24, "screenshot-shortcut.scrolling_screenshot",
+        {25, "screenshot-shortcut.video_recording", "screenshot_shortcuts/video_recording"},
+        {26, "screenshot-shortcut.scrolling_screenshot",
          "screenshot_shortcuts/scrolling_screenshot"},
-        {25, "screenshot-shortcut.quick_save", "screenshot_shortcuts/quick_save"},
-        {26, "screenshot-shortcut.print", "screenshot_shortcuts/print"},
-        {27, "screenshot-shortcut.upload_to_cloud", "screenshot_shortcuts/upload_to_cloud"},
-        {28, "screenshot-shortcut.save_as_file", "screenshot_shortcuts/save_as_file"},
-        {29, "screenshot-shortcut.cancel_screenshot", "screenshot_shortcuts/cancel_screenshot"},
-        {30, "screenshot-shortcut.copy_to_clipboard", "screenshot_shortcuts/copy_to_clipboard"},
+        {27, "screenshot-shortcut.quick_save", "screenshot_shortcuts/quick_save"},
+        {28, "screenshot-shortcut.print", "screenshot_shortcuts/print"},
+        {29, "screenshot-shortcut.upload_to_cloud", "screenshot_shortcuts/upload_to_cloud"},
+        {30, "screenshot-shortcut.save_as_file", "screenshot_shortcuts/save_as_file"},
+        {31, "screenshot-shortcut.image_editing", "screenshot_shortcuts/image_editing"},
+        {32, "screenshot-shortcut.cancel_screenshot", "screenshot_shortcuts/cancel_screenshot"},
+        {33, "screenshot-shortcut.copy_to_clipboard", "screenshot_shortcuts/copy_to_clipboard"},
     };
     bool newScreenshotShortcutContractsMatch = screenshotShortcuts != nullptr;
     for (const ScreenshotShortcutContract& contract : newScreenshotShortcutContracts) {
@@ -1831,7 +1891,7 @@ void builtInCatalogIsCompleteAndValid() {
                 5 &&
 #endif
             everyShortcutSectionUsesTwoColumns && screenshotShortcuts != nullptr &&
-            screenshotShortcuts->items.size() == 31 &&
+            screenshotShortcuts->items.size() == 34 &&
             screenshotShortcuts->itemLayout == settings::SettingsSectionItemLayout::TwoColumnGrid &&
             screenshotShortcuts->items.constFirst().id ==
                 QStringLiteral("screenshot-shortcut.move_tool") &&
@@ -1854,36 +1914,42 @@ void builtInCatalogIsCompleteAndValid() {
             screenshotShortcuts->items.at(12).title.translated() ==
                 QStringLiteral("Next screenshot history") &&
             screenshotShortcuts->items.at(13).title.translated() ==
-                QStringLiteral("Previous selection area") &&
+                QStringLiteral("Restore last selection") &&
             screenshotShortcuts->items.at(14).title.translated() ==
-                QStringLiteral("Next selection area") &&
+                QStringLiteral("Restore next selection") &&
             screenshotShortcuts->items.at(15).title.translated() ==
-                QStringLiteral("Duplicate latest region") &&
+                QStringLiteral("Duplicate the most recently added region at the pointer") &&
             screenshotShortcuts->items.at(16).title.translated() ==
+                QStringLiteral("Add screenshot region") &&
+            screenshotShortcuts->items.at(17).title.translated() ==
+                QStringLiteral("Subtract screenshot region") &&
+            screenshotShortcuts->items.at(18).title.translated() ==
                 QStringLiteral("Toggle cursor visibility") &&
-            screenshotShortcuts->items.at(17).title.translated() == QStringLiteral("Recapture") &&
-            screenshotShortcuts->items.at(18).title.translated() == QStringLiteral("Copy color") &&
-            screenshotShortcuts->items.at(19).title.translated() ==
-                QStringLiteral("Toggle global/relative coordinates") &&
-            screenshotShortcuts->items.at(20).title.translated() ==
-                QStringLiteral("Toggle guides") &&
+            screenshotShortcuts->items.at(19).title.translated() == QStringLiteral("Recapture") &&
+            screenshotShortcuts->items.at(20).title.translated() == QStringLiteral("Copy color") &&
             screenshotShortcuts->items.at(21).title.translated() ==
-                QStringLiteral("Pin to screen") &&
+                QStringLiteral("Toggle global/relative coordinates") &&
             screenshotShortcuts->items.at(22).title.translated() ==
-                QStringLiteral("Pin window to screen") &&
+                QStringLiteral("Toggle guides") &&
             screenshotShortcuts->items.at(23).title.translated() ==
-                QStringLiteral("Video recording") &&
+                QStringLiteral("Pin to screen") &&
             screenshotShortcuts->items.at(24).title.translated() ==
+                QStringLiteral("Pin window to screen") &&
+            screenshotShortcuts->items.at(25).title.translated() ==
+                QStringLiteral("Screen recording") &&
+            screenshotShortcuts->items.at(26).title.translated() ==
                 QStringLiteral("Scrolling screenshot") &&
-            screenshotShortcuts->items.at(25).title.translated() == QStringLiteral("Quick save") &&
-            screenshotShortcuts->items.at(26).title.translated() == QStringLiteral("Print") &&
-            screenshotShortcuts->items.at(27).title.translated() ==
-                QStringLiteral("Upload to cloud") &&
-            screenshotShortcuts->items.at(28).title.translated() ==
-                QStringLiteral("Save as file") &&
+            screenshotShortcuts->items.at(27).title.translated() == QStringLiteral("Quick save") &&
+            screenshotShortcuts->items.at(28).title.translated() == QStringLiteral("Print") &&
             screenshotShortcuts->items.at(29).title.translated() ==
-                QStringLiteral("Cancel screenshot") &&
+                QStringLiteral("Upload to cloud") &&
             screenshotShortcuts->items.at(30).title.translated() ==
+                QStringLiteral("Save as file") &&
+            screenshotShortcuts->items.at(31).title.translated() ==
+                QStringLiteral("Image editing") &&
+            screenshotShortcuts->items.at(32).title.translated() ==
+                QStringLiteral("Cancel screenshot") &&
+            screenshotShortcuts->items.at(33).title.translated() ==
                 QStringLiteral("Copy to clipboard") &&
             newScreenshotShortcutContractsMatch &&
             std::get<settings::SettingsLocalShortcutDefinition>(
@@ -1898,7 +1964,7 @@ void builtInCatalogIsCompleteAndValid() {
             std::get<settings::SettingsLocalShortcutDefinition>(
                 drawingShortcuts->items.at(2).payload)
                     .scope == settings::SettingsLocalShortcutScope::Drawing &&
-            pinToScreenShortcuts != nullptr && pinToScreenShortcuts->items.size() == 46 &&
+            pinToScreenShortcuts != nullptr && pinToScreenShortcuts->items.size() == 48 &&
             pinToScreenShortcuts->items.at(35).configurationKey ==
                 QStringLiteral("pin_to_screen_shortcuts/batch_select_all") &&
             pinToScreenShortcuts->items.at(36).configurationKey ==
@@ -2009,7 +2075,7 @@ void builtInCatalogIsCompleteAndValid() {
                 QStringLiteral("drawing_shortcuts/distance") &&
             drawingShortcuts->items.at(5).id == QStringLiteral("drawing-shortcut.bracket") &&
             drawingShortcuts->items.at(5).title.translated() ==
-                QStringLiteral("Bracket annotation") &&
+                QStringLiteral("Symbol annotation") &&
             drawingShortcuts->items.at(5).configurationKey ==
                 QStringLiteral("drawing_shortcuts/bracket") &&
             drawingShortcuts->items.at(6).id == QStringLiteral("drawing-shortcut.angle") &&
@@ -2271,20 +2337,31 @@ void builtInCatalogIsCompleteAndValid() {
     const auto& pinSection =
         *catalog.section(QStringLiteral("pinned-windows"), QStringLiteral("pin-to-screen"));
     const auto* pinPage = catalog.page(QStringLiteral("pinned-windows"));
-    require(
-        pinPage != nullptr && pinPage->sections.size() == 4 &&
-            pinPage->sections.at(0).id == QStringLiteral("pin-to-screen-settings") &&
-            pinPage->sections.at(0).title.translated() == QStringLiteral("Interaction") &&
-            pinPage->sections.at(0).items.size() == 13 &&
-            pinPage->sections.at(1).id == pinSection.id &&
-            pinSection.title.translated() == QStringLiteral("Window interface") &&
-            pinPage->sections.at(3).id == QStringLiteral("pin-to-screen-toolbar") &&
-            pinPage->sections.at(3).title.translated() == QStringLiteral("Action toolbar") &&
-            pinPage->sections.at(3).items.size() == 1 &&
-            pinPage->sections.at(3).items.constFirst().id == pinnedEditor->id &&
-            pinSection.reset == settings::SettingsSectionReset::PinToScreen &&
-            pinPage->sections.at(3).reset == settings::SettingsSectionReset::PinToScreenToolbar,
-        "pinned settings separate interaction, window interface, text style and action toolbar");
+    require(pinPage != nullptr && pinPage->sections.size() == 5 &&
+                pinPage->sections.at(0).id == QStringLiteral("pin-to-screen-settings") &&
+                pinPage->sections.at(0).title.translated() == QStringLiteral("Interaction") &&
+                pinPage->sections.at(0).items.size() == 15 &&
+                pinPage->sections.at(0).items.at(3).id ==
+                    QStringLiteral("pin-to-screen.rectangular-text-selection-when-displayed") &&
+                pinPage->sections.at(0).items.at(5).id ==
+                    QStringLiteral("pin-to-screen.auto-resize-window") &&
+                pinPage->sections.at(0).items.at(6).id ==
+                    QStringLiteral("pin-to-screen.ignore-image-processing-on-export") &&
+                pinPage->sections.at(1).id == pinSection.id &&
+                pinSection.title.translated() == QStringLiteral("Window interface") &&
+                pinPage->sections.at(2).id == QStringLiteral("pin-to-screen-text-style") &&
+                pinPage->sections.at(3).id == QStringLiteral("pin-to-screen-image-rendering") &&
+                pinPage->sections.at(3).title.translated() == QStringLiteral("Image rendering") &&
+                pinPage->sections.at(3).reset ==
+                    settings::SettingsSectionReset::PinImageRendering &&
+                pinPage->sections.at(3).items.size() == 1 &&
+                pinPage->sections.at(4).id == QStringLiteral("pin-to-screen-toolbar") &&
+                pinPage->sections.at(4).title.translated() == QStringLiteral("Action toolbar") &&
+                pinPage->sections.at(4).items.size() == 1 &&
+                pinPage->sections.at(4).items.constFirst().id == pinnedEditor->id &&
+                pinSection.reset == settings::SettingsSectionReset::PinToScreen &&
+                pinPage->sections.at(4).reset == settings::SettingsSectionReset::PinToScreenToolbar,
+            "pinned settings place Image rendering between Text style and Action toolbar");
     const auto& pinRegistry = settings::builtInSettingsRegistry();
     for (const auto& section : pinPage->sections) {
         const auto& fields = pinRegistry.fieldsForReset(section.reset);
@@ -2295,6 +2372,13 @@ void builtInCatalogIsCompleteAndValid() {
         }
     }
     const settings::SettingsSearchIndex pinSearch(pinRegistry);
+    const auto scalingResults = pinSearch.search(QStringLiteral("image scaling effect"));
+    require(
+        !scalingResults.isEmpty() &&
+            scalingResults.constFirst().location ==
+                settings::SettingsLocation{pinPage->id, pinPage->sections.at(3).id,
+                                           QStringLiteral("pin-to-screen.image-scaling-effect")},
+        "image scaling search opens the control in Image rendering");
     const auto pinnedToolbarResults = pinSearch.search(QStringLiteral("custom pinned toolbar"));
     require(!pinnedToolbarResults.isEmpty() &&
                 pinnedToolbarResults.constFirst().location ==
@@ -2305,7 +2389,7 @@ void builtInCatalogIsCompleteAndValid() {
         catalog.item({QStringLiteral("pinned-windows"), QStringLiteral("pin-to-screen"),
                       QStringLiteral("interface.pin-to-screen.border-active-color")});
     require(
-        pinSection.items.size() == 8 && pinBorderActiveColor != nullptr &&
+        pinSection.items.size() == 9 && pinBorderActiveColor != nullptr &&
             pinBorderActiveColor->configurationKey ==
                 QStringLiteral("pin_to_screen/border_active_color") &&
             std::get<settings::SettingsColorDefinition>(pinBorderActiveColor->payload).binding ==
@@ -2325,6 +2409,12 @@ void builtInCatalogIsCompleteAndValid() {
                 QStringLiteral("#FAAD14FF"),
         "locked border color must be searchable, resettable, and default to Ant Design warning");
 
+    const auto& borderWidth = pinSection.items.at(1);
+    require(borderWidth.title.translated() == QStringLiteral("Border width") &&
+                borderWidth.configurationKey == QStringLiteral("pin_to_screen/border_width") &&
+                std::get<settings::SettingsSliderDefinition>(borderWidth.payload).binding ==
+                    settings::SettingsSliderBinding::PinBorderWidth,
+            "border width slider follows the border visibility default");
     const auto* borderDefault =
         catalog.item({QStringLiteral("pinned-windows"), QStringLiteral("pin-to-screen"),
                       QStringLiteral("interface.pin-to-screen.show-border-by-default")});
@@ -2333,7 +2423,7 @@ void builtInCatalogIsCompleteAndValid() {
                       QStringLiteral("interface.pin-to-screen.show-shadow-by-default")});
     require(
         borderDefault && shadowDefault && pinSection.items.at(0).id == borderDefault->id &&
-            pinSection.items.at(4).id == shadowDefault->id &&
+            pinSection.items.at(5).id == shadowDefault->id &&
             borderDefault->configurationKey ==
                 QStringLiteral("pin_to_screen/show_border_by_default") &&
             shadowDefault->configurationKey ==
@@ -2353,11 +2443,11 @@ void builtInCatalogIsCompleteAndValid() {
         const char* defaultRgba;
     };
     const ShadowColorFixture shadowColors[] = {
-        {"interface.pin-to-screen.shadow-color", "pin_to_screen/shadow_color", 5,
+        {"interface.pin-to-screen.shadow-color", "pin_to_screen/shadow_color", 6,
          settings::SettingsColorBinding::PinShadowColor, "#BFBFBFFF"},
-        {"interface.pin-to-screen.shadow-active-color", "pin_to_screen/shadow_active_color", 6,
+        {"interface.pin-to-screen.shadow-active-color", "pin_to_screen/shadow_active_color", 7,
          settings::SettingsColorBinding::PinShadowActiveColor, "#69B1FFFF"},
-        {"interface.pin-to-screen.locked-shadow-color", "pin_to_screen/locked_shadow_color", 7,
+        {"interface.pin-to-screen.locked-shadow-color", "pin_to_screen/locked_shadow_color", 8,
          settings::SettingsColorBinding::PinLockedShadowColor, "#FAAD14FF"},
     };
     for (const auto& fixture : shadowColors) {
@@ -2500,6 +2590,79 @@ void globalShortcutActionsHaveStableContracts() {
                 shortcutsPage->description.translated() == QStringLiteral("Global shortcuts page"),
             "global shortcuts must expose the renamed page and description");
 
+    const auto& sections = shortcutsPage->sections;
+    const auto screenshot =
+        std::find_if(sections.cbegin(), sections.cend(),
+                     [](const auto& section) { return section.id == u"screenshot"; });
+    require(screenshot != sections.cend(), "global shortcuts must have a screenshot section");
+    const auto& rows = screenshot->items;
+    const auto focused = std::find_if(rows.cbegin(), rows.cend(), [](const auto& item) {
+        return item.id == u"quick.screenshot-focused-window";
+    });
+    require(focused != rows.cend() && std::next(focused) != rows.cend() &&
+                std::next(focused)->id == u"quick.screenshot-repeat-last-capture" &&
+                std::next(focused)->title.translated() == u"Last screenshot selection" &&
+                storage::ConfigurationSchema::defaultValue(std::next(focused)->configurationKey) ==
+                    QJsonArray{},
+            "Last screenshot selection must be unassigned directly below Focused window");
+    require(std::next(focused)->description.translated() ==
+                u"Capture and copy the selection from the last screenshot, or the focused window "
+                u"if the selection is unavailable",
+            "the shortcut must explain which selection is used and the focused window fallback");
+    const auto& repeatShortcut =
+        std::get<settings::SettingsShortcutActionDefinition>(std::next(focused)->payload);
+    require(repeatShortcut.iconFactory &&
+                repeatShortcut.iconFactory() ==
+                    presentation::icons::custom::outlined::ScreenshotRepeatLastCapture(),
+            "Last screenshot selection must use its dedicated capture frame icon");
+    const auto other = std::find_if(sections.cbegin(), sections.cend(),
+                                    [](const auto& section) { return section.id == u"other"; });
+    require(other != sections.cend() && std::next(other) != sections.cend(),
+            "Other is followed by a settings section");
+    const auto& silent = *std::next(other);
+    require(
+        silent.id == u"silent-execution" && silent.title.translated() == u"Silent execution" &&
+            silent.reset == settings::SettingsSectionReset::SilentExecution &&
+            silent.items.size() == 3,
+        "the silent execution section sits directly below Other with three resettable settings");
+    const auto* scenarios =
+        std::get_if<settings::SettingsMultiSelectDefinition>(&silent.items[0].payload);
+    const auto* minimalMode =
+        std::get_if<settings::SettingsSwitchDefinition>(&silent.items[1].payload);
+    const auto* exclusions =
+        std::get_if<settings::SettingsMultiSelectDefinition>(&silent.items[2].payload);
+    require(scenarios && scenarios->options.size() == 2 &&
+                scenarios->options[0].value.toString() == u"global_shortcuts" &&
+                scenarios->options[1].value.toString() == u"global_mouse" &&
+                scenarios->placeholder.translated() == u"Select scenarios" && exclusions &&
+                exclusions->options.size() == 4,
+            "scenario and exclusion selectors support independent choices");
+    const QJsonArray scenarioIds{QStringLiteral("global_shortcuts"),
+                                 QStringLiteral("global_mouse")};
+    const QJsonArray actionIds{QStringLiteral("quick_save"),
+                               QStringLiteral("text_recognition_copy")};
+    const auto scenarioKey = QStringLiteral("silent_execution/applies_to");
+    const auto savedScenarios = storage::ConfigurationSchema::normalize(scenarioKey, scenarioIds);
+    const auto savedActions = storage::ConfigurationSchema::normalize(
+        QStringLiteral("silent_execution/excluded_actions"), actionIds);
+    require(savedScenarios.valid && !savedScenarios.changed &&
+                savedScenarios.value.toArray() == scenarioIds && savedActions.valid &&
+                !savedActions.changed && savedActions.value.toArray() == actionIds,
+            "retain both global inputs and the OCR copy exclusion");
+    const auto obsolete = QStringLiteral("auto_execute_after_text_recognition");
+    const auto mixed = storage::ConfigurationSchema::normalize(
+        scenarioKey, QJsonArray{obsolete, QStringLiteral("global_mouse")});
+    const auto onlyObsolete =
+        storage::ConfigurationSchema::normalize(scenarioKey, QJsonArray{obsolete});
+    require(mixed.valid && mixed.changed &&
+                mixed.value.toArray() == QJsonArray{QStringLiteral("global_mouse")} &&
+                onlyObsolete.valid && onlyObsolete.changed && onlyObsolete.value == QJsonArray{},
+            "drop the retired OCR scenario without enabling other inputs or losing saved inputs");
+    require(minimalMode &&
+                minimalMode->binding ==
+                    settings::SettingsSwitchBinding::SilentExecutionMinimalMode &&
+                silent.items[1].title.translated() == u"Minimal mode",
+            "the silent execution switch is labeled Minimal mode");
     struct ShortcutExpectation {
         Action action;
         const char* sectionId;
@@ -2543,6 +2706,9 @@ void globalShortcutActionsHaveStableContracts() {
          settings::SettingsCommandKind::ExecuteQuickAction},
         {Action::ScreenshotFocusedWindow, "screenshot", "quick.screenshot-focused-window",
          "global_shortcuts/screenshot_focused_window",
+         settings::SettingsCommandKind::ExecuteQuickAction},
+        {Action::ScreenshotRepeatLastCapture, "screenshot", "quick.screenshot-repeat-last-capture",
+         "global_shortcuts/screenshot_repeat_last_capture",
          settings::SettingsCommandKind::ExecuteQuickAction},
         {Action::OpenCaptureHistory, "screenshot", "quick.open-capture-history",
          "global_shortcuts/open_capture_history",
@@ -2639,8 +2805,17 @@ void globalShortcutActionsHaveStableContracts() {
     }
 
     require(actions.size() == expectations.size() &&
-                expectations.size() == 33 + WINDOW_TOPMOST_ACTION_COUNT,
+                expectations.size() == 34 + WINDOW_TOPMOST_ACTION_COUNT,
             "the global-hotkeys catalog must expose all shortcut actions exactly once");
+    require(catalog.shortcutActionTitle(Action::StitchSelectedImages, 0) ==
+                    QStringLiteral("Image stitching") &&
+                catalog.shortcutActionTitle(Action::SplitSelectedImages, 0) ==
+                    QStringLiteral("Image splitting") &&
+                catalog.shortcutActionTitle(Action::EditSelectedImages, 0) ==
+                    QStringLiteral("Image editing") &&
+                catalog.shortcutActionTitle(Action::CompressSelectedImages, 0) ==
+                    QStringLiteral("Image compression"),
+            "only tray labels use feature names for selected-image commands");
     const auto* stitch = catalog.itemForShortcut(Action::StitchSelectedImages);
     const auto* stitchSchema = storage::ConfigurationSchema::entry(
         QStringLiteral("global_shortcuts/stitch_selected_images"));
@@ -2753,7 +2928,7 @@ void globalShortcutActionsHaveStableContracts() {
     const auto* trayMenuSchema =
         storage::ConfigurationSchema::entry(QStringLiteral("tray/menu_options"));
     require(trayGroups.size() == 5 && trayGroups.at(0).id == QStringLiteral("screenshot") &&
-                trayGroups.at(0).options.size() == 13 &&
+                trayGroups.at(0).options.size() == 14 &&
                 trayGroups.at(1).id == QStringLiteral("pin-to-screen") &&
                 trayGroups.at(1).options.size() == 5 &&
                 trayGroups.at(2).id == QStringLiteral("screen-recording") &&
@@ -2762,46 +2937,48 @@ void globalShortcutActionsHaveStableContracts() {
                 trayGroups.at(3).options.size() == 10 + WINDOW_TOPMOST_ACTION_COUNT &&
                 trayGroups.at(4).id == QStringLiteral("system") &&
                 trayGroups.at(4).options.size() == 4 &&
-                trayOptionIds.size() == 35 + WINDOW_TOPMOST_ACTION_COUNT &&
+                trayOptionIds.size() == 36 + WINDOW_TOPMOST_ACTION_COUNT &&
                 trayOptionIds.at(6) == QStringLiteral("quick.screenshot-scrolling") &&
                 trayOptionIds.at(8) == QStringLiteral("quick.screenshot-save") &&
                 trayOptionIds.at(9) == QStringLiteral("quick.screenshot-quick-save") &&
-                trayOptionIds.at(12) == QStringLiteral("quick.open-capture-history") &&
-                trayOptionIds.at(13) == QStringLiteral("quick.pin-clipboard-content") &&
-                trayOptionIds.at(14) == QStringLiteral("quick.pin-selected-files") &&
-                trayOptionIds.at(15) == QStringLiteral("quick.restore-last-closed-windows") &&
-                trayOptionIds.at(16) == QStringLiteral("quick.hide-show-all-windows") &&
-                trayOptionIds.at(17) == QStringLiteral("quick.open-pin-to-screen-management") &&
-                trayOptionIds.at(18) == QStringLiteral("quick.screen-record") &&
-                trayOptionIds.at(19) == QStringLiteral("quick.screen-record-copy") &&
-                trayOptionIds.at(20) == QStringLiteral("quick.open-screen-recording-folder") &&
-                trayOptionIds.at(21) == QStringLiteral("quick.radial-menu") &&
-                trayOptionIds.at(22) == QStringLiteral("quick.global-canvas") &&
-                trayOptionIds.at(23) == QStringLiteral("quick.stitch-selected-images") &&
-                trayOptionIds.at(24) == QStringLiteral("quick.split-selected-images") &&
-                trayOptionIds.at(25) == QStringLiteral("quick.edit-selected-images") &&
-                trayOptionIds.at(26) == QStringLiteral("quick.compress-selected-images") &&
-                trayOptionIds.at(27) == QStringLiteral("quick.translate-selected-text") &&
-                trayOptionIds.at(28 + WINDOW_TOPMOST_ACTION_COUNT) ==
-                    QStringLiteral("quick.toggle-global-hotkeys") &&
+                trayOptionIds.at(11) == QStringLiteral("quick.screenshot-focused-window") &&
+                trayOptionIds.at(12) == QStringLiteral("quick.screenshot-repeat-last-capture") &&
+                trayOptionIds.at(13) == QStringLiteral("quick.open-capture-history") &&
+                trayOptionIds.at(14) == QStringLiteral("quick.pin-clipboard-content") &&
+                trayOptionIds.at(15) == QStringLiteral("quick.pin-selected-files") &&
+                trayOptionIds.at(16) == QStringLiteral("quick.restore-last-closed-windows") &&
+                trayOptionIds.at(17) == QStringLiteral("quick.hide-show-all-windows") &&
+                trayOptionIds.at(18) == QStringLiteral("quick.open-pin-to-screen-management") &&
+                trayOptionIds.at(19) == QStringLiteral("quick.screen-record") &&
+                trayOptionIds.at(20) == QStringLiteral("quick.screen-record-copy") &&
+                trayOptionIds.at(21) == QStringLiteral("quick.open-screen-recording-folder") &&
+                trayOptionIds.at(22) == QStringLiteral("quick.radial-menu") &&
+                trayOptionIds.at(23) == QStringLiteral("quick.global-canvas") &&
+                trayOptionIds.at(24) == QStringLiteral("quick.stitch-selected-images") &&
+                trayOptionIds.at(25) == QStringLiteral("quick.split-selected-images") &&
+                trayOptionIds.at(26) == QStringLiteral("quick.edit-selected-images") &&
+                trayOptionIds.at(27) == QStringLiteral("quick.compress-selected-images") &&
+                trayOptionIds.at(28) == QStringLiteral("quick.translate-selected-text") &&
                 trayOptionIds.at(29 + WINDOW_TOPMOST_ACTION_COUNT) ==
-                    QStringLiteral("quick.toggle-global-mouse") &&
+                    QStringLiteral("quick.toggle-global-hotkeys") &&
                 trayOptionIds.at(30 + WINDOW_TOPMOST_ACTION_COUNT) ==
-                    QStringLiteral("quick.toggle-disable-on-focused-fullscreen-window") &&
+                    QStringLiteral("quick.toggle-global-mouse") &&
                 trayOptionIds.at(31 + WINDOW_TOPMOST_ACTION_COUNT) ==
+                    QStringLiteral("quick.toggle-disable-on-focused-fullscreen-window") &&
+                trayOptionIds.at(32 + WINDOW_TOPMOST_ACTION_COUNT) ==
                     QStringLiteral("tray.window-grouping") &&
                 trayGroups.at(4).options.at(0).kind ==
                     settings::SettingsTrayMenuOptionKind::WindowGrouping &&
-                trayOptionIds.at(32 + WINDOW_TOPMOST_ACTION_COUNT) ==
-                    QStringLiteral("tray.show-main-window") &&
                 trayOptionIds.at(33 + WINDOW_TOPMOST_ACTION_COUNT) ==
+                    QStringLiteral("tray.show-main-window") &&
+                trayOptionIds.at(34 + WINDOW_TOPMOST_ACTION_COUNT) ==
                     QStringLiteral("tray.restart-app") &&
                 trayGroups.at(4).options.at(2).kind ==
                     settings::SettingsTrayMenuOptionKind::RestartApp &&
                 trayGroups.at(4).options.at(2).iconFactory &&
                 trayGroups.at(4).options.at(2).iconFactory() ==
                     snow_shot::presentation::icons::custom::outlined::Restart() &&
-                trayOptionIds.at(34 + WINDOW_TOPMOST_ACTION_COUNT) == QStringLiteral("tray.exit") &&
+                trayOptionIds.at(35 + WINDOW_TOPMOST_ACTION_COUNT) == QStringLiteral("tray.exit") &&
                 trayMenuSchema != nullptr && trayMenuSchema->allowedStringValues == trayOptionIds,
             "tray menu options must derive all global-hotkey groups and append system commands");
 
@@ -2954,8 +3131,7 @@ void globalShortcutActionsHaveStableContracts() {
                 QString::fromLatin1(translationItem->title.source) ==
                     QStringLiteral("Text translation") &&
                 translationShortcut != nullptr && translationShortcut->iconFactory &&
-                translationShortcut->iconFactory() ==
-                    snow_shot::presentation::icons::custom::outlined::OcrTranslate() &&
+                translationShortcut->iconFactory() == adqt::icons::antd::outlined::Translation() &&
                 screenshotSection != nullptr && screenshotSection->items.size() >= 5 &&
                 screenshotSection->items.at(3).id == QStringLiteral("quick.screenshot-ocr") &&
                 screenshotSection->items.at(4).id == QStringLiteral("quick.screenshot-ocr-copy") &&
@@ -3014,7 +3190,7 @@ void globalShortcutActionsHaveStableContracts() {
     require(windowTopmost && otherShortcuts->items.at(7).id == windowTopmost->id &&
                 windowTopmost->title.translated() ==
                     QStringLiteral("Toggle always on top for the window under the cursor") &&
-                trayOptionIds.at(28) == windowTopmost->id &&
+                trayOptionIds.at(29) == windowTopmost->id &&
                 !trayMenuSchema->defaultValue.toArray().contains(windowTopmost->id),
             "window-under-cursor topmost follows translation and starts hidden in the tray");
     const settings::SettingsSearchIndex topmostSearch(settings::builtInSettingsRegistry());
@@ -3170,6 +3346,7 @@ void compactTrayManifestMatchesRegistryCatalog() {
           presentation::GlobalShortcutAction::ScreenshotCopy,
           presentation::GlobalShortcutAction::ScreenshotFullScreen,
           presentation::GlobalShortcutAction::ScreenshotFocusedWindow,
+          presentation::GlobalShortcutAction::ScreenshotRepeatLastCapture,
           presentation::GlobalShortcutAction::ScreenRecord,
           presentation::GlobalShortcutAction::ScreenRecordCopy,
           presentation::GlobalShortcutAction::OpenScreenRecordingFolder,
@@ -3343,7 +3520,8 @@ void searchIndexIsGeneratedAndRanked() {
                             }),
                 "search finds the pinned mouse action by name");
     }
-    const auto translation = index.search(QStringLiteral("original image translation"));
+    const auto translation =
+        index.search(QStringLiteral("Show translation on the original image by default"));
     require(!translation.isEmpty() && translation.constFirst().location.itemId ==
                                           QStringLiteral("translation.original-image"),
             "search should navigate directly to the original image translation toggle");
@@ -3992,6 +4170,8 @@ void featureNavigationAndSearchAreConsistent() {
           Destination{"Screenshot folder", "screenshot-output.image-save-directory",
                       "files-history"},
           Destination{"Autostart", "system.auto-start-at-boot", "general"},
+          Destination{"Image editing toolbar settings",
+                      "interface.image-editing.image-editing-toolbar-editor", "desktop-tools"},
           Destination{"GIF frame rate", "screen-recording.animated-image-frame-rate",
                       "screen-recording"}}) {
         const auto hits = search.search(QString::fromLatin1(expected.query));
@@ -4082,14 +4262,33 @@ void featureNavigationAndSearchAreConsistent() {
                 floating->items[1].id == QStringLiteral("floating-toolbar.drop-behavior"),
             "toolbar drop behavior is immediately below Show toolbar");
     const auto* desktop = catalog.page(QStringLiteral("desktop-tools"));
+    const auto* editor =
+        registry.fieldForCustom(settings::SettingsCustomRenderer::ImageEditingToolbarEditor);
+    require(desktop && desktop->sections.size() == 4 && editor &&
+                desktop->sections[0].id == QStringLiteral("tray") &&
+                desktop->sections[1].id == QStringLiteral("image-editing-action-toolbar") &&
+                desktop->sections[1].title.translated() ==
+                    QStringLiteral("Image editing action toolbar") &&
+                desktop->sections[2].id == QStringLiteral("floating-toolbar") &&
+                editor->sectionId == desktop->sections[1].id &&
+                editor->configurationKey == QStringLiteral("image_editing/action_tools_layout") &&
+                editor->reset == settings::SettingsSectionReset::ImageEditingActionToolbar &&
+                registry.fieldsForReset(editor->reset).size() == 1,
+            "the image editing toolbar follows Tray and resets only its own layout");
     const auto* wheel = registry.fieldForCustom(settings::SettingsCustomRenderer::RadialMenuEditor);
+    const auto* buttonSize =
+        registry.fieldForSelect(settings::SettingsSelectBinding::RadialMenuButtonSize);
     require(desktop && desktop->title.translated() == QStringLiteral("Tray and Auxiliary Tools") &&
                 desktop->sections.constLast().id == QStringLiteral("wheel-menu") &&
                 desktop->sections.constLast().title.translated() == QStringLiteral("Wheel Menu") &&
                 wheel && wheel->configurationKey == storage::radialMenuLayoutKey() &&
-                wheel->reset == settings::SettingsSectionReset::RadialMenu &&
-                registry.fieldsForReset(wheel->reset).size() == 1,
-            "the wheel editor is the last section and owns its own reset field");
+                wheel->reset == settings::SettingsSectionReset::RadialMenu && buttonSize &&
+                buttonSize->configurationKey == storage::radialMenuButtonSizeKey() &&
+                buttonSize->reset == wheel->reset &&
+                registry.fieldsForReset(wheel->reset).size() == 2 &&
+                desktop->sections.constLast().items.at(0).id == buttonSize->id &&
+                desktop->sections.constLast().items.at(1).id == wheel->id,
+            "button size precedes the wheel editor and shares its section reset");
     for (const auto& traits : presentation::globalActionTraitsCatalog) {
         if (!presentation::auxiliaryGlobalToolId(traits.action,
                                                  presentation::AuxiliaryToolSurface::WheelMenu))
@@ -4215,6 +4414,14 @@ void captureApiCatalog() {
 
 int main(int argc, char** argv) {
     QCoreApplication application(argc, argv);
+    if (application.arguments().contains(QStringLiteral("--export-tasks-only"))) {
+        const auto& catalog = settings::builtInSettingsRegistry().catalog();
+        const auto* section =
+            catalog.section(QStringLiteral("files-history"), QStringLiteral("export-tasks"));
+        require(section, "the settings catalog exposes the Export tasks section");
+        exportTasksCatalog(*section);
+        return 0;
+    }
     if (application.arguments().contains(QStringLiteral("--capture-api-only"))) {
         captureApiCatalog();
         return 0;
@@ -4233,7 +4440,7 @@ int main(int argc, char** argv) {
         require(catalog.validationErrors().isEmpty(), "batch shortcuts preserve catalog validity");
         const auto* section = catalog.section(QStringLiteral("shortcuts-mouse"),
                                               QStringLiteral("pin-to-screen-shortcuts"));
-        require(section && section->items.size() == 46,
+        require(section && section->items.size() == 48,
                 "pinned shortcuts expose all four batch commands");
         for (const auto& id :
              {QStringLiteral("batch_select_all"), QStringLiteral("batch_image_stitching"),

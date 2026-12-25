@@ -23,6 +23,22 @@ pub fn is_eagain(err: &ffmpeg::Error) -> bool {
     )
 }
 
+/// AMF must produce one packet per submitted picture, in presentation order.
+/// The capture index and the exporter's hold durations both rely on this.
+pub fn set_amf_frame_options(options: &mut ffmpeg::Dictionary<'_>, name: &str) {
+    // FFmpeg's AMF reorder delay needs a successor PTS, even for a single picture.
+    options.set("bf", "0");
+    // AMF dequeues a timestamp for every output packet. Skipping a picture
+    // would associate all subsequent packets with the wrong decode times.
+    if name == "h264_amf" {
+        options.set("frame_skipping", "0");
+        // Adaptive MiniGOP takes precedence over bf when pre-analysis is on.
+        options.set("pa_adaptive_mini_gop", "0");
+    } else if name == "hevc_amf" {
+        options.set("skip_frame", "0");
+    }
+}
+
 /// Detach a video frame from buffers still retained by an FFmpeg codec.
 ///
 /// `avcodec_send_frame` is allowed to keep references to the submitted
@@ -45,9 +61,45 @@ pub unsafe fn ensure_video_frame_writable(frame: &mut ffmpeg::frame::Video) -> R
     Ok(())
 }
 
+pub(crate) struct CpuVideoFrame<'a> {
+    frame: &'a ffmpeg::ffi::AVFrame,
+    // Visible row bytes and row count, excluding stride padding.
+    planes: [(usize, usize); 4],
+}
+
+impl CpuVideoFrame<'_> {
+    pub(crate) fn dimensions(&self) -> (usize, usize) {
+        (self.frame.width as usize, self.frame.height as usize)
+    }
+
+    pub(crate) fn row(&self, plane: usize, row: usize) -> &[u8] {
+        let (bytes, rows) = self.planes[plane];
+        assert!(row < rows);
+        let offset = self.frame.linesize[plane] as isize * row as isize;
+        // SAFETY: Validation bounds every visible row, including negative strides,
+        // inside a retained buffer. No padding or bytes past the last row are read.
+        unsafe { std::slice::from_raw_parts(self.frame.data[plane].offset(offset), bytes) }
+    }
+
+    pub(crate) fn matches(&self, other: &ffmpeg::frame::Video) -> bool {
+        let Ok(other) = validate_cpu_video_frame(other) else {
+            return false;
+        };
+        if self.frame.format != other.frame.format
+            || self.frame.width != other.frame.width
+            || self.frame.height != other.frame.height
+        {
+            return false;
+        }
+        self.planes.iter().enumerate().all(|(plane, &(_, rows))| {
+            (0..rows).all(|row| self.row(plane, row) == other.row(plane, row))
+        })
+    }
+}
+
 /// Validate reference-counted CPU planes before native code can retain or read them.
 /// Safe Video metadata setters can enlarge an image without enlarging its buffers.
-pub(crate) fn validate_cpu_video_frame(frame: &ffmpeg::frame::Video) -> Result<()> {
+pub(crate) fn validate_cpu_video_frame(frame: &ffmpeg::frame::Video) -> Result<CpuVideoFrame<'_>> {
     let invalid = || ScreenRecorderError::InvalidConfig("invalid CPU video frame storage".into());
     // SAFETY: Video owns a live AVFrame. Inspect metadata without making any plane slices.
     let raw = unsafe { &*frame.as_ptr() };
@@ -74,6 +126,7 @@ pub(crate) fn validate_cpu_video_frame(frame: &ffmpeg::frame::Video) -> Result<(
             return Err(invalid());
         }
     }
+    let mut planes = [(0, 0); 4];
     for (plane, packed_size) in packed_sizes.into_iter().enumerate() {
         if packed_size == 0 {
             continue;
@@ -123,8 +176,9 @@ pub(crate) fn validate_cpu_video_frame(frame: &ffmpeg::frame::Video) -> Result<(
         if start.is_none() || end.is_none_or(|end| end > buffer.size) {
             return Err(invalid());
         }
+        planes[plane] = (row_bytes, rows);
     }
-    Ok(())
+    Ok(CpuVideoFrame { frame: raw, planes })
 }
 
 struct RgbaFrameLayout {
@@ -133,7 +187,7 @@ struct RgbaFrameLayout {
     stride: usize,
 }
 
-fn rgba_frame_layout(frame: &mut ffmpeg::frame::Video) -> Result<RgbaFrameLayout> {
+fn rgba_frame_layout(frame: &ffmpeg::frame::Video) -> Result<RgbaFrameLayout> {
     let invalid = || ScreenRecorderError::Encode("invalid RGBA frame storage".into());
     if frame.format() != ffmpeg::format::Pixel::RGBA
         || frame.width() == 0
@@ -164,7 +218,7 @@ fn rgba_frame_layout(frame: &mut ffmpeg::frame::Video) -> Result<RgbaFrameLayout
         return Err(invalid());
     }
     // SAFETY: This only looks up the reference-counted allocation containing plane zero.
-    let buffer = unsafe { ffmpeg::ffi::av_frame_get_plane_buffer(frame.as_mut_ptr(), 0) };
+    let buffer = unsafe { ffmpeg::ffi::av_frame_get_plane_buffer(frame.as_ptr(), 0) };
     if buffer.is_null() {
         return Err(invalid());
     }
@@ -182,6 +236,11 @@ fn rgba_frame_layout(frame: &mut ffmpeg::frame::Video) -> Result<RgbaFrameLayout
         packed_len,
         stride,
     })
+}
+
+/// Check the positive stride and complete rows required by Video::data(0).
+pub(crate) fn validate_rgba_frame(frame: &ffmpeg::frame::Video) -> Result<()> {
+    rgba_frame_layout(frame).map(|_| ())
 }
 
 /// Copy a complete, tightly packed RGBA image into a reference-counted RGBA video frame.
@@ -238,16 +297,17 @@ impl VideoPacketDurations {
         self.pending.len()
     }
 
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.pending.is_empty()
     }
 
-    pub(crate) fn apply(&mut self, packet: &mut ffmpeg::Packet, draining: bool) {
+    /// Returns whether this packet has the PTS of a previously submitted picture.
+    pub(crate) fn apply(&mut self, packet: &mut ffmpeg::Packet, draining: bool) -> bool {
         let index = packet.pts().map_or(Some(0), |pts| {
             self.pending.iter().position(|(at, _)| *at == pts)
         });
-        if let Some((_, duration)) = index.and_then(|index| self.pending.remove(index)) {
+        let picture = index.and_then(|index| self.pending.remove(index));
+        if let Some((_, duration)) = picture {
             packet.set_duration(duration);
         }
         if let Some(dts) = packet.dts() {
@@ -272,6 +332,7 @@ impl VideoPacketDurations {
                 .saturating_sub(dts);
             packet.set_duration(packet.duration().max(tail));
         }
+        picture.is_some() && packet.pts().is_some()
     }
 }
 
@@ -306,6 +367,47 @@ mod tests {
                 }
                 validate_cpu_video_frame(&frame).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn cpu_video_frame_match_ignores_padding_and_checks_bottom_up_chroma() {
+        use ffmpeg::format::Pixel;
+        for format in [
+            Pixel::YUV420P,
+            Pixel::NV12,
+            Pixel::P010LE,
+            Pixel::YUV420P10LE,
+        ] {
+            let mut top_down = ffmpeg::frame::Video::new(format, 18, 10);
+            let mut bottom_up = ffmpeg::frame::Video::new(format, 18, 10);
+            for plane in 0..top_down.planes() {
+                let stride = top_down.stride(plane);
+                let rows = top_down.plane_height(plane) as usize;
+                let bytes =
+                    unsafe { ffmpeg::ffi::av_image_get_linesize(format.into(), 18, plane as i32) }
+                        as usize;
+                assert!(bytes < stride);
+                top_down.data_mut(plane).fill(0);
+                bottom_up.data_mut(plane).fill(255);
+                for row in 0..rows {
+                    let a = row * stride;
+                    let b = (rows - 1 - row) * stride;
+                    top_down.data_mut(plane)[a..a + bytes].fill(row as u8);
+                    bottom_up.data_mut(plane)[b..b + bytes].fill(row as u8);
+                }
+                // SAFETY: Reverse the row order within the allocated plane.
+                unsafe {
+                    let raw = &mut *bottom_up.as_mut_ptr();
+                    raw.data[plane] = raw.data[plane].add((rows - 1) * stride);
+                    raw.linesize[plane] = -raw.linesize[plane];
+                }
+            }
+            let pixels = validate_cpu_video_frame(&bottom_up).unwrap();
+            assert!(pixels.matches(&top_down));
+            let chroma = top_down.planes() - 1;
+            top_down.data_mut(chroma)[0] ^= 1;
+            assert!(!pixels.matches(&top_down));
         }
     }
 

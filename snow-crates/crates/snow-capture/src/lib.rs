@@ -9,6 +9,8 @@ pub mod cursor_snapshot;
 pub mod error;
 pub mod exclusions;
 #[cfg(windows)]
+pub mod first_frame;
+#[cfg(windows)]
 mod follow_mouse;
 pub mod frame;
 #[cfg(all(windows, feature = "bench-follow-mouse"))]
@@ -21,6 +23,8 @@ pub mod monitor;
 pub mod packed_pixels;
 mod platform;
 pub mod region;
+#[cfg(windows)]
+pub mod snapshot_diagnostics;
 pub mod streaming;
 pub mod system;
 pub mod timing;

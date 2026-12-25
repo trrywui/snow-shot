@@ -36,12 +36,16 @@ int main(int argc, char** argv) {
     const auto defaults = pinned.allShortcuts();
     const QStringList menuShortcuts{
         QStringLiteral("split_image"),        QStringLiteral("image_editing"),
-        QStringLiteral("image_compression"),  QStringLiteral("show_all_windows"),
+        QStringLiteral("image_compression"),  QStringLiteral("apply_crop"),
+        QStringLiteral("cancel_crop"),        QStringLiteral("show_all_windows"),
         QStringLiteral("hide_other_windows"), QStringLiteral("close_other_windows"),
         QStringLiteral("close_all_windows")};
     const std::pair<mouse::Action, mouse::Binding> menuGestures[] = {
         {mouse::Action::Lock, {mouse::Kind::Click, Qt::BackButton}},
         {mouse::Action::ClickThrough, {mouse::Kind::DoubleClick, Qt::ForwardButton}},
+        {mouse::Action::ApplyCrop, {mouse::Kind::Click, Qt::BackButton, Qt::ControlModifier}},
+        {mouse::Action::CancelCrop,
+         {mouse::Kind::DoubleClick, Qt::ForwardButton, Qt::ControlModifier}},
         {mouse::Action::ShowAllWindows, {mouse::Kind::Click, Qt::BackButton, Qt::ShiftModifier}},
         {mouse::Action::HideOtherWindows,
          {mouse::Kind::Click, Qt::ForwardButton, Qt::ShiftModifier}},
@@ -197,20 +201,31 @@ int main(int argc, char** argv) {
                     !backend.applyMouseOperation(mouse::Action::CloseAllWindows,
                                                  menuGestures[0].second),
                 "pinned settings reject conflicting menu bindings");
-        require(session.reset(settings::SettingsSectionReset::PinToScreenShortcuts) &&
-                    session.reset(settings::SettingsSectionReset::PinnedMouse),
-                "both pinned input sections can be reset");
+        require(
+            !session.applyLocalShortcuts(scope, QStringLiteral("cancel_crop"),
+                                         pinned.shortcuts(QStringLiteral("apply_crop"))) &&
+                !backend.applyMouseOperation(mouse::Action::CancelCrop,
+                                             backend.mouseBindings().get(mouse::Action::ApplyCrop)),
+            "apply and cancel crop reject conflicting bindings");
+        require(session.reset(settings::SettingsSectionReset::PinToScreenShortcuts),
+                "reset pinned keyboard shortcuts");
+        for (const auto& [action, gesture] : menuGestures)
+            require(backend.mouseBindings().get(action) == gesture,
+                    "resetting pinned shortcuts preserves mouse gestures");
         for (qsizetype i = 0; i < menuShortcuts.size(); ++i) {
             require(pinned.shortcuts(menuShortcuts[i]).isEmpty() &&
                         session.applyLocalShortcuts(scope, menuShortcuts[i], menuShortcut(i)),
                     "reset removes assigned menu shortcuts");
         }
+        require(session.reset(settings::SettingsSectionReset::PinnedMouse),
+                "reset pinned mouse gestures");
         for (const auto& [action, gesture] : menuGestures)
             require(backend.mouseBindings().get(action) == mouse::Binding{} &&
                         backend.applyMouseOperation(action, gesture),
                     "reset removes assigned menu gestures");
 
         constexpr auto lockedColor = settings::SettingsColorBinding::PinLockedBorderColor;
+        constexpr auto borderWidth = settings::SettingsSliderBinding::PinBorderWidth;
         constexpr auto borderDefault = settings::SettingsSwitchBinding::PinShowBorderByDefault;
         constexpr auto shadowDefault = settings::SettingsSwitchBinding::PinShowShadowByDefault;
         require(session.switchValue(borderDefault) && !session.switchValue(shadowDefault) &&
@@ -219,6 +234,9 @@ int main(int argc, char** argv) {
                     !storage::PinToScreenSettings().showBorderByDefault() &&
                     storage::PinToScreenSettings().showShadowByDefault(),
                 "border and shadow creation defaults must be independently configurable");
+        require(session.sliderValue(borderWidth) == 1 && session.applySliderValue(borderWidth, 6) &&
+                    storage::PinToScreenSettings().borderWidth() == 6,
+                "border width can be adjusted while the border default is off");
         struct ShadowColorFixture {
             settings::SettingsColorBinding binding;
             QColor defaultColor;
@@ -236,7 +254,8 @@ int main(int argc, char** argv) {
                     "each shadow state must expose editable alpha and reject invalid colors");
         }
         require(session.reset(settings::SettingsSectionReset::PinToScreen) &&
-                    session.switchValue(borderDefault) && !session.switchValue(shadowDefault),
+                    session.switchValue(borderDefault) && !session.switchValue(shadowDefault) &&
+                    session.sliderValue(borderWidth) == 1,
                 "window interface reset must restore border and shadow creation defaults");
         for (const auto& fixture : shadowColors)
             require(session.colorValue(fixture.binding) == fixture.defaultColor,
@@ -250,7 +269,8 @@ int main(int argc, char** argv) {
                     !session.applyColorValue(lockedColor, QColor()),
                 "locked color must support custom alpha, reset, and invalid-color rejection");
         require(session.applyColorValue(lockedColor, QColor(160, 100, 30)), "save locked color");
-        require(session.applySwitchValue(borderDefault, false) &&
+        require(session.applySliderValue(borderWidth, 4) &&
+                    session.applySwitchValue(borderDefault, false) &&
                     session.applySwitchValue(shadowDefault, true) &&
                     session.applyColorValue(settings::SettingsColorBinding::PinShadowColor,
                                             QColor(30, 40, 50, 60)) &&
@@ -283,6 +303,7 @@ int main(int argc, char** argv) {
                 pinned.shortcuts(QStringLiteral("batch_copy_files_to_clipboard")) ==
                     snow_shot::shortcuts::ShortcutBindingList{QStringLiteral("Ctrl+Alt+F10")} &&
                 pinned.shortcuts(QStringLiteral("show_border")).isEmpty() &&
+                storage::PinToScreenSettings().borderWidth() == 4 &&
                 storage::PinToScreenSettings().lockedBorderColor() == QColor(160, 100, 30) &&
                 !storage::PinToScreenSettings().showBorderByDefault() &&
                 storage::PinToScreenSettings().showShadowByDefault() &&

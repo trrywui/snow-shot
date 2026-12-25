@@ -31,10 +31,6 @@
             <translation>ОК</translation>
         </message>
         <message>
-            <source>Original image translation</source>
-            <translation>Перевод исходного изображения</translation>
-        </message>
-        <message>
             <source>Primary target language</source>
             <translation>Основной целевой язык</translation>
         </message>
@@ -45,6 +41,10 @@
         <message>
             <source>Secondary target language</source>
             <translation>Дополнительный целевой язык</translation>
+        </message>
+        <message>
+            <source>Show translation on the original image by default</source>
+            <translation>По умолчанию показывать перевод на исходном изображении</translation>
         </message>
         <message>
             <source>Source language</source>
@@ -203,6 +203,10 @@
         <message>
             <source>Translation service</source>
             <translation>Сервис перевода</translation>
+        </message>
+        <message>
+            <source>Zoom text (%1+Mouse wheel)</source>
+            <translation>Масштаб текста (%1+колесо мыши)</translation>
         </message>
     </context>
     <context>

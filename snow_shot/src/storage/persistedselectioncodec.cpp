@@ -1,4 +1,5 @@
 #include "snow_shot/storage/persistedselectioncodec.h"
+#include "snow_shot/image/screenshotselectioneffect.h"
 
 #include <QColor>
 #include <QJsonArray>
@@ -72,6 +73,16 @@ QJsonObject persistedSelectionToJson(const PersistedSelection& selection) {
     result.insert(QStringLiteral("border_color"),
                   selection.borderColor.name(QColor::HexArgb).toUpper());
     result.insert(QStringLiteral("background_opacity_percent"), selection.backgroundOpacityPercent);
+    if (!selection.shadowOffset.isNull()) {
+        result.insert(QStringLiteral("shadow_offset_x"), selection.shadowOffset.x());
+        result.insert(QStringLiteral("shadow_offset_y"), selection.shadowOffset.y());
+    }
+    if (!selection.borderOffset.isNull()) {
+        result.insert(QStringLiteral("border_offset_x"), selection.borderOffset.x());
+        result.insert(QStringLiteral("border_offset_y"), selection.borderOffset.y());
+    }
+    if (selection.backgroundBlurPercent != 0)
+        result.insert(QStringLiteral("background_blur_percent"), selection.backgroundBlurPercent);
     result.insert(QStringLiteral("layout_compaction_enabled"), selection.layoutCompaction.enabled);
     result.insert(QStringLiteral("layout_compaction_spacing"), selection.layoutCompaction.spacing);
     if (selection.region && selection.region->custom()) {
@@ -159,8 +170,21 @@ PersistedSelectionNormalization normalizePersistedSelection(const QJsonValue& va
         selection.borderColor = QColor(borderColor.toString());
         selection.borderColor.setAlpha(255);
     }
+    const auto readOffset = [&object](const QString& key, int& axis) {
+        const auto value = object.value(key);
+        return value.isUndefined() ||
+               integer(value, -kScreenshotSelectionOffsetMax, kScreenshotSelectionOffsetMax, &axis);
+    };
+    if (!readOffset(QStringLiteral("shadow_offset_x"), selection.shadowOffset.rx()) ||
+        !readOffset(QStringLiteral("shadow_offset_y"), selection.shadowOffset.ry()) ||
+        !readOffset(QStringLiteral("border_offset_x"), selection.borderOffset.rx()) ||
+        !readOffset(QStringLiteral("border_offset_y"), selection.borderOffset.ry()))
+        return {};
     const auto opacity = object.value(QStringLiteral("background_opacity_percent"));
     if (!opacity.isUndefined() && !integer(opacity, 0, 100, &selection.backgroundOpacityPercent))
+        return {};
+    const auto blur = object.value(QStringLiteral("background_blur_percent"));
+    if (!blur.isUndefined() && !integer(blur, 0, 100, &selection.backgroundBlurPercent))
         return {};
     const auto enabled = object.value(QStringLiteral("layout_compaction_enabled"));
     const auto spacing = object.value(QStringLiteral("layout_compaction_spacing"));

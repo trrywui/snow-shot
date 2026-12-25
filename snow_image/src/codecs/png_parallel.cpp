@@ -26,11 +26,13 @@ std::uint8_t paeth(int left, int up, int corner) {
     const int a = std::abs(up - corner);
     const int b = std::abs(left - corner);
     const int c = std::abs(left + up - 2 * corner);
-    return static_cast<std::uint8_t>(a <= b && a <= c ? left : (b <= c ? up : corner));
+    return static_cast<std::uint8_t>(a <= std::min(b, c) ? left : (b <= c ? up : corner));
 }
 
 unsigned magnitude(int difference) {
-    return static_cast<unsigned>(std::abs(static_cast<int>(static_cast<std::int8_t>(difference))));
+    // The smaller of the two modulo-256 distances is the magnitude of
+    // the signed filter byte, including 128 for the midpoint.
+    return std::min(static_cast<std::uint8_t>(difference), static_cast<std::uint8_t>(-difference));
 }
 
 // Use the PNG adaptive filter's sum of signed byte magnitudes. Ties prefer
@@ -174,10 +176,9 @@ void set_png_worker_count_for_testing(unsigned workers) {
 }
 #endif
 
-unsigned parallel_png_workers(const RasterFrameDescriptor& frame, const EncodeOptions& options) {
-    if (frame.layout.planes.front().format != kRgba8 || options.interlaced ||
-        options.compression_level <= 0 || frame.width > 32768 ||
-        std::uint64_t(frame.width) * frame.height < (4U << 20))
+unsigned parallel_png_workers(const RasterDescriptor& frame, const EncodeOptions& options) {
+    if (frame.format != kRgba8 || options.interlaced || options.compression_level <= 0 ||
+        frame.width > 32768 || std::uint64_t(frame.width) * frame.height < (4U << 20))
         return 0;
 #if defined(SNOW_IMAGE_TEST_PNG_STRIPES)
     if (png_test_workers != 0)
@@ -189,7 +190,7 @@ unsigned parallel_png_workers(const RasterFrameDescriptor& frame, const EncodeOp
 Result<void> write_parallel_png_data(const RasterSource& source, bool opaque, int level,
                                      unsigned workers, const PngDataWriter& write,
                                      std::stop_token stop) {
-    const auto& frame = source.descriptor().frames.front();
+    const auto& frame = source.descriptor();
     const auto input_stride = std::size_t(frame.width) * 4;
     const auto channels = opaque ? 3U : 4U;
     const auto filtered_stride = std::size_t(frame.width) * channels + 1;
@@ -216,7 +217,7 @@ Result<void> write_parallel_png_data(const RasterSource& source, bool opaque, in
             Bytes raw = std::move(history);
             raw.resize(prefix + count * input_stride);
             auto read =
-                source.read_rows(0, 0, next, count, input_stride,
+                source.read_rows(next, count, input_stride,
                                  std::as_writable_bytes(std::span(raw).subspan(prefix)), stop);
             if (!read)
                 return read;

@@ -67,6 +67,13 @@ openAnimationDecoder(std::shared_ptr<const ScreenshotAnimationSource> source,
                      QString* error = nullptr, AnimationAllocationCheck allocationCheck = {},
                      AnimationCancellationCheck cancelled = {});
 
+// Transform complete playback frames one at a time, preserving transparency and loop count.
+[[nodiscard]] std::shared_ptr<const ScreenshotAnimationSource>
+transformAnimationToApng(const std::shared_ptr<const ScreenshotAnimationSource>& source,
+                         QSize outputSize, const std::function<QImage(const QImage&)>& transform,
+                         qint64 byteLimit, const AnimationAllocationCheck& allocationCheck,
+                         const AnimationCancellationCheck& cancelled);
+
 enum class SkinDecodeError {
     None,
     UnsupportedFormat,
@@ -137,8 +144,9 @@ struct ResizeResourceEstimate final {
 [[nodiscard]] QImage decode(const QByteArray& encoded, snow::image::Format expectedFormat,
                             const char* nameHint);
 [[nodiscard]] QImage decodeBgra(const QByteArray& encoded, snow::image::Format expectedFormat);
-[[nodiscard]] QImage decodeFirstFrame(const QByteArray& encoded,
-                                      snow::image::Format expectedFormat);
+// Preview cancellation predicates must be thread-safe. The backend may poll during decoding.
+[[nodiscard]] QImage decodeFirstFrame(const QByteArray& encoded, snow::image::Format expectedFormat,
+                                      AnimationCancellationCheck cancelled = {});
 // Preserves natural dimensions while requesting native reduction from supported codecs.
 [[nodiscard]] QImage decodeThumbnail(const QByteArray& encoded, snow::image::Format expectedFormat,
                                      QSize targetSize, QSize* naturalSize = nullptr,
@@ -152,6 +160,8 @@ struct ResizeResourceEstimate final {
                                       snow::image::Format expectedFormat);
 [[nodiscard]] QImage decodeFile(const QString& path, snow::image::Format expectedFormat);
 [[nodiscard]] QImage decodeFileBgra(const QString& path, snow::image::Format expectedFormat);
+[[nodiscard]] bool validatePngFile(const QString& path, QSize expectedSize,
+                                   const AnimationCancellationCheck& cancelled);
 [[nodiscard]] bool inspectFile(const QString& path, snow::image::Format expectedFormat,
                                const QSize& expectedSize);
 

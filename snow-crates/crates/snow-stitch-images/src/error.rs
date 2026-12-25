@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "full-image-io"))]
 use std::path::PathBuf;
 
 use crate::Geometry;
@@ -23,6 +24,9 @@ pub enum StitchError {
     #[error("invalid frame buffer: {message}")]
     InvalidFrame { message: String },
 
+    #[error("stitched output {width}x{height} exceeds the output pixel limit")]
+    OutputTooLarge { width: u32, height: u32 },
+
     #[error(
         "crop ({x}, {y}, {width}, {height}) is outside image bounds {image_width}x{image_height}"
     )]
@@ -38,6 +42,7 @@ pub enum StitchError {
     #[error("checked arithmetic failed while {operation}")]
     Arithmetic { operation: &'static str },
 
+    #[cfg(any(test, feature = "full-image-io"))]
     #[error("could not decode image {path}: {source}")]
     Decode {
         path: PathBuf,
@@ -45,20 +50,11 @@ pub enum StitchError {
         source: image::ImageError,
     },
 
+    #[cfg(any(test, feature = "full-image-io"))]
     #[error("could not encode image {path}: {source}")]
     Encode {
         path: PathBuf,
         #[source]
         source: image::ImageError,
-    },
-
-    #[error("could not serialize decision-log JSON: {0}")]
-    DecisionSerialization(#[from] serde_json::Error),
-
-    #[error("I/O failure for {path}: {source}")]
-    Io {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
     },
 }

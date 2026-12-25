@@ -18,6 +18,7 @@
 #include "snow_shot/presentation/settings/settingsruntimesession.h"
 #include "snow_shot/presentation/styles/thememanager.h"
 #include "snow_shot/storage/applicationstorage.h"
+#include "snow_shot/storage/capturehistoryrepository.h"
 #include "theme/theme_manager.h"
 #include "widgets/button.h"
 #include "widgets/checkbox.h"
@@ -190,7 +191,7 @@ void customTitleBarUsesPlatformWindowControls() {
         const QColor background = titleBar.palette().color(QPalette::Window);
         adqt::icons::IconRenderRequest wordmarkRequest;
         const int logoHeight = std::clamp(scheme.metricAlias.fontSizeSM, 10, 14);
-        wordmarkRequest.logicalSize = QSize(qRound(logoHeight * 95.0 / 17.0), logoHeight);
+        wordmarkRequest.logicalSize = QSize(qRound(logoHeight * 100.0 / 17.0), logoHeight);
         wordmarkRequest.devicePixelRatio = scale;
         const auto wordmark = adqt::icons::renderIconPixmap(
             snow_shot::presentation::icons::custom::brand::SnowShotLogo(
@@ -203,14 +204,15 @@ void customTitleBarUsesPlatformWindowControls() {
             QPainter painter(&expected);
             painter.drawPixmap(0, 0, wordmark);
         }
-        const QRect wordmarkRect(qRound(48 * scale),
+        const int wordmarkX = icon->x() + icon->width() + 10;
+        const QRect wordmarkRect(qRound(wordmarkX * scale),
                                  qRound((titleBar.height() * scale - wordmark.height()) / 2.0),
                                  wordmark.width(), wordmark.height());
         require(normal.copy(wordmarkRect).convertToFormat(expected.format()) == expected,
-                "the title must preserve the original SVG wordmark artwork exactly");
+                "the original SVG wordmark must start 10 DIP after the app icon");
         bool hasCaptionText = false;
         for (int y = 8; y < 24; ++y) {
-            for (int x = 48; x < 110; ++x) {
+            for (int x = wordmarkX; x < 110; ++x) {
                 hasCaptionText |=
                     normal.pixelColor(qRound(x * scale), qRound(y * scale)) != background;
             }
@@ -247,11 +249,13 @@ void modalWindowSizeIconsMatchMainTitleBar() {
     auto* mainButton = titleBar.findChild<QAbstractButton*>(QStringLiteral("maximizeWindowButton"));
     require(mainButton != nullptr, "main caption exposes its size control");
 
-    adqt::widgets::AdModal modal;
+    adqt::widgets::AdModal modal(nullptr, adqt::widgets::AdModal::WindowTitleBar::Platform);
     modal.setMode(adqt::widgets::AdModal::Mode::Window);
     modal.setWindowModeDetached(true);
     modal.setWindowModality(Qt::NonModal);
     modal.setWindowResizable(true);
+    modal.setWindowAlwaysOnTopButtonVisible(true);
+    modal.setWindowMinimizeButtonVisible(true);
     modal.setWindowMaximizeButtonVisible(true);
     auto* content = new QWidget;
     modal.setContentWidget(content);
@@ -260,6 +264,13 @@ void modalWindowSizeIconsMatchMainTitleBar() {
     auto* surface = content->window();
     auto* modalButton = surface->findChild<QAbstractButton*>(QStringLiteral("ad-modal-maximize"));
     require(modalButton != nullptr, "collage-style window exposes its size control");
+    auto* pin = surface->findChild<QAbstractButton*>(QStringLiteral("ad-modal-always-on-top"));
+    auto* minimize = surface->findChild<QAbstractButton*>(QStringLiteral("ad-modal-minimize"));
+    require(pin && minimize && pin->isVisible() && minimize->isVisible() &&
+                pin->geometry().right() + 1 == minimize->x() &&
+                minimize->geometry().right() + 1 == modalButton->x() &&
+                modalButton->size() == mainButton->size(),
+            "the modal pin sits immediately before the full-size caption buttons");
 
     // Compare the visible silhouettes, independent of each header's background,
     // foreground color, button dimensions, and active-window state.
@@ -440,6 +451,8 @@ void mainWindowTitlesKeepSmoothRendering() {
     MainWindow window(registry, session);
     window.show();
     flushEvents();
+    require(window.findChild<QWidget*>(QStringLiteral("titleBarBottomShadow")) != nullptr,
+            "the main window retains its title-bar separator shadow");
 #ifdef Q_OS_MACOS
     auto* titleBar = window.findChild<TitleBarWidget*>();
     require(titleBar != nullptr,
@@ -448,11 +461,27 @@ void mainWindowTitlesKeepSmoothRendering() {
                 window.windowFlags().testFlag(Qt::NoTitleBarBackgroundHint) &&
                 window.testAttribute(Qt::WA_LayoutOnEntireRect),
             "macOS must expand SnowShot's layout into the transparent native title-bar area");
-    require(window.findChild<QWidget*>(QStringLiteral("titleBarBottomShadow")) != nullptr,
-            "macOS must retain SnowShot's custom title-bar separator shadow");
-    require(titleBar->closeButton() == nullptr && titleBar->minimizeButton() == nullptr &&
-                titleBar->maximizeButton() == nullptr,
-            "macOS must not render duplicate custom traffic-light controls");
+    require(titleBar->findChildren<QAbstractButton*>().isEmpty(),
+            "the macOS main title bar leaves the window controls to AppKit");
+    adqt::widgets::AdModal modal(&window, adqt::widgets::AdModal::WindowTitleBar::Platform);
+    modal.setMode(adqt::widgets::AdModal::Mode::Window);
+    modal.setContentWidget(new QWidget);
+    modal.open();
+    auto* caption = modal.contentWidget()->window()->findChild<QWidget*>(
+        QStringLiteral("ad-modal-header"));
+    require(caption != nullptr, "the dialog must expose a platform caption");
+    for (auto preset : {styles::ThemePreset::Compact, styles::ThemePreset::Default}) {
+        auto& themes = styles::ThemeManager::instance();
+        themes.setThemePreset(preset);
+        flushEvents();
+        require(caption->mapTo(caption->window(), QPoint()).y() ==
+                    titleBar->mapTo(&window, QPoint()).y(),
+                "main and dialog captions must start at the same offset from the window top");
+        require(titleBar->height() == themes.themeColorScheme().metricAlias.controlHeight &&
+                    caption->height() == titleBar->height(),
+                "main and dialog title bars must follow the same theme height");
+    }
+    modal.close();
 #else
     auto* titleBar = window.findChild<TitleBarWidget*>();
     require(titleBar != nullptr, "non-macOS windows must retain the existing custom title bar");
@@ -492,7 +521,10 @@ void mainWindowTitlesKeepSmoothRendering() {
     }
     require(QApplication::font() == applicationFont,
             "main window typography must not change the application font for other windows");
-    const QString family = QStringLiteral("SnowShot UI Font Test Family");
+    QStringList families = QFontDatabase::families();
+    families.removeAll(applicationFont.family());
+    require(!families.isEmpty(), "font change fixture needs an installed alternative family");
+    const QString family = families.first();
     require(styles::ThemeManager::instance().setAppFontFamily(family),
             "apply a new interface family");
     flushEvents();
@@ -1116,6 +1148,93 @@ void pinnedImageStitchingRequestReachesMainWindow() {
     require(repository.remove(record.id).success, "remove the pinned navigation fixture");
 }
 
+void historyBatchExportBusyFollowsNavigation() {
+    const auto& registry = settings::builtInSettingsRegistry();
+    snow_shot::presentation::GlobalShortcutManager shortcuts;
+    settings::BuiltInSettingsBackend backend(shortcuts);
+    settings::SettingsRuntimeSession session(registry, backend);
+    namespace storage = snow_shot::storage;
+    auto& applicationStorage = storage::ApplicationStorage::instance();
+
+    QImage image(120, 60, QImage::Format_RGB32);
+    image.fill(Qt::green);
+    const QRect bounds(QPoint(), image.size());
+    storage::CaptureHistoryDraft draft;
+    draft.id = QStringLiteral("11111111-1111-4111-8111-111111111111");
+    draft.createdUtc = QDateTime::currentDateTimeUtc();
+    draft.contentKind = storage::CaptureHistoryContentKind::ResultOnly;
+    draft.canvasBounds = bounds;
+    draft.selection.rectangle = bounds;
+    draft.selection.shadowColor = Qt::black;
+    draft.desktopGeometry = storage::CaptureHistoryDesktopGeometry{};
+    draft.resultImage = image;
+    require(applicationStorage.captureHistory().publish(std::move(draft)).get().storage.success,
+            "save the screenshot history navigation fixture");
+
+    storage::PinnedWindowRecord pin;
+    pin.id = QStringLiteral("22222222-2222-4222-8222-222222222222");
+    pin.image = image;
+    pin.nativeGeometry = bounds;
+    pin.canvasSourceRect = QRectF(bounds);
+    pin.contentCanvasRect = pin.canvasSourceRect;
+    pin.surfaceCanvasRect = pin.canvasSourceRect;
+    pin.initialWindowSize = image.size();
+    require(applicationStorage.pinnedWindows().upsert(pin).success,
+            "save the pinned history navigation fixture");
+
+    MainWindow window(registry, session);
+    QPointer<QObject> batch;
+    QList<snow_shot::presentation::HistoryBatchExportAction> requests;
+    QObject::connect(&window, &MainWindow::historyBatchExportRequested, &window,
+                     [&](const auto& request) {
+                         require(!batch, "only one batch can be requested at a time");
+                         requests.append(request.action);
+                         batch = new QObject(&window);
+                         window.trackHistoryBatchExport(*batch);
+                     });
+    const auto openBatchMenu = [&](const QString& prefix) {
+        flushEvents();
+        auto* checkbox = window.findChild<adqt::widgets::AdCheckbox*>();
+        auto* trigger =
+            window.findChild<adqt::widgets::AdButton*>(prefix + QStringLiteral("Actions"));
+        require(checkbox && trigger, "the management page exposes selection and batch controls");
+        checkbox->setChecked(true);
+        trigger->click();
+        flushEvents();
+        auto* menu =
+            window.findChild<adqt::widgets::AdContextMenu*>(prefix + QStringLiteral("ActionsMenu"));
+        require(menu && menu->isPopupVisible(), "open the management page's batch menu");
+        return menu;
+    };
+    const auto checkActions = [](QMenu* menu, bool enabled) {
+        const auto actions = menu->actions();
+        require(actions.size() == 4 && actions.at(0)->isEnabled() && actions.at(1)->isEnabled() &&
+                    actions.at(2)->isEnabled() == enabled && actions.at(3)->isEnabled() == enabled,
+                "batch copy and save reflect the export session while stitch and pin stay enabled");
+    };
+
+    using Action = snow_shot::presentation::HistoryBatchExportAction;
+    window.showScreenshotHistory();
+    auto* historyMenu = openBatchMenu(QStringLiteral("screenshotHistoryBatch"));
+    checkActions(historyMenu, true);
+    historyMenu->actions().at(2)->trigger();
+    checkActions(historyMenu, false);
+    historyMenu->actions().at(3)->trigger();
+    require(requests == QList{Action::CopyFiles}, "a disabled save dispatches no request");
+    historyMenu->close();
+
+    window.showPinToScreenManagement();
+    auto* pinnedMenu = openBatchMenu(QStringLiteral("pinnedManagementBatch"));
+    checkActions(pinnedMenu, false);
+    delete batch.data();
+    checkActions(pinnedMenu, true);
+    pinnedMenu->actions().at(3)->trigger();
+    checkActions(pinnedMenu, false);
+    require(requests == QList{Action::CopyFiles, Action::SaveAsFile},
+            "save is available from the pinned page when the previous batch has ended");
+    delete batch.data();
+}
+
 void applicationTypographyCoversUnownedSurfaces() {
     // The theme owns application-wide typography: tooltips, message boxes, native menus,
     // and ownerless overlay-style windows all resolve unhinted outlines at fractional DPI.
@@ -1205,6 +1324,11 @@ int main(int argc, char** argv) {
     }
     if (QApplication::arguments().contains(QStringLiteral("--pinned-collage-only"))) {
         pinnedImageStitchingRequestReachesMainWindow();
+        storage.shutdown();
+        return 0;
+    }
+    if (QApplication::arguments().contains(QStringLiteral("--history-export-navigation-only"))) {
+        historyBatchExportBusyFollowsNavigation();
         storage.shutdown();
         return 0;
     }

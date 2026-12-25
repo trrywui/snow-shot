@@ -32,7 +32,7 @@ struct ColorPickerVisualStyle;
 
 class AdLineEdit;
 class AdInputNumber;
-class AdComboBox;
+class AdSelect;
 class AdMultiSlider;
 class AdSlider;
 class ColorSaturationPanel;
@@ -173,6 +173,9 @@ class AdColorPicker final : public QWidget {
 
   bool popupVisible() const;
   void setPopupVisible(bool value);
+  // Dismiss the popup and drop its deferred editingFinished notification.
+  // Values already published through valueChanged remain available to the caller.
+  void closePopupWithoutCommit();
 
   bool popupPrewarmEnabled() const;
   void setPopupPrewarmEnabled(bool value);
@@ -424,6 +427,8 @@ class AdColorPicker final : public QWidget {
   bool editorPrewarmScheduled_ = false;
   bool popupPrewarmEnabled_ = true;
   bool pendingEditingFinished_ = false;
+  bool closingPopupWithoutCommit_ = false;
+  quint64 popupCloseGeneration_ = 0;
   AdColorSelection pendingFinishedValue_;
 
   QPointer<QHBoxLayout> rootLayout_;
@@ -465,7 +470,7 @@ class AdColorPicker final : public QWidget {
   QPointer<AdSlider> alphaSlider_;
   QPointer<QWidget> previewSwatch_;
 
-  QPointer<AdComboBox> formatCombo_;
+  QPointer<AdSelect> formatCombo_;
   QPointer<QWidget> formatInputHost_;
   QPointer<QStackedLayout> formatInputStack_;
   QPointer<QWidget> rgbInputHost_;

@@ -86,7 +86,8 @@ class PersonalWorkflow(unittest.TestCase):
         for expected in ('-DCMAKE_OSX_DEPLOYMENT_TARGET=14.4',
                          '-DSNOW_APPS_MACOS14_PERSONAL=ON', '-DSNOW_MACOS_CODESIGN_IDENTITY=MAINTAINED',
                          '-DSNOW_SHOT_ENABLE_MCP=OFF', '-DSNOW_APPS_BUILD_SNOW_SHOT_MINI=OFF',
-                         '-DSNOW_APPS_BUILD_TESTS=OFF', '-DSNOW_APPS_QT_STATIC=ON'):
+                         '-DSNOW_APPS_BUILD_TESTS=OFF', '-DSNOW_SHOT_BUILD_UPDATE_TESTS=OFF',
+                         '-DSNOW_APPS_QT_STATIC=ON'):
             self.assertIn(expected, args)
         self.assertIn(f'-DCARGO_EXECUTABLE={tools}/cargo', args)
         self.assertIn(f'-DRUSTC_EXECUTABLE={tools}/rustc', args)
@@ -95,6 +96,7 @@ class PersonalWorkflow(unittest.TestCase):
         test_args = log.read_text().splitlines()
         self.assertIn('-DSNOW_APPS_BUILD_TESTS=ON', test_args)
         self.assertIn('-DSNOW_SHOT_BUILD_TESTS=ON', test_args)
+        self.assertIn('-DSNOW_SHOT_BUILD_UPDATE_TESTS=ON', test_args)
         self.assertIn('-DSNOW_APPS_BUILD_BENCHMARKS=OFF', test_args)
         self.assertIn(f'-DSNOW_MACOS_LTO_CACHE={self.personal}/cache/thinlto', args)
         self.assertIn(f'-DVCPKG_INSTALLED_DIR={self.personal}/installed', args)

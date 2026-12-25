@@ -35,6 +35,12 @@ add_library(snow_shot_diagnostics STATIC
 target_include_directories(snow_shot_diagnostics PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(snow_shot_diagnostics PUBLIC Qt6::Core
     PRIVATE snow_shot_crash_bridge MINIZIP::minizip-ng)
+if(WIN32)
+    target_sources(snow_shot_diagnostics PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/diagnostics/windowsevents.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/diagnostics/windowssession.cpp")
+    target_link_libraries(snow_shot_diagnostics PRIVATE wevtapi)
+endif()
 if(APPLE)
     target_sources(snow_shot_diagnostics PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos/applicationqos.cpp")
     target_link_libraries(snow_shot_diagnostics PRIVATE snow_shot_rust_ffi_selector)
@@ -76,6 +82,15 @@ if(WIN32)
     list(JOIN _snow_crash_links "\n" _snow_crash_link_manifest)
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/snow-ocr-crash-$<CONFIG>.rsp"
         CONTENT "${_snow_crash_link_manifest}\n")
+
+    if(NOT SNOW_SHOT_DISTRIBUTION_CHANNEL STREQUAL "store")
+        set(_snow_updater_crash_manifest "${CMAKE_CURRENT_BINARY_DIR}/generated/snow-updater-crash-$<CONFIG>.rsp")
+        # MSVC's release bridge uses whole-program optimization. Set the link mode up front.
+        file(GENERATE OUTPUT "${_snow_updater_crash_manifest}"
+            CONTENT "${_snow_crash_link_manifest}\n$<$<CONFIG:Release>:/LTCG\n>")
+        set(SNOW_UPDATER_CRASH_FEATURE crash-diagnostics)
+        set(SNOW_UPDATER_CRASH_ENVIRONMENT "SNOW_CRASHPAD_LINK_FILE=${_snow_updater_crash_manifest}")
+    endif()
 endif()
 
 if(APPLE)

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "snow_shot/presentation/collagedocument.h"
-#include "snow_draw_engine_qt/snow_canvas_image.h"
+#include "snow_draw_qt/snow_canvas_image.h"
 #include "../../test-support/memorysnapshot.h"
 
 #include <QCoreApplication>
@@ -39,7 +39,7 @@ QJsonObject measure(int count, QSize size, bool transformed, int batch, bool lay
     auto settings = document.settings();
     settings.sizing = ImageStitchingSizing::Original;
     if (layered) {
-        settings.direction = ImageStitchingDirection::Free;
+        settings.layoutType = ImageStitchingLayoutType::Free;
         settings.background = Qt::transparent;
     }
     document.setSettings(settings);

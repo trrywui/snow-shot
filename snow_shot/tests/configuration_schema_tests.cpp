@@ -5,6 +5,7 @@
 #include "snow_shot/storage/radialmenusettings.h"
 #include "snow_shot/storage/settingsadapters.h"
 #include "snow_shot/storage/exporttasks.h"
+#include "snow_shot/storage/settingsadapters.h"
 #include "snow_shot/app/edition.h"
 #include "snow_shot/shortcuts/shortcutbinding.h"
 
@@ -19,6 +20,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <utility>
 
 namespace {
@@ -73,7 +75,57 @@ QJsonArray metadata() {
     return result;
 }
 
-void publicMetadataMatchesOriginal(const QJsonArray& actual) {
+const QStringList& selectionOffsetKeys() {
+    static const QStringList keys{QStringLiteral("screenshot_selection/shadow_offset_x"),
+                                  QStringLiteral("screenshot_selection/shadow_offset_y"),
+                                  QStringLiteral("screenshot_selection/border_offset_x"),
+                                  QStringLiteral("screenshot_selection/border_offset_y")};
+    return keys;
+}
+
+void selectionOffsetsAreSignedIntegers() {
+    for (const auto& key : selectionOffsetKeys()) {
+        require(ConfigurationSchema::defaultValue(key) == 0 &&
+                    ConfigurationSchema::normalize(key, -64).valid &&
+                    ConfigurationSchema::normalize(key, 64).valid &&
+                    !ConfigurationSchema::normalize(key, -65).valid &&
+                    !ConfigurationSchema::normalize(key, 65).valid &&
+                    !ConfigurationSchema::normalize(key, 1.5).valid,
+                "offsets default to zero and require signed integers in range");
+    }
+}
+
+const QStringList& historyViewModeKeys() {
+    static const QStringList keys{QStringLiteral("interface/screenshot_history_view_mode"),
+                                  QStringLiteral("interface/pinned_window_management_view_mode")};
+    return keys;
+}
+
+void customLayoutSettingsAreValidated() {
+    const auto style = QStringLiteral("collage/custom_style");
+    const auto direction = QStringLiteral("collage/custom_direction");
+    const auto count = QStringLiteral("collage/custom_count");
+    require(ConfigurationSchema::defaultValue(style) == QStringLiteral("grid") &&
+                ConfigurationSchema::defaultValue(direction) == QStringLiteral("vertical") &&
+                ConfigurationSchema::defaultValue(count).toInt(-1) == 0,
+            "Custom defaults to a vertical grid with a pending count");
+    require(ConfigurationSchema::normalize(style, QStringLiteral("masonry")).valid &&
+                ConfigurationSchema::normalize(direction, QStringLiteral("horizontal")).valid &&
+                !ConfigurationSchema::normalize(style, QStringLiteral("horizontal")).valid &&
+                !ConfigurationSchema::normalize(direction, QStringLiteral("free")).valid &&
+                ConfigurationSchema::normalize(count, 1).valid &&
+                ConfigurationSchema::normalize(count, std::numeric_limits<int>::max()).valid &&
+                !ConfigurationSchema::normalize(count, -1).valid &&
+                !ConfigurationSchema::normalize(count, 1.5).valid,
+            "Custom layout has separate style, direction and integral count domains");
+    for (const auto* field : {"rows", "columns", "custom_grid_initialized"})
+        require(
+            !ConfigurationSchema::contains(QStringLiteral("collage/") + QString::fromLatin1(field)),
+            "obsolete independent grid dimensions are no longer stored");
+}
+
+void publicMetadataMatchesOriginal(const QJsonArray& metadata,
+                                   [[maybe_unused]] bool exportTasksOnly = false) {
 #ifdef Q_OS_MACOS
     require(
         !ConfigurationSchema::defaultValue(QStringLiteral("system/auto_start_at_boot")).toBool(),
@@ -84,6 +136,28 @@ void publicMetadataMatchesOriginal(const QJsonArray& actual) {
 #endif
 
 #ifdef Q_OS_WIN
+    const auto includeEntry = [exportTasksOnly](QStringView key) {
+        // The frozen schema has two grid dimensions and a flag. Their replacements
+        // are covered by customLayoutSettingsAreValidated in both editions.
+        if (key == u"collage/rows" || key == u"collage/columns" ||
+            key == u"collage/custom_grid_initialized" || key == u"collage/custom_style" ||
+            key == u"collage/custom_direction" || key == u"collage/custom_count")
+            return false;
+        return !exportTasksOnly || key.startsWith(u"export_tasks/");
+    };
+    QJsonArray actual;
+    for (const auto& entry : metadata) {
+        const auto key = entry.toObject().value(QStringLiteral("key")).toString();
+#if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+        if (key == snow_shot::storage::TranslationPageSettings::textFontSizeKey) {
+            continue;
+        }
+#endif
+        if (includeEntry(key) && key != snow_shot::storage::radialMenuButtonSizeKey() &&
+            !historyViewModeKeys().contains(key) && !selectionOffsetKeys().contains(key) &&
+            !key.startsWith(u"silent_execution/"))
+            actual.append(entry);
+    }
     QFile file(QString::fromUtf8(SNOW_SCHEMA_BASELINE_JSON));
     require(file.open(QIODevice::ReadOnly), "the original schema metadata fixture must open");
     QJsonParseError error;
@@ -97,7 +171,11 @@ void publicMetadataMatchesOriginal(const QJsonArray& actual) {
     require(fixture.value(QStringLiteral("edition")).toString() ==
                 (snow_shot::app::edition::isMini ? QStringLiteral("mini") : QStringLiteral("full")),
             "the reference must match the linked storage edition");
-    const auto expected = fixture.value(QStringLiteral("entries")).toArray();
+    QJsonArray expected;
+    for (const auto& entry : fixture.value(QStringLiteral("entries")).toArray()) {
+        if (includeEntry(entry.toObject().value(QStringLiteral("key")).toString()))
+            expected.append(entry);
+    }
     if (actual.size() != expected.size()) {
         std::cerr << "schema entries: actual=" << actual.size() << " expected=" << expected.size()
                   << '\n';
@@ -128,10 +206,59 @@ void publicMetadataMatchesOriginal(const QJsonArray& actual) {
 #else
     // The frozen field-by-field references are native Windows Full/Mini runs.
     // Other hosts still exercise the common contracts and native defaults below.
-    require(actual.size() == ConfigurationSchema::entries().size(),
+    require(metadata.size() == ConfigurationSchema::entries().size(),
             "every native entry must expose complete metadata");
 #endif
 }
+
+void historyViewModesAreValidatedAndPersisted() {
+    using snow_shot::storage::ConfigurationStore;
+    const auto& keys = historyViewModeKeys();
+    const auto list = QStringLiteral("list");
+    const auto grid = QStringLiteral("grid");
+    for (const auto& key : keys) {
+        require(ConfigurationSchema::defaultValue(key) == list &&
+                    ConfigurationSchema::normalize(key, list).valid &&
+                    ConfigurationSchema::normalize(key, grid).valid &&
+                    !ConfigurationSchema::normalize(key, QStringLiteral("unknown")).valid &&
+                    !ConfigurationSchema::normalize(key, 1).valid,
+                "view settings default to List and accept only supported view names");
+    }
+    QTemporaryDir directory;
+    require(directory.isValid(), "view settings require an isolated configuration directory");
+    const QString file = directory.filePath(QStringLiteral("settings.json"));
+    ConfigurationStore store(file, true, true);
+    require(store.setValue(keys[0], grid) && store.flushNow().success,
+            "save the screenshot grid preference");
+    ConfigurationStore reopened(file, true, false);
+    require(reopened.value(keys[0]) == grid && reopened.value(keys[1]) == list,
+            "a saved screenshot view is restored independently of the pinned view");
+}
+
+#if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+void translationTextSizeIsValidatedAndPersisted() {
+    using snow_shot::storage::ConfigurationStore;
+    using snow_shot::storage::TranslationPageSettings;
+    const auto& key = TranslationPageSettings::textFontSizeKey;
+    require(ConfigurationSchema::defaultValue(key) == 0 &&
+                ConfigurationSchema::normalize(key, 0).valid &&
+                !ConfigurationSchema::normalize(key, 11).valid &&
+                ConfigurationSchema::normalize(key, 12).valid &&
+                ConfigurationSchema::normalize(key, 48).valid &&
+                !ConfigurationSchema::normalize(key, 49).valid,
+            "translation size supports theme sizing and bounded logical pixels");
+    QTemporaryDir directory;
+    require(directory.isValid(), "translation size requires isolated storage");
+    const QString file = directory.filePath(QStringLiteral("settings.json"));
+    {
+        ConfigurationStore store(file, true, true);
+        require(store.value(key) == 0 && store.setValue(key, 26) && store.flushNow().success,
+                "persist the chosen translation size");
+    }
+    ConfigurationStore reopened(file, true, false);
+    require(reopened.value(key) == 26, "restore the chosen size from disk");
+}
+#endif
 
 void entryReferencesAndCopiesRemainIndependent() {
     const auto& entries = ConfigurationSchema::entries();
@@ -224,11 +351,83 @@ void cloudSyncConfiguration() {
     using namespace snow_shot::storage;
     const auto& keys = cloudSettingKeys();
     const QSet<QString> unique(keys.cbegin(), keys.cend());
-    require(keys.size() == 350 && unique.contains(QStringLiteral("global_shortcuts/radial_menu")) &&
-                unique.contains(QStringLiteral("global_mouse/radial_menu")) &&
-                unique.size() == keys.size() &&
-                std::count_if(keys.cbegin(), keys.cend(), cloudSettingPlatformSpecific) == 197,
-            "cloud allowlist requires all 350 unique schema keys and 197 platform records");
+    const auto shutterOnExportKey = QStringLiteral("screenshot/play_shutter_sound_on_export");
+    const auto ignoredPinExportKey =
+        QStringLiteral("pin_to_screen/ignore_image_processing_on_export");
+    const auto mouseRateKey = QStringLiteral("screen_recording/mouse_effects_frame_rate");
+    const auto exportPresetKey = QStringLiteral("screen_recording/export_encoding_preset");
+    require(
+        keys.size() == 374 &&
+            unique.contains(QStringLiteral("global_shortcuts/screenshot_repeat_last_capture")) &&
+            unique.contains(QStringLiteral("screen_recording/audio_quality")) &&
+            unique.contains(QStringLiteral("system/context_menu_merge")) &&
+            unique.contains(QStringLiteral("pin_to_screen/border_width")) &&
+            unique.contains(QStringLiteral("global_shortcuts/radial_menu")) &&
+            unique.contains(QStringLiteral("global_mouse/radial_menu")) &&
+            unique.size() == keys.size() &&
+            std::count_if(keys.cbegin(), keys.cend(), cloudSettingPlatformSpecific) == 205,
+        "cloud allowlist requires all 374 unique schema keys and 205 platform records");
+    for (const auto& key :
+         {QStringLiteral("pin_to_screen/rectangular_text_selection_when_displayed"),
+          QStringLiteral("pin_to_screen/rectangular_text_selection_prompt_shown"),
+          QStringLiteral("screenshot/auto_execute_after_text_recognition"),
+          QStringLiteral("screenshot/copy_after_recognition_prompt_shown")})
+        require(unique.contains(key) && !cloudSettingPlatformSpecific(key) &&
+                    cloudSettingSupported(key) == !snow_shot::app::edition::isMini,
+                "selection and OCR preferences and prompt history sync across platforms in Full");
+    for (const auto& key : {radialMenuLayoutKey(), radialMenuButtonSizeKey(),
+                            QStringLiteral("image_editing/action_tools_layout")}) {
+        require(
+            unique.contains(key) && !cloudSettingPlatformSpecific(key) &&
+                cloudSettingSupported(key) == !snow_shot::app::edition::isMini,
+            "radial menu preferences and the image editor toolbar sync across platforms in Full");
+    }
+    for (const auto* name :
+         {"pin_to_screen_shortcuts/apply_crop", "pin_to_screen_shortcuts/cancel_crop",
+          "pin_to_screen_mouse/apply_crop", "pin_to_screen_mouse/cancel_crop"}) {
+        const auto key = QString::fromLatin1(name);
+        require(unique.contains(key) && cloudSettingPlatformSpecific(key) &&
+                    cloudSettingSupported(key) == !snow_shot::app::edition::isMini,
+                "pinned crop bindings sync per platform in Full");
+    }
+    require(unique.contains(exportPresetKey) && !cloudSettingPlatformSpecific(exportPresetKey) &&
+                cloudSettingSupported(exportPresetKey) == !snow_shot::app::edition::isMini,
+            "the export encoding preset syncs across platforms in Full");
+    require(unique.contains(mouseRateKey) && !cloudSettingPlatformSpecific(mouseRateKey) &&
+                cloudSettingSupported(mouseRateKey) == !snow_shot::app::edition::isMini,
+            "mouse effects frame rate syncs across platforms in Full");
+    for (const int rate : {30, 60, 120}) {
+        require(ConfigurationSchema::normalize(mouseRateKey, rate).valid,
+                "the mouse effects range includes both endpoints");
+    }
+    for (const double rate : {29.0, 60.5, 121.0}) {
+        require(!ConfigurationSchema::normalize(mouseRateKey, rate).valid,
+                "the mouse effects preference rejects fractional and out of range values");
+    }
+    for (const auto* name : {"applies_to", "minimal_mode", "excluded_actions"}) {
+        const auto key = QStringLiteral("silent_execution/") + QString::fromLatin1(name);
+        require(unique.contains(key) && !cloudSettingPlatformSpecific(key) &&
+                    cloudSettingSupported(key) == !snow_shot::app::edition::isMini,
+                "silent execution preferences sync across platforms in Full");
+    }
+    require(unique.contains(ignoredPinExportKey) &&
+                !cloudSettingPlatformSpecific(ignoredPinExportKey) &&
+                cloudSettingSupported(ignoredPinExportKey) == !snow_shot::app::edition::isMini,
+            "pinned export processing preferences sync across platforms in Full");
+    require(unique.contains(shutterOnExportKey) &&
+                !cloudSettingPlatformSpecific(shutterOnExportKey) &&
+                cloudSettingSupported(shutterOnExportKey) == !snow_shot::app::edition::isMini,
+            "shutter sound export timing syncs across platforms in Full");
+    for (const auto& key : {QStringLiteral("screenshot_shortcuts/add_screenshot_region"),
+                            QStringLiteral("screenshot_shortcuts/subtract_screenshot_region"),
+                            QStringLiteral("screenshot_shortcuts/image_editing")}) {
+        const auto* entry = ConfigurationSchema::entry(key);
+        require(entry && entry->valueKind == ConfigurationValueKind::ShortcutList &&
+                    entry->maximumListItems == 2 && entry->defaultValue == QJsonArray{} &&
+                    unique.contains(key) && cloudSettingPlatformSpecific(key) &&
+                    cloudSettingSupported(key) == !snow_shot::app::edition::isMini,
+                "these capture actions default to unbound shortcuts and sync per platform in Full");
+    }
     const QString gridGuideKey = QStringLiteral("screenshot_ui/selection_grid_guide_line_color");
     require(unique.contains(gridGuideKey) && !cloudSettingPlatformSpecific(gridGuideKey) &&
                 cloudSettingSupported(gridGuideKey) == !snow_shot::app::edition::isMini &&
@@ -454,6 +653,15 @@ void desktopToolLayouts() {
                 "each existing toolbar-only action keeps its edition support");
     }
 
+    const auto sizeKey = radialMenuButtonSizeKey();
+    require(ConfigurationSchema::defaultValue(sizeKey) == QStringLiteral("medium") &&
+                ConfigurationSchema::normalize(sizeKey, QStringLiteral("small")).valid &&
+                ConfigurationSchema::normalize(sizeKey, QStringLiteral("medium")).valid &&
+                ConfigurationSchema::normalize(sizeKey, QStringLiteral("large")).valid &&
+                !ConfigurationSchema::normalize(sizeKey, QStringLiteral("unknown")).valid &&
+                !ConfigurationSchema::normalize(sizeKey, 1).valid,
+            "wheel buttons default to medium and accept only the three named sizes");
+
     const auto key = radialMenuLayoutKey();
     const auto defaults = ConfigurationSchema::defaultValue(key).toArray();
     require(defaults.size() == 16 &&
@@ -499,10 +707,10 @@ void desktopToolLayouts() {
                 hidden.at(1) == QStringLiteral("screenshot") &&
                 hidden.contains(shortcutWithoutBinding),
             "older toolbar groups and hidden order survive expansion");
-    const auto allVisible = QJsonObject{
-        {QStringLiteral("positions"),
-         QJsonArray{QJsonArray{QStringLiteral("pin-to-screen"), shortcutWithoutBinding}}},
-        {QStringLiteral("hidden"), QJsonArray{}}};
+    const QJsonArray group{QStringLiteral("pin-to-screen"), shortcutWithoutBinding};
+    const auto allVisible =
+        QJsonObject{{QStringLiteral("positions"), QJsonArray{QJsonValue(group)}},
+                    {QStringLiteral("hidden"), QJsonArray{}}};
     const auto customized =
         ConfigurationSchema::normalize(floatingKey, allVisible).value.toObject();
     require(
@@ -554,7 +762,19 @@ int main(int argc, char** argv) {
     QCoreApplication application(argc, argv);
     QStandardPaths::setTestModeEnabled(true);
     const auto before = metadata();
+#ifdef Q_OS_WIN
+    if (application.arguments().contains(QStringLiteral("--export-tasks-only"))) {
+        publicMetadataMatchesOriginal(before, true);
+        return 0;
+    }
+#endif
     publicMetadataMatchesOriginal(before);
+    historyViewModesAreValidatedAndPersisted();
+    customLayoutSettingsAreValidated();
+    selectionOffsetsAreSignedIntegers();
+#if SNOW_SHOT_ENABLE_TEXT_TRANSLATION
+    translationTextSizeIsValidatedAndPersisted();
+#endif
     nativeDefaultsRemainIntact(movies, pictures);
     entryReferencesAndCopiesRemainIndependent();
     desktopToolLayouts();

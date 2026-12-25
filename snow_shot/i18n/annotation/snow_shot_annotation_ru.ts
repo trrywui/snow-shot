@@ -67,8 +67,8 @@
             <translation>Добавить шаблон</translation>
         </message>
         <message>
-            <source>Adjust filter intensity</source>
-            <translation>Настроить интенсивность фильтра</translation>
+            <source>Adjust mosaic intensity</source>
+            <translation>Настроить интенсивность мозаики</translation>
         </message>
         <message>
             <source>Adjust opacity</source>
@@ -117,6 +117,10 @@
         <message>
             <source>Angle stroke color %1</source>
             <translation>Цвет линии угла %1</translation>
+        </message>
+        <message>
+            <source>Angle stroke width</source>
+            <translation>Толщина линии угла</translation>
         </message>
         <message>
             <source>Angle stroke width %1</source>
@@ -183,32 +187,40 @@
             <translation>Тип стержня стрелки</translation>
         </message>
         <message>
+            <source>Arrow stroke width</source>
+            <translation>Толщина линии стрелки</translation>
+        </message>
+        <message>
             <source>Arrow width %1</source>
             <translation>Ширина стрелки %1</translation>
         </message>
         <message>
-            <source>Arrowhead scale (scroll to adjust)</source>
-            <translation>Масштаб наконечника (прокрутите для настройки)</translation>
+            <source>Arrowhead scale</source>
+            <translation>Масштаб наконечника</translation>
         </message>
         <message>
             <source>Artist</source>
             <translation>Художник</translation>
         </message>
         <message>
-            <source>Auto filter</source>
-            <translation>Автофильтр</translation>
+            <source>Auto mosaic</source>
+            <translation>Автоматическая мозаика</translation>
         </message>
         <message>
             <source>Auto-scroll</source>
             <translation>Автопрокрутка</translation>
         </message>
         <message>
-            <source>Auto-scroll interval (scroll to adjust; click to reset to 200 ms)</source>
-            <translation>Интервал автопрокрутки (прокрутите для настройки; щёлкните, чтобы сбросить до 200 мс)</translation>
+            <source>Auto-scroll interval</source>
+            <translation>Интервал автопрокрутки</translation>
         </message>
         <message>
             <source>Avatar</source>
             <translation>Аватар</translation>
+        </message>
+        <message>
+            <source>Background Blur</source>
+            <translation>Размытие фона</translation>
         </message>
         <message>
             <source>Barcode recognition</source>
@@ -223,20 +235,8 @@
             <translation>Полужирный</translation>
         </message>
         <message>
-            <source>Bracket annotation</source>
-            <translation>Скобка</translation>
-        </message>
-        <message>
-            <source>Bracket stroke color</source>
-            <translation>Цвет линии скобки</translation>
-        </message>
-        <message>
-            <source>Bracket stroke color %1</source>
-            <translation>Цвет линии скобки %1</translation>
-        </message>
-        <message>
-            <source>Bracket stroke width %1</source>
-            <translation>Толщина линии скобки %1</translation>
+            <source>Bracket</source>
+            <translation>Фигурная скобка</translation>
         </message>
         <message>
             <source>Brightness</source>
@@ -259,16 +259,12 @@
             <translation>Ластик-кисть</translation>
         </message>
         <message>
+            <source>Brush eraser width</source>
+            <translation>Ширина ластика-кисти</translation>
+        </message>
+        <message>
             <source>Brush eraser width %1 (%2px)</source>
             <translation>Ширина ластика-кисти %1 (%2 px)</translation>
-        </message>
-        <message>
-            <source>Brush filter</source>
-            <translation>Кисть-фильтр</translation>
-        </message>
-        <message>
-            <source>Brush filter width %1 (%2px)</source>
-            <translation>Ширина кисти-фильтра %1 (%2 px)</translation>
         </message>
         <message>
             <source>Brush highlight</source>
@@ -283,8 +279,24 @@
             <translation>Цвет кисти-маркера %1</translation>
         </message>
         <message>
+            <source>Brush highlight width</source>
+            <translation>Ширина кисти-маркера</translation>
+        </message>
+        <message>
             <source>Brush highlight width %1 (%2px)</source>
             <translation>Ширина кисти-маркера %1 (%2 px)</translation>
+        </message>
+        <message>
+            <source>Brush mosaic</source>
+            <translation>Мозаика кистью</translation>
+        </message>
+        <message>
+            <source>Brush mosaic width</source>
+            <translation>Ширина кисти мозаики</translation>
+        </message>
+        <message>
+            <source>Brush mosaic width %1 (%2px)</source>
+            <translation>Ширина кисти мозаики %1 (%2 px)</translation>
         </message>
         <message>
             <source>Cancel</source>
@@ -295,8 +307,8 @@
             <translation>Отменить скриншот</translation>
         </message>
         <message>
-            <source>Capture UI during scrolling screenshots</source>
-            <translation>Захватывать интерфейс при скриншоте с прокруткой</translation>
+            <source>Capture interface</source>
+            <translation>Захватывать интерфейс</translation>
         </message>
         <message>
             <source>Cartoonist</source>
@@ -309,6 +321,10 @@
         <message>
             <source>Center vertically</source>
             <translation>Центрировать по вертикали</translation>
+        </message>
+        <message>
+            <source>Check Mark</source>
+            <translation>Галочка</translation>
         </message>
         <message>
             <source>Chinese numerals</source>
@@ -351,6 +367,10 @@
             <translation>Преобразовать в Markdown</translation>
         </message>
         <message>
+            <source>Copy immediately after recognition</source>
+            <translation>Копировать сразу после распознавания</translation>
+        </message>
+        <message>
             <source>Copy recording</source>
             <translation>Копировать запись</translation>
         </message>
@@ -363,8 +383,8 @@
             <translation>Копировать в буфер обмена</translation>
         </message>
         <message>
-            <source>Corner radius (scroll to adjust)</source>
-            <translation>Радиус скругления (прокрутите для настройки)</translation>
+            <source>Corner radius</source>
+            <translation>Радиус скругления</translation>
         </message>
         <message>
             <source>Could not capture selected elements</source>
@@ -379,6 +399,10 @@
             <translation>Не удалось сохранить шаблон разметки</translation>
         </message>
         <message>
+            <source>Cross</source>
+            <translation>Крестик</translation>
+        </message>
+        <message>
             <source>Crosshatched fill</source>
             <translation>Заливка перекрёстной штриховкой</translation>
         </message>
@@ -389,54 +413,6 @@
         <message>
             <source>Crosshatched text background</source>
             <translation>Фон текста с перекрёстной штриховкой</translation>
-        </message>
-        <message>
-            <source>Current angle stroke width</source>
-            <translation>Текущая толщина линии угла</translation>
-        </message>
-        <message>
-            <source>Current arrow width</source>
-            <translation>Текущая ширина стрелки</translation>
-        </message>
-        <message>
-            <source>Current bracket stroke width</source>
-            <translation>Текущая толщина линии скобки</translation>
-        </message>
-        <message>
-            <source>Current brush eraser width</source>
-            <translation>Текущая ширина ластика-кисти</translation>
-        </message>
-        <message>
-            <source>Current brush filter width</source>
-            <translation>Текущая ширина кисти-фильтра</translation>
-        </message>
-        <message>
-            <source>Current brush highlight width</source>
-            <translation>Текущая ширина кисти-маркера</translation>
-        </message>
-        <message>
-            <source>Current distance stroke width</source>
-            <translation>Текущая толщина линии расстояния</translation>
-        </message>
-        <message>
-            <source>Current magnifier stroke width</source>
-            <translation>Текущая толщина контура лупы</translation>
-        </message>
-        <message>
-            <source>Current sequence number font size</source>
-            <translation>Текущий размер шрифта нумерации</translation>
-        </message>
-        <message>
-            <source>Current stroke width</source>
-            <translation>Текущая толщина линии</translation>
-        </message>
-        <message>
-            <source>Current text font size</source>
-            <translation>Текущий размер шрифта текста</translation>
-        </message>
-        <message>
-            <source>Current watermark font size</source>
-            <translation>Текущий размер шрифта водяного знака</translation>
         </message>
         <message>
             <source>Cursor data is unavailable for this screenshot</source>
@@ -483,10 +459,6 @@
             <translation>Градусы</translation>
         </message>
         <message>
-            <source>Delay recording (scroll to adjust)</source>
-            <translation>Задержка записи (прокрутите для настройки)</translation>
-        </message>
-        <message>
             <source>Delete</source>
             <translation>Удалить</translation>
         </message>
@@ -527,12 +499,12 @@
             <translation>Цвет линии расстояния %1</translation>
         </message>
         <message>
-            <source>Distance stroke width %1</source>
-            <translation>Толщина линии расстояния %1</translation>
+            <source>Distance stroke width</source>
+            <translation>Толщина линии расстояния</translation>
         </message>
         <message>
-            <source>Distance unit</source>
-            <translation>Единица измерения расстояния</translation>
+            <source>Distance stroke width %1</source>
+            <translation>Толщина линии расстояния %1</translation>
         </message>
         <message>
             <source>Distribute horizontally</source>
@@ -651,8 +623,8 @@
             <translation>Конечный наконечник: контурный треугольник</translation>
         </message>
         <message>
-            <source>Endpoint scale (scroll to adjust)</source>
-            <translation>Масштаб конечной точки (прокрутите для настройки)</translation>
+            <source>Endpoint scale</source>
+            <translation>Масштаб конечной точки</translation>
         </message>
         <message>
             <source>Endpoint style</source>
@@ -685,18 +657,6 @@
         <message>
             <source>Fill regions</source>
             <translation>Залить области</translation>
-        </message>
-        <message>
-            <source>Filter</source>
-            <translation>Фильтр</translation>
-        </message>
-        <message>
-            <source>Filter intensity</source>
-            <translation>Интенсивность фильтра</translation>
-        </message>
-        <message>
-            <source>Filter type</source>
-            <translation>Тип фильтра</translation>
         </message>
         <message>
             <source>Follow mouse</source>
@@ -775,6 +735,10 @@
             <translation>Обрезка по горизонтали</translation>
         </message>
         <message>
+            <source>Horizontal expansion</source>
+            <translation>Расширение по горизонтали</translation>
+        </message>
+        <message>
             <source>Horizontal scrolling</source>
             <translation>Горизонтальная прокрутка</translation>
         </message>
@@ -823,6 +787,10 @@
             <translation>Размер клавиатуры</translation>
         </message>
         <message>
+            <source>Korean</source>
+            <translation>Корейский</translation>
+        </message>
+        <message>
             <source>LaTeX formula recognition</source>
             <translation>Распознавание формул LaTeX</translation>
         </message>
@@ -843,8 +811,8 @@
             <translation>Компактный макет включён</translation>
         </message>
         <message>
-            <source>Layout spacing (scroll to adjust; click to reset to 0)</source>
-            <translation>Отступы макета (прокрутите для настройки; щёлкните, чтобы сбросить до 0)</translation>
+            <source>Layout spacing</source>
+            <translation>Интервал компоновки</translation>
         </message>
         <message>
             <source>Leader line</source>
@@ -871,8 +839,8 @@
             <translation>Строчные буквы</translation>
         </message>
         <message>
-            <source>Magnification factor (scroll to adjust)</source>
-            <translation>Кратность увеличения (прокрутите для настройки)</translation>
+            <source>Magnification factor</source>
+            <translation>Кратность увеличения</translation>
         </message>
         <message>
             <source>Magnifier</source>
@@ -889,6 +857,10 @@
         <message>
             <source>Magnifier stroke color %1</source>
             <translation>Цвет обводки лупы %1</translation>
+        </message>
+        <message>
+            <source>Magnifier stroke width</source>
+            <translation>Толщина контура лупы</translation>
         </message>
         <message>
             <source>Magnifier stroke width %1</source>
@@ -915,12 +887,16 @@
             <translation>Смешанный</translation>
         </message>
         <message>
-            <source>More distance units</source>
-            <translation>Другие единицы расстояния</translation>
-        </message>
-        <message>
             <source>Mosaic</source>
             <translation>Мозаика</translation>
+        </message>
+        <message>
+            <source>Mosaic intensity</source>
+            <translation>Интенсивность мозаики</translation>
+        </message>
+        <message>
+            <source>Mosaic type</source>
+            <translation>Тип мозаики</translation>
         </message>
         <message>
             <source>Mouse click color</source>
@@ -933,6 +909,10 @@
         <message>
             <source>Mouse click color transparent</source>
             <translation>Цвет клика мыши: прозрачный</translation>
+        </message>
+        <message>
+            <source>Mouse effects frame rate</source>
+            <translation>Частота кадров эффектов мыши</translation>
         </message>
         <message>
             <source>Mouse highlight</source>
@@ -975,6 +955,18 @@
             <translation>Переместить выделение по вертикали (нажмите и удерживайте для перетаскивания)</translation>
         </message>
         <message>
+            <source>Multilingual</source>
+            <translation>Многоязычное</translation>
+        </message>
+        <message>
+            <source>Multilingual (Accurate)</source>
+            <translation>Многоязычное (точное)</translation>
+        </message>
+        <message>
+            <source>Multilingual (Fast)</source>
+            <translation>Многоязычное (быстрое)</translation>
+        </message>
+        <message>
             <source>No fill</source>
             <translation>Без заливки</translation>
         </message>
@@ -1013,6 +1005,10 @@
         <message>
             <source>Open spreadsheet file</source>
             <translation>Открыть файл таблицы</translation>
+        </message>
+        <message>
+            <source>Optimize full-screen recording</source>
+            <translation>Оптимизировать полноэкранную запись</translation>
         </message>
         <message>
             <source>Outlined circle</source>
@@ -1083,6 +1079,10 @@
             <translation>Цвет индикатора выполнения</translation>
         </message>
         <message>
+            <source>Progress bar size</source>
+            <translation>Размер индикатора выполнения</translation>
+        </message>
+        <message>
             <source>Punctuation</source>
             <translation>Знаки препинания</translation>
         </message>
@@ -1101,6 +1101,10 @@
         <message>
             <source>Recognition model</source>
             <translation>Модель распознавания</translation>
+        </message>
+        <message>
+            <source>Recognition: %1</source>
+            <translation>Распознавание: %1</translation>
         </message>
         <message>
             <source>Record microphone</source>
@@ -1135,6 +1139,10 @@
             <translation>Формат записи</translation>
         </message>
         <message>
+            <source>Recording start delay</source>
+            <translation>Задержка начала записи</translation>
+        </message>
+        <message>
             <source>Rectangle</source>
             <translation>Прямоугольник</translation>
         </message>
@@ -1143,12 +1151,12 @@
             <translation>Прямоугольный ластик</translation>
         </message>
         <message>
-            <source>Rectangle filter</source>
-            <translation>Прямоугольный фильтр</translation>
-        </message>
-        <message>
             <source>Rectangle highlight</source>
             <translation>Прямоугольная подсветка</translation>
+        </message>
+        <message>
+            <source>Rectangle mosaic</source>
+            <translation>Прямоугольная мозаика</translation>
         </message>
         <message>
             <source>Rectangle region</source>
@@ -1183,8 +1191,16 @@
             <translation>Продолжить запись</translation>
         </message>
         <message>
+            <source>Reverse scroll direction</source>
+            <translation>Обратное направление прокрутки</translation>
+        </message>
+        <message>
             <source>Roman numerals</source>
             <translation>Римские цифры</translation>
+        </message>
+        <message>
+            <source>Russian</source>
+            <translation>Русский</translation>
         </message>
         <message>
             <source>Save as file</source>
@@ -1203,10 +1219,6 @@
             <translation>Скриншот с прокруткой</translation>
         </message>
         <message>
-            <source>Scrolling screenshot settings</source>
-            <translation>Настройки скриншота с прокруткой</translation>
-        </message>
-        <message>
             <source>Select elements</source>
             <translation>Выбрать элементы</translation>
         </message>
@@ -1217,10 +1229,6 @@
         <message>
             <source>Selection background opacity</source>
             <translation>Непрозрачность фона выделения</translation>
-        </message>
-        <message>
-            <source>Selection background opacity (scroll to adjust; click to reset to 0%)</source>
-            <translation>Непрозрачность фона выделения (прокрутите для настройки; нажмите, чтобы сбросить до 0 %)</translation>
         </message>
         <message>
             <source>Send backward</source>
@@ -1263,6 +1271,10 @@
             <translation>Шрифт нумерации</translation>
         </message>
         <message>
+            <source>Sequence number font size</source>
+            <translation>Размер шрифта нумерации</translation>
+        </message>
+        <message>
             <source>Sequence number font size %1px</source>
             <translation>Размер шрифта нумерации %1 px</translation>
         </message>
@@ -1275,12 +1287,20 @@
             <translation>Тип нумерации</translation>
         </message>
         <message>
+            <source>Set how often mouse positions are sampled for effects such as trails. Sampling runs at least as fast as video</source>
+            <translation>Задайте частоту замера положения указателя для эффектов, например следа. Она будет не ниже частоты кадров видео</translation>
+        </message>
+        <message>
             <source>Settings</source>
             <translation>Настройки</translation>
         </message>
         <message>
             <source>Shape</source>
             <translation>Фигура</translation>
+        </message>
+        <message>
+            <source>Sharp magnification</source>
+            <translation>Чёткое увеличение</translation>
         </message>
         <message>
             <source>Show QR code</source>
@@ -1333,6 +1353,14 @@
         <message>
             <source>Solid fill</source>
             <translation>Сплошная заливка</translation>
+        </message>
+        <message>
+            <source>Solid fill color</source>
+            <translation>Цвет сплошной заливки</translation>
+        </message>
+        <message>
+            <source>Solid fill color %1</source>
+            <translation>Цвет сплошной заливки %1</translation>
         </message>
         <message>
             <source>Solid sequence number background</source>
@@ -1459,12 +1487,48 @@
             <translation>Цвет обводки %1</translation>
         </message>
         <message>
+            <source>Stroke width</source>
+            <translation>Толщина линии</translation>
+        </message>
+        <message>
             <source>Stroke width %1</source>
             <translation>Толщина обводки %1</translation>
         </message>
         <message>
             <source>Subtract screenshot region</source>
             <translation>Вычесть область скриншота</translation>
+        </message>
+        <message>
+            <source>Symbol annotation</source>
+            <translation>Аннотация символом</translation>
+        </message>
+        <message>
+            <source>Symbol stroke color</source>
+            <translation>Цвет обводки символа</translation>
+        </message>
+        <message>
+            <source>Symbol stroke color %1</source>
+            <translation>Цвет обводки символа %1</translation>
+        </message>
+        <message>
+            <source>Symbol stroke width</source>
+            <translation>Толщина обводки символа</translation>
+        </message>
+        <message>
+            <source>Symbol stroke width %1</source>
+            <translation>Толщина обводки символа %1</translation>
+        </message>
+        <message>
+            <source>Symbol type</source>
+            <translation>Тип символа</translation>
+        </message>
+        <message>
+            <source>Symbol width</source>
+            <translation>Ширина символа</translation>
+        </message>
+        <message>
+            <source>Symbol width %1 (%2px)</source>
+            <translation>Ширина символа %1 (%2 пикс.)</translation>
         </message>
         <message>
             <source>Table recognition</source>
@@ -1523,8 +1587,8 @@
             <translation>Цвет фона текста: прозрачный</translation>
         </message>
         <message>
-            <source>Text background corner radius (scroll to adjust)</source>
-            <translation>Радиус скругления фона текста (прокрутите для настройки)</translation>
+            <source>Text background corner radius</source>
+            <translation>Радиус скругления фона текста</translation>
         </message>
         <message>
             <source>Text block</source>
@@ -1541,6 +1605,10 @@
         <message>
             <source>Text font family</source>
             <translation>Шрифт текста</translation>
+        </message>
+        <message>
+            <source>Text font size</source>
+            <translation>Размер шрифта текста</translation>
         </message>
         <message>
             <source>Text font size %1 (%2px)</source>
@@ -1595,10 +1663,6 @@
             <translation>Обрезать видео</translation>
         </message>
         <message>
-            <source>Unable to save scrolling screenshot settings</source>
-            <translation>Не удалось сохранить настройки скриншота с прокруткой</translation>
-        </message>
-        <message>
             <source>Undo</source>
             <translation>Отменить</translation>
         </message>
@@ -1613,6 +1677,10 @@
         <message>
             <source>Vertical crop</source>
             <translation>Вертикальная обрезка</translation>
+        </message>
+        <message>
+            <source>Vertical expansion</source>
+            <translation>Расширение по вертикали</translation>
         </message>
         <message>
             <source>Vertical scrolling</source>
@@ -1643,11 +1711,15 @@
             <translation>Шрифт водяного знака</translation>
         </message>
         <message>
+            <source>Watermark font size</source>
+            <translation>Размер шрифта водяного знака</translation>
+        </message>
+        <message>
             <source>Watermark font size %1 (%2px)</source>
             <translation>Размер шрифта водяного знака %1 (%2 px)</translation>
         </message>
         <message>
-            <source>Watermark gap</source>
+            <source>Watermark spacing</source>
             <translation>Интервал между водяными знаками</translation>
         </message>
         <message>
@@ -1655,12 +1727,20 @@
             <translation>Текст водяного знака</translation>
         </message>
         <message>
-            <source>Webcam shape</source>
-            <translation>Форма веб-камеры</translation>
+            <source>Webcam frame rate</source>
+            <translation>Частота кадров веб-камеры</translation>
         </message>
         <message>
             <source>Webcam size</source>
             <translation>Размер веб-камеры</translation>
+        </message>
+        <message>
+            <source>When enabled, scrolling screenshots may include the screenshot toolbar and the scrolling screenshot thumbnail preview</source>
+            <translation>Если включить эту опцию, на скриншот с прокруткой могут попасть панель инструментов скриншота и миниатюра для его предпросмотра</translation>
+        </message>
+        <message>
+            <source>When recording a full monitor, capture the entire monitor under the cursor.</source>
+            <translation>При полноэкранной записи захватывать весь экран монитора, на котором находится указатель.</translation>
         </message>
         <message>
             <source>Yellow</source>
@@ -1669,6 +1749,10 @@
         <message>
             <source>cm</source>
             <translation>см</translation>
+        </message>
+        <message>
+            <source>fps</source>
+            <translation>кадр/с</translation>
         </message>
         <message>
             <source>ft</source>
@@ -1714,6 +1798,21 @@
         <message>
             <source>μm</source>
             <translation>мкм</translation>
+        </message>
+    </context>
+    <context>
+        <name>SerialNumberToolbar</name>
+        <message>
+            <source>Create text</source>
+            <translation>Создать текст</translation>
+        </message>
+        <message>
+            <source>Decrease sequence number</source>
+            <translation>Уменьшить номер</translation>
+        </message>
+        <message>
+            <source>Increase sequence number</source>
+            <translation>Увеличить номер</translation>
         </message>
     </context>
     <context>

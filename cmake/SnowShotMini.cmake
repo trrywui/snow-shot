@@ -130,14 +130,6 @@ if(MSVC AND SNOW_SHOT_RELEASE_STATIC AND NOT SNOW_SHOT_QT_STATIC)
     set_property(TARGET snow_shot_mini PROPERTY qt_no_entrypoint TRUE)
 endif()
 if(WIN32)
-    add_custom_target(snow_shot_mini_explorer_command
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:snow_shot_mini>"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:snow_shot_explorer_command>"
-            "$<TARGET_FILE_DIR:snow_shot_mini>"
-        DEPENDS snow_shot_explorer_command
-        VERBATIM)
-    add_dependencies(snow_shot_mini snow_shot_mini_explorer_command)
-    install(TARGETS snow_shot_explorer_command RUNTIME DESTINATION bin COMPONENT SnowShotMini)
     set(SNOW_SHOT_PRODUCT_NAME "Snow Shot Mini")
     set(SNOW_SHOT_EXECUTABLE_NAME snow_shot_mini)
     configure_file(resources/windows-app-resource.rc.in
@@ -154,13 +146,13 @@ function(_snow_add_mini_helpers)
     set(SNOW_RUST_CARGO_TARGET_DIR "${CMAKE_BINARY_DIR}/cargo-mini")
     if(NOT APPLE)
         snow_add_rust_executable(snow-shot-mini-updater-binary
-            PACKAGE snow-shot-updater MANIFEST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/rust/snow-shot-updater"
+            PACKAGE snow-shot-updater MANIFEST_DIR "${_snow_shot_updater_manifest_dir}"
             OUTPUT_NAME snow-shot-updater PRODUCTION_PROFILE release-size
-            FEATURES mini REPRODUCIBLE SIZE_OPTIMIZED
-            ENVIRONMENT
-                "SNOW_SHOT_UPDATE_KEYS_PATH=${CMAKE_CURRENT_SOURCE_DIR}/resources/update-trusted-keys.json"
-                "SNOW_SHOT_VERSION=${SNOW_SHOT_VERSION}"
-                "SNOW_SHOT_ICON_PATH=${CMAKE_CURRENT_SOURCE_DIR}/resources/app-icon.ico")
+            FEATURES mini ${SNOW_UPDATER_CRASH_FEATURE} REPRODUCIBLE SIZE_OPTIMIZED
+            ENVIRONMENT ${_snow_shot_updater_environment})
+        if(TARGET snow_ocr_diagnostics_bridge)
+            add_dependencies(snow-shot-mini-updater-binary_build snow_ocr_diagnostics_bridge)
+        endif()
     endif()
     if(SNOW_SHOT_ENABLE_MCP)
         snow_add_rust_executable(snow_shot_mini_mcp
@@ -281,7 +273,7 @@ else()
         COMPONENT SnowShotMini)
     install(DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/third-party-licenses/third-party/"
         DESTINATION "${_mini_datadir}/snow-shot-mini/licenses/third-party" OPTIONAL COMPONENT SnowShotMini)
-    foreach(_project IN ITEMS snow_image ant_design_qt snow-crates snow_draw_engine_qt snow_rust_ffi)
+    foreach(_project IN ITEMS snow_image ant_design_qt snow-crates snow-draw-engine snow_draw_qt snow_rust_ffi)
         install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../${_project}/LICENSE"
             "${CMAKE_CURRENT_SOURCE_DIR}/../${_project}/COPYRIGHT"
             DESTINATION "${_mini_datadir}/snow-shot-mini/licenses/components/${_project}"

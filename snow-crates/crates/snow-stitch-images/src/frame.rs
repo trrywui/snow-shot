@@ -1,5 +1,8 @@
-use std::{fmt, ops::Deref, path::Path, sync::Arc};
+#[cfg(any(test, feature = "full-image-io"))]
+use std::path::Path;
+use std::{fmt, ops::Deref, sync::Arc};
 
+#[cfg(any(test, feature = "full-image-io"))]
 use serde::{Deserialize, Serialize};
 use snow_memory::RasterBuffer;
 
@@ -11,7 +14,7 @@ fn rgba_visible_equal_scalar(left: &[u8], right: &[u8]) -> bool {
         .all(|(left, right)| left[..3] == right[..3])
 }
 
-fn rgba_visible_equal(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn rgba_visible_equal(left: &[u8], right: &[u8]) -> bool {
     debug_assert_eq!(left.len(), right.len());
     debug_assert_eq!(left.len() % 4, 0);
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -109,8 +112,9 @@ unsafe fn rgba_visible_equal_avx2(left: &[u8], right: &[u8]) -> bool {
     rgba_visible_equal_scalar(&left[offset..], &right[offset..])
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "full-image-io"), derive(Serialize, Deserialize))]
+#[cfg_attr(any(test, feature = "full-image-io"), serde(rename_all = "lowercase"))]
 pub enum PixelFormat {
     Gray8,
     Rgb8,
@@ -137,7 +141,8 @@ impl fmt::Display for PixelFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "full-image-io"), derive(Serialize, Deserialize))]
 pub struct Geometry {
     pub width: u32,
     pub height: u32,
@@ -203,6 +208,7 @@ impl FramePixels {
         }
     }
 
+    #[cfg(test)]
     fn make_owned(&mut self) -> &mut RasterBuffer {
         if let Self::Shared(pixels) = self {
             *self = Self::Owned(RasterBuffer::from(pixels.as_ref()));
@@ -344,7 +350,10 @@ impl Frame {
         }
         Self::from_buffer(width, height, pixel_format, pixels)
     }
+}
 
+#[cfg(any(test, feature = "full-image-io"))]
+impl Frame {
     pub fn decode(path: impl AsRef<Path>) -> Result<Self, StitchError> {
         let path = path.as_ref();
         let decoded = image::open(path).map_err(|source| StitchError::Decode {
@@ -366,8 +375,6 @@ impl Frame {
 
     fn encode_file(&self, path: &Path) -> image::ImageResult<()> {
         let format = image::ImageFormat::from_path(path)?;
-        // full-image-io guarantees the concrete JPEG image-view API is available.
-        #[cfg(feature = "full-image-io")]
         if format == image::ImageFormat::Jpeg {
             use std::{fs::File, io::BufWriter, io::Write};
 
@@ -379,26 +386,6 @@ impl Frame {
             }
             return Ok(output.flush()?);
         }
-        #[cfg(not(feature = "full-image-io"))]
-        if format == image::ImageFormat::Jpeg
-            && format.writing_enabled()
-            && self.pixel_format == PixelFormat::Rgba8
-        {
-            // Cargo feature unification can enable JPEG without full-image-io. Its concrete API
-            // cannot be named here; allocate only the RGB destination, preserving raster policy.
-            let mut rgb = RasterBuffer::zeroed(self.pixels.len() / 4 * 3);
-            for (source, target) in self.pixels.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
-                target.copy_from_slice(&source[..3]);
-            }
-            return image::save_buffer_with_format(
-                path,
-                &rgb,
-                self.width,
-                self.height,
-                image::ColorType::Rgb8,
-                format,
-            );
-        }
         let color = match self.pixel_format {
             PixelFormat::Gray8 => image::ColorType::L8,
             PixelFormat::Rgb8 => image::ColorType::Rgb8,
@@ -407,7 +394,6 @@ impl Frame {
         image::save_buffer_with_format(path, &self.pixels, self.width, self.height, color, format)
     }
 
-    #[cfg(feature = "full-image-io")]
     fn encode_jpeg<P>(&self, output: &mut impl std::io::Write) -> image::ImageResult<()>
     where
         P: image::PixelWithColorType<Subpixel = u8>,
@@ -417,7 +403,9 @@ impl Frame {
         // The JPEG image-view API drops alpha one block at a time, without copying the raster.
         image::codecs::jpeg::JpegEncoder::new(output).encode_image(&borrowed)
     }
+}
 
+impl Frame {
     pub const fn width(&self) -> u32 {
         self.width
     }
@@ -442,25 +430,13 @@ impl Frame {
         &self.pixels
     }
 
-    pub fn into_pixels(self) -> Vec<u8> {
-        self.into_buffer().into_vec()
-    }
-
     pub fn into_buffer(self) -> RasterBuffer {
         self.pixels.into_buffer()
     }
 
-    pub(crate) fn has_shared_pixels(&self) -> bool {
-        matches!(self.pixels, FramePixels::Shared(_))
-    }
-
+    #[cfg(test)]
     pub(crate) fn pixels_mut(&mut self) -> &mut RasterBuffer {
         self.pixels.make_owned()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_height(&mut self, height: u32) {
-        self.height = height;
     }
 
     pub fn row(&self, y: u32) -> Result<&[u8], StitchError> {
@@ -546,9 +522,22 @@ impl Frame {
         if self.pixels.as_ptr() == other.pixels.as_ptr() {
             return true;
         }
+        // Check a middle row first, since a stationary header can otherwise
+        // dominate both comparisons. A match still requires every visible byte.
+        let stride = self.width as usize * self.pixel_format.channels() as usize;
+        let start = (self.height as usize / 2) * stride;
+        let end = (start + stride).min(self.pixels.len());
+        self.equal_range(other, start..end)
+            && self.equal_range(other, 0..start)
+            && self.equal_range(other, end..self.pixels.len())
+    }
+
+    fn equal_range(&self, other: &Self, range: std::ops::Range<usize>) -> bool {
+        let left = &self.pixels[range.clone()];
+        let right = &other.pixels[range];
         match self.pixel_format {
-            PixelFormat::Gray8 | PixelFormat::Rgb8 => self.pixels == other.pixels,
-            PixelFormat::Rgba8 => rgba_visible_equal(&self.pixels, &other.pixels),
+            PixelFormat::Gray8 | PixelFormat::Rgb8 => left == right,
+            PixelFormat::Rgba8 => rgba_visible_equal(left, right),
         }
     }
 
@@ -559,57 +548,14 @@ impl Frame {
         }
         let channels = self.pixel_format.channels() as usize;
         let row_len = self.width as usize * channels;
-        let interior_start = channels;
-        let interior_end = row_len - channels;
-        match self.pixel_format {
-            PixelFormat::Gray8 | PixelFormat::Rgb8 => (1..self.height as usize - 1).all(|y| {
-                let row_start = y * row_len;
-                self.pixels[row_start + interior_start..row_start + interior_end]
-                    == other.pixels[row_start + interior_start..row_start + interior_end]
-            }),
-            PixelFormat::Rgba8 => (1..self.height as usize - 1).all(|y| {
-                let row_start = y * row_len;
-                rgba_visible_equal(
-                    &self.pixels[row_start + interior_start..row_start + interior_end],
-                    &other.pixels[row_start + interior_start..row_start + interior_end],
-                )
-            }),
-        }
-    }
-
-    pub(crate) fn from_row_ranges(
-        width: u32,
-        pixel_format: PixelFormat,
-        ranges: &[(&Frame, std::ops::Range<u32>)],
-    ) -> Result<Self, StitchError> {
-        let height = ranges.iter().try_fold(0_u32, |total, (_, range)| {
-            total.checked_add(range.end.checked_sub(range.start)?)
-        });
-        let height = height.ok_or(StitchError::Arithmetic {
-            operation: "calculating composed height",
-        })?;
-        let capacity = Self::buffer_len(width, height, pixel_format)?;
-        let mut pixels = RasterBuffer::with_capacity(capacity);
-        for (frame, range) in ranges {
-            if frame.width != width
-                || frame.pixel_format != pixel_format
-                || range.end > frame.height
-            {
-                return Err(StitchError::CheckedCrop {
-                    x: 0,
-                    y: range.start,
-                    width,
-                    height: range.end.saturating_sub(range.start),
-                    image_width: frame.width,
-                    image_height: frame.height,
-                });
-            }
-            let row_len = frame.row_len()?;
-            let start = range.start as usize * row_len;
-            let end = range.end as usize * row_len;
-            pixels.extend_from_slice(&frame.pixels[start..end]);
-        }
-        Self::from_buffer(width, height, pixel_format, pixels)
+        let row_equal = |y: usize| {
+            let offset = y * row_len;
+            self.equal_range(other, offset + channels..offset + row_len - channels)
+        };
+        let middle = self.height as usize / 2;
+        row_equal(middle)
+            && (1..middle).all(row_equal)
+            && (middle + 1..self.height as usize - 1).all(row_equal)
     }
 
     fn row_len(&self) -> Result<usize, StitchError> {
@@ -621,7 +567,7 @@ impl Frame {
             })
     }
 
-    fn buffer_len(
+    pub(crate) fn buffer_len(
         width: u32,
         height: u32,
         pixel_format: PixelFormat,
@@ -664,7 +610,7 @@ mod tests {
         assert_eq!(frame.row(1).unwrap(), &[0x5a; 8]);
         assert_eq!(frame.crop(0, 1, 2, 1).unwrap().pixels(), &[0x5a; 8]);
         clone.pixels_mut()[0] = 0x7f;
-        assert_eq!(frame.into_pixels(), vec![0x5a; 16]);
+        assert_eq!(frame.into_buffer(), vec![0x5a; 16]);
         assert_eq!(reads.load(Ordering::Relaxed), 1);
     }
 
@@ -695,7 +641,7 @@ mod tests {
         let frame = Frame::from_shared_buffer(2, 2, PixelFormat::Rgba8, pixels.clone()).unwrap();
         assert_eq!(frame.row(1).unwrap(), &[0x5a; 8]);
         assert_eq!(frame.crop(0, 1, 2, 1).unwrap().pixels(), &[0x5a; 8]);
-        assert_eq!(frame.into_pixels(), *pixels);
+        assert_eq!(frame.into_buffer(), *pixels);
     }
 
     fn sample_frame(pixel_format: PixelFormat) -> Frame {
@@ -744,9 +690,6 @@ mod tests {
 
     #[test]
     fn encode_jpeg_matches_dynamic_image_color_conversion() {
-        if !image::ImageFormat::Jpeg.writing_enabled() {
-            return;
-        }
         let directory = tempfile::tempdir().unwrap();
         for pixel_format in [PixelFormat::Gray8, PixelFormat::Rgb8, PixelFormat::Rgba8] {
             let frame = sample_frame(pixel_format);
@@ -776,9 +719,6 @@ mod tests {
 
     #[test]
     fn encode_jpeg_discards_alpha_without_changing_page_backed_rgb() {
-        if !image::ImageFormat::Jpeg.writing_enabled() {
-            return;
-        }
         let directory = tempfile::tempdir().unwrap();
         let mut pixels = RasterBuffer::zeroed(snow_memory::MIN_PAGE_BUFFER_BYTES);
         for pixel in pixels.chunks_exact_mut(4) {
@@ -854,9 +794,6 @@ mod tests {
 
     #[test]
     fn encode_jpeg_errors_keep_requested_path_and_cause() {
-        if !image::ImageFormat::Jpeg.writing_enabled() {
-            return;
-        }
         let directory = tempfile::tempdir().unwrap();
         let frame = sample_frame(PixelFormat::Rgba8);
         let missing_directory = directory.path().join("missing").join("output.JPG");
@@ -889,26 +826,6 @@ mod tests {
         let frame = sample_frame(PixelFormat::Gray8);
         for extension in ["gif", "qoi", "hdr", "ff"] {
             let path = directory.path().join(format!("gray.{extension}"));
-            assert!(matches!(
-                frame.encode(&path),
-                Err(StitchError::Encode { path: actual, source: image::ImageError::Unsupported(_) })
-                    if actual == path
-            ));
-        }
-    }
-
-    #[test]
-    fn encode_jpeg_respects_encoder_availability() {
-        let directory = tempfile::tempdir().unwrap();
-        for pixel_format in [PixelFormat::Gray8, PixelFormat::Rgb8, PixelFormat::Rgba8] {
-            let frame = sample_frame(pixel_format);
-            let path = directory.path().join(format!("{pixel_format}.jpg"));
-            if image::ImageFormat::Jpeg.writing_enabled() {
-                frame.encode(&path).unwrap();
-                let decoded = image::open(path).unwrap();
-                assert_eq!((decoded.width(), decoded.height()), (2, 2));
-                continue;
-            }
             assert!(matches!(
                 frame.encode(&path),
                 Err(StitchError::Encode { path: actual, source: image::ImageError::Unsupported(_) })
@@ -991,25 +908,28 @@ mod tests {
     }
 
     #[test]
-    fn rgba_interior_equality_handles_vector_boundaries_and_every_border() {
-        for width in 3..22 {
-            let height = 5;
-            let left = Frame::new(
-                width,
-                height,
-                PixelFormat::Rgba8,
-                [10, 20, 30, 40].repeat((width * height) as usize),
-            )
-            .unwrap();
-            let mut right = left.clone();
-            for y in 0..height {
-                for x in 0..width {
-                    for channel in 0..4 {
-                        let byte = ((y * width + x) * 4 + channel) as usize;
+    fn visible_equality_checks_every_channel_and_interior_across_row_boundaries() {
+        for format in [PixelFormat::Gray8, PixelFormat::Rgb8, PixelFormat::Rgba8] {
+            let channels = format.channels() as usize;
+            for height in 0..=6 {
+                for width in 0..22 {
+                    let data = [10, 20, 30, 40][..channels].repeat(width * height);
+                    let left = Frame::new(width as u32, height as u32, format, data).unwrap();
+                    let mut right = left.clone();
+                    let has_interior = width >= 3 && height >= 3;
+                    assert!(left.visible_pixels_equal(&right));
+                    assert_eq!(left.visible_interior_pixels_equal(&right), has_interior);
+                    for byte in 0..left.pixels().len() {
+                        let pixel = byte / channels;
+                        let (x, y) = (pixel % width, pixel / width);
+                        let alpha = byte % channels == 3;
+                        let border = x == 0 || y == 0 || x + 1 == width || y + 1 == height;
                         right.pixels_mut()[byte] ^= 0xff;
-                        let expected =
-                            channel == 3 || x == 0 || x == width - 1 || y == 0 || y == height - 1;
-                        assert_eq!(left.visible_interior_pixels_equal(&right), expected);
+                        assert_eq!(left.visible_pixels_equal(&right), alpha);
+                        assert_eq!(
+                            left.visible_interior_pixels_equal(&right),
+                            has_interior && (alpha || border)
+                        );
                         right.pixels_mut()[byte] ^= 0xff;
                     }
                 }

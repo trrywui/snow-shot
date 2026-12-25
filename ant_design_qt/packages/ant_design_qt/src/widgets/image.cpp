@@ -1,4 +1,5 @@
 #include "image.h"
+#include "detail/button_rendering.h"
 #include "detail/pointer_region.h"
 
 #include "image_style.h"
@@ -8,7 +9,6 @@
 #include <QAbstractItemModel>
 #include <QApplication>
 #include <QByteArray>
-#include <QCloseEvent>
 #include <QColorSpace>
 #include <QEnterEvent>
 #include <QEvent>
@@ -730,12 +730,27 @@ void cancelImageReply(QPointer<AdImageReply>& reply) {
   reply.clear();
 }
 
-struct PreviewDialogEntry {
-  AdImageItem item;
-  QPointer<AdImageLoader> loader;
-};
+int findOpenableRow(const AdImageViewer& viewer, int row, int step) {
+  const int count = viewer.rowCount();
+  for (; row >= 0 && row < count; row += step) {
+    if (viewer.canOpenRow(row)) {
+      return row;
+    }
+  }
+  return -1;
+}
 
-class ImagePreviewDialog final : public QWidget {
+int resolveOpenableRow(const AdImageViewer& viewer, int preferred) {
+  return viewer.canOpenRow(preferred) ? preferred : findOpenableRow(viewer, 0, 1);
+}
+
+}  // namespace
+
+class AdImageViewer::ImagePreviewDialog final : public QWidget {
+  Q_DECLARE_TR_FUNCTIONS(adqt::widgets::ImagePreviewDialog)
+
+  enum class PreviewStatus { Loading, Unavailable, Failed };
+
  public:
   class RoundedBackgroundWidget final : public QWidget {
    public:
@@ -1248,7 +1263,7 @@ class ImagePreviewDialog final : public QWidget {
     qreal rotationDegrees = 0.0;
   };
 
-  explicit ImagePreviewDialog(QWidget* parent = nullptr) : QWidget(parent) {
+  explicit ImagePreviewDialog(AdImageViewer* viewer) : viewer_(viewer) {
     setAttribute(Qt::WA_DeleteOnClose, false);
     setAttribute(Qt::WA_TranslucentBackground, true);
     setAttribute(Qt::WA_NoSystemBackground, true);
@@ -1272,7 +1287,6 @@ class ImagePreviewDialog final : public QWidget {
     closeButton_ = new OverlayIconButton(container_);
     closeButton_->setObjectName(QStringLiteral("ad-image-preview-close"));
     closeButton_->setCursor(Qt::PointingHandCursor);
-    closeButton_->setToolTip(tr("Close"));
     closeButtonSpec_.button = closeButton_;
     closeButtonSpec_.token = outlined_icons::Close();
     connect(closeButton_, &QToolButton::clicked, this, [this]() { close(); });
@@ -1280,18 +1294,16 @@ class ImagePreviewDialog final : public QWidget {
     prevButton_ = new OverlayIconButton(container_);
     prevButton_->setObjectName(QStringLiteral("ad-image-preview-prev"));
     prevButton_->setCursor(Qt::PointingHandCursor);
-    prevButton_->setToolTip(tr("Previous"));
     prevButtonSpec_.button = prevButton_;
     prevButtonSpec_.token = outlined_icons::Left();
-    connect(prevButton_, &QToolButton::clicked, this, [this]() { activate(-1); });
+    connect(prevButton_, &QToolButton::clicked, viewer, [viewer]() { viewer->activate(-1); });
 
     nextButton_ = new OverlayIconButton(container_);
     nextButton_->setObjectName(QStringLiteral("ad-image-preview-next"));
     nextButton_->setCursor(Qt::PointingHandCursor);
-    nextButton_->setToolTip(tr("Next"));
     nextButtonSpec_.button = nextButton_;
     nextButtonSpec_.token = outlined_icons::Right();
-    connect(nextButton_, &QToolButton::clicked, this, [this]() { activate(1); });
+    connect(nextButton_, &QToolButton::clicked, viewer, [viewer]() { viewer->activate(1); });
 
     bodyHost_ = new QWidget(container_);
     bodyHost_->setAttribute(Qt::WA_StyledBackground, true);
@@ -1306,7 +1318,7 @@ class ImagePreviewDialog final : public QWidget {
     imageStack_->setContentsMargins(0, 0, 0, 0);
     imageStack_->setStackingMode(QStackedLayout::StackOne);
 
-    loadingLabel_ = new QLabel(tr("Loading image..."), bodyHost_);
+    loadingLabel_ = new QLabel(bodyHost_);
     loadingLabel_->setObjectName(QStringLiteral("ad-image-preview-loading"));
     loadingLabel_->setAlignment(Qt::AlignCenter);
     loadingLabel_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
@@ -1344,10 +1356,9 @@ class ImagePreviewDialog final : public QWidget {
     actionsLayout_->setSpacing(12);
 
     auto createAction = [this](const adqt::icons::IconRef& token, qreal rotationDegrees,
-                               const QString& tooltip, const std::function<void()>& fn) {
+                               const std::function<void()>& fn) {
       auto* button = new OverlayIconButton(actions_);
       button->setCursor(Qt::PointingHandCursor);
-      button->setToolTip(tooltip);
       actionIconSpecs_.append(ButtonIconSpec{button, token, rotationDegrees});
       connect(button, &QToolButton::clicked, this, [fn]() {
         if (fn) {
@@ -1359,27 +1370,23 @@ class ImagePreviewDialog final : public QWidget {
       return button;
     };
 
-    flipYButton_ =
-        createAction(outlined_icons::Swap(), 90.0, tr("Flip vertical"), [this]() { flipY(); });
+    flipYButton_ = createAction(outlined_icons::Swap(), 90.0, [this]() { flipY(); });
     flipYButton_->setObjectName(QStringLiteral("ad-image-preview-flip-y"));
-    flipXButton_ =
-        createAction(outlined_icons::Swap(), 0.0, tr("Flip horizontal"), [this]() { flipX(); });
+    flipXButton_ = createAction(outlined_icons::Swap(), 0.0, [this]() { flipX(); });
     flipXButton_->setObjectName(QStringLiteral("ad-image-preview-flip-x"));
-    rotateLeftButton_ = createAction(outlined_icons::RotateLeft(), 0.0, tr("Rotate left"),
-                                     [this]() { rotateLeft(); });
+    rotateLeftButton_ = createAction(outlined_icons::RotateLeft(), 0.0, [this]() { rotateLeft(); });
     rotateLeftButton_->setObjectName(QStringLiteral("ad-image-preview-rotate-left"));
-    rotateRightButton_ = createAction(outlined_icons::RotateRight(), 0.0, tr("Rotate right"),
-                                      [this]() { rotateRight(); });
+    rotateRightButton_ =
+        createAction(outlined_icons::RotateRight(), 0.0, [this]() { rotateRight(); });
     rotateRightButton_->setObjectName(QStringLiteral("ad-image-preview-rotate-right"));
-    zoomOutButton_ =
-        createAction(outlined_icons::ZoomOut(), 0.0, tr("Zoom out"), [this]() { zoomOut(); });
+    zoomOutButton_ = createAction(outlined_icons::ZoomOut(), 0.0, [this]() { zoomOut(); });
     zoomOutButton_->setObjectName(QStringLiteral("ad-image-preview-zoom-out"));
-    zoomInButton_ =
-        createAction(outlined_icons::ZoomIn(), 0.0, tr("Zoom in"), [this]() { zoomIn(); });
+    zoomInButton_ = createAction(outlined_icons::ZoomIn(), 0.0, [this]() { zoomIn(); });
     zoomInButton_->setObjectName(QStringLiteral("ad-image-preview-zoom-in"));
 
     footerLayout_->addWidget(actions_, 0, Qt::AlignHCenter);
 
+    retranslateUi();
     applyVisualStyle();
     updateOverlayLayout();
   }
@@ -1391,65 +1398,17 @@ class ImagePreviewDialog final : public QWidget {
     }
   }
 
-  std::function<void(bool visible)> visibilityChanged;
-  std::function<void(int currentRow)> currentRowChanged;
-  std::function<void(int currentRow, int totalCount, const AdImageItem& item,
-                     const QSize& actualSize)>
-      currentItemChanged;
-
-  void setEntries(const QVector<PreviewDialogEntry>& entries, int preferredRow = -1) {
-    entries_ = entries;
-    loadedImage_ = QImage();
-    cancelImageReply(loadReply_);
-
-    const int nextRow = resolveOpenableEntryRow(preferredRow >= 0 ? preferredRow : currentRow_);
-    if (nextRow < 0) {
-      currentRow_ = -1;
-      imageCanvas_->clearImage();
-      imageStack_->setCurrentWidget(loadingLabel_);
-      loadingLabel_->setText(tr("No preview available"));
-      updateControls();
-      return;
-    }
-
-    setCurrentRow(nextRow, false);
-  }
-
-  void setCurrentRow(int row, bool emitChange) {
-    const int next = resolveOpenableEntryRow(row);
-    if (next < 0) {
-      const int previous = currentRow_;
-      currentRow_ = -1;
-      loadedImage_ = QImage();
-      imageCanvas_->clearImage();
-      imageStack_->setCurrentWidget(loadingLabel_);
-      loadingLabel_->setText(tr("No preview available"));
-      updateControls();
-      if (emitChange && previous != currentRow_ && currentRowChanged) {
-        currentRowChanged(currentRow_);
-      }
-      return;
-    }
-
-    const int previous = currentRow_;
-    if (next == currentRow_ && !loadedImage_.isNull()) {
-      updateControls();
-      return;
-    }
-
-    currentRow_ = next;
-    imageCanvas_->resetTransform();
-    loadCurrentItem();
+  void refreshNavigation() {
+    const int row = viewer_->currentRow();
+    prevButton_->setEnabled(findOpenableRow(*viewer_, row - 1, -1) >= 0);
+    nextButton_->setEnabled(findOpenableRow(*viewer_, row + 1, 1) >= 0);
     updateControls();
-
-    if (emitChange && previous != currentRow_ && currentRowChanged) {
-      currentRowChanged(currentRow_);
-    }
   }
 
-  int currentRow() const { return currentRow_; }
-
-  int totalCount() const { return static_cast<int>(entries_.size()); }
+  void refresh() {
+    loadCurrentItem();
+    refreshNavigation();
+  }
 
   void setCountTextFormat(const QString& value) {
     countTextFormat_ = value;
@@ -1479,21 +1438,15 @@ class ImagePreviewDialog final : public QWidget {
 
     attachToHostWindow(ownerWindow);
     syncToHostGeometry();
-    show();
+    // A hidden owner defers showEvent. Read the selection when Qt actually shows us.
+    if (isVisible()) {
+      viewer_->refreshPreview();
+    } else {
+      show();
+    }
     raise();
     updateOverlayLayout();
     setFocus(Qt::OtherFocusReason);
-  }
-
-  void activate(int delta) {
-    if (entries_.size() <= 1 || delta == 0) {
-      return;
-    }
-
-    const int next = nextOpenableEntryRow(delta);
-    if (next >= 0) {
-      setCurrentRow(next, true);
-    }
   }
 
   void zoomIn(std::optional<QPointF> anchor = std::nullopt) {
@@ -1553,6 +1506,13 @@ class ImagePreviewDialog final : public QWidget {
   }
 
  protected:
+  void changeEvent(QEvent* event) override {
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::LanguageChange) {
+      retranslateUi();
+    }
+  }
+
   bool eventFilter(QObject* watched, QEvent* event) override {
     if (watched == maskLayer_ && event && event->type() == QEvent::MouseButtonPress) {
       close();
@@ -1602,7 +1562,7 @@ class ImagePreviewDialog final : public QWidget {
   }
 
   void keyPressEvent(QKeyEvent* event) override {
-    if (!event) {
+    if (!event || !viewer_) {
       return;
     }
 
@@ -1611,10 +1571,10 @@ class ImagePreviewDialog final : public QWidget {
         close();
         return;
       case Qt::Key_Left:
-        activate(-1);
+        viewer_->activate(-1);
         return;
       case Qt::Key_Right:
-        activate(1);
+        viewer_->activate(1);
         return;
       case Qt::Key_Plus:
       case Qt::Key_Equal:
@@ -1631,28 +1591,57 @@ class ImagePreviewDialog final : public QWidget {
     QWidget::keyPressEvent(event);
   }
 
-  void closeEvent(QCloseEvent* event) override {
-    ++loadToken_;
-    cancelImageReply(loadReply_);
-    loadedImage_ = QImage();
-    imageCanvas_->clearImage();
-    imageStack_->setCurrentWidget(loadingLabel_);
-    QWidget::closeEvent(event);
-    if (visibilityChanged) {
-      visibilityChanged(false);
+  void hideEvent(QHideEvent* event) override {
+    releaseCurrentImage();
+    showStatus(PreviewStatus::Unavailable);
+    QWidget::hideEvent(event);
+    if (viewer_) {
+      viewer_->handlePreviewVisibilityChanged(false);
     }
   }
 
   void showEvent(QShowEvent* event) override {
     QWidget::showEvent(event);
     syncToHostGeometry();
-    updateOverlayLayout();
-    if (visibilityChanged) {
-      visibilityChanged(true);
+    if (viewer_) {
+      viewer_->handlePreviewVisibilityChanged(true);
     }
   }
 
  private:
+  void retranslateUi() {
+    closeButton_->setToolTip(tr("Close"));
+    prevButton_->setToolTip(tr("Previous"));
+    nextButton_->setToolTip(tr("Next"));
+    flipYButton_->setToolTip(tr("Flip vertical"));
+    flipXButton_->setToolTip(tr("Flip horizontal"));
+    rotateLeftButton_->setToolTip(tr("Rotate left"));
+    rotateRightButton_->setToolTip(tr("Rotate right"));
+    zoomOutButton_->setToolTip(tr("Zoom out"));
+    zoomInButton_->setToolTip(tr("Zoom in"));
+    updateStatusText();
+  }
+
+  void showStatus(PreviewStatus status) {
+    status_ = status;
+    updateStatusText();
+    imageStack_->setCurrentWidget(loadingLabel_);
+  }
+
+  void updateStatusText() {
+    switch (status_) {
+      case PreviewStatus::Loading:
+        loadingLabel_->setText(tr("Loading image..."));
+        break;
+      case PreviewStatus::Unavailable:
+        loadingLabel_->setText(tr("No preview available"));
+        break;
+      case PreviewStatus::Failed:
+        loadingLabel_->setText(tr("Failed to load image"));
+        break;
+    }
+  }
+
   static adqt::icons::IconRef withPrimaryColor(adqt::icons::IconRef token, const QColor& color) {
     if (!token.isValid() || !color.isValid()) {
       return token;
@@ -1733,42 +1722,6 @@ class ImagePreviewDialog final : public QWidget {
     spec.button->setIcon(adqt::icons::makeIcon(spec.token));
   }
 
-  int resolveOpenableEntryRow(int preferredRow) const {
-    if (entries_.isEmpty()) {
-      return -1;
-    }
-
-    if (preferredRow >= 0 && preferredRow < entries_.size() &&
-        entries_.at(preferredRow).item.isValid()) {
-      return preferredRow;
-    }
-
-    for (int row = 0; row < entries_.size(); ++row) {
-      if (entries_.at(row).item.isValid()) {
-        return row;
-      }
-    }
-
-    return -1;
-  }
-
-  int nextOpenableEntryRow(int delta) const {
-    if (entries_.isEmpty() || delta == 0) {
-      return -1;
-    }
-
-    int row = currentRow_;
-    while (true) {
-      row += delta > 0 ? 1 : -1;
-      if (row < 0 || row >= entries_.size()) {
-        return -1;
-      }
-      if (entries_.at(row).item.isValid()) {
-        return row;
-      }
-    }
-  }
-
   void attachToHostWindow(QWidget* hostWindow) {
     if (hostWindow_ == hostWindow) {
       return;
@@ -1796,86 +1749,66 @@ class ImagePreviewDialog final : public QWidget {
     setGeometry(hostWindow_->rect());
   }
 
-  void loadCurrentItem() {
+  void releaseCurrentImage() {
+    ++loadToken_;
     cancelImageReply(loadReply_);
+    imageCanvas_->clearImage();
+  }
 
-    if (currentRow_ < 0 || currentRow_ >= entries_.size()) {
-      loadedImage_ = QImage();
-      imageCanvas_->clearImage();
-      imageStack_->setCurrentWidget(loadingLabel_);
-      loadingLabel_->setText(tr("No preview available"));
-      updateControls();
+  void loadCurrentItem() {
+    releaseCurrentImage();
+    const int row = viewer_->currentRow();
+    const AdImageItem item = viewer_->itemAt(row);
+    if (!item.isValid()) {
+      showStatus(PreviewStatus::Unavailable);
       return;
     }
 
-    const PreviewDialogEntry entry = entries_.at(currentRow_);
-    if (!entry.item.isValid()) {
-      loadedImage_ = QImage();
-      imageCanvas_->clearImage();
-      imageStack_->setCurrentWidget(loadingLabel_);
-      loadingLabel_->setText(tr("No preview available"));
-      if (currentItemChanged) {
-        currentItemChanged(currentRow_, totalCount(), entry.item, QSize());
-      }
-      updateControls();
-      return;
-    }
-
-    const int token = ++loadToken_;
-    const AdImageItem item = entry.item;
-    imageStack_->setCurrentWidget(loadingLabel_);
-    loadingLabel_->setText(tr("Loading image..."));
-
+    const int token = loadToken_;
+    showStatus(PreviewStatus::Loading);
     AdImageReply* reply =
-        resolvedImageLoader(entry.loader.data())->load(item.source, AdImageLoadOptions{}, this);
+        resolvedImageLoader(viewer_->imageLoader())->load(item.source, AdImageLoadOptions{}, this);
     loadReply_ = reply;
     const QPointer<AdImageReply> guardedReply(reply);
-    QObject::connect(reply, &AdImageReply::finished, this, [this, token, item, guardedReply]() {
-      if (token != loadToken_) {
-        if (guardedReply) {
-          guardedReply->deleteLater();
-        }
-        return;
-      }
+    QObject::connect(
+        reply, &AdImageReply::finished, this, [this, token, row, item, guardedReply]() {
+          if (token != loadToken_) {
+            if (guardedReply) {
+              guardedReply->deleteLater();
+            }
+            return;
+          }
 
-      const QImage image = guardedReply ? guardedReply->image() : QImage();
-      const bool ok = guardedReply && guardedReply->isSuccessful() && !image.isNull();
-      loadReply_.clear();
-      if (guardedReply) {
-        guardedReply->deleteLater();
-      }
-      if (!ok) {
-        loadedImage_ = QImage();
-        imageCanvas_->clearImage();
-        loadingLabel_->setText(tr("Failed to load image"));
-        imageStack_->setCurrentWidget(loadingLabel_);
-        if (currentItemChanged) {
-          currentItemChanged(currentRow_, totalCount(), item, QSize());
-        }
-        updateControls();
-        return;
-      }
-
-      loadedImage_ = image;
-      imageCanvas_->setImage(image);
-      imageStack_->setCurrentWidget(imageCanvas_);
-      if (currentItemChanged) {
-        currentItemChanged(currentRow_, totalCount(), item, image.size());
-      }
-      updateControls();
-    });
+          const QImage image = guardedReply ? guardedReply->image() : QImage();
+          const bool ok = guardedReply && guardedReply->isSuccessful() && !image.isNull();
+          loadReply_.clear();
+          if (guardedReply) {
+            guardedReply->deleteLater();
+          }
+          if (ok) {
+            imageCanvas_->setImage(image);
+            imageStack_->setCurrentWidget(imageCanvas_);
+          } else {
+            showStatus(PreviewStatus::Failed);
+          }
+          updateControls();
+          if (viewer_) {
+            emit viewer_->currentItemChanged(row, viewer_->rowCount(), item,
+                                             ok ? image.size() : QSize());
+          }
+        });
   }
 
   void updateControls() {
-    const int total = totalCount();
-    const int current = currentRow_ + 1;
+    const int total = viewer_ ? viewer_->rowCount() : 0;
+    const int current = viewer_ ? viewer_->currentRow() + 1 : 0;
 
     QString format = countTextFormat_.trimmed();
     if (format.isEmpty()) {
       format = QStringLiteral("%1 / %2");
     }
 
-    if (total > 1 && currentRow_ >= 0) {
+    if (total > 1 && current > 0) {
       countLabel_->setText(format.arg(current).arg(total));
       countLabel_->show();
     } else {
@@ -1884,8 +1817,6 @@ class ImagePreviewDialog final : public QWidget {
 
     const bool hasImage = imageCanvas_ && imageCanvas_->hasImage();
     const bool canNavigate = total > 1;
-    prevButton_->setEnabled(canNavigate && nextOpenableEntryRow(-1) >= 0);
-    nextButton_->setEnabled(canNavigate && nextOpenableEntryRow(1) >= 0);
     prevButton_->setVisible(canNavigate);
     nextButton_->setVisible(canNavigate);
 
@@ -2081,8 +2012,7 @@ class ImagePreviewDialog final : public QWidget {
     }
   }
 
-  QVector<PreviewDialogEntry> entries_;
-  int currentRow_ = -1;
+  QPointer<AdImageViewer> viewer_;
   int loadToken_ = 0;
   QString countTextFormat_ = QStringLiteral("%1 / %2");
   qreal scaleStep_ = 0.5;
@@ -2091,7 +2021,6 @@ class ImagePreviewDialog final : public QWidget {
   int switchButtonSizePx_ = 42;
   int controlOffsetPx_ = 12;
   int footerBottomOffsetPx_ = 32;
-  QImage loadedImage_;
   detail::ImageVisualStyle visualStyle_;
   QPointer<QWidget> hostWindow_;
   QPointer<AdImageReply> loadReply_;
@@ -2101,6 +2030,7 @@ class ImagePreviewDialog final : public QWidget {
   QWidget* bodyHost_ = nullptr;
   QLabel* countLabel_ = nullptr;
   QLabel* loadingLabel_ = nullptr;
+  PreviewStatus status_ = PreviewStatus::Loading;
   ImagePreviewCanvas* imageCanvas_ = nullptr;
   QStackedLayout* imageStack_ = nullptr;
   QWidget* footer_ = nullptr;
@@ -2122,54 +2052,6 @@ class ImagePreviewDialog final : public QWidget {
   QVector<ButtonIconSpec> actionIconSpecs_;
   QList<OverlayIconButton*> actionButtons_;
 };
-
-ImagePreviewDialog* asPreviewDialog(const QPointer<QWidget>& dialog) {
-  return dynamic_cast<ImagePreviewDialog*>(dialog.data());
-}
-
-QVector<PreviewDialogEntry> buildPreviewDialogEntries(const QAbstractItemModel* model,
-                                                      AdImageLoader* loader) {
-  QVector<PreviewDialogEntry> entries;
-  if (!model) {
-    return entries;
-  }
-
-  const int total = model->rowCount();
-  entries.reserve(total);
-  for (int row = 0; row < total; ++row) {
-    PreviewDialogEntry entry;
-    entry.item = readItemFromModel(model, row);
-    entry.loader = loader;
-    entries.append(entry);
-  }
-
-  return entries;
-}
-
-int firstOpenableRow(const AdImageViewer* viewer, int preferredRow) {
-  if (!viewer) {
-    return -1;
-  }
-
-  const int count = viewer->rowCount();
-  if (count <= 0) {
-    return -1;
-  }
-
-  if (preferredRow >= 0 && preferredRow < count && viewer->canOpenRow(preferredRow)) {
-    return preferredRow;
-  }
-
-  for (int row = 0; row < count; ++row) {
-    if (viewer->canOpenRow(row)) {
-      return row;
-    }
-  }
-
-  return -1;
-}
-
-}  // namespace
 
 AdImageReply::AdImageReply(QObject* parent) : QObject(parent) {}
 
@@ -2321,24 +2203,18 @@ int AdImageViewer::currentRow() const { return currentRow_; }
 
 void AdImageViewer::setCurrentRow(int value) {
   const int count = rowCount();
-  const int next = count <= 0 ? -1 : std::clamp(value, 0, count - 1);
-  if (currentRow_ == next) {
-    return;
+  const int next = count <= 0 ? -1 : resolveOpenableRow(*this, std::clamp(value, 0, count - 1));
+  if (currentRow_ != next) {
+    updateSelection(next);
+    refreshPreview();
   }
+}
 
-  currentRow_ = next;
-  emit currentRowChanged(currentRow_);
-
-  if (currentRow_ < 0) {
-    close();
-    return;
+void AdImageViewer::updateSelection(int row) {
+  if (currentRow_ != row) {
+    currentRow_ = row;
+    emit currentRowChanged(currentRow_);
   }
-
-  if (ImagePreviewDialog* dialog = asPreviewDialog(previewSurface_)) {
-    dialog->setCurrentRow(currentRow_, false);
-  }
-
-  applyPreviewSurfaceVisuals();
 }
 
 QString AdImageViewer::countTextFormat() const { return countTextFormat_; }
@@ -2388,8 +2264,8 @@ void AdImageViewer::setOwnerWindow(QWidget* value) {
   ownerWindow_ = value;
   emit ownerWindowChanged(ownerWindow_);
 
-  if (ImagePreviewDialog* dialog = asPreviewDialog(previewSurface_)) {
-    dialog->openFor(resolvedOwnerWindow());
+  if (previewSurface_ && !previewSurface_->isHidden()) {
+    previewSurface_->openFor(resolvedOwnerWindow());
   }
 }
 
@@ -2413,9 +2289,21 @@ void AdImageViewer::setModel(QAbstractItemModel* value) {
     modelConnections_.append(
         QObject::connect(model_, &QAbstractItemModel::rowsRemoved, this,
                          [this](const QModelIndex&, int, int) { handleModelReset(); }));
+    modelConnections_.append(QObject::connect(model_, &QAbstractItemModel::rowsMoved, this,
+                                              [this]() { handleModelReset(); }));
     modelConnections_.append(QObject::connect(
         model_, &QAbstractItemModel::dataChanged, this,
-        [this](const QModelIndex&, const QModelIndex&, const QList<int>&) { handleModelReset(); }));
+        [this](const QModelIndex& first, const QModelIndex& last, const QList<int>& roles) {
+          if (!roles.isEmpty() && !roles.contains(AdImageItemRoles::SourceRole) &&
+              !roles.contains(AdImageItemRoles::AltTextRole)) {
+            return;
+          }
+          if (currentRow_ < 0 || (first.row() <= currentRow_ && currentRow_ <= last.row())) {
+            handleModelReset();
+          } else if (visible_ && previewSurface_) {
+            previewSurface_->refreshNavigation();
+          }
+        }));
     modelConnections_.append(QObject::connect(model_, &QAbstractItemModel::layoutChanged, this,
                                               [this]() { handleModelReset(); }));
     modelConnections_.append(QObject::connect(model_, &QObject::destroyed, this, [this]() {
@@ -2439,8 +2327,7 @@ void AdImageViewer::setImageLoader(AdImageLoader* value) {
   imageLoader_ = value;
   emit imageLoaderChanged(imageLoader_);
 
-  syncPreviewSurfaceEntries();
-  applyPreviewSurfaceVisuals();
+  refreshPreview();
 }
 
 int AdImageViewer::rowCount() const { return model_ ? model_->rowCount() : 0; }
@@ -2485,8 +2372,8 @@ void AdImageViewer::setSemanticStyleResolver(SemanticStyleResolver resolver) {
 void AdImageViewer::openAt(int row) { openAtFromWidget(row, contextWidget_); }
 
 void AdImageViewer::close() {
-  if (ImagePreviewDialog* dialog = asPreviewDialog(previewSurface_)) {
-    dialog->close();
+  if (previewSurface_) {
+    previewSurface_->close();
     return;
   }
 
@@ -2494,55 +2381,62 @@ void AdImageViewer::close() {
 }
 
 void AdImageViewer::activate(int delta) {
-  if (ImagePreviewDialog* dialog = asPreviewDialog(previewSurface_)) {
-    dialog->activate(delta);
+  // Navigation is valid during a pending open, before the owner is visible.
+  if (!previewSurface_ || previewSurface_->isHidden() || delta == 0) {
+    return;
+  }
+  const int step = delta < 0 ? -1 : 1;
+  const int next = findOpenableRow(*this, currentRow_ + step, step);
+  if (next >= 0) {
+    updateSelection(next);
+    refreshPreview();
   }
 }
 
 void AdImageViewer::zoomIn() {
-  if (ImagePreviewDialog* dialog = asPreviewDialog(previewSurface_)) {
-    dialog->zoomIn();
+  if (previewSurface_) {
+    previewSurface_->zoomIn();
   }
 }
 
 void AdImageViewer::zoomOut() {
-  if (ImagePreviewDialog* dialog = asPreviewDialog(previewSurface_)) {
-    dialog->zoomOut();
+  if (previewSurface_) {
+    previewSurface_->zoomOut();
   }
 }
 
 void AdImageViewer::rotateLeft() {
-  if (ImagePreviewDialog* dialog = asPreviewDialog(previewSurface_)) {
-    dialog->rotateLeft();
+  if (previewSurface_) {
+    previewSurface_->rotateLeft();
   }
 }
 
 void AdImageViewer::rotateRight() {
-  if (ImagePreviewDialog* dialog = asPreviewDialog(previewSurface_)) {
-    dialog->rotateRight();
+  if (previewSurface_) {
+    previewSurface_->rotateRight();
   }
 }
 
 void AdImageViewer::flipX() {
-  if (ImagePreviewDialog* dialog = asPreviewDialog(previewSurface_)) {
-    dialog->flipX();
+  if (previewSurface_) {
+    previewSurface_->flipX();
   }
 }
 
 void AdImageViewer::flipY() {
-  if (ImagePreviewDialog* dialog = asPreviewDialog(previewSurface_)) {
-    dialog->flipY();
+  if (previewSurface_) {
+    previewSurface_->flipY();
   }
 }
 
 void AdImageViewer::resetTransform() {
-  if (ImagePreviewDialog* dialog = asPreviewDialog(previewSurface_)) {
-    dialog->resetTransform();
+  if (previewSurface_) {
+    previewSurface_->resetTransform();
   }
 }
 
 void AdImageViewer::openAtFromWidget(int row, QWidget* widget) {
-  const int targetRow = firstOpenableRow(this, row);
+  const int targetRow = resolveOpenableRow(*this, row);
   if (targetRow < 0) {
     return;
   }
@@ -2551,87 +2445,49 @@ void AdImageViewer::openAtFromWidget(int row, QWidget* widget) {
     contextWidget_ = widget;
   }
 
-  const int previousRow = currentRow_;
-  currentRow_ = targetRow;
-  if (previousRow != currentRow_) {
-    emit currentRowChanged(currentRow_);
+  updateSelection(targetRow);
+
+  QWidget* owner = widget ? widget : resolvedOwnerWindow();
+  if (!owner) {
+    return;
   }
 
-  ensurePreviewSurface();
-  if (ImagePreviewDialog* dialog = asPreviewDialog(previewSurface_)) {
-    dialog->setEntries(buildPreviewDialogEntries(model_, imageLoader_), currentRow_);
-    applyPreviewSurfaceVisuals();
-    QWidget* owner = widget ? widget : resolvedOwnerWindow();
-    dialog->openFor(owner);
+  if (!previewSurface_) {
+    previewSurface_ = new ImagePreviewDialog(this);
+    connect(previewSurface_, &QObject::destroyed, this,
+            [this]() { handlePreviewVisibilityChanged(false); });
   }
+  previewSurface_->openFor(owner);
 }
 
 void AdImageViewer::handlePreviewVisibilityChanged(bool visible) {
   if (visible_ == visible) {
     return;
   }
-
   visible_ = visible;
-  emit visibleChanged(visible_);
-  applyPreviewSurfaceVisuals();
-}
-
-void AdImageViewer::handlePreviewCurrentRowChanged(int row) {
-  if (currentRow_ == row) {
-    return;
+  if (visible_) {
+    refreshPreview();
   }
-
-  currentRow_ = row;
-  emit currentRowChanged(currentRow_);
-  applyPreviewSurfaceVisuals();
-}
-
-void AdImageViewer::handlePreviewCurrentItemChanged(int currentRow, int totalCount,
-                                                    const AdImageItem& item,
-                                                    const QSize& actualSize) {
-  emit currentItemChanged(currentRow, totalCount, item, actualSize);
+  emit visibleChanged(visible_);
 }
 
 void AdImageViewer::handleModelReset() {
-  const int nextRow = firstOpenableRow(this, currentRow_);
-  if (currentRow_ != nextRow) {
-    currentRow_ = nextRow;
-    emit currentRowChanged(currentRow_);
-  }
-
-  syncPreviewSurfaceEntries();
-  if (currentRow_ < 0 && visible_) {
-    close();
-    return;
-  }
-
-  if (currentRow_ >= 0) {
-    if (ImagePreviewDialog* dialog = asPreviewDialog(previewSurface_)) {
-      dialog->setCurrentRow(currentRow_, false);
-    }
-  }
-
-  applyPreviewSurfaceVisuals();
+  updateSelection(resolveOpenableRow(*this, currentRow_));
+  refreshPreview();
 }
 
-void AdImageViewer::ensurePreviewSurface() {
-  if (previewSurface_) {
-    return;
+void AdImageViewer::refreshPreview() {
+  if (currentRow_ < 0) {
+    // This also cancels a pending open under a hidden owner.
+    close();
+  } else if (visible_ && previewSurface_) {
+    previewSurface_->refresh();
+    applyPreviewSurfaceVisuals();
   }
-
-  auto* dialog = new ImagePreviewDialog();
-  previewSurface_ = dialog;
-  dialog->visibilityChanged = [this](bool visible) { handlePreviewVisibilityChanged(visible); };
-  dialog->currentRowChanged = [this](int row) { handlePreviewCurrentRowChanged(row); };
-  dialog->currentItemChanged = [this](int currentRow, int totalCount, const AdImageItem& item,
-                                      const QSize& actualSize) {
-    handlePreviewCurrentItemChanged(currentRow, totalCount, item, actualSize);
-  };
 }
 
 void AdImageViewer::applyPreviewSurfaceVisuals() {
-  ImagePreviewDialog* dialog = asPreviewDialog(previewSurface_);
-  if (!dialog) {
+  if (!previewSurface_) {
     return;
   }
 
@@ -2653,21 +2509,12 @@ void AdImageViewer::applyPreviewSurfaceVisuals() {
   const QWidget* logicalOwner = themeSourceWidget();
   const adqt::theme::ResolvedTheme resolvedTheme =
       logicalOwner ? adqt::theme::ThemeManager::instance().resolve(logicalOwner)
-                   : adqt::theme::makeResolvedTheme(adqt::theme::makeTheme());
+                   : adqt::theme::makeResolvedTheme(adqt::theme::defaultThemeConfig());
 
-  dialog->setVisualStyle(detail::resolveImageViewerVisualStyle(styleInput, resolvedTheme));
-  dialog->setCountTextFormat(countTextFormat_);
-  dialog->setMaskVisible(maskVisible_);
-  dialog->setScaleStep(scaleStep_);
-}
-
-void AdImageViewer::syncPreviewSurfaceEntries() {
-  ImagePreviewDialog* dialog = asPreviewDialog(previewSurface_);
-  if (!dialog) {
-    return;
-  }
-
-  dialog->setEntries(buildPreviewDialogEntries(model_, imageLoader_), currentRow_);
+  previewSurface_->setVisualStyle(detail::resolveImageViewerVisualStyle(styleInput, resolvedTheme));
+  previewSurface_->setCountTextFormat(countTextFormat_);
+  previewSurface_->setMaskVisible(maskVisible_);
+  previewSurface_->setScaleStep(scaleStep_);
 }
 
 QWidget* AdImageViewer::resolvedOwnerWindow() const {
@@ -2725,7 +2572,7 @@ void AdImage::setSource(const QUrl& value) {
 
   source_ = value;
   emit sourceChanged(source_);
-  reloadMainImage();
+  reload();
   syncInternalViewerData();
   syncInteractiveState();
   updateAccessibleText();
@@ -2756,7 +2603,7 @@ void AdImage::setFallbackSource(const QUrl& value) {
   fallbackSource_ = value;
   emit fallbackSourceChanged(fallbackSource_);
   if (loadFailed_ || imagePixmap_.isNull()) {
-    reloadMainImage();
+    reload();
   }
 }
 
@@ -2917,7 +2764,7 @@ void AdImage::setImageLoader(AdImageLoader* value) {
 
   imageLoader_ = value;
   emit imageLoaderChanged(imageLoader_);
-  reloadMainImage();
+  reload();
   reloadPlaceholderImage();
 
   if (internalViewer_) {
@@ -2935,7 +2782,7 @@ void AdImage::setLoadingPolicy(LoadingPolicy value) {
   }
   loadingPolicy_ = value;
   emit loadingPolicyChanged(loadingPolicy_);
-  reloadMainImage();
+  reload();
 }
 
 AdImage::DecodePolicy AdImage::decodePolicy() const { return decodePolicy_; }
@@ -2946,7 +2793,41 @@ void AdImage::setDecodePolicy(DecodePolicy value) {
   }
   decodePolicy_ = value;
   emit decodePolicyChanged(decodePolicy_);
-  reloadMainImage();
+  reload();
+}
+
+bool AdImage::retryOnFailure() const { return retryOnFailure_; }
+
+void AdImage::setRetryOnFailure(bool value) {
+  if (retryOnFailure_ == value) {
+    return;
+  }
+  retryOnFailure_ = value;
+  if (value && loadFailed_) {
+    update();
+  }
+  emit retryOnFailureChanged(value);
+}
+
+AdImage::FitMode AdImage::fitMode() const { return fitMode_; }
+
+void AdImage::setFitMode(FitMode value) {
+  if (fitMode_ == value) {
+    return;
+  }
+  fitMode_ = value;
+  emit fitModeChanged(fitMode_);
+  update();
+}
+
+QSize AdImage::naturalImageSize() const { return naturalMainPixelSize_; }
+
+void AdImage::setNaturalImageSize(const QSize& value) {
+  if (naturalMainPixelSize_ == value) {
+    return;
+  }
+  naturalMainPixelSize_ = value;
+  emit naturalImageSizeChanged(naturalMainPixelSize_);
 }
 
 AdImage::ComponentTokens AdImage::componentTokens() const { return componentTokens_; }
@@ -3049,11 +2930,20 @@ void AdImage::paintEvent(QPaintEvent* event) {
   painter.setRenderHint(QPainter::Antialiasing, true);
   painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
 
-  const QRect drawRect = rect().adjusted(0, 0, -1, -1);
+  const bool fill = fitMode_ == FitMode::Fill;
+  const QRect drawRect = fill ? rect() : rect().adjusted(0, 0, -1, -1);
   const qreal radius = std::max(0, visual.metrics.borderRadius);
-  QPainterPath clipPath;
-  clipPath.addRoundedRect(drawRect, radius, radius);
-  painter.setClipPath(clipPath);
+  const auto border = componentTokens_.borderWidth.value_or(0.0) > 0.0
+                          ? detail::roundedWidgetBorder(rect(), *componentTokens_.borderWidth,
+                                                        radius, painter.deviceTransform())
+                          : detail::RoundedWidgetBorder{};
+  if (border.path.isEmpty()) {
+    QPainterPath clipPath;
+    clipPath.addRoundedRect(drawRect, radius, radius);
+    painter.setClipPath(clipPath);
+  } else {
+    painter.setClipPath(border.path);
+  }
 
   if (visual.rootBackground.alpha() > 0) {
     painter.fillRect(drawRect, visual.rootBackground);
@@ -3064,7 +2954,10 @@ void AdImage::paintEvent(QPaintEvent* event) {
     displayPixmap = placeholderPixmap_;
   }
 
-  if (!displayPixmap.isNull()) {
+  if (!displayPixmap.isNull() && fill) {
+    painter.drawPixmap(drawRect, displayPixmap,
+                       QRect(QPoint(0, 0), pixmapActualSize(displayPixmap)));
+  } else if (!displayPixmap.isNull()) {
     const QSize scaled =
         pixmapActualSize(displayPixmap).scaled(drawRect.size(), Qt::KeepAspectRatio);
     const QPoint topLeft(drawRect.center().x() - scaled.width() / 2,
@@ -3113,11 +3006,14 @@ void AdImage::paintEvent(QPaintEvent* event) {
 
   painter.setClipping(false);
   if (visual.rootBorder.alpha() > 0) {
-    QPen pen(visual.rootBorder);
-    pen.setWidthF(1.0);
-    painter.setPen(pen);
     painter.setBrush(Qt::NoBrush);
-    painter.drawRoundedRect(drawRect, radius, radius);
+    if (componentTokens_.borderWidth) {
+      painter.setPen(detail::makeButtonBorderPen(visual.rootBorder, border.width, Qt::SolidLine));
+      painter.drawPath(border.path);
+    } else {
+      painter.setPen(QPen(visual.rootBorder, 1.0));
+      painter.drawRoundedRect(drawRect, radius, radius);
+    }
   }
 
   if (context.previewable && context.focused && visual.focusRing.alpha() > 0) {
@@ -3139,12 +3035,14 @@ void AdImage::changeEvent(QEvent* event) {
   }
 
   switch (event->type()) {
+    case QEvent::LanguageChange:
+      updateAccessibleText();
+      [[fallthrough]];
     case QEvent::FontChange:
     case QEvent::ApplicationFontChange:
     case QEvent::PaletteChange:
     case QEvent::ApplicationPaletteChange:
     case QEvent::StyleChange:
-    case QEvent::LanguageChange:
       if (previewText_.trimmed().isEmpty()) {
         emit previewTextChanged(previewText());
       }
@@ -3333,7 +3231,7 @@ void AdImage::syncInteractiveState() {
   setCursor(previewable ? Qt::PointingHandCursor : Qt::ArrowCursor);
 }
 
-void AdImage::reloadMainImage() {
+void AdImage::reload() {
   cancelMainLoads();
 
   ++mainLoadToken_;
@@ -3341,7 +3239,7 @@ void AdImage::reloadMainImage() {
     imagePixmap_ = QPixmap();
     requestedMainPixelSize_ = QSize();
     decodedMainPixelSize_ = QSize();
-    naturalMainPixelSize_ = QSize();
+    setNaturalImageSize({});
     mainLoadPending_ = false;
     setLoadingState(false);
     setLoadFailedState(false);
@@ -3353,7 +3251,7 @@ void AdImage::reloadMainImage() {
   mainLoadPending_ = true;
   requestedMainPixelSize_ = QSize();
   decodedMainPixelSize_ = QSize();
-  naturalMainPixelSize_ = QSize();
+  setNaturalImageSize({});
   setLoadFailedState(false);
   imagePixmap_ = QPixmap();
   setLoadingState(false);
@@ -3399,7 +3297,7 @@ bool AdImage::mainImageNeedsLargerDecode() const {
 }
 
 void AdImage::requestMainImageIfNeeded() {
-  if (source_.isEmpty()) {
+  if (source_.isEmpty() || (loadFailed_ && !retryOnFailure_)) {
     return;
   }
   if (loadingPolicy_ == LoadingPolicy::WhenVisible && !isVisible()) {
@@ -3450,7 +3348,7 @@ void AdImage::requestMainImageIfNeeded() {
     if (ok) {
       imagePixmap_ = imageToPixmap(image);
       decodedMainPixelSize_ = image.size();
-      naturalMainPixelSize_ = naturalSize;
+      setNaturalImageSize(naturalSize);
       setLoadingState(false);
       setLoadFailedState(false);
       update();
@@ -3487,13 +3385,13 @@ void AdImage::requestMainImageIfNeeded() {
             if (fallbackOk) {
               imagePixmap_ = imageToPixmap(fallbackImage);
               decodedMainPixelSize_ = fallbackImage.size();
-              naturalMainPixelSize_ = fallbackNaturalSize;
+              setNaturalImageSize(fallbackNaturalSize);
               setLoadingState(false);
               setLoadFailedState(false);
             } else {
               imagePixmap_ = QPixmap();
               decodedMainPixelSize_ = QSize();
-              naturalMainPixelSize_ = QSize();
+              setNaturalImageSize({});
               setLoadingState(false);
               setLoadFailedState(true);
             }
@@ -3505,7 +3403,7 @@ void AdImage::requestMainImageIfNeeded() {
 
     imagePixmap_ = QPixmap();
     decodedMainPixelSize_ = QSize();
-    naturalMainPixelSize_ = QSize();
+    setNaturalImageSize({});
     setLoadingState(false);
     setLoadFailedState(true);
     update();

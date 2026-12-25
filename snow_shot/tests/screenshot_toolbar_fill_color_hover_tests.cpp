@@ -1,3 +1,4 @@
+#include "snow_shot/presentation/screenshotcanvastools.h"
 #include "snow_shot/presentation/screenshottoolbarcommands.h"
 #include "snow_shot/presentation/screenshottoolbarwindow.h"
 #include "snow_shot/presentation/screenshottoolpalettehost.h"
@@ -21,6 +22,7 @@
 #include "widgets/button.h"
 #include "widgets/color_picker.h"
 #include "widgets/popover.h"
+#include "widgets/input_text_edit.h"
 #include "widgets/select.h"
 #include "widgets/tooltip.h"
 
@@ -39,18 +41,20 @@ HWND toNativeHwnd(WId windowId) {
 }
 #endif
 
-class NoOpToolbarCommands final : public ScreenshotToolbarCommandSink {
+class ToolbarCommands final : public ScreenshotToolbarCommandSink {
   public:
-    int selectToolRequests = 0;
+    ScreenshotToolbarWindow* window = nullptr;
+    int moveToolRequests = 0;
     int arrowToolRequests = 0;
     int lineToolRequests = 0;
 
-    void setMoveTool() override {}
+    void setMoveTool() override {
+        ++moveToolRequests;
+        window->setActiveTool(ScreenshotToolPalette::Tool::Move);
+    }
     void setCanvasTool(SnowCanvasTool tool) override {
+        window->setActiveTool(*snow_shot::presentation::paletteToolForCanvasTool(tool));
         switch (tool) {
-        case SnowCanvasTool::Select:
-            ++selectToolRequests;
-            break;
         case SnowCanvasTool::Arrow:
             ++arrowToolRequests;
             break;
@@ -366,12 +370,13 @@ void hoveringFillColorTriggerShowsPicker() {
             "this test requires the real Windows Qt platform plugin");
 
     const QPoint originalCursorPosition = QCursor::pos();
-    NoOpToolbarCommands commands;
+    ToolbarCommands commands;
     QWidget overlay(nullptr, Qt::FramelessWindowHint | Qt::Tool | Qt::WindowStaysOnTopHint);
     overlay.setObjectName(QStringLiteral("productionOverlaySurrogate"));
     overlay.setAttribute(Qt::WA_TranslucentBackground, true);
 
     ScreenshotToolbarWindow toolbar(commands);
+    commands.window = &toolbar;
     toolbar.setOwnerWindow(&overlay);
     require(toolbar.paletteHost() != nullptr,
             "screenshot toolbar should have its production palette host");
@@ -430,13 +435,19 @@ void hoveringFillColorTriggerShowsPicker() {
             "the toolbar should start in its non-activating state");
 #endif
 
-    watermarkText->clear();
     clickSystemMouseAt(watermarkText->mapToGlobal(watermarkText->rect().center()));
+    auto* watermarkPopup = watermarkText->findChild<adqt::widgets::AdPopover*>();
+    require(watermarkPopup != nullptr && watermarkPopup->isVisible(),
+            "clicking the watermark field should open its popover");
+    auto* watermarkEditor =
+        watermarkPopup->contentWidget()->findChild<adqt::widgets::AdTextEdit*>();
+    require(watermarkEditor != nullptr && watermarkEditor->hasFocus(),
+            "the multiline watermark editor should receive keyboard focus");
 #if defined(Q_OS_WIN) || defined(_WIN32)
-    require(GetForegroundWindow() == toolbarHwnd && watermarkText->hasFocus(),
-            "clicking the watermark editor should activate it for keyboard input");
-    require((GetWindowLongPtr(toolbarHwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE) == 0,
-            "watermark editing should temporarily remove WS_EX_NOACTIVATE");
+    require(GetForegroundWindow() == toNativeHwnd(watermarkPopup->surfaceWidget()->winId()),
+            "the native watermark popup should own keyboard input");
+    require((GetWindowLongPtr(toolbarHwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE) != 0,
+            "watermark editing should keep the toolbar non-activating");
     require(toNativeHwnd(toolbar.winId()) == toolbarHwnd,
             "watermark editing must preserve the existing toolbar HWND");
     RECT toolbarRectWhileEditing{};
@@ -457,9 +468,16 @@ void hoveringFillColorTriggerShowsPicker() {
         capturedControlHasVisualDetail(toolbarWhileEditing, rectangleButtonRect, toolbar.size()),
         "activating the watermark editor must keep the full native toolbar painted");
     typeSystemText(QStringLiteral("typed watermark"));
-    require(watermarkText->text() == QStringLiteral("typed watermark"),
+    require(watermarkEditor->plainText() == QStringLiteral("typed watermark"),
             "native keyboard input should update the watermark text");
     pressSystemEnter();
+    require(watermarkEditor->plainText() == QStringLiteral("typed watermark\n") &&
+                watermarkPopup->isVisible(),
+            "Return should insert a newline in the focused popup");
+    pressSystemEscape();
+    require(!watermarkPopup->isVisible() &&
+                watermarkText->text() == QStringLiteral(R"(typed watermark\n)"),
+            "dismissing the popup should commit its multiline value");
 #if defined(Q_OS_WIN) || defined(_WIN32)
     require((GetWindowLongPtr(toolbarHwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE) != 0,
             "finishing watermark editing should restore WS_EX_NOACTIVATE");
@@ -615,11 +633,11 @@ void hoveringFillColorTriggerShowsPicker() {
     moveSystemMouseTo(outsidePosition);
     waitFor(arrowLinePopover->hoverCloseDelayMs() + 50);
     const int lineToolRequestsBeforeTrigger = commands.lineToolRequests;
-    const int selectToolRequestsBeforeTrigger = commands.selectToolRequests;
+    const int moveToolRequestsBeforeTrigger = commands.moveToolRequests;
     clickSystemMouseAt(arrowLinePosition());
     waitFor(50);
     require(commands.lineToolRequests == lineToolRequestsBeforeTrigger &&
-                commands.selectToolRequests == selectToolRequestsBeforeTrigger + 1,
+                commands.moveToolRequests == moveToolRequestsBeforeTrigger + 1,
             "clicking the active replaced trigger should return to selection mode");
 
     moveSystemMouseTo(outsidePosition);

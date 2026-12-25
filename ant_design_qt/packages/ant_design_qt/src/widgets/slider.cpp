@@ -2731,6 +2731,25 @@ void AdMultiSlider::mouseMoveEvent(QMouseEvent* event) {
   }
 }
 
+void AdMultiSlider::cancelPointerDrag() {
+  if (dragMode_ == DragMode::None) return;
+  const QPointer<AdMultiSlider> guard(this);
+  dragMode_ = DragMode::None;
+  dragging_ = false;
+  dragChanged_ = false;
+  dragStartValues_.clear();
+  pressedHandleIndex_ = -1;
+  setDragHandleIndex(-1);
+  if (!guard) return;
+  setSliderDownInternal(false);
+  if (!guard) return;
+  setHandlesInternal(committedHandles_, false, false);
+  if (!guard) return;
+  invalidateLayoutCache();
+  requestTooltipSync();
+  update();
+}
+
 void AdMultiSlider::mouseReleaseEvent(QMouseEvent* event) {
   const QPointer<AdMultiSlider> guard(this);
   QWidget::mouseReleaseEvent(event);
@@ -3102,10 +3121,6 @@ AdSlider::AdSlider(QWidget* parent) : AdMultiSlider(parent) {
           });
 }
 
-void AdSlider::setRange(double minimum, double maximum) {
-  AdMultiSlider::setRange(minimum, maximum);
-}
-
 AdRangeSlider::AdRangeSlider(QWidget* parent) : AdMultiSlider(parent) {
   setMode(Mode::Range);
   setHandleEditingEnabled(false);
@@ -3206,10 +3221,6 @@ void AdRangeSlider::setUpperValue(double value) {
 
 void AdRangeSlider::setValues(double lowerValue, double upperValue) {
   AdMultiSlider::setHandleValues({lowerValue, upperValue});
-}
-
-void AdRangeSlider::setRange(double minimum, double maximum) {
-  AdMultiSlider::setRange(minimum, maximum);
 }
 
 }  // namespace adqt::widgets

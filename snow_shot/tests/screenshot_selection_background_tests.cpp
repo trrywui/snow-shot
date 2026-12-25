@@ -20,6 +20,35 @@ QImage pattern(const QSize& size) {
     return image;
 }
 
+void plainRectangleKeepsItsRasterWithoutBackground() {
+    auto content = pattern({32, 24});
+    content.setPixelColor(0, 0, Qt::transparent);
+    content.setPixelColor(1, 1, QColor(40, 80, 120, 128));
+    const auto background = pattern(content.size());
+    ScreenshotResultStyle style;
+    style.backgroundOpacityPercent = 75;
+    style.backgroundBlurPercent = 100;
+    style.borderWidth = 4; // This width is inactive in shadow mode.
+    require(!style.shouldRenderBackground(), "a plain rectangle has no visible background");
+    const auto result = ScreenshotResultCompositor::compose(content, style, 1, 1, background);
+    require(result.cacheKey() == content.cacheKey(),
+            "a plain rectangle must reuse the foreground raster, including its alpha");
+
+    style.cornerRadius = 6;
+    require(style.shouldRenderBackground(), "round corners leave room for the background");
+    style.cornerRadius = 0;
+    style.shadowWidth = 4;
+    require(style.shouldRenderBackground(), "shadow padding leaves room for the background");
+    style.shadowWidth = 0;
+    style.borderType = ScreenshotSelectionBorderType::Border;
+    require(style.shouldRenderBackground(), "border padding leaves room for the background");
+    style.borderWidth = 0;
+    style.region = QRegion(QRect(0, 0, 8, 24)) + QRect(24, 0, 8, 24);
+    require(style.shouldRenderBackground(), "a compound selection can expose background gaps");
+    style.backgroundOpacityPercent = 0;
+    require(!style.shouldRenderBackground(), "zero opacity disables the selection background");
+}
+
 void opacityPreservesForegroundAndShadow() {
     const auto capture = pattern({100, 90});
     const QRect selection(15, 18, 60, 50);
@@ -63,6 +92,20 @@ void opacityPreservesForegroundAndShadow() {
             }
         }
     }
+}
+
+void shiftedFootprintSamplesTheOriginalDesktop() {
+    const auto capture = pattern({140, 110});
+    const QRect selection(20, 30, 80, 60);
+    ScreenshotResultStyle style;
+    style.borderType = ScreenshotSelectionBorderType::Border;
+    style.borderWidth = 4;
+    style.borderOffset = QPoint(12, -7);
+    style.backgroundOpacityPercent = 100;
+    const auto background = renderScreenshotSelectionBackground({{capture, capture.rect()}},
+                                                                selection, selection.size(), style);
+    require(background == capture.copy(20, 19, 96, 71),
+            "asymmetric padding preserves the selection's original background coordinates");
 }
 
 void compressionExtendsCropsIntoSpacing() {
@@ -201,6 +244,17 @@ void compressedDisplaySeamsAtFractionalScale() {
                                                                  selection, pixels, style, &plan);
             const auto two =
                 renderScreenshotSelectionBackground(displays, selection, pixels, style, &plan);
+            auto shifted = style;
+            shifted.shadowOffset = {7, -3};
+            const auto padded =
+                renderScreenshotSelectionBackground(displays, selection, pixels, shifted, &plan);
+            const auto content = renderScreenshotSelectionBackground(
+                displays, selection, pixels, shifted, &plan, {},
+                screenshot_selection_background::CaptureArea::Content);
+            const auto layout =
+                ScreenshotResultCompositor::layoutForContent(plan.outputSize, shifted);
+            require(!content.isNull() && content == padded.copy(layout.contentRect),
+                    "content-only annotation captures keep the padded display sampling phase");
             const auto full = renderScreenshotSelectionBackground({{capture, capture.rect()}},
                                                                   selection, pixels, style);
             const int padding = style.shadowWidth;
@@ -276,34 +330,104 @@ void selectedTransparencyIsNotFilledByTheBackground() {
     }
 }
 
-void styleCompatibility() {
-    ScreenshotResultStyle style{9, 4};
-    style.backgroundOpacityPercent = 37;
-    const auto bytes = encodeScreenshotResultStyle(style);
-    const auto decoded = decodeScreenshotResultStyle(bytes);
-    require(decoded && decoded->backgroundOpacityPercent == 37 && decoded->cornerRadius == 9,
-            "version-two result styles must round trip opacity");
-    require(!decodeScreenshotResultStyle(bytes.left(bytes.size() - 1)),
-            "truncated opacity must reject the style");
+void runtimeBackgroundLimits() {
+    ScreenshotResultStyle style;
     style.backgroundOpacityPercent = 101;
-    require(!decodeScreenshotResultStyle(encodeScreenshotResultStyle(style)),
-            "persisted opacity outside its range must be rejected");
-    require(ScreenshotResultCompositor::normalizedStyle(style).backgroundOpacityPercent == 100,
-            "runtime opacity must clamp at 100 percent");
+    style.backgroundBlurPercent = 101;
+    const auto normalized = ScreenshotResultCompositor::normalizedStyle(style);
+    require(normalized.backgroundOpacityPercent == 100 && normalized.backgroundBlurPercent == 100,
+            "runtime background opacity and blur clamp at 100 percent");
+}
+
+void tiledBlurMatchesFullCapture() {
+    const auto capture = pattern({1200, 950});
+    const QRect selectedPixels(331, 323, 541, 291);
+    const QRect outputPixels = selectedPixels.adjusted(-11, -11, 11, 11);
+    for (const qreal scale : {1.0, 1.25, 2.0}) {
+        const QRectF captureRect(0, 0, capture.width() / scale, capture.height() / scale);
+        const QRectF selection(selectedPixels.x() / scale, selectedPixels.y() / scale,
+                               selectedPixels.width() / scale, selectedPixels.height() / scale);
+        const QList<CanvasExportSource> sources{{capture, captureRect}};
+        ScreenshotResultStyle style{15, 11};
+        style.backgroundBlurPercent = 100;
+        require(
+            renderScreenshotSelectionBackground(sources, selection, selectedPixels.size(), style)
+                .isNull(),
+            "configured blur is invisible at zero opacity");
+        style.backgroundOpacityPercent = 67;
+        style.backgroundBlurPercent = 0;
+        const auto sharp =
+            renderScreenshotSelectionBackground(sources, selection, selectedPixels.size(), style);
+        require(sharp == capture.copy(outputPixels), "zero blur uses sharp capture pixels");
+        for (int percent : {25, 50, 100}) {
+            style.backgroundBlurPercent = percent;
+            const auto blurred = renderScreenshotSelectionBackground(sources, selection,
+                                                                     selectedPixels.size(), style);
+            QImage expected(outputPixels.size(), QImage::Format_ARGB32_Premultiplied);
+            expected.setColorSpace(capture.colorSpace());
+            const auto parameters = snowCanvasGaussianBlurParameters(percent / 100.0, scale);
+            require(applySnowCanvasGaussianBlurCrop(capture, expected, outputPixels, parameters) &&
+                        blurred == expected && blurred != sharp,
+                    "tiled export blur must match a single canvas blur crop across tile joins");
+        }
+    }
+}
+
+void compactedBlurUsesRemappedCapture() {
+    const auto capture = pattern({1500, 650});
+    const QRect selection(160, 145, 1140, 335);
+    const ScreenshotRegionGeometry region =
+        QRegion(QRect(0, 0, 258, 335)) + QRect(890, 0, 250, 335);
+    ScreenshotResultStyle style{7, 8, Qt::black, region};
+    style.backgroundBlurPercent = 63;
+    style.backgroundOpacityPercent = 79;
+    constexpr int spacing = 31;
+    const int inset = style.shadowWidth;
+    const auto plan =
+        makeScreenshotLayoutCompactionPlan(region, selection.size(), 1, {true, spacing}, inset);
+    require(plan.changed && plan.columns.size() == 2, "capture uses two compacted columns");
+    const auto blurred = renderScreenshotSelectionBackground({{capture, capture.rect()}}, selection,
+                                                             selection.size(), style, &plan);
+    const int shift = plan.columns[1].begin - plan.columns[1].destination;
+    const int seam = inset + plan.columns[0].end + spacing / 2;
+    auto parameters = snowCanvasGaussianBlurParameters(style.backgroundBlurPercent / 100.0, 1);
+    const int support = snowCanvasRegionFilterSupportPixels(parameters);
+    const QSize expectedSize = plan.outputSize + QSize(2 * inset, 2 * inset);
+    QImage remapped(expectedSize + QSize(2 * support, 2 * support),
+                    QImage::Format_ARGB32_Premultiplied);
+    for (int y = 0; y < remapped.height(); ++y) {
+        for (int x = 0; x < remapped.width(); ++x) {
+            const int localX = x - support;
+            const QPoint sample(selection.x() - inset + localX + (localX >= seam ? shift : 0),
+                                selection.y() - inset + y - support);
+            remapped.setPixel(x, y, capture.rect().contains(sample) ? capture.pixel(sample) : 0);
+        }
+    }
+    parameters.gridOriginInImage = QPoint(inset + support, inset + support) - selection.topLeft();
+    QImage expected(expectedSize, QImage::Format_ARGB32_Premultiplied);
+    expected.setColorSpace(capture.colorSpace());
+    require(applySnowCanvasGaussianBlurCrop(
+                remapped, expected, QRect(QPoint(support, support), expectedSize), parameters) &&
+                blurred == expected,
+            "compacted blur uses the remapped backdrop and samples through spacing seams");
 }
 } // namespace
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     try {
+        plainRectangleKeepsItsRasterWithoutBackground();
         opacityPreservesForegroundAndShadow();
+        shiftedFootprintSamplesTheOriginalDesktop();
         compressionExtendsCropsIntoSpacing();
         middleCropClipsOverlappingLayers();
         sourceAlphaCoverageAndScale();
         compressedDisplaySeamsAtFractionalScale();
         curvesHolesAndSparseComposition();
         selectedTransparencyIsNotFilledByTheBackground();
-        styleCompatibility();
+        tiledBlurMatchesFullCapture();
+        compactedBlurUsesRemappedCapture();
+        runtimeBackgroundLimits();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

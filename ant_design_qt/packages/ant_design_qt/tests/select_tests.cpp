@@ -2,6 +2,7 @@
 #include <QColor>
 #include <QCoreApplication>
 #include <QEvent>
+#include <QImage>
 #include <QListView>
 #include <QLineEdit>
 #include <QLayout>
@@ -74,6 +75,32 @@ class SelectTest final : public QObject {
   Q_OBJECT
 
  private slots:
+  void normalizedSelectionOnlyPublishesValueChanges() {
+    AdSelect select;
+    select.setMode(AdSelect::Mode::Multiple);
+    select.setMaxCount(2);
+    select.setOptions(
+        {makeOption("a", "Alpha"), makeOption("b", "Beta"), makeOption("c", "Gamma")});
+    QSignalSpy first(&select, &AdSelect::currentValueChanged);
+    QSignalSpy all(&select, &AdSelect::currentValuesChanged);
+    select.setCurrentValues({QVariant(), " a ", "a", "b", "c"});
+    QCOMPARE(select.currentValues(), QVariantList({"a", "b"}));
+    QCOMPARE(first.count(), 1);
+    QCOMPARE(all.count(), 1);
+    select.setCurrentValues({"a", "b", "b"});
+    select.setOptions({makeOption("a", "Renamed"), makeOption("b", "Beta")});
+    QCOMPARE(select.currentItems().constFirst().label, QStringLiteral("Renamed"));
+    QCOMPARE(first.count(), 1);
+    QCOMPARE(all.count(), 1);
+    select.setCurrentValues({"a"});
+    QCOMPARE(first.count(), 1);
+    QCOMPARE(all.count(), 2);
+    select.setCurrentValues({});
+    QVERIFY(!select.currentValue().isValid());
+    QCOMPARE(first.count(), 2);
+    QCOMPARE(all.count(), 3);
+  }
+
   void optionReplacementReleasesOwnedModels() {
     for (const auto mode :
          {AdSelect::Mode::Single, AdSelect::Mode::Multiple, AdSelect::Mode::Tags}) {
@@ -248,6 +275,49 @@ class SelectTest final : public QObject {
                              QItemSelectionModel::Select | QItemSelectionModel::Rows);
     select.setSelectionModel(&externalSelection);
     QCOMPARE(select.currentValues(), QVariantList({QStringLiteral("disabled")}));
+  }
+
+  void borderlessSelectPaintsDisabledBackground() {
+    const auto render = [](QWidget* widget) {
+      QImage image(widget->size(), QImage::Format_ARGB32_Premultiplied);
+      image.fill(Qt::transparent);
+      widget->render(&image, QPoint(), QRegion(), QWidget::RenderFlags{});
+      return image;
+    };
+    auto& theme = adqt::theme::ThemeManager::instance();
+    for (const auto scheme : {adqt::theme::ThemeScheme::Light, adqt::theme::ThemeScheme::Dark}) {
+      QWidget toolbar;
+      adqt::theme::ThemeOverride scope;
+      scope.scheme = scheme;
+      theme.setScopeOverride(&toolbar, scope);
+      AdSelect select(&toolbar);
+      select.setControlSize(AdSelect::ControlSize::Small);
+      select.setVariant(AdSelect::Variant::Borderless);
+      select.setFixedWidth(128);
+      select.setPlaceholder(QStringLiteral("Fill regions"));
+      const auto colors = theme.resolveTheme(&select);
+      const QPoint center = select.rect().center();
+      QCOMPARE(render(&select).pixelColor(center).alpha(), 0);
+      auto* suffix = select.findChild<QToolButton*>(QStringLiteral("adselect-suffix"));
+      QVERIFY(suffix);
+      const auto arrow = render(suffix);
+
+      select.setEnabled(false);
+      const QImage disabled = render(&select);
+      QCOMPARE(disabled.pixel(center), qPremultiply(colors.colorBgContainerDisabled.rgba()));
+      QVERIFY(disabled.pixelColor(0, center.y()).alpha() <=
+              colors.colorBgContainerDisabled.alpha());
+      QCOMPARE(select.lineEdit()->palette().color(QPalette::Disabled, QPalette::PlaceholderText),
+               colors.colorTextPlaceholder);
+      QCOMPARE(select.lineEdit()->palette().color(QPalette::Disabled, QPalette::Text),
+               colors.colorTextDisabled);
+      QCOMPARE(render(suffix), arrow);
+
+      select.setEnabled(true);
+      QCOMPARE(render(&select).pixelColor(center).alpha(), 0);
+      QCOMPARE(select.lineEdit()->palette().color(QPalette::Active, QPalette::Text),
+               colors.colorText);
+    }
   }
 
   void disabledTextTokenPreservesSelectorAndSuffixColors() {

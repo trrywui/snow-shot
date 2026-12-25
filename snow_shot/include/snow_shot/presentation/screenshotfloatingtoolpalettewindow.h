@@ -2,6 +2,7 @@
 #define SNOW_SHOT_PRESENTATION_SCREENSHOTFLOATINGTOOLPALETTEWINDOW_H
 
 #include "snow_shot/presentation/screenshottoolpalette.h"
+#include "snow_shot/platform/windowpresentation.h"
 
 #include <QByteArray>
 #include <QHash>
@@ -47,7 +48,14 @@ class ScreenshotFloatingToolPaletteWindow : public QWidget {
                              const QRect& physicalBounds = QRect(),
                              bool preservePhysicalSize = false);
     void setStyleToolbarAboveMain(bool above);
+    [[nodiscard]] bool styleToolbarAboveMain() const {
+        return m_styleToolbarAboveMain;
+    }
     void prepareForDisplay();
+    // Detach the visible frame even when buffer release must wait for export.
+    void hideForSurfaceRelease();
+    // End a capture without rebuilding a reusable hidden raster window.
+    void releasePresentationBuffers();
     // Retire the platform window and backing store while keeping the reusable
     // widget and palette graph alive.
     void releaseNativeSurface();
@@ -103,6 +111,7 @@ class ScreenshotFloatingToolPaletteWindow : public QWidget {
     static void applyTransientOwnerWindow(QWidget* window, QWidget* owner);
 
   private:
+    void prepareForSurfaceRelease();
     void updatePaletteGeometryForVisibleContent();
     void refreshPaletteWindow(bool forceRepaint = false);
     bool handleNativeHitTest(void* message, qintptr* result) const;
@@ -149,6 +158,7 @@ class ScreenshotFloatingToolPaletteWindow : public QWidget {
     QPoint m_lastMainToolbarGlobalTopLeft;
     QPointer<QScreen> m_placementScreen;
     QPointer<QWidget> m_transientOwnerWindow;
+    snow_shot::platform::RasterWindowPresentation m_windowPresentation{*this};
     QPointer<QWidget> m_keyboardFocusEditor;
     QHash<QWidget*, QPointer<QLineEdit>> m_textEditorScopes;
     quint64 m_keyboardFocusInteractionGeneration = 0;

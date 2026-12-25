@@ -25,6 +25,14 @@ share/snow-shot/licenses/third-party/
 every collected package and source license file. The bundle includes the Ant Design
 Icons MIT notice from `ant_design_qt/THIRD_PARTY_NOTICES.md`.
 
+The [Rust drawing engine](https://github.com/mg-chao/snow-draw-engine) and
+[Qt canvas](https://github.com/mg-chao/snow_draw_qt) are Apache-2.0 components.
+Their license and copyright notices are bundled separately.
+
+The Rust drawing engine uses ICU4X Unicode bidirectional character properties
+to determine conservative text paint bounds. ICU4X and its data and dependency
+licenses are included in the generated Rust dependency notice bundle.
+
 Windows installers use the public-domain LZMA SDK 26.05 C decoder for their
 executable-filtered payload archives. The native extraction helper is temporary
 installer machinery and is not installed with the application. The SDK's pinned
@@ -54,14 +62,15 @@ Recording crop speed control uses FFmpeg's libavfilter audio buffer and tempo
 filters for streaming pitch-preserving audio. These components are covered by
 the existing FFmpeg license notices in the generated vcpkg dependency bundle.
 
+Recording APNG exports use zlib-rs (Zlib) for DEFLATE and PNG checksums.
 Recording GIF exports use the Rust `gif` and `weezl` crates (MIT OR Apache-2.0)
 for palette-indexed frame encoding and LZW compression. Their license texts are
 included in the generated Rust dependency notice bundle.
 
 Webcam capture uses the operating system's Media Foundation and AVFoundation
 frameworks through the existing windows-rs and objc2 bindings (MIT OR Apache-2.0
-OR Zlib). Camera-track storage uses the existing FFmpeg libraries. Their resolved
-licenses are included in the generated dependency notice bundle.
+OR Zlib). Their resolved licenses are included in the generated dependency
+notice bundle.
 
 The native Windows Graphics Capture and macOS microphone exception boundaries
 are compiled using the Rust `cc` build helper (MIT OR Apache-2.0). Its resolved
@@ -106,9 +115,11 @@ Vulkan shaders, like Metal resources, use miniz_oxide (MIT OR Zlib OR Apache-2.0
 for build-time compression and lazy runtime decompression. Its resolved
 dependency licenses are included in the generated Rust dependency notice bundle.
 
-The GPL-3.0-only `snow-shot-updater` sidecar is implemented in Rust and is
+The GPL-3.0-only `snow-shot-updater` sidecar is maintained in the
+[Snow Updater](https://github.com/mg-chao/snow-updater) Git submodule and
 distributed as part of Snow Shot. Its resolved normal and build dependency
-graph—including Tokio, Reqwest with native platform TLS, Serde, RSA/SHA-256,
+graph—including Tokio, Reqwest with native platform TLS, Serde, RustCrypto RSA
+(MIT OR Apache-2.0) for RSA-PSS/SHA-256 release verification,
 SemVer, ZIP/Deflate, and Microsoft windows-rs—is collected into the same
 versioned notice bundle from its independently locked Cargo package.
 ZIP processing uses `zip` (MIT), `flate2` (MIT OR Apache-2.0), and the pure Rust
@@ -120,12 +131,15 @@ The three PP-OCRv6 model bundles and dictionaries retain their existing
 PaddleOCR Apache-2.0 licensing. Snow Shot uses the unchanged Tiny, Small, and
 Medium files from https://www.modelscope.cn/models/mgchao/SnowShotOCR, with
 sizes and SHA-256 hashes pinned in `packaging/snow-shot-ocr-asset-manifest.json`.
+The Russian and Korean PP-OCRv5 mobile recognition weights are PaddleOCR
+Apache-2.0 models exported to ONNX by Ultralytics. Snow Shot downloads the
+verified weights and matching PaddleOCR dictionaries from the same model repository.
 
 Local crash diagnostics on Windows and macOS use Crashpad (Apache-2.0), pinned by the vcpkg baseline
-and the repository's Crashpad overlay. The client, helper, Chromium base code,
-and their bundled notices are included in the vcpkg license collection. The
-Qt-independent OCR bridge and shared Rust panic hook are GPL-3.0-or-later code under
-`snow-crates/`.
+and the repository's Crashpad overlay. The application, OCR runtime, and Windows updater
+share the local crash collector. The client, handler, Chromium base code, and their bundled
+notices are included in the vcpkg license collection. The Qt-independent crash bridge and shared
+Rust panic hook under `snow-crates/` and the updater's adapter are GPL-3.0-or-later.
 
 In-process barcode recognition and Smart Erase reconstruction use OpenCV
 (Apache-2.0), pinned by the vcpkg
@@ -177,11 +191,8 @@ reuse crossbeam-channel (MIT OR Apache-2.0) and Microsoft windows-rs (MIT OR
 Apache-2.0) for bounded input observation and native font rendering. Their
 resolved licenses are included in the generated Rust dependency bundle.
 
-Shared recording source metadata and export settings reuse bincode 1.3.3 (MIT)
-for versioned serialization. Its original notice is included in the resolved
-Rust dependency bundle. Deferred HDR source encoding uses the existing x265
-(GPL-2.0-or-later) dependency with both 8-bit and Main10 APIs; it adds no separate
-codec library or license.
+Snow Shot uses the 8-bit x265 (GPL-2.0-or-later)
+software HEVC encoder on Windows and macOS.
 
 GPU screen recording uses the repository's GPL-3.0-or-later `snow-d3d11` crate and
 Microsoft windows-rs (MIT OR Apache-2.0). The restricted FFmpeg 9.0 build enables
@@ -199,11 +210,6 @@ x264 (GPL-2.0-or-later), x265 (GPL-2.0-or-later), WebP (BSD-3-Clause), and zlib-
 (Zlib). The resulting FFmpeg binaries are GPL builds. Capture-only C libraries
 do not link FFmpeg. Each architecture's resolved license bundle is generated
 with `scripts/collect-third-party-licenses.ps1 -StandaloneMedia`.
-
-Recording GIF regression tests use the `gif` crate 0.14.2 (MIT OR Apache-2.0)
-as an independent decoder. It is a development dependency; the adaptive palette
-encoder adds no production dependencies. The crate's original notices are in
-the Cargo registry source used by the test build.
 
 The generated bundle is authoritative for a particular binary because its
 contents are produced from that build environment. Dependency licenses and
@@ -275,9 +281,8 @@ SOFTWARE.
 
 ## PixiJS Filters emboss effect
 
-The Snow Draw Engine emboss filter is a CPU adaptation of the diagonal sampling formula in the
-PixiJS Filters emboss shader:
-https://github.com/pixijs/filters/tree/main/src/emboss.
+The Snow Draw Qt emboss filter adapts the diagonal sampling formula from the
+[PixiJS Filters emboss shader](https://github.com/pixijs/filters/tree/main/src/emboss) for CPU rendering.
 
 The MIT License
 
@@ -300,14 +305,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-Auto Filter uses the repository's Apache-2.0 `visual-region-detector` and
-`snow-visual-region-detector-c` crates with the pure Rust backend. Its image
-boundary uses the existing `image` dependency (MIT OR Apache-2.0); JPEG support
-adds `zune-core` and `zune-jpeg` (MIT OR Apache-2.0 OR Zlib). Their resolved
-licenses are included in the Rust dependency notice bundle. OpenCV is not
-required by this feature.
-
 
 ## Snow Shot MCP executable
 

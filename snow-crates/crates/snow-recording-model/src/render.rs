@@ -1,9 +1,7 @@
 //! Portable rendering policy and an explicitly finalized, pause-free media timeline.
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyboardOverlayConfig {
     pub font: Option<KeyboardOverlayFont>,
     pub keycap_size: u32,
@@ -13,7 +11,7 @@ pub struct KeyboardOverlayConfig {
     pub labels: BTreeMap<u16, String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyboardOverlayFont {
     pub family: String,
     pub cjk_family: String,
@@ -39,8 +37,10 @@ impl KeyboardOverlayFont {
 
 pub const DEFAULT_MOUSE_HIGHLIGHT_RADIUS: u32 = 41;
 pub const MOUSE_HIGHLIGHT_RADIUS_RANGE: std::ops::RangeInclusive<u32> = 8..=128;
+pub const DEFAULT_MOUSE_TRAIL_DURATION_MS: u64 = 500;
+pub const MOUSE_TRAIL_DURATION_MS: std::ops::RangeInclusive<u64> = 100..=2000;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectsConfig {
     pub show_cursor: bool,
     pub keyboard: Option<KeyboardOverlayConfig>,
@@ -63,7 +63,7 @@ impl Default for EffectsConfig {
             record_mouse_clicks: false,
             record_mouse_scrolling: false,
             mouse_trail_rgba: [0; 4],
-            mouse_trail_duration_ms: 500,
+            mouse_trail_duration_ms: DEFAULT_MOUSE_TRAIL_DURATION_MS,
             mouse_click_rgba: [0; 4],
             mouse_highlight_rgba: [0; 4],
             mouse_highlight_radius: DEFAULT_MOUSE_HIGHLIGHT_RADIUS,
@@ -76,7 +76,7 @@ impl EffectsConfig {
         if !MOUSE_HIGHLIGHT_RADIUS_RANGE.contains(&self.mouse_highlight_radius) {
             return Err("mouse highlight radius must be between 8 and 128 pixels".into());
         }
-        if !(100..=2000).contains(&self.mouse_trail_duration_ms) {
+        if !MOUSE_TRAIL_DURATION_MS.contains(&self.mouse_trail_duration_ms) {
             return Err("trail duration must be between 100 and 2000 ms".into());
         }
         if let Some(style) = &self.keyboard {
@@ -94,12 +94,13 @@ impl EffectsConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlaybackOverlay {
     #[default]
     None,
     ProgressBar {
         rgba: [u8; 4],
+        height: u32,
     },
     PlaybackTime {
         rgba: [u8; 4],
@@ -107,33 +108,19 @@ pub enum PlaybackOverlay {
 }
 
 impl PlaybackOverlay {
+    pub const DEFAULT_BAR_HEIGHT: u32 = 12;
+
+    pub fn validate(self) -> Result<(), String> {
+        if let Self::ProgressBar { height, .. } = self
+            && !(3..=32).contains(&height)
+        {
+            return Err("progress bar height must be between 3 and 32 pixels".into());
+        }
+        Ok(())
+    }
+
     pub fn enabled(self) -> bool {
         !matches!(self, Self::None)
-    }
-}
-
-/// Pixel dimensions describe the final encoded canvas, never desktop coordinates.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RenderConfig {
-    pub output_width: u32,
-    pub output_height: u32,
-    pub output_fps: u32,
-    pub effects: EffectsConfig,
-    pub playback_overlay: PlaybackOverlay,
-}
-
-impl RenderConfig {
-    pub fn validate(&self) -> Result<(), String> {
-        if [self.output_width, self.output_height]
-            .into_iter()
-            .any(|value| value == 0 || value > 32768)
-        {
-            return Err("render dimensions must be between 1 and 32768 pixels".into());
-        }
-        if self.output_fps == 0 || self.output_fps > 1000 {
-            return Err("render frame rate must be between 1 and 1000".into());
-        }
-        self.effects.validate()
     }
 }
 
@@ -146,7 +133,7 @@ pub struct RenderFrame {
 }
 
 /// A compact rational schedule. Its memory use does not depend on duration or FPS.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FinalizedTimeline {
     duration_ms: u64,
     fps: u32,
@@ -154,6 +141,14 @@ pub struct FinalizedTimeline {
 }
 
 impl FinalizedTimeline {
+    /// Keep the exact output grid. Rounding a partial final frame to milliseconds first
+    /// can move the last timer tick or prevent the bar from reaching the right edge.
+    pub fn for_output(timing: crate::RetimedFrameTiming, fps: u32) -> Result<Self, String> {
+        let mut timeline = Self::new((timing.duration_us()? / 1000).max(1), fps)?;
+        timeline.frames = timing.frame_count_at(fps)?;
+        Ok(timeline)
+    }
+
     pub fn new(duration_ms: u64, fps: u32) -> Result<Self, String> {
         if duration_ms == 0 || fps == 0 || fps > 1000 {
             return Err(
@@ -204,239 +199,6 @@ impl FinalizedTimeline {
             next: 0,
         }
     }
-
-    pub fn validate(self) -> Result<(), String> {
-        if Self::new(self.duration_ms, self.fps)? != self {
-            return Err("finalized timeline frame count disagrees with duration".into());
-        }
-        Ok(())
-    }
-}
-
-/// Versioned extension metadata; the version-2 session manifest wire stays unchanged.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RenderMetadata {
-    pub render: RenderConfig,
-    pub timeline: FinalizedTimeline,
-    pub coded_width: u32,
-    pub coded_height: u32,
-}
-
-impl RenderMetadata {
-    pub fn validate(&self) -> Result<(), String> {
-        self.render.validate()?;
-        self.timeline.validate()?;
-        if self.timeline.fps() != self.render.output_fps {
-            return Err("render frame rate disagrees with finalized timeline".into());
-        }
-        if [self.coded_width, self.coded_height]
-            .into_iter()
-            .any(|value| value == 0 || value > 32768)
-        {
-            return Err("coded source dimensions must be between 1 and 32768 pixels".into());
-        }
-        Ok(())
-    }
-}
-
-const LEGACY_RENDER_METADATA_MAGIC: &[u8] = b"SNOWRENDER\0\x01";
-const V2_RENDER_METADATA_MAGIC: &[u8] = b"SNOWRENDER\0\x02";
-const RENDER_METADATA_MAGIC: &[u8] = b"SNOWRENDER\0\x03";
-const MAX_RENDER_METADATA_BYTES: u64 = 4 * 1024 * 1024;
-
-// Bincode encodes fields positionally. Keep the version-1 layout explicit so adding
-// highlight geometry does not reinterpret existing deferred recording metadata.
-#[derive(Serialize, Deserialize)]
-struct LegacyEffectsConfig {
-    show_cursor: bool,
-    keyboard: Option<KeyboardOverlayConfig>,
-    show_keyboard: bool,
-    record_mouse_clicks: bool,
-    mouse_trail_rgba: [u8; 4],
-    mouse_trail_duration_ms: u64,
-    mouse_click_rgba: [u8; 4],
-    mouse_highlight_rgba: [u8; 4],
-}
-
-#[derive(Serialize, Deserialize)]
-struct LegacyRenderConfig {
-    output_width: u32,
-    output_height: u32,
-    output_fps: u32,
-    effects: LegacyEffectsConfig,
-    playback_overlay: PlaybackOverlay,
-}
-
-#[derive(Serialize, Deserialize)]
-struct LegacyRenderMetadata {
-    render: LegacyRenderConfig,
-    timeline: FinalizedTimeline,
-    coded_width: u32,
-    coded_height: u32,
-}
-
-impl From<LegacyRenderMetadata> for RenderMetadata {
-    fn from(legacy: LegacyRenderMetadata) -> Self {
-        let effects = legacy.render.effects;
-        Self {
-            render: RenderConfig {
-                output_width: legacy.render.output_width,
-                output_height: legacy.render.output_height,
-                output_fps: legacy.render.output_fps,
-                playback_overlay: legacy.render.playback_overlay,
-                effects: EffectsConfig {
-                    show_cursor: effects.show_cursor,
-                    keyboard: effects.keyboard,
-                    show_keyboard: effects.show_keyboard,
-                    record_mouse_clicks: effects.record_mouse_clicks,
-                    record_mouse_scrolling: false,
-                    mouse_trail_rgba: effects.mouse_trail_rgba,
-                    mouse_trail_duration_ms: effects.mouse_trail_duration_ms,
-                    mouse_click_rgba: effects.mouse_click_rgba,
-                    mouse_highlight_rgba: effects.mouse_highlight_rgba,
-                    mouse_highlight_radius: DEFAULT_MOUSE_HIGHLIGHT_RADIUS,
-                },
-            },
-            timeline: legacy.timeline,
-            coded_width: legacy.coded_width,
-            coded_height: legacy.coded_height,
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct V2EffectsConfig {
-    show_cursor: bool,
-    keyboard: Option<KeyboardOverlayConfig>,
-    show_keyboard: bool,
-    record_mouse_clicks: bool,
-    mouse_trail_rgba: [u8; 4],
-    mouse_trail_duration_ms: u64,
-    mouse_click_rgba: [u8; 4],
-    mouse_highlight_rgba: [u8; 4],
-    mouse_highlight_radius: u32,
-}
-#[derive(Serialize, Deserialize)]
-struct V2RenderConfig {
-    output_width: u32,
-    output_height: u32,
-    output_fps: u32,
-    effects: V2EffectsConfig,
-    playback_overlay: PlaybackOverlay,
-}
-#[derive(Serialize, Deserialize)]
-struct V2RenderMetadata {
-    render: V2RenderConfig,
-    timeline: FinalizedTimeline,
-    coded_width: u32,
-    coded_height: u32,
-}
-impl From<V2RenderMetadata> for RenderMetadata {
-    fn from(old: V2RenderMetadata) -> Self {
-        let e = old.render.effects;
-        Self {
-            render: RenderConfig {
-                output_width: old.render.output_width,
-                output_height: old.render.output_height,
-                output_fps: old.render.output_fps,
-                playback_overlay: old.render.playback_overlay,
-                effects: EffectsConfig {
-                    show_cursor: e.show_cursor,
-                    keyboard: e.keyboard,
-                    show_keyboard: e.show_keyboard,
-                    record_mouse_clicks: e.record_mouse_clicks,
-                    record_mouse_scrolling: false,
-                    mouse_trail_rgba: e.mouse_trail_rgba,
-                    mouse_trail_duration_ms: e.mouse_trail_duration_ms,
-                    mouse_click_rgba: e.mouse_click_rgba,
-                    mouse_highlight_rgba: e.mouse_highlight_rgba,
-                    mouse_highlight_radius: e.mouse_highlight_radius,
-                },
-            },
-            timeline: old.timeline,
-            coded_width: old.coded_width,
-            coded_height: old.coded_height,
-        }
-    }
-}
-
-pub fn write_render_metadata(
-    path: &std::path::Path,
-    metadata: &RenderMetadata,
-) -> crate::Result<()> {
-    use std::io::Write;
-    metadata
-        .validate()
-        .map_err(crate::RecordingModelError::Decode)?;
-    let mut output = std::io::BufWriter::new(std::fs::File::create(path)?);
-    output.write_all(RENDER_METADATA_MAGIC)?;
-    bincode::serialize_into(&mut output, metadata)
-        .map_err(|error| crate::RecordingModelError::Decode(error.to_string()))?;
-    output.flush()?;
-    Ok(())
-}
-
-pub fn read_render_metadata(path: &std::path::Path) -> crate::Result<RenderMetadata> {
-    decode_render_metadata(std::fs::File::open(path)?)
-}
-
-pub fn read_bundle_render_metadata(
-    path: &std::path::Path,
-) -> crate::Result<Option<RenderMetadata>> {
-    use std::io::{Read, Seek};
-    let footer = crate::read_recording_bundle_footer(path)?;
-    let Some(asset) = footer.asset(crate::BundleAssetKind::RenderMetadata, None) else {
-        return Ok(None);
-    };
-    if asset.len > MAX_RENDER_METADATA_BYTES {
-        return Err(crate::RecordingModelError::Decode(
-            "render metadata exceeds maximum size".into(),
-        ));
-    }
-    let mut input = std::fs::File::open(path)?;
-    input.seek(std::io::SeekFrom::Start(asset.offset))?;
-    decode_render_metadata(input.take(asset.len)).map(Some)
-}
-
-fn decode_render_metadata(input: impl std::io::Read) -> crate::Result<RenderMetadata> {
-    use bincode::Options;
-    use std::io::Read;
-    let mut input = std::io::BufReader::new(input);
-    let mut magic = [0u8; 12];
-    input.read_exact(&mut magic)?;
-    if magic != RENDER_METADATA_MAGIC
-        && magic != LEGACY_RENDER_METADATA_MAGIC
-        && magic != V2_RENDER_METADATA_MAGIC
-    {
-        return Err(crate::RecordingModelError::Decode(
-            "unsupported render metadata format".into(),
-        ));
-    }
-    let options = bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(MAX_RENDER_METADATA_BYTES);
-    let metadata: RenderMetadata = if magic == LEGACY_RENDER_METADATA_MAGIC {
-        options
-            .deserialize_from::<_, LegacyRenderMetadata>(&mut input)
-            .map(RenderMetadata::from)
-    } else if magic == V2_RENDER_METADATA_MAGIC {
-        options
-            .deserialize_from::<_, V2RenderMetadata>(&mut input)
-            .map(RenderMetadata::from)
-    } else {
-        options.deserialize_from(&mut input)
-    }
-    .map_err(|error| crate::RecordingModelError::Decode(error.to_string()))?;
-    metadata
-        .validate()
-        .map_err(crate::RecordingModelError::Decode)?;
-    let mut trailing = [0];
-    if input.read(&mut trailing)? != 0 {
-        return Err(crate::RecordingModelError::Decode(
-            "render metadata has trailing bytes".into(),
-        ));
-    }
-    Ok(metadata)
 }
 
 pub struct TimelineFrames {
@@ -463,40 +225,6 @@ impl Iterator for TimelineFrames {
 mod tests {
     use super::*;
 
-    #[test]
-    fn version_two_metadata_disables_scrolling_and_v3_preserves_it() {
-        let old = V2RenderMetadata {
-            render: V2RenderConfig {
-                output_width: 640,
-                output_height: 480,
-                output_fps: 30,
-                playback_overlay: PlaybackOverlay::None,
-                effects: V2EffectsConfig {
-                    show_cursor: true,
-                    keyboard: None,
-                    show_keyboard: false,
-                    record_mouse_clicks: false,
-                    mouse_trail_rgba: [0; 4],
-                    mouse_trail_duration_ms: 500,
-                    mouse_click_rgba: [0; 4],
-                    mouse_highlight_rgba: [0; 4],
-                    mouse_highlight_radius: 96,
-                },
-            },
-            timeline: FinalizedTimeline::new(1000, 30).unwrap(),
-            coded_width: 640,
-            coded_height: 480,
-        };
-        let mut bytes = V2_RENDER_METADATA_MAGIC.to_vec();
-        bincode::serialize_into(&mut bytes, &old).unwrap();
-        let mut metadata = decode_render_metadata(bytes.as_slice()).unwrap();
-        assert!(!metadata.render.effects.record_mouse_scrolling);
-        assert_eq!(metadata.render.effects.mouse_highlight_radius, 96);
-        metadata.render.effects.record_mouse_scrolling = true;
-        let mut bytes = RENDER_METADATA_MAGIC.to_vec();
-        bincode::serialize_into(&mut bytes, &metadata).unwrap();
-        assert_eq!(decode_render_metadata(bytes.as_slice()).unwrap(), metadata);
-    }
     #[test]
     fn rational_timeline_is_compact_and_has_exact_endpoints() {
         for fps in [1, 24, 30, 60, 144, 1000] {
@@ -530,87 +258,5 @@ mod tests {
         assert_eq!(frames.len(), 31);
         assert_eq!(frames[30].timestamp_ms, 1000);
         assert_eq!(frames[1].timestamp_ms, 33);
-    }
-
-    #[test]
-    fn render_extension_preserves_captured_fonts_and_rejects_inconsistent_timeline() {
-        let path = std::env::temp_dir().join(format!("snow-render-{}", uuid::Uuid::new_v4()));
-        let mut metadata = RenderMetadata {
-            render: RenderConfig {
-                output_width: 1920,
-                output_height: 1080,
-                output_fps: 30,
-                effects: EffectsConfig {
-                    mouse_highlight_radius: 96,
-                    keyboard: Some(KeyboardOverlayConfig {
-                        font: Some(
-                            KeyboardOverlayFont::new("Captured font", "Captured Han", 500).unwrap(),
-                        ),
-                        keycap_size: 64,
-                        background_rgba: [31, 31, 31, 204],
-                        text_rgba: [255; 4],
-                        border_rgba: [0; 4],
-                        labels: BTreeMap::from([(0x20, "Space".into())]),
-                    }),
-                    ..EffectsConfig::default()
-                },
-                playback_overlay: PlaybackOverlay::PlaybackTime { rgba: [255; 4] },
-            },
-            timeline: FinalizedTimeline::new(125_000, 30).unwrap(),
-            coded_width: 3840,
-            coded_height: 2160,
-        };
-        write_render_metadata(&path, &metadata).unwrap();
-        assert_eq!(read_render_metadata(&path).unwrap(), metadata);
-        metadata.render.output_fps = 60;
-        assert!(metadata.validate().is_err());
-        let mut bytes = std::fs::read(&path).unwrap();
-        bytes.push(0);
-        std::fs::write(&path, bytes).unwrap();
-        assert!(read_render_metadata(&path).is_err());
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn version_one_metadata_keeps_original_highlight_geometry() {
-        let legacy = LegacyRenderMetadata {
-            render: LegacyRenderConfig {
-                output_width: 1920,
-                output_height: 1080,
-                output_fps: 30,
-                playback_overlay: PlaybackOverlay::ProgressBar { rgba: [1, 2, 3, 4] },
-                effects: LegacyEffectsConfig {
-                    show_cursor: true,
-                    keyboard: None,
-                    show_keyboard: false,
-                    record_mouse_clicks: false,
-                    mouse_trail_rgba: [0; 4],
-                    mouse_trail_duration_ms: 500,
-                    mouse_click_rgba: [0; 4],
-                    mouse_highlight_rgba: [255, 255, 0, 128],
-                },
-            },
-            timeline: FinalizedTimeline::new(1000, 30).unwrap(),
-            coded_width: 1920,
-            coded_height: 1080,
-        };
-        let mut bytes = LEGACY_RENDER_METADATA_MAGIC.to_vec();
-        bincode::serialize_into(&mut bytes, &legacy).unwrap();
-        let decoded = decode_render_metadata(bytes.as_slice()).unwrap();
-        assert_eq!(decoded.render.effects.mouse_highlight_radius, 41);
-        assert_eq!(
-            decoded.render.effects.mouse_highlight_rgba,
-            [255, 255, 0, 128]
-        );
-        assert_eq!(
-            decoded.render.playback_overlay,
-            legacy.render.playback_overlay
-        );
-        assert_eq!(decoded.timeline, legacy.timeline);
-        for radius in [0, 7, 129, u32::MAX] {
-            let mut effects = decoded.render.effects.clone();
-            effects.mouse_highlight_radius = radius;
-            assert!(effects.validate().is_err());
-        }
     }
 }

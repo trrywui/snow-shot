@@ -28,9 +28,10 @@ settings::SettingsRegistry recordingRegistry() {
             continue;
         }
         auto recordingPage = page;
-        // The feature page owns all ordinary recording preferences, independent
-        // of how its sections are grouped or reset. Toolbar editors stay on the
-        // main settings page; the compact dialog has no navigation.
+        // Recording interaction preferences belong on the main settings page.
+        recordingPage.sections.removeIf([](const settings::SettingsSectionDefinition& section) {
+            return section.id == QStringLiteral("screen-recording-interaction");
+        });
         recordingPage.relatedLinks.clear();
         pages.append(std::move(recordingPage));
     }
@@ -54,9 +55,9 @@ class ScreenRecordingSettingsBody final : public QWidget {
         auto* grid = new QGridLayout;
         fields::configureTwoColumnGrid(grid);
 
-        for (const auto& descriptor : m_registry.fields()) {
+        const auto addField = [this](const settings::SettingsFieldDescriptor& descriptor) {
             if (!settings::SettingsFormField::supports(descriptor))
-                continue;
+                return;
             fields::Options options;
             options.parent = m_form;
             options.form = m_form;
@@ -67,13 +68,40 @@ class ScreenRecordingSettingsBody final : public QWidget {
                 field->editor()->setObjectName(descriptor.id);
                 m_fields.append(field);
             }
+        };
+        const QString videoQualityId = QStringLiteral("screen-recording.video-quality");
+        const auto* encoder = m_registry.field(QStringLiteral("screen-recording.encoder"));
+        const auto* preset = m_registry.field(QStringLiteral("screen-recording.encoding-preset"));
+        const auto* exportPreset =
+            m_registry.field(QStringLiteral("screen-recording.export-encoding-preset"));
+        for (const auto& descriptor : m_registry.fields()) {
+            if (&descriptor == encoder || &descriptor == preset || &descriptor == exportPreset)
+                continue;
+            addField(descriptor);
+            if (descriptor.id == videoQualityId) {
+                if (encoder)
+                    addField(*encoder);
+                if (preset)
+                    addField(*preset);
+                if (exportPreset)
+                    addField(*exportPreset);
+            }
         }
         // Adding a field rebuilds AdForm's default layout. Arrange the complete
         // set only after registration so those rebuilds cannot undo the grid.
-        for (int index = 0; index < m_fields.size(); ++index) {
-            auto* item = m_fields[index]->controller()->item();
+        int cell = 0;
+        for (auto* field : m_fields) {
+            auto* item = field->controller()->item();
             m_form->layout()->removeWidget(item);
-            grid->addWidget(item, index / 2, index % 2, Qt::AlignTop);
+            const auto& id = field->descriptor().id;
+            const bool singleFieldRow =
+                id == videoQualityId || (exportPreset && id == exportPreset->id);
+            const bool startsRow =
+                singleFieldRow || id == QStringLiteral("screen-recording.api-mode");
+            if (startsRow && cell % 2)
+                ++cell;
+            grid->addWidget(item, cell / 2, cell % 2, Qt::AlignTop);
+            cell += singleFieldRow ? 2 : 1;
         }
         static_cast<QVBoxLayout*>(m_form->layout())->addLayout(grid);
         m_form->setAutoFillBackground(false);
@@ -123,8 +151,8 @@ adqt::widgets::AdModal* createScreenRecordingSettingsDialog(QWidget* owner, QObj
     using namespace adqt::widgets;
     auto* modal = snow_shot::presentation::createScreenRecordingModal(parent, owner);
     modal->setObjectName(QStringLiteral("screenRecordingSettingsModal"));
-    modal->setPreferredWidth(660);
     modal->setStandardButtons(AdModal::StandardButton::Ok);
+    modal->setPreferredWidth(kScreenRecordingSettingsWidth);
     modal->setContentWidget(new ScreenRecordingSettingsBody(*modal));
     QObject::connect(modal, &AdModal::finished, modal, &QObject::deleteLater);
     return modal;

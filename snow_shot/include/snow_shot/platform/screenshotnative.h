@@ -5,8 +5,8 @@ class QWidget;
 namespace snow_shot::platform {
 using ScrollInputResult = windows::ScrollInputResult;
 #ifdef Q_OS_MACOS
-// Give Qt exclusive drag ownership, including after native surface recreation.
-void configureControlledWindowDragging(QWidget* widget, bool controlResizing = false);
+// Keep window moves and resizes under Qt's control across native surface recreation.
+void configureControlledWindowGeometry(QWidget* widget);
 void configureScreenshotOverlayWindow(QWidget* widget);
 // Flush the GUI thread's implicit Core Animation transaction after the first
 // complete overlay frame has been painted and raised.
@@ -21,6 +21,7 @@ void configureRadialMenuWindow(QWidget* widget);
 void configureGlobalCanvasWindow(QWidget* widget);
 void configureScreenRecordingAreaWindow(QWidget* widget);
 void configureScreenRecordingToolbarWindow(QWidget* widget);
+void configureScreenRecordingRenderWindow(QWidget* widget);
 void configureScreenshotRecognitionWindow(QWidget* widget);
 // Order an already-visible passive tool without activating the application or changing levels.
 [[nodiscard]] bool stackScreenshotWindowBelow(QWidget* widget, QWidget* sibling);
@@ -30,6 +31,7 @@ void configureScreenshotToolbarWindow(QWidget* widget);
 // Desktop tools receive content drags; an explicitly visible capture tool must
 // temporarily stay above its capture overlay instead.
 void configureFloatingToolbarWindow(QWidget* widget, bool captureActive = false);
+quint32 screenshotDisplayAtPoint(QPointF point);
 quint32 screenshotDisplayAtCursor(QPointF* cursor = nullptr);
 quint32 screenshotFocusedWindow();
 QRectF screenshotFocusedWindowBounds();

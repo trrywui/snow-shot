@@ -5,6 +5,7 @@
 #include "snow_shot/presentation/screenshotselectionaspectratio.h"
 #include "snow_shot/presentation/screenshotselectionparams.h"
 
+#include <memory>
 #include <optional>
 #include <QList>
 #include <QMargins>
@@ -23,6 +24,7 @@ class QPaintEvent;
 class QShowEvent;
 class QListView;
 class QTimer;
+class QWheelEvent;
 class ScreenshotSelectionToolbarCommandSink;
 namespace adqt::widgets {
 class AdSelect;
@@ -42,6 +44,7 @@ class ScreenshotSelectionToolbarWidget final : public QWidget {
     ~ScreenshotSelectionToolbarWidget() override;
 
     void resetForNewCapture();
+    void releaseCapturePopups();
     void prepareForDisplay();
     void prewarm();
     void setSelectionEditCapabilities(bool editable, bool resizable);
@@ -60,6 +63,7 @@ class ScreenshotSelectionToolbarWidget final : public QWidget {
     void moveContentTo(const QPoint& position);
 
   private:
+    struct EffectSliderPopover;
     enum class Field {
         PositionX,
         PositionY,
@@ -68,6 +72,10 @@ class ScreenshotSelectionToolbarWidget final : public QWidget {
         Radius,
         EffectWidth,
     };
+    struct FieldControl {
+        Field field;
+        QLabel* label;
+    };
 
     bool eventFilter(QObject* watched, QEvent* event) override;
     void changeEvent(QEvent* event) override;
@@ -75,7 +83,6 @@ class ScreenshotSelectionToolbarWidget final : public QWidget {
     void showEvent(QShowEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
 
-    static Qt::CursorShape cursorShapeForField(Field field);
     QLabel* addValueLabel(const QString& tooltip, Field field);
     QLabel* addStaticLabel(const QString& text, const QString& tooltip = QString(),
                            const QMargins& margins = QMargins());
@@ -87,10 +94,15 @@ class ScreenshotSelectionToolbarWidget final : public QWidget {
     void refreshSelectionQuickSets();
     void prepareAspectRatioPopupInput();
     void updateAspectRatioSelectStyle();
-    void updateAspectRatioSelectAvailability();
+    void updateInputAvailability();
     void closeAspectRatioPopup();
-    bool fieldForObject(QObject* object, Field* outField) const;
-    void handleFieldWheel(Field field, int deltaY);
+    void showEffectSliderPopover(FieldControl control);
+    void closeEffectSliderPopovers();
+    void releaseEffectSliderPopovers();
+    void updatePopupInteraction();
+    bool canResizeSelection() const;
+    bool canAdjustField(FieldControl control) const;
+    bool handleFieldWheel(FieldControl control, QWheelEvent* event);
     bool isPointInInteractiveContent(const QPoint& localPosition) const;
     void updateInputRegion();
     void releaseNativeInputSurface();
@@ -99,6 +111,7 @@ class ScreenshotSelectionToolbarWidget final : public QWidget {
     void updateLockIconPixmap();
     void updateIconPixmaps();
     void updateDisplayMode();
+    void updateFieldAvailability(FieldControl control);
     void updateMouseEventTransparency();
     bool pointerInteractionEnabled() const;
     bool selectionInputEnabled() const;
@@ -107,6 +120,7 @@ class ScreenshotSelectionToolbarWidget final : public QWidget {
 
     ScreenshotSelectionToolbarCommandSink& m_commands;
     QWidget* m_panel = nullptr;
+    QList<FieldControl> m_fieldControls;
     QLabel* m_xLabel = nullptr;
     QLabel* m_yLabel = nullptr;
     bool m_selectionEditable = true;
@@ -122,6 +136,8 @@ class ScreenshotSelectionToolbarWidget final : public QWidget {
     QLabel* m_heightLabel = nullptr;
     QLabel* m_radiusLabel = nullptr;
     QLabel* m_effectLabel = nullptr;
+    std::unique_ptr<EffectSliderPopover> m_radiusPopover;
+    std::unique_ptr<EffectSliderPopover> m_effectWidthPopover;
     QLabel* m_lockIconLabel = nullptr;
     adqt::widgets::AdSelect* m_aspectRatioSelect = nullptr;
     ScreenshotSelectionAspectRatioPreset m_aspectRatioPreset =
@@ -132,7 +148,9 @@ class ScreenshotSelectionToolbarWidget final : public QWidget {
     QPointer<QListView> m_aspectRatioPopupView;
     QPointer<QWidget> m_aspectRatioPopupWindow;
     QTimer* m_aspectRatioHoverCloseTimer = nullptr;
+    quint64 m_popupGeneration = 0;
     bool m_aspectRatioPopupHovered = false;
+    bool m_popupVisible = false;
     QString m_aspectRatioValueBeforePopupActivation;
     std::optional<ScreenshotSelectionParams> m_previousQuickSet;
     QVector<ScreenshotSelectionPreset> m_savedQuickSets;

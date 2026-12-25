@@ -7,12 +7,9 @@
 extern "C" {
 #endif
 
-typedef struct SnowStitchFramePoolImpl SnowStitchFramePool;
-typedef struct SnowStitchFrameBufferImpl SnowStitchFrameBuffer;
 typedef struct SnowStitchSessionImpl SnowStitchSession;
 typedef struct SnowStitchSnapshotImpl SnowStitchSnapshot;
 typedef struct SnowStitchOwnedImageImpl SnowStitchOwnedImage;
-typedef struct SnowStitchExportTaskImpl SnowStitchExportTask;
 
 #if defined(SNOW_STITCH_PERF_INSTRUMENTATION)
 typedef enum SnowStitchPerfStage {
@@ -26,7 +23,7 @@ typedef enum SnowStitchPerfStage {
     SNOW_STITCH_PERF_CANDIDATE_SCORING = 7,
     SNOW_STITCH_PERF_REFINEMENT = 8,
     SNOW_STITCH_PERF_CANVAS_COMPOSITION = 9,
-    SNOW_STITCH_PERF_REFERENCE_SYNTHESIS = 10,
+    SNOW_STITCH_PERF_PIXEL_REGISTRATION = 10,
     SNOW_STITCH_PERF_PREVIEW_SCALING = 11,
     SNOW_STITCH_PERF_PUSH_TOTAL = 12,
     SNOW_STITCH_PERF_INITIALIZATION = 13,
@@ -59,25 +56,26 @@ typedef enum SnowStitchAxis {
 
 typedef enum SnowStitchUnmatchedReason {
     SNOW_STITCH_UNMATCHED_REASON_NONE = 0,
-    SNOW_STITCH_UNMATCHED_REASON_INSUFFICIENT_OVERLAP = 1,
     SNOW_STITCH_UNMATCHED_REASON_LOW_INFORMATION = 2,
     SNOW_STITCH_UNMATCHED_REASON_AMBIGUOUS = 3,
-    SNOW_STITCH_UNMATCHED_REASON_CONFLICTING_REFERENCES = 4,
     SNOW_STITCH_UNMATCHED_REASON_VERIFICATION_FAILED = 5,
 } SnowStitchUnmatchedReason;
 
+typedef enum SnowStitchErrorKind {
+    SNOW_STITCH_ERROR_OTHER = 0,
+    SNOW_STITCH_ERROR_OUTPUT_TOO_LARGE = 1
+} SnowStitchErrorKind;
+
 typedef struct SnowStitchConfig {
     uint32_t struct_size;
-    uint32_t max_output_height;
-    uint64_t max_output_pixels;
-    uint32_t min_overlap_rows;
-    float min_overlap_ratio;
-    uint32_t accepted_history_capacity;
-    /* Consumes one formerly reserved slot; the structure size is unchanged. */
     uint32_t axis;
-    uint32_t reserved[8];
+    /* Inclusive limit on the total stitched pixel count. */
+    uint64_t max_output_pixels;
 } SnowStitchConfig;
 
+/* Verified shifts report motion confidence and the covered fraction of the
+ * verification grid. Only feature scoring populates second_score, inlier_ratio
+ * and feature_support. Those fields are zero on both pixel verification paths. */
 typedef struct SnowStitchMatchMetrics {
     float score;
     float second_score;
@@ -90,9 +88,6 @@ typedef struct SnowStitchMatchMetrics {
 typedef struct SnowStitchFrameOutcome {
     SnowStitchFrameEvent event;
     SnowStitchUnmatchedReason unmatched_reason;
-    int32_t matched_reference_offset_y;
-    uint8_t has_matched_reference_offset_y;
-    uint8_t reserved[3];
     SnowStitchMatchMetrics metrics;
     uint32_t added_rows;
     uint32_t output_width;
@@ -102,14 +97,6 @@ typedef struct SnowStitchFrameOutcome {
     uint32_t delta_rows;
 } SnowStitchFrameOutcome;
 
-typedef struct SnowStitchMutableImageInfo {
-    uint32_t width;
-    uint32_t height;
-    uint32_t stride_bytes;
-    uint8_t* rgba_bytes;
-    size_t rgba_len;
-} SnowStitchMutableImageInfo;
-
 typedef struct SnowStitchImageInfo {
     uint32_t width;
     uint32_t height;
@@ -118,92 +105,32 @@ typedef struct SnowStitchImageInfo {
     size_t rgba_len;
 } SnowStitchImageInfo;
 
-typedef enum SnowStitchPngCompression {
-    SNOW_STITCH_PNG_COMPRESSION_FAST = 0,
-    SNOW_STITCH_PNG_COMPRESSION_BALANCED = 1,
-    SNOW_STITCH_PNG_COMPRESSION_BEST = 2,
-} SnowStitchPngCompression;
-
-typedef enum SnowStitchExportStage {
-    SNOW_STITCH_EXPORT_STAGE_PREPARING = 0,
-    SNOW_STITCH_EXPORT_STAGE_ENCODING = 1,
-    SNOW_STITCH_EXPORT_STAGE_COMMITTING = 2,
-} SnowStitchExportStage;
-
-typedef enum SnowStitchExportStatus {
-    SNOW_STITCH_EXPORT_STATUS_RUNNING = 0,
-    SNOW_STITCH_EXPORT_STATUS_COMPLETE = 1,
-    SNOW_STITCH_EXPORT_STATUS_FAILED = 2,
-    SNOW_STITCH_EXPORT_STATUS_CANCELED = 3,
-} SnowStitchExportStatus;
-
-typedef struct SnowStitchPngExportConfig {
-    const char* output_path_utf8;
-    SnowStitchPngCompression compression;
-    uint8_t overwrite;
-    uint8_t reserved[31];
-} SnowStitchPngExportConfig;
-
-typedef struct SnowStitchExportProgress {
-    SnowStitchExportStage stage;
-    uint32_t rows_written;
-    uint32_t total_rows;
-    float percent;
-} SnowStitchExportProgress;
-
-SnowStitchFramePool* snow_stitch_frame_pool_create(uint32_t width, uint32_t height,
-                                                   size_t capacity);
-void snow_stitch_frame_pool_destroy(SnowStitchFramePool* pool);
-/* Returns NULL while all bounded slots are owned by the pipeline. */
-SnowStitchFrameBuffer* snow_stitch_frame_pool_acquire(SnowStitchFramePool* pool);
-/* Same bounded acquisition, with initialized but unspecified pixels. The caller must
- * overwrite every packed RGBA byte before submitting the frame. */
-SnowStitchFrameBuffer* snow_stitch_frame_pool_acquire_for_overwrite(SnowStitchFramePool* pool);
-/* The writable pixel pointer remains valid until the frame is consumed/destroyed. */
-uint8_t snow_stitch_frame_buffer_info(SnowStitchFrameBuffer* frame,
-                                      SnowStitchMutableImageInfo* out_info);
-void snow_stitch_frame_buffer_destroy(SnowStitchFrameBuffer* frame);
-
 uint8_t snow_stitch_config_default(SnowStitchConfig* out_config);
 SnowStitchSession* snow_stitch_session_create(const SnowStitchConfig* config);
 void snow_stitch_session_destroy(SnowStitchSession* session);
 uint8_t snow_stitch_session_reset(SnowStitchSession* session);
-/* Always consumes *inout_frame and sets the caller's slot to NULL. */
-uint8_t snow_stitch_session_push_owned(SnowStitchSession* session,
-                                       SnowStitchFrameBuffer** inout_frame,
-                                       SnowStitchFrameOutcome* out_outcome);
-/* Retains tightly packed immutable RGBA pixels without copying them.
- * A non-NULL release callback
- * transfers context even on failure. It runs exactly
- * once after the last input lease, possibly
- * on another thread. Pixels must remain
- * immutable and valid until that call. A NULL callback
- * rejects the call without
- * taking context. */
-uint8_t snow_stitch_session_push_external_rgba(SnowStitchSession* session, uint32_t width,
-                                               uint32_t height, const uint8_t* rgba_bytes,
-                                               size_t rgba_len, void (*release)(void*),
-                                               void* context, SnowStitchFrameOutcome* out_outcome);
-uint8_t snow_stitch_session_copy_rows(const SnowStitchSession* session, uint32_t top, uint32_t rows,
-                                      uint8_t* destination, size_t destination_len);
-SnowStitchOwnedImage* snow_stitch_session_materialize_rows(const SnowStitchSession* session,
-                                                           uint32_t top, uint32_t bottom);
+/* Retains tightly packed immutable RGBA pixels without copying. A non-NULL
+ * callback transfers context even on failure. It runs exactly once after the
+ * last input lease, possibly on another thread. Pixels must remain immutable
+ * until that call. A NULL callback rejects the call without taking context.
+ * On success, out_viewport_start (when non-NULL) receives the last
+ * verified viewport start in stitched-image pixels (y vertically, x horizontally).
+ * A prepend rebases it to zero. Duplicate and unmatched frames retain the previous
+ * position. The optional out_viewport_start is left untouched on failure. */
+uint8_t snow_stitch_session_push_external_rgba_with_viewport(
+    SnowStitchSession* session, uint32_t width, uint32_t height, const uint8_t* rgba_bytes,
+    size_t rgba_len, void (*release)(void*), void* context, SnowStitchFrameOutcome* out_outcome,
+    uint32_t* out_viewport_start);
 SnowStitchOwnedImage* snow_stitch_session_materialize_axis(const SnowStitchSession* session,
                                                            uint32_t start, uint32_t end);
-SnowStitchOwnedImage* snow_stitch_session_render_scaled_rows(const SnowStitchSession* session,
-                                                             uint32_t top, uint32_t rows,
-                                                             uint32_t width, uint32_t height);
 SnowStitchOwnedImage* snow_stitch_session_render_scaled_axis(const SnowStitchSession* session,
                                                              uint32_t start, uint32_t span,
                                                              uint32_t width, uint32_t height);
-SnowStitchSnapshot* snow_stitch_session_snapshot(const SnowStitchSession* session,
-                                                 uint32_t trim_top, uint32_t trim_bottom);
 SnowStitchSnapshot* snow_stitch_session_snapshot_axis(const SnowStitchSession* session,
                                                       uint32_t start, uint32_t end);
 
-/* Snapshots retain shared immutable canvas tiles and do not depend on session lifetime.
- * Creating
- * or slicing a snapshot does not copy canvas pixels; materialization does. */
+/* Snapshots share immutable canvas tiles and outlive their session.
+ * Only materialization copies the full raster. */
 void snow_stitch_snapshot_destroy(SnowStitchSnapshot* snapshot);
 uint8_t snow_stitch_snapshot_info(const SnowStitchSnapshot* snapshot,
                                   SnowStitchImageInfo* out_info);
@@ -211,33 +138,20 @@ uint8_t snow_stitch_snapshot_info(const SnowStitchSnapshot* snapshot,
 uint8_t snow_stitch_snapshot_copy_rows(const SnowStitchSnapshot* snapshot, uint32_t top,
                                        uint32_t rows, size_t destination_stride,
                                        uint8_t* destination, size_t destination_len);
-SnowStitchSnapshot* snow_stitch_snapshot_slice_rows(const SnowStitchSnapshot* snapshot,
-                                                    uint32_t top, uint32_t bottom);
-SnowStitchSnapshot* snow_stitch_snapshot_slice_axis(const SnowStitchSnapshot* snapshot,
-                                                    uint32_t start, uint32_t end);
+/* On success, writes 1 if every selected alpha byte is 255, otherwise 0.
+ * A failed query returns 0 and leaves out_opaque unchanged. */
+uint8_t snow_stitch_snapshot_rows_opaque(const SnowStitchSnapshot* snapshot, uint32_t top,
+                                         uint32_t rows, uint8_t* out_opaque);
 SnowStitchOwnedImage* snow_stitch_snapshot_materialize(const SnowStitchSnapshot* snapshot);
-SnowStitchOwnedImage* snow_stitch_snapshot_render_scaled(const SnowStitchSnapshot* snapshot,
-                                                         uint32_t width, uint32_t height);
 
 uint8_t snow_stitch_owned_image_info(const SnowStitchOwnedImage* image,
                                      SnowStitchImageInfo* out_info);
 /* Invalidates the pixel pointer returned by snow_stitch_owned_image_info. */
 void snow_stitch_owned_image_destroy(SnowStitchOwnedImage* image);
 
-/* Optional native exporter, available with Cargo feature png-export (enabled by default).
- * Minimal app builds use snapshot row access and their shared image codec instead. */
-SnowStitchExportTask* snow_stitch_snapshot_export_png(const SnowStitchSnapshot* snapshot,
-                                                      const SnowStitchPngExportConfig* config);
-void snow_stitch_export_task_cancel(SnowStitchExportTask* task);
-SnowStitchExportStatus snow_stitch_export_task_poll(SnowStitchExportTask* task,
-                                                    SnowStitchExportProgress* out_progress,
-                                                    uint8_t* out_has_progress);
-SnowStitchExportStatus snow_stitch_export_task_wait(SnowStitchExportTask* task);
-const char* snow_stitch_export_task_error_message(const SnowStitchExportTask* task);
-/* Cancels and joins a still-running background export before returning. */
-void snow_stitch_export_task_destroy(SnowStitchExportTask* task);
-
 const char* snow_stitch_last_error_message(void);
+/* Read on the same thread immediately after a failed call. */
+SnowStitchErrorKind snow_stitch_last_error_kind(void);
 
 #ifdef __cplusplus
 }

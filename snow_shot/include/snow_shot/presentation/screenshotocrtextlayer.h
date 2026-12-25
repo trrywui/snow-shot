@@ -11,6 +11,7 @@
 #include <QRegion>
 #include <QTransform>
 
+#include <functional>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -36,6 +37,8 @@ class ScreenshotOcrTextLayer final : public QGraphicsView {
                          RenderingMode mode = RenderingMode::Normal);
     void clearPresentation();
     void setTextHighlighting(bool enabled, const QColor& maskColor);
+    using TextColorChanged = std::function<void(const QColor&, const QColor&)>;
+    void setTextColorChangedCallback(TextColorChanged callback);
     [[nodiscard]] QColor textColor() const {
         return m_textColor;
     }
@@ -43,7 +46,7 @@ class ScreenshotOcrTextLayer final : public QGraphicsView {
     void updateSelection();
     void updateLineText(int lineIndex);
     void updateLineTexts(const QVector<int>& lineIndices);
-    void updateTextColors();
+    void updateTextColors(const QVector<int>& lineIndices);
     [[nodiscard]] ScreenshotOcrTextPosition textPositionAt(const QPointF& canvasPosition,
                                                            bool useClosestLine) const;
 
@@ -106,6 +109,7 @@ class ScreenshotOcrTextLayer final : public QGraphicsView {
     std::unique_ptr<ScreenshotOcrGlyphRasterCache> m_glyphRasterCache;
     std::shared_ptr<ScreenshotOcrPresentation> m_presentation;
     QColor m_textColor;
+    TextColorChanged m_textColorChanged;
     QFont m_layoutFont;
     QColor m_textHighlightColor = QColor(Qt::transparent);
     QPainterPath m_textHighlightMask;

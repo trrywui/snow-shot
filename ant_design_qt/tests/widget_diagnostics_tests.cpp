@@ -7,8 +7,10 @@
 #include <QApplication>
 #include <QHash>
 #include <QImage>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLayout>
+#include <QMouseEvent>
 #include <QPalette>
 #include <QLineEdit>
 #include <QStandardItemModel>
@@ -139,6 +141,66 @@ void menuPublishesRowsBeforeSelection() {
   QAccessible::setActive(wasActive);
 }
 
+void menuNonPrimaryClicksPreserveSelection() {
+  for (auto mode : {AdNavigationMenu::Mode::Inline, AdNavigationMenu::Mode::Vertical,
+                    AdNavigationMenu::Mode::Horizontal}) {
+    QStandardItemModel model;
+    model.appendRow(new QStandardItem(QStringLiteral("First")));
+    model.appendRow(new QStandardItem(QStringLiteral("Second")));
+    const QModelIndex first = model.index(0, 0);
+    const QModelIndex second = model.index(1, 0);
+
+    AdNavigationMenu menu;
+    menu.setMode(mode);
+    menu.setModel(&model);
+    menu.selectionModel()->select(first, QItemSelectionModel::ClearAndSelect);
+    menu.setCurrentIndex(first);
+    menu.resize(320, 160);
+    menu.show();
+    QApplication::processEvents();
+
+    QAbstractItemView* view = nullptr;
+    for (auto* candidate : menu.findChildren<QAbstractItemView*>()) {
+      if (candidate->isVisible()) {
+        view = candidate;
+        break;
+      }
+    }
+    require(view, "Menu mode must have a visible item view");
+    const QModelIndex viewFirst = view->model()->index(0, 0);
+    const QModelIndex viewSecond = view->model()->index(1, 0);
+    const QPoint target = view->visualRect(viewSecond).center();
+    QWidget* viewport = view->viewport();
+    require(view->indexAt(target) == viewSecond, "Menu must expose a clickable second item");
+
+    QModelIndexList activations;
+    QObject::connect(&menu, &AdNavigationMenu::activated, &menu,
+                     [&](const QModelIndex& index) { activations.append(index); });
+    for (auto button : {Qt::RightButton, Qt::MiddleButton}) {
+      for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease,
+                        QEvent::MouseButtonDblClick, QEvent::MouseButtonRelease}) {
+        const Qt::MouseButtons buttons = type == QEvent::MouseButtonRelease ? Qt::NoButton : button;
+        QMouseEvent event(type, target, viewport->mapToGlobal(target), button, buttons,
+                          Qt::NoModifier);
+        QCoreApplication::sendEvent(viewport, &event);
+        require(view->currentIndex() == viewFirst &&
+                    view->selectionModel()->selectedRows() == QModelIndexList{viewFirst} &&
+                    menu.currentIndex() == first &&
+                    menu.selectionModel()->selectedRows() == QModelIndexList{first} &&
+                    activations.isEmpty(),
+                "Non-primary clicks must preserve the menu selection and current item");
+      }
+    }
+
+    menu.setCurrentIndex(second);
+    QKeyEvent activate(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+    QCoreApplication::sendEvent(view, &activate);
+    require(activations == QModelIndexList{second} &&
+                menu.selectionModel()->selectedRows() == QModelIndexList{second},
+            "Keyboard activation must still select and activate the current item");
+  }
+}
+
 void ancestorPaletteDoesNotOverrideSemanticAlertStyle() {
   QWidget parent;
   auto* layout = new QVBoxLayout(&parent);
@@ -162,7 +224,7 @@ void ancestorPaletteDoesNotOverrideSemanticAlertStyle() {
   const QPoint sample(qRound((alert->width() - 8) * scale), qRound(alert->height() / 2.0 * scale));
   const QColor actual = rendered.pixelColor(sample);
   const QColor expected =
-      adqt::theme::ThemeManager::instance().resolve(alert).theme.palette.colorWarningBg;
+      adqt::theme::ThemeManager::instance().resolve(alert).values.colorWarningBg;
   require(actual == expected,
           "An ancestor palette must not replace an alert's semantic warning background");
 }
@@ -183,6 +245,7 @@ int main(int argc, char* argv[]) {
   requiredMarkUsesLabelFont();
   labelAccessoryUsesSharedHeader();
   menuPublishesRowsBeforeSelection();
+  menuNonPrimaryClicksPreserveSelection();
   ancestorPaletteDoesNotOverrideSemanticAlertStyle();
   descriptiveAlertUsesBalancedPadding();
   return EXIT_SUCCESS;

@@ -21,10 +21,11 @@
 #include "snow_shot/presentation/screenshottoolbarwindow.h"
 #include "snow_shot/presentation/windowshortcutmanager.h"
 #include "snow_shot/storage/applicationstorage.h"
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 
 #include <QApplication>
+#include <QBackingStore>
 #include <QPaintEvent>
 #include <QScreen>
 #include <QTemporaryDir>
@@ -127,6 +128,8 @@ class NoopToolbarCommands final : public ScreenshotToolbarCommandSink,
         adjustBackgroundOpacity(delta);
     }
     std::function<void(int)> adjustBackgroundOpacity = [](int){};
+#elif defined(SNOW_SHOT_SELECTION_BASELINE_HAS_EFFECT_WHEEL)
+    void adjustSelectionEffectsFromWheel(int, int) override {}
 #endif
     void setSelectionCornerRadiusFromToolbar(int) override {}
     void setSelectionEffectWidthFromToolbar(int) override {}
@@ -215,8 +218,10 @@ class PaintObserver final : public QObject {
 class Fixture final {
   public:
     explicit Fixture(QSize logicalSize = QSize(1200, 800), bool animation = true,
-                     bool virtualClock = true, FrameBackend frameBackend = FrameBackend::Automatic)
-        : overlay(events, new SnowCanvasWidget(canvasRuntime)),
+                     bool virtualClock = true, FrameBackend frameBackend = FrameBackend::Automatic,
+                     ScreenshotOverlayEventSink* eventSink = nullptr)
+        : events(eventSink ? *eventSink : noopEvents),
+          overlay(events, new SnowCanvasWidget(canvasRuntime)),
           coordinator(events, canvasRuntime, shortcuts), toolbar(coordinator, geometry, displays) {
         static_cast<void>(QCoreApplication::installTranslator(&hintTranslations));
         overlay.setWindowTitle(QStringLiteral("Snow Shot selection presentation benchmark"));
@@ -255,9 +260,14 @@ class Fixture final {
         intelligentSelection.beginCaptureSession(snow_shot::SmartSelectionMode::WindowSubElement);
         captureState.sessionId = 1;
         captureState.sessionState = ScreenshotSessionState::OverlayVisible;
+        colorPickerController = std::make_unique<ScreenshotColorPickerController>(
+            coordinator, geometry, displays, physicalCursor);
         ScreenshotPresentationServicesContext context{captureState,
                                                       coordinator,
                                                       toolbar,
+#if !defined(SNOW_SHOT_SELECTION_PRESENTATION_BASELINE)
+                                                      *colorPickerController,
+#endif
                                                       geometry,
                                                       displays,
                                                       interaction,
@@ -282,17 +292,6 @@ class Fixture final {
                 onSampleExternalDrag();
         };
         context.frameSchedulerBackend = frameBackend;
-        context.presentColorPicker = [this](ScreenshotOverlayWindow* owner,
-                                            const QPointF& position) {
-            if (colorPickerController)
-                colorPickerController->updateForOverlay(owner, position,
-                                                        services->colorPickerContext());
-        };
-        context.presentSelectionDragColorPicker = [this](const QPointF& position) {
-            if (colorPickerController)
-                colorPickerController->updateForSelectionDrag(position,
-                                                              services->colorPickerContext());
-        };
 #else
         if (frameBackend != FrameBackend::Automatic)
             throw std::runtime_error("archived presentation runtime cannot select a Qt backend");
@@ -304,7 +303,7 @@ class Fixture final {
 #endif
             coordinator.hideColorPicker();
         };
-#if defined(SNOW_SHOT_SELECTION_PRESENTATION_BASELINE)
+#if defined(SNOW_SHOT_SELECTION_BASELINE_HAS_ANIMATION_FLAG)
         preferences.selectionTransitionAnimationEnabled = animation;
 #else
         preferences.selectionTransitionAnimation =
@@ -353,16 +352,18 @@ class Fixture final {
             displays, &overlay, position, !interaction.inactive() && guidesEnabled,
             preferences.cursorGuideLineColor, preferences.monitorCenterGuideLineColor,
             preferences.selectionCenterGuideLineColor);
-#else
+#elif defined(SNOW_SHOT_SELECTION_PRESENTATION_BASELINE)
         services->updatePointerPresentation(&overlay, position);
+#else
+        services->updateCanvasPointerPresentation(&overlay, position);
 #endif
     }
     void enableColorPicker(ScreenshotColorPickerDisplayMode mode) {
         coordinator.createColorPicker(overlay.mapToGlobal(QPoint(30, 30)));
         coordinator.prepareColorPickerSurface(displays);
-        colorPickerController = std::make_unique<ScreenshotColorPickerController>(
-            coordinator, geometry, displays, physicalCursor);
+#if defined(SNOW_SHOT_SELECTION_PRESENTATION_BASELINE)
         colorPickerController->setDisplayMode(mode);
+#endif
         preferences.colorPickerDisplayMode = mode;
         services->setUiPreferences(preferences);
         paintObserver.colorPicker = coordinator.colorPicker();
@@ -400,6 +401,20 @@ class Fixture final {
         QCoreApplication::sendPostedEvents(nullptr, QEvent::UpdateRequest);
         QCoreApplication::processEvents();
     }
+    // Simulate another acquisition with the same pixels and a retained window.
+    void prepareNextCapture(const CapturedDisplayModel& display) {
+        ++captureState.sessionId;
+        displays.startup->sessionId = captureState.sessionId;
+        coordinator.prewarmDisplayPool(displays, 1);
+        displays.displayAt(0) = display;
+        coordinator.applyDisplayModels(displays);
+        coordinator.setCanvasInteractionEnabled(displays, true);
+    }
+    bool paintedCaptureSince(qint64 previousPaints) const {
+        return overlay.isVisible() && overlay.updatesEnabled() &&
+               overlay.canvas()->updatesEnabled() && paintObserver.canvasPaints > previousPaints &&
+               overlay.backingStore() && overlay.backingStore()->size() == overlay.size();
+    }
     void resetCounters() {
         frameWakeObserver.wakeups = 0;
         stateNotifications = 0;
@@ -418,7 +433,8 @@ class Fixture final {
         return overlay.screenshotRendererForTesting()->selection();
     }
 
-    NoopOverlayEvents events;
+    NoopOverlayEvents noopEvents;
+    ScreenshotOverlayEventSink& events;
     NoopToolbarCommands commands;
     SnowCanvasRuntime canvasRuntime;
     snow_shot::presentation::WindowShortcutManager shortcuts;

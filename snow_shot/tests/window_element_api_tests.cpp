@@ -10,6 +10,7 @@
 
 #include <QApplication>
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QTemporaryDir>
 
@@ -290,11 +291,13 @@ void settingsPersistAndResetToUia(const QString& configurationPath) {
     snow_shot::presentation::GlobalShortcutManager shortcuts;
     settings::BuiltInSettingsBackend backend(shortcuts);
     constexpr auto binding = settings::SettingsSelectBinding::WindowElementApi;
-    constexpr auto cursorBinding = settings::SettingsSwitchBinding::ScreenshotShowCursor;
+    constexpr auto cursorBinding = settings::SettingsMultiSelectBinding::ScreenshotShowCursor;
     require(backend.selectValue(binding) == QStringLiteral("uia"),
             "Window Element API must initially select UIA");
-    require(!backend.switchValue(cursorBinding) && backend.applySwitchValue(cursorBinding, true) &&
-                backend.switchValue(cursorBinding),
+    require(backend.multiSelectValue(cursorBinding).isEmpty() &&
+                backend.applyMultiSelectValue(cursorBinding, {QStringLiteral("current_monitor")}) &&
+                backend.multiSelectValue(cursorBinding) ==
+                    QVariantList{QStringLiteral("current_monitor")},
             "the settings backend must apply and read cursor capture");
     require(backend.applySelectValue(binding, QStringLiteral("msaa")) &&
                 backend.selectValue(binding) == QStringLiteral("msaa"),
@@ -310,7 +313,7 @@ void settingsPersistAndResetToUia(const QString& configurationPath) {
             "window element API must survive a configuration reload");
     require(backend.resetSection(settings::SettingsSectionReset::ScreenshotCapture) &&
                 backend.selectValue(binding) == QStringLiteral("uia") &&
-                !backend.switchValue(cursorBinding),
+                backend.multiSelectValue(cursorBinding).isEmpty(),
             "resetting system Screenshot settings must restore UIA and disable cursor capture");
     const auto invalid = storage::ConfigurationSchema::normalize(
         QStringLiteral("screenshot/window_element_api"), QStringLiteral("unknown"));
@@ -458,43 +461,24 @@ void toolbarLayoutSectionResetsRemainIndependent() {
         backend.toolbarLayout(storage::ScreenshotToolbarLayoutKind::DrawingTools);
     const auto defaultActionLayout =
         backend.toolbarLayout(storage::ScreenshotToolbarLayoutKind::ActionTools);
-    const storage::ScreenshotToolbarLayout expectedDefaultActionLayout{
-        {{QStringLiteral("convert-to-html"), QStringLiteral("convert-to-markdown"),
-          QStringLiteral("latex-recognition"), QStringLiteral("barcode-recognition"),
-          QStringLiteral("table-recognition")},
-         {QStringLiteral("record-screen")},
-         {QStringLiteral("pin-to-screen")},
-         {QStringLiteral("text-recognition")},
-         {QStringLiteral("text-translation")},
-         {QStringLiteral("scrolling-screenshot")},
-         {QStringLiteral("upload-to-cloud"), QStringLiteral("print"), QStringLiteral("quick-save"),
-          QStringLiteral("save-as-file")},
-         {QStringLiteral("separator")},
-         {QStringLiteral("cancel")},
-         {QStringLiteral("copy")}},
-        {}};
-    require(defaultActionLayout == expectedDefaultActionLayout,
-            "the default action layout must include conversions and quick-save");
-    const storage::ScreenshotToolbarLayout drawingLayout{
-        {{QStringLiteral("watermark")}},
-        {QStringLiteral("shape"), QStringLiteral("arrow"), QStringLiteral("line"),
-         QStringLiteral("free-draw"), QStringLiteral("highlighter"), QStringLiteral("spotlight"),
-         QStringLiteral("text"), QStringLiteral("serial-number"), QStringLiteral("filter"),
-         QStringLiteral("eraser")},
-    };
-    // The custom arrangement still lists every default action (including the
-    // conversions and quick-save) so normalization cannot append anything and
-    // the persisted layout compares equal to what was applied.
-    const storage::ScreenshotToolbarLayout actionLayout{
-        {{QStringLiteral("quick-save"), QStringLiteral("save-as-file")}},
-        {QStringLiteral("upload-to-cloud"), QStringLiteral("print"),
-         QStringLiteral("convert-to-html"), QStringLiteral("convert-to-markdown"),
-         QStringLiteral("latex-recognition"), QStringLiteral("barcode-recognition"),
-         QStringLiteral("table-recognition"), QStringLiteral("record-screen"),
-         QStringLiteral("pin-to-screen"), QStringLiteral("text-recognition"),
-         QStringLiteral("text-translation"), QStringLiteral("scrolling-screenshot"),
-         QStringLiteral("separator"), QStringLiteral("cancel"), QStringLiteral("copy")},
-    };
+    // The action list varies by edition and platform. Check the whole layout
+    // against the shipped defaults before exercising independent resets.
+    const auto defaults = storage::ConfigurationSchema::defaultValue(
+                              QStringLiteral("screenshot_toolbar/action_tools_layout"))
+                              .toObject();
+    QJsonArray groups;
+    for (const auto& group : defaultActionLayout.positions)
+        groups.append(QJsonArray::fromStringList(group));
+    require(groups == defaults.value(QStringLiteral("positions")).toArray() &&
+                QJsonArray::fromStringList(defaultActionLayout.hidden) ==
+                    defaults.value(QStringLiteral("hidden")).toArray(),
+            "the default action layout must match the configuration schema");
+    auto drawingLayout = defaultDrawingLayout;
+    auto actionLayout = defaultActionLayout;
+    require(drawingLayout.positions.size() > 3 && actionLayout.positions.size() > 2,
+            "the toolbar fixture requires distinct movable groups");
+    drawingLayout.positions.swapItemsAt(2, 3);
+    actionLayout.positions.swapItemsAt(0, 1);
     require(backend.applyToolbarLayout(storage::ScreenshotToolbarLayoutKind::DrawingTools,
                                        drawingLayout) &&
                 backend.applyToolbarLayout(storage::ScreenshotToolbarLayoutKind::ActionTools,
@@ -506,6 +490,10 @@ void toolbarLayoutSectionResetsRemainIndependent() {
     const auto savedActionLayout =
         backend.toolbarLayout(storage::ScreenshotToolbarLayoutKind::ActionTools);
 
+    require(savedDrawingLayout == drawingLayout && savedActionLayout == actionLayout &&
+                savedDrawingLayout != defaultDrawingLayout &&
+                savedActionLayout != defaultActionLayout,
+            "both custom toolbar arrangements must persist before a reset");
     require(backend.resetSection(settings::SettingsSectionReset::ScreenshotActionToolbar) &&
                 backend.toolbarLayout(storage::ScreenshotToolbarLayoutKind::DrawingTools) ==
                     savedDrawingLayout &&
@@ -685,6 +673,9 @@ void phasedSchedulingPreservesLatestPendingAndInitialCadence() {
                     coordinator.hitTestInFlight() &&
                         submissions.last().query.x == expectedPendingXAtPresentation,
                     "the newest pending native query must start before synchronous presentation");
+                coordinator.discardInitialResult();
+                require(coordinator.hitTestInFlight(),
+                        "discarding the preceding result must preserve the newer query");
             }
             ++initialCount;
         });
@@ -790,6 +781,43 @@ void phasedSchedulingPreservesLatestPendingAndInitialCadence() {
         invalidations == invalidationsBeforeMovement,
         "foreground movement with no submitted refinement must not access the refinement queue");
     coordinator.releaseCache();
+    automaticReply = true;
+}
+
+void discardedInitialResultAllowsSameTargetRetry() {
+    automaticReply = false;
+    submissions.clear();
+    refinements.clear();
+    qint64 now = 0;
+    ScreenshotSelectorCoordinator coordinator(nullptr, [&] { return now; });
+    int results = 0;
+    QObject::connect(&coordinator, &ScreenshotSelectorCoordinator::initialResultReady, &coordinator,
+                     [&] {
+                         if (++results == 1)
+                             coordinator.discardInitialResult();
+                     });
+    require(coordinator.startRefresh({}), "discard fixture refresh failed");
+    QCoreApplication::sendPostedEvents();
+    const auto request = [&] {
+        require(coordinator.requestHitTest({5, 5}, ScreenshotSelectorHitTestMode::WindowSubElement),
+                "discard fixture query failed");
+    };
+    request();
+    const Submission original = submissions.last();
+    now = 200;
+    deliver(original);
+    QCoreApplication::sendPostedEvents();
+    require(results == 1 && refinements.isEmpty(), "discarded paths must not start refinement");
+    request();
+    request();
+    require(submissions.size() == 2 &&
+                submissions.last().query.generation != original.query.generation,
+            "a discarded target must allow one fresh query at the same position");
+    deliver(submissions.last(), SNOW_UI_SELECTOR_INITIAL, SNOW_UI_SELECTOR_COMPLETE);
+    QCoreApplication::sendPostedEvents();
+    request();
+    require(results == 2 && submissions.size() == 2,
+            "the accepted retry must restore duplicate suppression");
     automaticReply = true;
 }
 
@@ -1046,6 +1074,8 @@ void nativeWindowIdentitySurvivesClientCallbacksAndRefinement() {
                                     ScreenshotSelectorHitTestMode::WindowSubElement),
                 "native identity fixture query failed");
         Submission reply = submissions.last();
+        require(!reply.query.window_hit_tested && !reply.query.window_id,
+                "the worker must select the initial target from the frozen snapshot");
         reply.query.mode = SNOW_UI_SELECTOR_HIT_TEST_MODE_UI_ELEMENT;
         reply.query.window_id = hit.value_or(0);
         reply.query.window_hit_tested = static_cast<uint8_t>(hit.has_value());
@@ -1109,6 +1139,16 @@ uint8_t snow_ui_selector_service_refresh_with_displays(SnowUiSelectorService* se
     currentDisplays = QVector<SnowUiSelectorDisplay>(displays, displays + displayCount);
     return started;
 }
+#ifdef Q_OS_MACOS
+uint8_t snow_ui_selector_service_refresh_macos(SnowUiSelectorService* service, uint64_t epoch,
+                                               const uintptr_t* excluded, size_t count,
+                                               const SnowUiSelectorDisplay* displays,
+                                               size_t displayCount, SnowUiSelectorMouseHit, void*) {
+    return snow_ui_selector_service_refresh_with_displays(service, epoch,
+                                                          SNOW_UI_SELECTOR_BACKEND_ACCESSIBILITY,
+                                                          excluded, count, displays, displayCount);
+}
+#endif
 uint8_t snow_ui_selector_service_query(SnowUiSelectorService* service,
                                        const SnowUiSelectorQuery* query) {
     currentMode = query->mode;
@@ -1204,6 +1244,7 @@ int main(int argc, char** argv) {
     smartSelectionChangesPreserveActiveFrozenGeometry();
     diagnosticEnvironmentOverridesRemainAvailable();
     phasedSchedulingPreservesLatestPendingAndInitialCadence();
+    discardedInitialResultAllowsSameTargetRetry();
     queryAdmissionFailuresPreserveDeliveryOrderAndResetFreshness();
     presentationRefreshInvalidatesTrailingPermissionAndRefinement();
     permissionFallbackIsAppliedAndWarningIsThrottled();

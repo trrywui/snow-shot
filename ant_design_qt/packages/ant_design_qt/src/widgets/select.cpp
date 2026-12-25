@@ -5,7 +5,6 @@
 
 #include "detail/select_models.h"
 #include "detail/select_option_utils.h"
-#include "detail/select_selection_controller.h"
 #include "detail/popup_shadow.h"
 #include "detail/qt_tooltip_bridge.h"
 #include "detail/timing_hub.h"
@@ -47,6 +46,7 @@
 #include <QResizeEvent>
 #include <QScreen>
 #include <QScrollBar>
+#include <QScopeGuard>
 #include <QScopedValueRollback>
 #include <QSet>
 #include <QStandardItemModel>
@@ -68,8 +68,6 @@ namespace outlined_icons = adqt::icons::antd::outlined;
 namespace filled_icons = adqt::icons::antd::filled;
 constexpr char kSuffixSpinnerFrameKey[] = "AdSelect.SuffixSpinnerFrame";
 constexpr char kShowLayoutRefreshKey[] = "AdSelect.ShowLayoutRefresh";
-constexpr char kTagTextMetadataKey[] = "__tagText";
-constexpr char kSelectedTextMetadataKey[] = "__selectedText";
 constexpr char kValueVariantMetadataKey[] = "__valueVariant";
 
 QWidget* selectPopupContainer(const QWidget* owner) {
@@ -127,8 +125,6 @@ QPixmap renderIconPixmap(const adqt::icons::IconRef& icon, int iconSize, qreal d
   return pixmap;
 }
 
-QString syntheticRoleFieldName(int role) { return QStringLiteral("__role_%1").arg(role); }
-
 QPixmap appendFeedbackIconPixmap(const QPixmap& leadingPixmap,
                                  const adqt::icons::IconRef& feedbackIcon, int iconSize, int gap,
                                  qreal dpr, int feedbackRotationDegrees = 0) {
@@ -171,19 +167,6 @@ QString escapedForRegex(const QString& text) { return QRegularExpression::escape
 
 bool iconRefsEqual(const adqt::icons::IconRef& lhs, const adqt::icons::IconRef& rhs) {
   return lhs == rhs;
-}
-
-bool selectionItemsEqual(const QVector<AdSelect::SelectionItem>& lhs,
-                         const QVector<AdSelect::SelectionItem>& rhs) {
-  if (lhs.size() != rhs.size()) {
-    return false;
-  }
-  for (int i = 0; i < lhs.size(); ++i) {
-    if (lhs.at(i).value != rhs.at(i).value || lhs.at(i).label != rhs.at(i).label) {
-      return false;
-    }
-  }
-  return true;
 }
 
 QString defaultSelectAccessibleName(const AdSelect* select) {
@@ -294,8 +277,9 @@ class AdSelectAccessible final : public QAccessibleWidget {
     st.hasPopup = true;
     st.expanded = select->popupVisible();
     st.collapsed = !select->popupVisible();
-    st.readOnly = !select->editable();
-    st.editable = select->editable();
+    st.editable =
+        select->searchEnabled() && select->lineEdit() && !select->lineEdit()->isReadOnly();
+    st.readOnly = !st.editable;
     st.selectable = true;
     if (select->mode() != AdSelect::Mode::Single) {
       st.multiSelectable = true;
@@ -322,14 +306,6 @@ void ensureSelectAccessibleFactoryInstalled() {
     return true;
   }();
   Q_UNUSED(installed)
-}
-
-QVariantList normalizedSelectValues(const QVariantList& values, AdSelect::Mode mode, int maxCount) {
-  detail::SelectSelectionController controller;
-  controller.setMode(mode);
-  controller.setMaxCount(maxCount);
-  controller.setCurrentValues(values);
-  return controller.currentValues();
 }
 
 void disposeOwnedSelectionModel(QPointer<QItemSelectionModel>& selectionModel) {
@@ -801,9 +777,10 @@ class FlatIconToolButton final : public QToolButton {
                          (height() - targetIconSize.height()) / 2, targetIconSize.width(),
                          targetIconSize.height());
 
+    // Select already colors the pixmap for its state. Qt's disabled mode would tint it again.
     const QIcon::Mode iconMode =
         !isEnabled()
-            ? QIcon::Disabled
+            ? QIcon::Normal
             : (isDown() ? QIcon::Selected : (underMouse() ? QIcon::Active : QIcon::Normal));
     const QIcon::State iconState = isChecked() ? QIcon::On : QIcon::Off;
     if (!icon().isNull() && iconRect.isValid()) {
@@ -1003,25 +980,28 @@ class AdSelect::OptionListModel final : public QAbstractListModel {
     if (role == Qt::UserRole) {
       return option.value;
     }
-    if (role == owner_->valueRole_) {
+    if (role == DefaultValueRole) {
       const QVariant rawValue =
           option.metadata.value(QString::fromLatin1(kValueVariantMetadataKey));
       return rawValue.isValid() ? rawValue : QVariant(option.value);
     }
-    if (role == owner_->labelRole_) {
+    if (role == DefaultLabelRole) {
       return option.label;
     }
-    if (role == owner_->tagTextRole_) {
-      return option.metadata.value(QString::fromLatin1(kTagTextMetadataKey), option.label);
+    if (role == DefaultTagTextRole) {
+      return option.metadata.value(QString::fromLatin1(detail::kSelectTagTextMetadataKey),
+                                   option.label);
     }
-    if (role == owner_->selectedTextRole_) {
-      return option.metadata.value(QString::fromLatin1(kSelectedTextMetadataKey), option.label);
+    if (role == DefaultSelectedTextRole) {
+      return option.metadata.value(QString::fromLatin1(detail::kSelectSelectedTextMetadataKey),
+                                   option.label);
     }
-    if (role == owner_->groupRole_) {
+    if (role == DefaultGroupRole) {
       return option.group;
     }
     if (role >= Qt::UserRole + 1) {
-      const QVariant metadataRoleValue = option.metadata.value(syntheticRoleFieldName(role));
+      const QVariant metadataRoleValue =
+          option.metadata.value(detail::syntheticRoleFieldName(role));
       if (metadataRoleValue.isValid()) {
         return metadataRoleValue;
       }
@@ -1123,7 +1103,8 @@ class AdSelect::PopupFrame final : public QFrame, public detail::TopLevelToolRes
 
 class AdSelect::OptionListDelegate final : public QStyledItemDelegate {
  public:
-  explicit OptionListDelegate(AdSelect* owner) : QStyledItemDelegate(owner), owner_(owner) {}
+  OptionListDelegate(AdSelect* owner, QObject* parent)
+      : QStyledItemDelegate(parent), owner_(owner) {}
 
   QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override {
     const QVariant candidate = index.data(Qt::SizeHintRole);
@@ -1344,10 +1325,6 @@ AdSelect::AdSelect(QWidget* parent) : QWidget(parent) {
   setMouseTracking(true);
   setFocusPolicy(Qt::StrongFocus);
 
-  qRegisterMetaType<AdSelect::SelectionItem>("adqt::widgets::AdSelect::SelectionItem");
-  qRegisterMetaType<QVector<AdSelect::SelectionItem>>(
-      "QVector<adqt::widgets::AdSelect::SelectionItem>");
-
   visualStyle_ = new detail::SelectVisualStyle();
   compositeModel_ = std::make_unique<detail::SelectCompositeModel>(this);
   compositeModel_->setPrimaryColumn(modelColumn_);
@@ -1356,7 +1333,7 @@ AdSelect::AdSelect(QWidget* parent) : QWidget(parent) {
   searchFilterFields_ = {QStringLiteral("label"), QStringLiteral("value")};
   searchRoles_ = {DefaultLabelRole, DefaultValueRole};
   tokenSeparators_ = {QStringLiteral(",")};
-  updateRoleConfig();
+  updateFilterModel();
 
   rootLayout_ = new QHBoxLayout(this);
   rootLayout_->setContentsMargins(10, 4, 10, 4);
@@ -1394,6 +1371,7 @@ AdSelect::AdSelect(QWidget* parent) : QWidget(parent) {
   placeholderLabel_->setVisible(false);
 
   lineEdit_ = new QLineEdit(contentHost_);
+  lineEdit_->setReadOnly(!searchEnabled_);
   lineEdit_->setObjectName(QStringLiteral("adselect-input"));
   lineEdit_->setAttribute(Qt::WA_Hover, true);
   lineEdit_->setMouseTracking(true);
@@ -1440,7 +1418,7 @@ AdSelect::AdSelect(QWidget* parent) : QWidget(parent) {
       effectiveText = lineEdit_ ? lineEdit_->text() : searchText_;
     }
 
-    if (!isSearchEnabledForCurrentMode()) {
+    if (!searchEnabled_) {
       return;
     }
     if (searchText_ == effectiveText) {
@@ -1524,39 +1502,37 @@ AdSelect::~AdSelect() {
   visualStyle_ = nullptr;
 }
 
-AdSelect::SelectionSnapshot AdSelect::captureSelectionSnapshot() const {
-  SelectionSnapshot snapshot;
-  snapshot.currentValue = currentValue();
-  snapshot.currentValues = currentValues();
-  snapshot.items = currentItems();
-  snapshot.currentModelIndex = currentModelIndexCache_;
-  return snapshot;
-}
-
-void AdSelect::emitSelectionSignalsFromSnapshot(const SelectionSnapshot& previous) {
-  const QVariant nextCurrentValue = currentValue();
-  const QVariantList nextCurrentValues = currentValues();
-  const QVector<SelectionItem> nextItems = currentItems();
-  const QModelIndex nextCurrentModelIndex = currentModelIndex();
-
-  if (previous.currentValue != nextCurrentValue) {
-    emit currentValueChanged(nextCurrentValue);
+void AdSelect::emitValueChanges(const QVariantList& previous) {
+  const QVariantList next = currentValues();
+  if (previous == next) {
+    return;
   }
-  if (previous.currentValues != nextCurrentValues) {
-    emit currentValuesChanged(nextCurrentValues);
+  if (previous.value(0) != next.value(0)) {
+    const QPointer<AdSelect> lifetime(this);
+    emit currentValueChanged(next.value(0));
+    if (!lifetime) {
+      return;
+    }
   }
-  if (!selectionItemsEqual(previous.items, nextItems)) {
-    emit currentItemsChanged(nextItems);
-    emit selectionChanged(nextItems);
-  }
-  if (previous.currentModelIndex != nextCurrentModelIndex) {
-    emit currentModelIndexChanged(nextCurrentModelIndex);
-  }
-  currentModelIndexCache_ = nextCurrentModelIndex;
+  emit currentValuesChanged(next);
 }
 
 QVariantList AdSelect::normalizedSelectionValues(const QVariantList& values) const {
-  return normalizedSelectValues(values, mode_, maxCount_);
+  QVariantList result;
+  QSet<QString> seen;
+  for (const QVariant& value : values) {
+    const QVariant normalized = detail::normalizeSelectValue(value);
+    const QString key = detail::selectValueKey(normalized);
+    if (key.isEmpty() || seen.contains(key)) {
+      continue;
+    }
+    seen.insert(key);
+    result.append(normalized);
+    if (mode_ == Mode::Single || (maxCount_ > 0 && result.size() >= maxCount_)) {
+      break;
+    }
+  }
+  return result;
 }
 
 void AdSelect::applySelectedValues(const QVariantList& values, bool ensureTagOptions) {
@@ -1583,24 +1559,17 @@ QVariantList AdSelect::selectedModelValues() const {
 
   const QModelIndexList selectedRows = selectedModelIndexes();
 
-  detail::SelectRoleConfig roles;
-  roles.valueRole = valueRole_;
-  roles.labelRole = labelRole_;
-  roles.tagTextRole = tagTextRole_;
-  roles.selectedTextRole = selectedTextRole_;
-  roles.groupRole = groupRole_;
-
-  QStringList seen;
+  QSet<QString> seen;
   for (const QModelIndex& index : selectedRows) {
     if (!index.isValid()) {
       continue;
     }
-    const QVariant value = detail::materializeSelectOption(index, roles).value;
+    const QVariant value = detail::materializeSelectOption(index).value;
     const QString key = detail::selectValueKey(value);
     if (!value.isValid() || value.isNull() || key.isEmpty() || seen.contains(key)) {
       continue;
     }
-    seen.append(key);
+    seen.insert(key);
     values.append(value);
   }
 
@@ -1609,7 +1578,7 @@ QVariantList AdSelect::selectedModelValues() const {
 
 QVariantList AdSelect::normalizedCustomTagValues(const QVariantList& values) const {
   QVariantList out;
-  QStringList seen;
+  QSet<QString> seen;
   out.reserve(values.size());
   for (const QVariant& value : values) {
     const QVariant normalized = detail::normalizeSelectValue(value);
@@ -1620,7 +1589,7 @@ QVariantList AdSelect::normalizedCustomTagValues(const QVariantList& values) con
     if (sourceIndexForValue(normalized).isValid()) {
       continue;
     }
-    seen.append(key);
+    seen.insert(key);
     out.append(normalized);
   }
 
@@ -1641,18 +1610,18 @@ void AdSelect::setCustomTagValues(const QVariantList& values) {
 QVariantList AdSelect::effectiveSelectedValues() const {
   QVariantList values = selectedModelValues();
 
-  QStringList seen;
+  QSet<QString> seen;
   seen.reserve(values.size() + customTagValues_.size());
   for (const QVariant& value : values) {
     const QString key = detail::selectValueKey(value);
     if (!key.isEmpty()) {
-      seen.append(key);
+      seen.insert(key);
     }
   }
   for (const QVariant& value : customTagValues_) {
     const QString key = detail::selectValueKey(value);
     if (!key.isEmpty() && !seen.contains(key)) {
-      seen.append(key);
+      seen.insert(key);
       values.append(value);
     }
   }
@@ -1668,12 +1637,12 @@ QVariantList AdSelect::effectiveSelectedValues() const {
 }
 
 void AdSelect::syncSelectionKeysFromState() {
-  detail::SelectSelectionController controller;
-  controller.setMode(mode_);
-  controller.setMaxCount(maxCount_);
-  controller.setCurrentValues(effectiveSelectedValues());
-
-  currentValueKeys_ = controller.currentKeys();
+  const QVariantList values = effectiveSelectedValues();
+  currentValueKeys_.clear();
+  currentValueKeys_.reserve(values.size());
+  for (const QVariant& value : values) {
+    currentValueKeys_.append(detail::selectValueKey(value));
+  }
   currentValueKey_ = mode_ == Mode::Single && !currentValueKeys_.isEmpty()
                          ? currentValueKeys_.constFirst()
                          : QString();
@@ -1694,13 +1663,7 @@ QModelIndex AdSelect::sourceIndexForValue(const QVariant& value) const {
     if (!index.isValid()) {
       continue;
     }
-    detail::SelectRoleConfig roles;
-    roles.valueRole = valueRole_;
-    roles.labelRole = labelRole_;
-    roles.tagTextRole = tagTextRole_;
-    roles.selectedTextRole = selectedTextRole_;
-    roles.groupRole = groupRole_;
-    const QVariant candidate = detail::materializeSelectOption(index, roles).value;
+    const QVariant candidate = detail::materializeSelectOption(index).value;
     if (detail::selectValueKey(candidate) == expectedKey) {
       return index;
     }
@@ -1733,7 +1696,7 @@ QModelIndex AdSelect::compositeIndexForValue(const QVariant& value) const {
     if (!overlayIndex.isValid()) {
       continue;
     }
-    const QVariant candidate = overlayModel_->data(overlayIndex, valueRole_);
+    const QVariant candidate = overlayModel_->data(overlayIndex, DefaultValueRole);
     if (detail::selectValueKey(candidate) == expectedKey) {
       return compositeModel_->index(primaryRows + row, 0);
     }
@@ -1747,7 +1710,7 @@ void AdSelect::syncSelectionStateFromSelectionModel() {
     return;
   }
 
-  const SelectionSnapshot previous = captureSelectionSnapshot();
+  const QVariantList previous = currentValues();
   const QVariantList modelValues = selectedModelValues();
   const QVariantList normalizedModelValues = normalizedSelectionValues(modelValues);
   if (modelValues != normalizedModelValues) {
@@ -1759,7 +1722,7 @@ void AdSelect::syncSelectionStateFromSelectionModel() {
   refreshRows();
   updateDisplay();
   updateClearButton();
-  emitSelectionSignalsFromSnapshot(previous);
+  emitValueChanges(previous);
 }
 
 void AdSelect::syncSelectionModelFromState(const QVariantList& selectedValues) {
@@ -1771,13 +1734,7 @@ void AdSelect::syncSelectionModelFromState(const QVariantList& selectedValues) {
   }
 
   QModelIndexList indexes;
-  QStringList seen;
   for (const QVariant& value : selectedValues) {
-    const QString key = detail::selectValueKey(value);
-    if (key.isEmpty() || seen.contains(key)) {
-      continue;
-    }
-    seen.append(key);
     const QModelIndex index = sourceIndexForValue(value);
     if (index.isValid()) {
       indexes.append(index);
@@ -1796,22 +1753,14 @@ void AdSelect::syncSelectionModelFromState(const QVariantList& selectedValues) {
   }
 }
 
-void AdSelect::updateRoleConfig() {
+void AdSelect::updateFilterModel() {
   if (!filterProxyModel_) {
     return;
   }
 
-  detail::SelectRoleConfig roles;
-  roles.valueRole = valueRole_;
-  roles.labelRole = labelRole_;
-  roles.tagTextRole = tagTextRole_;
-  roles.selectedTextRole = selectedTextRole_;
-  roles.groupRole = groupRole_;
-  filterProxyModel_->setRoleConfig(roles);
   filterProxyModel_->setSearchEnabled(searchEnabled_);
   filterProxyModel_->setSearchText(searchText_);
   filterProxyModel_->setSearchPolicy(searchPolicy_);
-  filterProxyModel_->setSearchRoles(searchRoles_);
   filterProxyModel_->setSearchFilterFields(effectiveSearchFilterFields());
   filterProxyModel_->setFilterPredicate(filterPredicate_);
   filterProxyModel_->setSortComparator(sortComparator_);
@@ -1830,7 +1779,7 @@ QStringList AdSelect::effectiveSearchFilterFields() const {
     } else if (role == DefaultValueRole) {
       fields.append(QStringLiteral("value"));
     } else {
-      fields.append(syntheticRoleFieldName(role));
+      fields.append(detail::syntheticRoleFieldName(role));
     }
   }
   const QStringList normalized = uniqueStringList(fields);
@@ -1862,12 +1811,12 @@ void AdSelect::setMode(Mode value) {
   if (mode_ == value) {
     return;
   }
-  const SelectionSnapshot previous = captureSelectionSnapshot();
+  const QVariantList previous = currentValues();
   const bool previousSearchEnabled = searchEnabled_;
-  const QVariantList preservedValues = currentValues();
   mode_ = value;
   if (!searchEnabledExplicit_) {
     searchEnabled_ = (mode_ != Mode::Single);
+    lineEdit_->setReadOnly(!searchEnabled_);
   }
   if (!searchEnabled_ && !searchText_.isEmpty()) {
     searchText_.clear();
@@ -1878,8 +1827,8 @@ void AdSelect::setMode(Mode value) {
   }
 
   syncModelBackedOptions(false);
-  applySelectedValues(preservedValues);
-  updateRoleConfig();
+  applySelectedValues(previous);
+  updateFilterModel();
   updateSelectionCaches();
   updateInputMode();
   applyVisualStyle();
@@ -1892,7 +1841,7 @@ void AdSelect::setMode(Mode value) {
   if (previousSearchEnabled != searchEnabled_) {
     emit searchEnabledChanged(searchEnabled_);
   }
-  emitSelectionSignalsFromSnapshot(previous);
+  emitValueChanges(previous);
 }
 
 AdSelect::ControlSize AdSelect::controlSize() const { return controlSize_; }
@@ -1982,17 +1931,12 @@ void AdSelect::setDisabled(bool value) {
 bool AdSelect::searchEnabled() const { return searchEnabled_; }
 
 void AdSelect::setSearchEnabled(bool value) {
-  if (searchEnabled_ == value && searchEnabledExplicit_) {
-    return;
-  }
   searchEnabledExplicit_ = true;
   if (searchEnabled_ == value) {
-    updateRoleConfig();
-    updateInputMode();
-    updateDisplay();
     return;
   }
   searchEnabled_ = value;
+  lineEdit_->setReadOnly(!searchEnabled_);
   if (!searchEnabled_ && !searchText_.isEmpty()) {
     searchText_.clear();
     emit searchTextChanged(searchText_);
@@ -2023,7 +1967,7 @@ void AdSelect::setSearchText(const QString& value) {
   if (filterProxyModel_) {
     filterProxyModel_->setSearchText(searchText_);
   }
-  if (isSearchEnabledForCurrentMode()) {
+  if (searchEnabled_) {
     if (lineEdit_ && (open_ || mode_ != Mode::Single)) {
       suppressLineEditChange_ = true;
       lineEdit_->setText(searchText_);
@@ -2055,16 +1999,15 @@ void AdSelect::setMaxCount(int value) {
   if (maxCount_ == value) {
     return;
   }
-  const SelectionSnapshot previous = captureSelectionSnapshot();
-  const QVariantList preservedValues = currentValues();
+  const QVariantList previous = currentValues();
   maxCount_ = value;
-  applySelectedValues(preservedValues, false);
+  applySelectedValues(previous, false);
   updateSelectionCaches();
   refreshRows();
   updateDisplay();
   updateClearButton();
   emit maxCountChanged(maxCount_);
-  emitSelectionSignalsFromSnapshot(previous);
+  emitValueChanges(previous);
 }
 
 int AdSelect::maxTagCount() const { return maxTagCount_; }
@@ -2178,7 +2121,7 @@ void AdSelect::setModelColumn(int value) {
     return;
   }
 
-  const SelectionSnapshot previous = captureSelectionSnapshot();
+  const QVariantList previous = currentValues();
   modelColumn_ = normalized;
   if (compositeModel_) {
     compositeModel_->setPrimaryColumn(modelColumn_);
@@ -2186,7 +2129,7 @@ void AdSelect::setModelColumn(int value) {
   syncModelBackedOptions(false);
   updateAccessibility();
   emit modelColumnChanged(modelColumn_);
-  emitSelectionSignalsFromSnapshot(previous);
+  emitValueChanges(previous);
 }
 
 QString AdSelect::placeholder() const { return placeholder_; }
@@ -2272,7 +2215,7 @@ void AdSelect::setFeedbackIconRef(const adqt::icons::IconRef& token) {
   emit feedbackIconRefChanged(feedbackIconRef_);
 }
 
-QVariant AdSelect::currentValue() const { return currentValueCache_; }
+QVariant AdSelect::currentValue() const { return currentValuesCache_.value(0); }
 
 void AdSelect::setCurrentValue(const QVariant& value) {
   setCurrentValues(value.isValid() && !value.isNull() ? QVariantList{value} : QVariantList{});
@@ -2281,9 +2224,9 @@ void AdSelect::setCurrentValue(const QVariant& value) {
 QVariantList AdSelect::currentValues() const { return currentValuesCache_; }
 
 void AdSelect::setCurrentValues(const QVariantList& values) {
-  const SelectionSnapshot previous = captureSelectionSnapshot();
+  const QVariantList previous = currentValues();
   const QVariantList normalizedValues = normalizedSelectionValues(values);
-  if (currentValues() == normalizedValues) {
+  if (previous == normalizedValues) {
     updateSelectionCaches();
     updateDisplay();
     return;
@@ -2293,7 +2236,7 @@ void AdSelect::setCurrentValues(const QVariantList& values) {
   refreshRows();
   updateDisplay();
   updateClearButton();
-  emitSelectionSignalsFromSnapshot(previous);
+  emitValueChanges(previous);
 }
 
 QVector<AdSelect::SelectionItem> AdSelect::currentItems() const {
@@ -2385,7 +2328,7 @@ void AdSelect::setCurrentIndex(int index) {
     return;
   }
 
-  const QVariant value = modelIndex.data(valueRole_);
+  const QVariant value = modelIndex.data(DefaultValueRole);
   if (mode_ == Mode::Single) {
     setCurrentValue(value);
   } else {
@@ -2400,7 +2343,7 @@ void AdSelect::setCurrentIndex(int index) {
 QString AdSelect::currentText() const {
   const QModelIndex index = currentModelIndex();
   if (index.isValid()) {
-    QString label = index.data(labelRole_).toString().trimmed();
+    QString label = index.data(DefaultLabelRole).toString().trimmed();
     if (!label.isEmpty()) {
       return label;
     }
@@ -2439,21 +2382,68 @@ void AdSelect::setCurrentData(const QVariant& value, int role) {
   }
 }
 
-bool AdSelect::editable() const { return searchEnabled_; }
-
-void AdSelect::setEditable(bool value) { setSearchEnabled(value); }
-
 QLineEdit* AdSelect::lineEdit() const { return lineEdit_; }
 
 QListView* AdSelect::view() const {
   auto* self = const_cast<AdSelect*>(this);
+  const QPointer<AdSelect> lifetime(self);
   self->ensurePopup();
-  return listView_;
+  return lifetime ? listView_ : nullptr;
 }
 
 void AdSelect::showPopup() { openPopup(); }
 
 void AdSelect::hidePopup() { closePopup(); }
+
+void AdSelect::releasePopupResources() {
+  if (releasingPopup_) {
+    return;
+  }
+  releasingPopup_ = true;
+  ++popupReleaseGeneration_;
+  const QPointer<AdSelect> lifetime(this);
+  closePopup();
+  if (!lifetime) {
+    return;
+  }
+  const QPointer<QWidget> retiredPopup(popup_);
+  if (retiredPopup) {
+    disconnect(retiredPopup, nullptr, this, nullptr);
+    retiredPopup->removeEventFilter(this);
+    if (listView_) {
+      disconnect(listView_, nullptr, this, nullptr);
+      listView_->removeEventFilter(this);
+      listView_->viewport()->removeEventFilter(this);
+    }
+    popup_.clear();
+    popupLayout_ = nullptr;
+    popupScrollArea_ = nullptr;
+    listView_ = nullptr;
+    popupExtraContent_ = nullptr;
+    const auto keepConfiguredWidget = [this, lifetime, retiredPopup](QPointer<QWidget> widget) {
+      if (lifetime && retiredPopup && widget && retiredPopup->isAncestorOf(widget)) {
+        widget->hide();
+        if (lifetime && widget) {
+          widget->setParent(this);
+        }
+      }
+    };
+    keepConfiguredWidget(popupFooterWidget_);
+    if (lifetime) {
+      keepConfiguredWidget(notFoundContentWidget_);
+    }
+    if (retiredPopup) {
+      retiredPopup->hide();
+    }
+    if (retiredPopup) {
+      detail::releaseTopLevelToolResourcesOnHide(retiredPopup);
+      retiredPopup->deleteLater();
+    }
+  }
+  if (lifetime) {
+    releasingPopup_ = false;
+  }
+}
 
 QVector<AdSelect::Option> AdSelect::options() const { return options_; }
 
@@ -2462,9 +2452,9 @@ void AdSelect::setOptions(const QVector<Option>& options) {
   for (const Option& option : options) {
     auto* item = new QStandardItem(option.label);
     item->setData(option.label, Qt::DisplayRole);
-    item->setData(option.value, valueRole_);
-    item->setData(option.label, labelRole_);
-    item->setData(option.group, groupRole_);
+    item->setData(option.value, DefaultValueRole);
+    item->setData(option.label, DefaultLabelRole);
+    item->setData(option.group, DefaultGroupRole);
     item->setData(option.metadata, DefaultMetadataRole);
 
     Qt::ItemFlags flags = item->flags();
@@ -2488,7 +2478,7 @@ void AdSelect::clearOptions() {
   if (!sourceModel_ && options_.isEmpty()) {
     return;
   }
-  const SelectionSnapshot previous = captureSelectionSnapshot();
+  const QVariantList previous = currentValues();
   clearOverlayModel();
   setModel(nullptr);
   options_.clear();
@@ -2497,7 +2487,7 @@ void AdSelect::clearOptions() {
   updateDisplay();
   updateClearButton();
   emit optionsChanged();
-  emitSelectionSignalsFromSnapshot(previous);
+  emitValueChanges(previous);
 }
 
 QAbstractItemModel* AdSelect::model() const { return sourceModel_.data(); }
@@ -2510,7 +2500,7 @@ void AdSelect::setModelInternal(QAbstractItemModel* model, bool ownsModel) {
   if (sourceModel_ == model) {
     return;
   }
-  const SelectionSnapshot previous = captureSelectionSnapshot();
+  const QVariantList previous = currentValues();
 
   if (sourceModel_) {
     disconnect(sourceModel_, nullptr, this, nullptr);
@@ -2530,7 +2520,7 @@ void AdSelect::setModelInternal(QAbstractItemModel* model, bool ownsModel) {
 
   if (sourceModel_) {
     connect(sourceModel_, &QObject::destroyed, this, [this]() {
-      const SelectionSnapshot previousSnapshot = captureSelectionSnapshot();
+      const QVariantList previousSnapshot = currentValues();
       sourceModel_.clear();
       if (compositeModel_) {
         compositeModel_->setPrimaryModel(nullptr);
@@ -2546,7 +2536,7 @@ void AdSelect::setModelInternal(QAbstractItemModel* model, bool ownsModel) {
       refreshRows();
       updateDisplay();
       updateClearButton();
-      emitSelectionSignalsFromSnapshot(previousSnapshot);
+      emitValueChanges(previousSnapshot);
       emit modelChanged(nullptr);
     });
     connect(sourceModel_, &QAbstractItemModel::modelReset, this,
@@ -2586,7 +2576,7 @@ void AdSelect::setModelInternal(QAbstractItemModel* model, bool ownsModel) {
     syncSelectionStateFromSelectionModel();
   }
 
-  updateRoleConfig();
+  updateFilterModel();
   syncModelBackedOptions();
   updateSelectionCaches();
   refreshRows();
@@ -2594,7 +2584,7 @@ void AdSelect::setModelInternal(QAbstractItemModel* model, bool ownsModel) {
   updateClearButton();
   updateAccessibility();
   emit modelChanged(sourceModel_.data());
-  emitSelectionSignalsFromSnapshot(previous);
+  emitValueChanges(previous);
 }
 
 QItemSelectionModel* AdSelect::selectionModel() const { return selectionModel_.data(); }
@@ -2604,8 +2594,7 @@ void AdSelect::setSelectionModel(QItemSelectionModel* model) {
     return;
   }
 
-  const SelectionSnapshot previous = captureSelectionSnapshot();
-  const QVariantList preservedValues = currentValues();
+  const QVariantList previous = currentValues();
 
   if (model && sourceModel_ && model->model() != sourceModel_) {
     return;
@@ -2633,14 +2622,14 @@ void AdSelect::setSelectionModel(QItemSelectionModel* model) {
       syncSelectionStateFromSelectionModel();
       selectionSignalsHandled = true;
     } else {
-      applySelectedValues(preservedValues, false);
+      applySelectedValues(previous, false);
       updateSelectionCaches();
       refreshRows();
       updateDisplay();
       updateClearButton();
     }
   } else {
-    setCustomTagValues(preservedValues);
+    setCustomTagValues(previous);
     syncSelectionKeysFromState();
     updateSelectionCaches();
     refreshRows();
@@ -2651,120 +2640,15 @@ void AdSelect::setSelectionModel(QItemSelectionModel* model) {
   updateAccessibility();
   emit selectionModelChanged(selectionModel_.data());
   if (!selectionSignalsHandled) {
-    emitSelectionSignalsFromSnapshot(previous);
+    emitValueChanges(previous);
   }
-}
-
-QList<AdSelect::Item> AdSelect::items() const { return options_.toList(); }
-
-void AdSelect::setItems(const QList<Item>& items) {
-  QVector<Option> options;
-  options.reserve(items.size());
-  for (const Item& item : items) {
-    options.append(item);
-  }
-  setOptions(options);
-}
-
-int AdSelect::valueRole() const { return valueRole_; }
-
-void AdSelect::setValueRole(int role) {
-  if (valueRole_ == role) {
-    return;
-  }
-  valueRole_ = role;
-  updateRoleConfig();
-  syncModelBackedOptions(false);
-}
-
-int AdSelect::labelRole() const { return labelRole_; }
-
-void AdSelect::setLabelRole(int role) {
-  if (labelRole_ == role) {
-    return;
-  }
-  labelRole_ = role;
-  updateRoleConfig();
-  syncModelBackedOptions(false);
-}
-
-int AdSelect::tagTextRole() const { return tagTextRole_; }
-
-void AdSelect::setTagTextRole(int role) {
-  if (tagTextRole_ == role) {
-    return;
-  }
-  tagTextRole_ = role;
-  updateRoleConfig();
-  syncModelBackedOptions(false);
-}
-
-int AdSelect::selectedTextRole() const { return selectedTextRole_; }
-
-void AdSelect::setSelectedTextRole(int role) {
-  if (selectedTextRole_ == role) {
-    return;
-  }
-  selectedTextRole_ = role;
-  updateRoleConfig();
-  syncModelBackedOptions(false);
-}
-
-int AdSelect::groupRole() const { return groupRole_; }
-
-void AdSelect::setGroupRole(int role) {
-  if (groupRole_ == role) {
-    return;
-  }
-  groupRole_ = role;
-  updateRoleConfig();
-  syncModelBackedOptions(false);
-}
-
-AdSelect::RoleConfig AdSelect::roleConfig() const {
-  RoleConfig config;
-  config.valueRole = valueRole_;
-  config.labelRole = labelRole_;
-  config.tagTextRole = tagTextRole_;
-  config.selectedTextRole = selectedTextRole_;
-  config.groupRole = groupRole_;
-  config.searchRoles = searchRoles_;
-  return config;
-}
-
-void AdSelect::setRoleConfig(const RoleConfig& config) {
-  const int nextValueRole = config.valueRole;
-  const int nextLabelRole = config.labelRole;
-  const int nextTagTextRole = config.tagTextRole;
-  const int nextSelectedTextRole = config.selectedTextRole;
-  const int nextGroupRole = config.groupRole;
-  const QList<int> nextSearchRoles =
-      config.searchRoles.isEmpty() ? QList<int>{nextLabelRole, nextValueRole} : config.searchRoles;
-
-  if (valueRole_ == nextValueRole && labelRole_ == nextLabelRole &&
-      tagTextRole_ == nextTagTextRole && selectedTextRole_ == nextSelectedTextRole &&
-      groupRole_ == nextGroupRole && searchRoles_ == nextSearchRoles) {
-    return;
-  }
-
-  valueRole_ = nextValueRole;
-  labelRole_ = nextLabelRole;
-  tagTextRole_ = nextTagTextRole;
-  selectedTextRole_ = nextSelectedTextRole;
-  groupRole_ = nextGroupRole;
-  searchRoles_ = nextSearchRoles;
-  if (!searchFilterFieldsExplicit_) {
-    searchFilterFields_ = effectiveSearchFilterFields();
-  }
-
-  updateRoleConfig();
-  syncModelBackedOptions(false);
 }
 
 QList<int> AdSelect::searchRoles() const { return searchRoles_; }
 
 void AdSelect::setSearchRoles(const QList<int>& roles) {
-  const QList<int> normalized = roles.isEmpty() ? QList<int>{labelRole_, valueRole_} : roles;
+  const QList<int> normalized =
+      roles.isEmpty() ? QList<int>{DefaultLabelRole, DefaultValueRole} : roles;
   if (searchRoles_ == normalized) {
     return;
   }
@@ -2772,7 +2656,7 @@ void AdSelect::setSearchRoles(const QList<int>& roles) {
   if (!searchFilterFieldsExplicit_) {
     searchFilterFields_ = effectiveSearchFilterFields();
   }
-  updateRoleConfig();
+  updateFilterModel();
   syncModelBackedOptions();
   refreshRows();
 }
@@ -2786,7 +2670,7 @@ void AdSelect::setItemDelegate(QAbstractItemDelegate* delegate) {
   itemDelegateOverride_ = delegate;
   if (listView_) {
     listView_->setItemDelegate(itemDelegateOverride_ ? itemDelegateOverride_.data()
-                                                     : new OptionListDelegate(this));
+                                                     : new OptionListDelegate(this, listView_));
   }
 }
 
@@ -2842,8 +2726,9 @@ void AdSelect::setPopupFooterWidget(QWidget* widget) {
   }
 
   if (popup_) {
+    const QPointer<AdSelect> lifetime(this);
     syncPopupExtraContentWidget();
-    if (open_) {
+    if (lifetime && open_) {
       syncPopupGeometry();
     }
   }
@@ -2857,7 +2742,7 @@ void AdSelect::setSearchFilterFields(const QStringList& fields) {
   }
   searchFilterFields_ = normalized;
   searchFilterFieldsExplicit_ = explicitOverride;
-  updateRoleConfig();
+  updateFilterModel();
   refreshRows();
 }
 
@@ -2914,8 +2799,9 @@ AdSelect::LabelFormatter AdSelect::labelFormatter() const { return labelFormatte
 void AdSelect::setPopupExtraContentFactory(PopupExtraContentFactory factory) {
   popupExtraContentFactory_ = std::move(factory);
   if (popup_) {
+    const QPointer<AdSelect> lifetime(this);
     rebuildPopupExtraContent();
-    if (popupIsVisible()) {
+    if (lifetime && popupIsVisible()) {
       syncPopupGeometry();
     }
   }
@@ -2942,9 +2828,12 @@ void AdSelect::resetComponentTokens() {
 AdSelect::SemanticStyles AdSelect::semanticStyles() const { return semanticStyles_; }
 
 void AdSelect::setSemanticStyles(const SemanticStyles& styles) {
+  const QPointer<AdSelect> lifetime(this);
   semanticStyles_ = styles;
   applyVisualStyle();
-  emit semanticStylesChanged();
+  if (lifetime) {
+    emit semanticStylesChanged();
+  }
 }
 
 void AdSelect::setSemanticStyleResolver(SemanticStyleResolver resolver) {
@@ -3200,7 +3089,7 @@ bool AdSelect::eventFilter(QObject* watched, QEvent* event) {
       } else if (keyEvent->key() == Qt::Key_Backspace &&
                  (mode_ == Mode::Multiple || mode_ == Mode::Tags)) {
         if (lineEdit_->text().isEmpty() && !currentValueKeys_.isEmpty()) {
-          const SelectionSnapshot previous = captureSelectionSnapshot();
+          const QVariantList previous = currentValues();
           QVariantList nextValues = currentValues();
           if (nextValues.isEmpty()) {
             return true;
@@ -3209,7 +3098,7 @@ bool AdSelect::eventFilter(QObject* watched, QEvent* event) {
           applySelectedValues(nextValues, false);
           emit deselected(removedRaw, fallbackSelectedLabel(removedRaw));
           updateSelectionCaches();
-          emitSelectionSignalsFromSnapshot(previous);
+          emitValueChanges(previous);
           refreshRows();
           updateDisplay();
           updateClearButton();
@@ -3512,13 +3401,12 @@ void AdSelect::changeEvent(QEvent* event) {
 }
 
 void AdSelect::syncModelBackedOptions(bool preserveCurrentValues) {
-  const SelectionSnapshot previous = captureSelectionSnapshot();
-  const QVariantList preservedValues = currentValues();
+  const QVariantList previous = currentValues();
   const QVariantList preservedCustomValues = customTagValues_;
   if (!searchFilterFieldsExplicit_) {
     searchFilterFields_ = effectiveSearchFilterFields();
   }
-  updateRoleConfig();
+  updateFilterModel();
 
   QVector<Option> nextOptions;
   QAbstractItemModel* effectiveModel = compositeModel_
@@ -3527,24 +3415,17 @@ void AdSelect::syncModelBackedOptions(bool preserveCurrentValues) {
   const int rowCount = effectiveModel ? effectiveModel->rowCount() : 0;
   nextOptions.reserve(rowCount);
 
-  detail::SelectRoleConfig roles;
-  roles.valueRole = valueRole_;
-  roles.labelRole = labelRole_;
-  roles.tagTextRole = tagTextRole_;
-  roles.selectedTextRole = selectedTextRole_;
-  roles.groupRole = groupRole_;
-
   for (int row = 0; row < rowCount; ++row) {
     const QModelIndex index = effectiveModel->index(row, 0);
     if (!index.isValid()) {
       continue;
     }
-    nextOptions.append(detail::materializeSelectOption(index, roles));
+    nextOptions.append(detail::materializeSelectOption(index));
   }
 
   options_ = nextOptions;
   if (preserveCurrentValues) {
-    applySelectedValues(preservedValues, false);
+    applySelectedValues(previous, false);
   } else {
     customTagValues_ = preservedCustomValues;
     setCustomTagValues(customTagValues_);
@@ -3555,7 +3436,7 @@ void AdSelect::syncModelBackedOptions(bool preserveCurrentValues) {
   updateDisplay();
   updateClearButton();
   emit optionsChanged();
-  emitSelectionSignalsFromSnapshot(previous);
+  emitValueChanges(previous);
 }
 
 AdSelect::Option AdSelect::optionFromRow(int row) const {
@@ -3624,12 +3505,14 @@ void AdSelect::updateSelectionCaches() {
       }
 
       const QString candidateTag =
-          option->metadata.value(QString::fromLatin1(kTagTextMetadataKey)).toString().trimmed();
+          option->metadata.value(QString::fromLatin1(detail::kSelectTagTextMetadataKey))
+              .toString()
+              .trimmed();
       tagText = candidateTag.isEmpty() ? (tagTextFormatter_ ? tagTextFormatter_(*option) : label)
                                        : candidateTag;
 
       const QString candidateDisplay =
-          option->metadata.value(QString::fromLatin1(kSelectedTextMetadataKey))
+          option->metadata.value(QString::fromLatin1(detail::kSelectSelectedTextMetadataKey))
               .toString()
               .trimmed();
       displayText = candidateDisplay.isEmpty()
@@ -3642,9 +3525,6 @@ void AdSelect::updateSelectionCaches() {
     selectedDisplayTextCache_.insert(current, displayText.isEmpty() ? label : displayText);
     currentValuesCache_.append(rawValue);
   }
-
-  currentValueCache_ =
-      currentValuesCache_.isEmpty() ? QVariant() : currentValuesCache_.constFirst();
 }
 
 void AdSelect::syncPopupExtraContentWidget() {
@@ -3652,33 +3532,43 @@ void AdSelect::syncPopupExtraContentWidget() {
     return;
   }
 
-  QWidget* nextContent = popupFooterWidget_;
-  if (!nextContent && popupExtraContentFactory_) {
-    nextContent = popupExtraContentFactory_(popup_);
-  }
-
-  if (popupExtraContent_ == nextContent) {
-    if (popupExtraContent_) {
-      if (popupExtraContent_->parentWidget() != popup_) {
-        popupExtraContent_->setParent(popup_);
-      }
-      if (popupLayout_->indexOf(popupExtraContent_) < 0) {
-        popupLayout_->addWidget(popupExtraContent_);
-      }
-      popupExtraContent_->show();
+  const QPointer<AdSelect> lifetime(this);
+  const QPointer<QWidget> surface(popup_);
+  const auto surfaceIsCurrent = [&]() { return lifetime && surface && popup_ == surface; };
+  const auto retireUnusedContent = [&](QWidget* content) {
+    if (content && (!lifetime || (content != popupExtraContent_ && content != popupFooterWidget_ &&
+                                  content != notFoundContentWidget_))) {
+      content->deleteLater();
     }
+  };
+
+  QPointer<QWidget> nextContent = popupFooterWidget_;
+  const bool fromFactory = !nextContent && popupExtraContentFactory_;
+  if (fromFactory) {
+    const PopupExtraContentFactory factory = popupExtraContentFactory_;
+    nextContent = factory(surface);
+  }
+  const auto retireUnusedFactoryContent = qScopeGuard([&]() {
+    if (fromFactory) {
+      retireUnusedContent(nextContent);
+    }
+  });
+  if (!surfaceIsCurrent()) {
     return;
   }
 
-  QWidget* previous = popupExtraContent_;
-  popupExtraContent_ = nullptr;
-
-  if (previous) {
-    previous->hide();
-    popupLayout_->removeWidget(previous);
-    previous->setParent(nullptr);
-    if (previous != popupFooterWidget_) {
-      previous->deleteLater();
+  if (popupExtraContent_ != nextContent) {
+    if (const auto previous = std::exchange(popupExtraContent_, {})) {
+      // Hiding or reparenting content can synchronously retire the popup.
+      previous->hide();
+      if (surfaceIsCurrent() && !popupExtraContent_ && previous) {
+        popupLayout_->removeWidget(previous);
+        previous->setParent(nullptr);
+      }
+      retireUnusedContent(previous);
+      if (!surfaceIsCurrent() || popupExtraContent_) {
+        return;
+      }
     }
   }
 
@@ -3687,12 +3577,19 @@ void AdSelect::syncPopupExtraContentWidget() {
   }
 
   popupExtraContent_ = nextContent;
-  popupExtraContent_->setParent(popup_);
-  popupLayout_->addWidget(popupExtraContent_);
-  popupExtraContent_->show();
+  if (nextContent->parentWidget() != surface) {
+    nextContent->setParent(surface);
+  }
+  if (!surfaceIsCurrent() || !nextContent || popupExtraContent_ != nextContent) {
+    return;
+  }
+  if (popupLayout_->indexOf(nextContent) < 0) {
+    popupLayout_->addWidget(nextContent);
+  }
+  if (surfaceIsCurrent() && nextContent && popupExtraContent_ == nextContent) {
+    nextContent->show();
+  }
 }
-
-bool AdSelect::isSearchEnabledForCurrentMode() const { return searchEnabled_; }
 
 bool AdSelect::isValueSelected(const QVariant& value) const {
   const QString key = detail::selectValueKey(value);
@@ -3744,8 +3641,9 @@ QString AdSelect::formattedTagText(const Option& option) const {
   if (tagTextFormatter_) {
     return tagTextFormatter_(option);
   }
-  QString tagText =
-      option.metadata.value(QString::fromLatin1(kTagTextMetadataKey)).toString().trimmed();
+  QString tagText = option.metadata.value(QString::fromLatin1(detail::kSelectTagTextMetadataKey))
+                        .toString()
+                        .trimmed();
   if (!tagText.isEmpty()) {
     return tagText;
   }
@@ -3757,7 +3655,9 @@ QString AdSelect::formattedSelectedLabel(const Option& option) const {
     return labelFormatter_(option);
   }
   QString selectedText =
-      option.metadata.value(QString::fromLatin1(kSelectedTextMetadataKey)).toString().trimmed();
+      option.metadata.value(QString::fromLatin1(detail::kSelectSelectedTextMetadataKey))
+          .toString()
+          .trimmed();
   if (!selectedText.isEmpty()) {
     return selectedText;
   }
@@ -4029,7 +3929,7 @@ void AdSelect::rebuildTagWidgets() {
         if (value.isEmpty() || disabled()) {
           return;
         }
-        const SelectionSnapshot previous = captureSelectionSnapshot();
+        const QVariantList previous = currentValues();
         const bool shouldRestoreInputFocus = open_ && lineEdit_ && !lineEdit_->isReadOnly();
         const int index = static_cast<int>(currentValueKeys_.indexOf(value));
         if (index < 0) {
@@ -4045,7 +3945,7 @@ void AdSelect::rebuildTagWidgets() {
         applySelectedValues(nextValues, false);
         emit deselected(removedRaw, fallbackSelectedLabel(removedRaw));
         updateSelectionCaches();
-        emitSelectionSignalsFromSnapshot(previous);
+        emitValueChanges(previous);
         refreshRows();
         updateDisplay();
         updateClearButton();
@@ -4101,7 +4001,7 @@ Qt::CursorShape AdSelect::selectorCursorShape() const {
   if (disabled()) {
     return Qt::ForbiddenCursor;
   }
-  return isSearchEnabledForCurrentMode() ? Qt::IBeamCursor : Qt::PointingHandCursor;
+  return searchEnabled_ ? Qt::IBeamCursor : Qt::PointingHandCursor;
 }
 
 Qt::CursorShape AdSelect::optionCursorShapeAtRow(int row) const {
@@ -4345,10 +4245,7 @@ void AdSelect::updateInputMode() {
     setWidgetCursorIfChanged(suffixButton_, suffixCursor);
   }
 
-  const bool searchable = isSearchEnabledForCurrentMode();
   if (lineEdit_) {
-    const bool readOnly = !searchable;
-    lineEdit_->setReadOnly(readOnly);
     setWidgetCursorIfChanged(lineEdit_, selectorCursor);
   }
 
@@ -4383,7 +4280,7 @@ void AdSelect::updateDisplay() {
     const QString label = currentValueKey_.isEmpty()
                               ? QString()
                               : fallbackSelectedLabel(rawValueForSelectionKey(currentValueKey_));
-    const QString targetText = (open_ && isSearchEnabledForCurrentMode()) ? searchText_ : label;
+    const QString targetText = (open_ && searchEnabled_) ? searchText_ : label;
     if (lineEdit_->text() != targetText) {
       lineEdit_->setText(targetText);
     }
@@ -4657,8 +4554,7 @@ void AdSelect::updateAccessibility() {
     contentHost_->setAccessibleDescription(placeholderText);
   }
   if (lineEdit_) {
-    lineEdit_->setAccessibleName(isSearchEnabledForCurrentMode() ? tr("Filter options")
-                                                                 : controlName);
+    lineEdit_->setAccessibleName(searchEnabled_ ? tr("Filter options") : controlName);
     lineEdit_->setAccessibleDescription(placeholderText);
   }
   if (clearButton_) {
@@ -4721,7 +4617,7 @@ void AdSelect::updateSuffixVisual() {
 
   adqt::icons::IconRef icon = suffixIconRef_;
   if (!adqt::icons::isValid(icon)) {
-    const bool showSearchIcon = open_ && isSearchEnabledForCurrentMode();
+    const bool showSearchIcon = open_ && searchEnabled_;
     icon = showSearchIcon ? outlined_icons::Search() : outlined_icons::Down();
   }
   if (adqt::icons::isValid(icon)) {
@@ -4753,7 +4649,13 @@ void AdSelect::applyVisualStyle() {
   if (!visualStyle_ || applyingVisualStyle_) {
     return;
   }
-  QScopedValueRollback<bool> styleGuard(applyingVisualStyle_, true);
+  applyingVisualStyle_ = true;
+  const QPointer<AdSelect> lifetime(this);
+  const auto resetApplyingVisualStyle = qScopeGuard([lifetime]() {
+    if (lifetime) {
+      lifetime->applyingVisualStyle_ = false;
+    }
+  });
 
   StyleContext context;
   context.mode = mode_;
@@ -4852,7 +4754,7 @@ void AdSelect::applyVisualStyle() {
 
   widgetStyleChanged |= setWidgetFixedHeightIfChanged(this, visualStyle_->metrics.height);
 
-  const bool openSingleDisplay = mode_ == Mode::Single && open_ && !isSearchEnabledForCurrentMode();
+  const bool openSingleDisplay = mode_ == Mode::Single && open_ && !searchEnabled_;
   bool lineEditStyleChanged = false;
 
   if (lineEdit_) {
@@ -4924,7 +4826,9 @@ void AdSelect::applyVisualStyle() {
   const bool clearPaletteChanged = applyToolButtonPalette(clearButton_, clearPaletteColor);
 
   bool popupStyleChanged = false;
-  if (popup_) {
+  if (const QPointer<QWidget> surface = popup_) {
+    // PaletteChange handlers can retire or replace the popup synchronously.
+    const auto surfaceIsCurrent = [&]() { return lifetime && surface && popup_ == surface; };
     if (popupLayout_) {
       const int popupPadding = visualStyle_->metrics.popupPadding;
       const QMargins visualPadding(popupPadding, popupPadding, popupPadding, popupPadding);
@@ -4933,22 +4837,27 @@ void AdSelect::applyVisualStyle() {
       popupStyleChanged |= setLayoutSpacingIfChanged(popupLayout_, 0);
     }
 
-    static_cast<PopupFrame*>(popup_.data())
-        ->setVisualStyle(visualStyle_->popupBg, visualStyle_->popupBorderColor,
-                         visualStyle_->metrics.popupBorderRadius);
+    if (surfaceIsCurrent()) {
+      static_cast<PopupFrame*>(surface.data())
+          ->setVisualStyle(visualStyle_->popupBg, visualStyle_->popupBorderColor,
+                           visualStyle_->metrics.popupBorderRadius);
+    }
 
-    if (popupScrollArea_) {
+    if (surfaceIsCurrent() && popupScrollArea_) {
       QPalette scrollPalette = popupScrollArea_->palette();
       scrollPalette.setColor(QPalette::Base, visualStyle_->popupBg);
       scrollPalette.setColor(QPalette::Window, visualStyle_->popupBg);
       popupStyleChanged |= setWidgetPaletteIfChanged(popupScrollArea_, scrollPalette);
-      if (QWidget* viewport = popupScrollArea_->viewport()) {
+      if (surfaceIsCurrent() && popupScrollArea_) {
+        const QPointer<QWidget> viewport = popupScrollArea_->viewport();
         popupStyleChanged |= setWidgetPaletteIfChanged(viewport, scrollPalette);
-        popupStyleChanged |= setWidgetAutoFillBackgroundIfChanged(viewport, true);
+        if (surfaceIsCurrent()) {
+          popupStyleChanged |= setWidgetAutoFillBackgroundIfChanged(viewport, true);
+        }
       }
     }
 
-    if (listView_) {
+    if (surfaceIsCurrent() && listView_) {
       QPalette listPalette = listView_->palette();
       listPalette.setColor(QPalette::Base, visualStyle_->popupBg);
       listPalette.setColor(QPalette::Window, visualStyle_->popupBg);
@@ -4957,10 +4866,13 @@ void AdSelect::applyVisualStyle() {
       listPalette.setColor(QPalette::Highlight, visualStyle_->optionSelectedBg);
       listPalette.setColor(QPalette::HighlightedText, visualStyle_->optionSelectedColor);
       popupStyleChanged |= setWidgetPaletteIfChanged(listView_, listPalette);
-      if (QWidget* viewport = listView_->viewport()) {
-        popupStyleChanged |= setWidgetAutoFillBackgroundIfChanged(viewport, true);
+      if (surfaceIsCurrent() && listView_) {
+        popupStyleChanged |= setWidgetAutoFillBackgroundIfChanged(listView_->viewport(), true);
       }
     }
+  }
+  if (!lifetime) {
+    return;
   }
 
   updateInteractionFocusOverlay();
@@ -5053,16 +4965,28 @@ void AdSelect::refreshRows() {
   }
 
   rows_ = nextRows;
+  const QPointer<AdSelect> lifetime(this);
+  const quint64 generation = popupReleaseGeneration_;
+  const auto refreshIsCurrent = [&]() { return lifetime && popupReleaseGeneration_ == generation; };
   if (listModel_) {
     listModel_->setRows(rows_);
   }
+  if (!refreshIsCurrent()) {
+    return;
+  }
   syncCurrentListRow(preservedCurrentValue, preserveScrollPosition);
+  if (!refreshIsCurrent()) {
+    return;
+  }
   syncPopupSelectionState();
   if (listView_ && listView_->viewport()) {
     syncPopupOptionCursor(listView_->viewport()->mapFromGlobal(QCursor::pos()));
   }
   if (popupIsVisible()) {
     syncPopupGeometry();
+    if (!refreshIsCurrent()) {
+      return;
+    }
   }
   if (preserveScrollPosition && preservedScrollValue >= 0 && popupScrollArea_) {
     if (QScrollBar* scrollBar = popupScrollArea_->verticalScrollBar()) {
@@ -5159,13 +5083,22 @@ void AdSelect::syncCurrentListRow(const QVariant& preferredValue, bool preserveS
 
   if (targetRow >= 0) {
     const QModelIndex targetIndex = listModel_->index(targetRow, 0);
-    listView_->setCurrentIndex(targetIndex);
-    if (mode_ == Mode::Single && listView_->selectionModel()) {
-      listView_->selectionModel()->select(targetIndex, QItemSelectionModel::ClearAndSelect);
+    const QPointer<AdSelect> lifetime(this);
+    const QPointer<QListView> view = listView_;
+    const auto viewIsCurrent = [&]() { return lifetime && view && listView_ == view; };
+    view->setCurrentIndex(targetIndex);
+    if (!viewIsCurrent()) {
+      return;
+    }
+    if (mode_ == Mode::Single && view->selectionModel()) {
+      view->selectionModel()->select(targetIndex, QItemSelectionModel::ClearAndSelect);
+      if (!viewIsCurrent()) {
+        return;
+      }
     }
     if (!preserveScrollPosition && popupScrollArea_) {
-      const QRect targetRect = listView_->visualRect(targetIndex);
-      if (targetRect.isValid()) {
+      const QRect targetRect = view->visualRect(targetIndex);
+      if (viewIsCurrent() && targetRect.isValid()) {
         const int margin = visualStyle_ ? std::max(2, visualStyle_->metrics.optionHeight / 2) : 8;
         popupScrollArea_->ensureVisible(targetRect.center().x(), targetRect.center().y(), 0,
                                         margin);
@@ -5190,7 +5123,7 @@ bool AdSelect::addTagValue(const QString& value) {
     return false;
   }
 
-  const SelectionSnapshot previous = captureSelectionSnapshot();
+  const QVariantList previous = currentValues();
   QVariantList nextValues = currentValues();
   nextValues.append(normalized);
   if (normalizedSelectionValues(nextValues).size() == currentValues().size()) {
@@ -5199,7 +5132,7 @@ bool AdSelect::addTagValue(const QString& value) {
   applySelectedValues(nextValues);
   updateSelectionCaches();
   emit selected(normalized, fallbackSelectedLabel(normalized));
-  emitSelectionSignalsFromSnapshot(previous);
+  emitValueChanges(previous);
   return true;
 }
 
@@ -5216,8 +5149,8 @@ void AdSelect::ensureTagOptionExists(const QVariant& value) {
 
   auto* item = new QStandardItem(normalized.toString().trimmed());
   item->setData(normalized.toString().trimmed(), Qt::DisplayRole);
-  item->setData(normalized, valueRole_);
-  item->setData(normalized.toString().trimmed(), labelRole_);
+  item->setData(normalized, DefaultValueRole);
+  item->setData(normalized.toString().trimmed(), DefaultLabelRole);
   model->appendRow(item);
   syncModelBackedOptions();
 }
@@ -5282,8 +5215,8 @@ void AdSelect::consumeTokenizedInput(const QString& text) {
 }
 
 void AdSelect::clearSelectionInternal(bool emitSignals) {
-  const SelectionSnapshot previous = captureSelectionSnapshot();
-  if (currentValues().isEmpty()) {
+  const QVariantList previous = currentValues();
+  if (previous.isEmpty()) {
     return;
   }
 
@@ -5296,17 +5229,15 @@ void AdSelect::clearSelectionInternal(bool emitSignals) {
   refreshRows();
   updateDisplay();
   updateClearButton();
-  emitSelectionSignalsFromSnapshot(previous);
+  emitValueChanges(previous);
 }
-
-void AdSelect::emitSelectionChangedSignals() { emit selectionChanged(currentItems()); }
 
 void AdSelect::toggleSelectionForOption(const Option& option) {
   if (option.disabled) {
     return;
   }
 
-  const SelectionSnapshot previous = captureSelectionSnapshot();
+  const QVariantList previous = currentValues();
   const QString optionKey = detail::selectValueKey(option.value);
   const QVariant selectedRaw = rawValueForSelectionKey(optionKey);
   const QString selectedLabel = fallbackSelectedLabel(option.value);
@@ -5320,7 +5251,7 @@ void AdSelect::toggleSelectionForOption(const Option& option) {
     if (changed) {
       emit selected(rawValueForSelectionKey(optionKey), selectedLabel);
     }
-    emitSelectionSignalsFromSnapshot(previous);
+    emitValueChanges(previous);
     closePopup();
     return;
   }
@@ -5346,8 +5277,8 @@ void AdSelect::toggleSelectionForOption(const Option& option) {
 
   applySelectedValues(nextValues, false);
   updateSelectionCaches();
-  emitSelectionSignalsFromSnapshot(previous);
-  if (autoClearSearchValue_ && isSearchEnabledForCurrentMode()) {
+  emitValueChanges(previous);
+  if (autoClearSearchValue_ && searchEnabled_) {
     preservePopupScrollOnRefresh_ = true;
     setSearchText(QString());
     suppressLineEditChange_ = true;
@@ -5364,7 +5295,7 @@ void AdSelect::toggleSelectionForOption(const Option& option) {
 }
 
 void AdSelect::ensurePopup() {
-  if (popup_) {
+  if (popup_ || releasingPopup_) {
     return;
   }
 
@@ -5401,7 +5332,7 @@ void AdSelect::ensurePopup() {
   listView_->setObjectName(QStringLiteral("adselect-list"));
   listView_->setModel(listModel_);
   listView_->setItemDelegate(itemDelegateOverride_ ? itemDelegateOverride_.data()
-                                                   : new OptionListDelegate(this));
+                                                   : new OptionListDelegate(this, listView_));
   listView_->setFrameShape(QFrame::NoFrame);
   listView_->setSelectionMode(mode_ == Mode::Single ? QAbstractItemView::SingleSelection
                                                     : QAbstractItemView::MultiSelection);
@@ -5437,7 +5368,12 @@ void AdSelect::ensurePopup() {
     toggleSelectionForOption(options_.at(modelRow.optionIndex));
   });
 
+  const QPointer<AdSelect> lifetime(this);
+  const QPointer<QWidget> surface(popup_);
   syncPopupExtraContentWidget();
+  if (!lifetime || !surface || popup_ != surface) {
+    return;
+  }
   applyVisualStyle();
   updateInputMode();
   updateAccessibility();
@@ -5548,22 +5484,42 @@ int AdSelect::popupContentWidthHint() const {
 }
 
 void AdSelect::syncPopupGeometry() {
-  if (!popup_ || !visualStyle_) {
+  if (!popup_ || !popupLayout_ || !visualStyle_) {
     return;
   }
 
-  const bool customEmpty = notFoundContentWidget_ && rows_.size() == 1 && rows_.first().empty;
-  if (notFoundContentWidget_) {
-    if (notFoundContentWidget_->parentWidget() != popup_) {
-      notFoundContentWidget_->setParent(popup_);
+  const QPointer<AdSelect> lifetime(this);
+  const QPointer<QWidget> surface(popup_);
+  // A synchronous widget event can release or replace the surface during layout.
+  const auto surfaceIsCurrent = [&]() { return lifetime && surface && popup_ == surface; };
+  const QPointer<QWidget> emptyContent(notFoundContentWidget_);
+  const bool customEmpty = emptyContent && rows_.size() == 1 && rows_.first().empty;
+  if (emptyContent) {
+    const auto emptyContentIsCurrent = [&]() {
+      return surfaceIsCurrent() && emptyContent && emptyContent == notFoundContentWidget_;
+    };
+    if (emptyContent->parentWidget() != surface) {
+      emptyContent->setParent(surface);
+      if (!emptyContentIsCurrent()) {
+        return;
+      }
     }
-    if (popupLayout_->indexOf(notFoundContentWidget_) < 0) {
-      popupLayout_->insertWidget(0, notFoundContentWidget_);
+    if (popupLayout_->indexOf(emptyContent) < 0) {
+      popupLayout_->insertWidget(0, emptyContent);
+      if (!emptyContentIsCurrent()) {
+        return;
+      }
     }
-    notFoundContentWidget_->setVisible(customEmpty);
+    emptyContent->setVisible(customEmpty);
+    if (!surfaceIsCurrent()) {
+      return;
+    }
   }
   if (popupScrollArea_) {
     popupScrollArea_->setVisible(!customEmpty);
+    if (!surfaceIsCurrent()) {
+      return;
+    }
   }
   int contentHeight = 0;
   if (rows_.isEmpty()) {
@@ -5580,20 +5536,30 @@ void AdSelect::syncPopupGeometry() {
   if (listView_) {
     const int listViewHeight = popupScrollArea_ ? targetListContentHeight : targetListHeight;
     setWidgetFixedHeightIfChanged(listView_, listViewHeight);
+    if (!surfaceIsCurrent()) {
+      return;
+    }
     listView_->updateGeometry();
   }
   if (popupScrollArea_) {
     setWidgetFixedHeightIfChanged(popupScrollArea_, targetListHeight);
+    if (!surfaceIsCurrent()) {
+      return;
+    }
     popupScrollArea_->updateGeometry();
   } else if (!listView_) {
     targetListHeight = 0;
   }
-  if (popupLayout_) {
-    popupLayout_->invalidate();
-    popupLayout_->activate();
+  popupLayout_->invalidate();
+  popupLayout_->activate();
+  if (!surfaceIsCurrent()) {
+    return;
   }
 
-  const QSize popupSizeHint = popup_->sizeHint();
+  const QSize popupSizeHint = surface->sizeHint();
+  if (!surfaceIsCurrent()) {
+    return;
+  }
   int popupW = detail::removeAntPopupShadowMargins(popupSizeHint).width();
   if (popupMatchSelectWidth_) {
     popupW = std::max(width(), popupWidth_ > 0 ? popupWidth_ : width());
@@ -5601,6 +5567,9 @@ void AdSelect::syncPopupGeometry() {
     popupW = popupWidth_;
   } else {
     popupW = std::max(popupW, popupContentWidthHint());
+    if (!surfaceIsCurrent()) {
+      return;
+    }
   }
   const int popupMinWidth = popupWidth_ > 0 ? 1 : 120;
   popupW = std::max(popupMinWidth, popupW);
@@ -5610,11 +5579,14 @@ void AdSelect::syncPopupGeometry() {
     const QMargins margins =
         detail::removeAntPopupShadowMarginsFromPadding(popupLayout_->contentsMargins());
     const int availableContentWidth = std::max(0, popupW - margins.left() - margins.right());
+    const int optionHeight = visualStyle_->metrics.optionHeight;
     const int bodyHeight =
         customEmpty
-            ? std::max(visualStyle_->metrics.optionHeight,
-                       boundedWidgetHeightHint(notFoundContentWidget_, availableContentWidth))
+            ? std::max(optionHeight, boundedWidgetHeightHint(emptyContent, availableContentWidth))
             : targetListHeight;
+    if (!surfaceIsCurrent()) {
+      return;
+    }
     popupH = margins.top() + bodyHeight + margins.bottom();
     // The popup is hidden while its opening geometry is calculated, so an
     // extra widget in the active layout is not yet visible through its parent.
@@ -5625,21 +5597,41 @@ void AdSelect::syncPopupGeometry() {
     }
   }
   const QSize visualPopupSize(popupW, std::max(1, popupH));
-  popup_->resize(detail::addAntPopupShadowMargins(visualPopupSize));
+  if (!surfaceIsCurrent()) {
+    return;
+  }
+  surface->resize(detail::addAntPopupShadowMargins(visualPopupSize));
+  if (!surfaceIsCurrent()) {
+    return;
+  }
 
   const bool useTopLevelToolLayer = popupLayerMode_ == PopupLayerMode::QtTool;
-  QWidget* popupParent = popup_->parentWidget();
+  QWidget* popupParent = surface->parentWidget();
   QWidget* scopeWindow = detail::resolvePopupScopeWindow(this);
   QWidget* expectedPopupParent = useTopLevelToolLayer ? nullptr : selectPopupContainer(this);
   if (popupParent != expectedPopupParent && scopeWindow) {
-    QScopedValueRollback<bool> hideGuard(suppressPopupHideClose_, true);
-    const bool wasVisible = popup_->isVisible();
-    popup_->setParent(expectedPopupParent,
-                      useTopLevelToolLayer ? adQtToolWindowFlags() : Qt::Widget);
+    const bool wasSuppressingHide = std::exchange(suppressPopupHideClose_, true);
+    const auto restoreHide = qScopeGuard([lifetime, wasSuppressingHide]() {
+      if (lifetime) {
+        lifetime->suppressPopupHideClose_ = wasSuppressingHide;
+      }
+    });
+    const bool wasVisible = surface->isVisible();
+    surface->setParent(expectedPopupParent,
+                       useTopLevelToolLayer ? adQtToolWindowFlags() : Qt::Widget);
+    if (!surfaceIsCurrent()) {
+      return;
+    }
     popupParent = expectedPopupParent;
     if (wasVisible) {
-      popup_->show();
-      popup_->raise();
+      surface->show();
+      if (!surfaceIsCurrent()) {
+        return;
+      }
+      surface->raise();
+      if (!surfaceIsCurrent()) {
+        return;
+      }
     }
   }
   if (!useTopLevelToolLayer && !popupParent) {
@@ -5657,10 +5649,16 @@ void AdSelect::syncPopupGeometry() {
   placementInput.popupSize = visualPopupSize;
   QScreen* toolScreen = screenAnchor.screen;
   if (useTopLevelToolLayer) {
-    if (toolScreen && popup_->isWindow() && popup_->screen() != toolScreen) {
-      popup_->setScreen(toolScreen);
+    if (toolScreen && surface->isWindow() && surface->screen() != toolScreen) {
+      surface->setScreen(toolScreen);
+      if (!surfaceIsCurrent()) {
+        return;
+      }
     }
-    detail::syncTopLevelToolTransientParent(popup_, scopeWindow);
+    detail::syncTopLevelToolTransientParent(surface, scopeWindow);
+    if (!surfaceIsCurrent()) {
+      return;
+    }
   }
   const QRect popupBounds = useTopLevelToolLayer
                                 ? (toolScreen ? toolScreen->availableGeometry()
@@ -5695,28 +5693,50 @@ void AdSelect::syncPopupGeometry() {
     popupTopLeft = detail::clampPopupTopLeft(popupTopLeft, visualPopupSize, placementInput.bounds);
   }
 
-  popup_->move(detail::antPopupShadowFrameTopLeftForVisualTopLeft(popupTopLeft));
+  surface->move(detail::antPopupShadowFrameTopLeftForVisualTopLeft(popupTopLeft));
 }
 
 void AdSelect::closePopup() { setOpenInternal(false, true); }
 
 void AdSelect::openPopup() {
-  if (disabled()) {
+  if (disabled() || releasingPopup_) {
     return;
   }
+  const QPointer<AdSelect> lifetime(this);
+  const quint64 generation = popupReleaseGeneration_;
+  const auto openingIsCurrent = [lifetime, generation]() {
+    return lifetime && lifetime->popupReleaseGeneration_ == generation;
+  };
   if (!open_) {
     emit popupOpening();
+  }
+  if (!openingIsCurrent()) {
+    return;
   }
   // Opening callbacks can refresh the selector and invalidate its containing layout. Settle that
   // layout before reading the anchor rectangle so the popup is never shown against stale geometry.
   if (QWidget* parent = parentWidget(); parent && parent->layout()) {
     parent->layout()->activate();
   }
+  if (!openingIsCurrent()) {
+    return;
+  }
   ensurePopup();
+  if (!openingIsCurrent() || !popup_) {
+    return;
+  }
   refreshRows();
+  if (!openingIsCurrent() || !popup_) {
+    return;
+  }
   rebuildPopupExtraContent();
+  if (!openingIsCurrent() || !popup_) {
+    return;
+  }
   syncPopupGeometry();
-  setOpenInternal(true, true);
+  if (openingIsCurrent() && popup_) {
+    setOpenInternal(true, true);
+  }
 }
 
 void AdSelect::setOpenInternal(bool value, bool emitSignal) {
@@ -5724,18 +5744,25 @@ void AdSelect::setOpenInternal(bool value, bool emitSignal) {
     return;
   }
 
+  const QPointer<AdSelect> lifetime(this);
   open_ = value;
 
   if (open_) {
     if (popup_) {
       popup_->show();
+      if (!lifetime || !open_ || !popup_) {
+        return;
+      }
       popup_->raise();
+      if (!lifetime || !open_) {
+        return;
+      }
     }
     detail::setPopupInteractionHostOpen(this, true);
     hasFocusWithin_ = true;
     bumpJoinedZOrder();
     applyVisualStyle();
-    if (isSearchEnabledForCurrentMode() && lineEdit_) {
+    if (searchEnabled_ && lineEdit_) {
       lineEdit_->setFocus();
       lineEdit_->selectAll();
     } else if (listView_) {
@@ -5745,11 +5772,14 @@ void AdSelect::setOpenInternal(bool value, bool emitSignal) {
     detail::setPopupInteractionHostOpen(this, false);
     if (popup_) {
       popup_->hide();
+      if (!lifetime) {
+        return;
+      }
     }
     if (popupLayerMode_ == PopupLayerMode::QtTool) {
       detail::releaseTopLevelToolResourcesOnHide(popup_);
     }
-    if (autoClearSearchValue_ && isSearchEnabledForCurrentMode()) {
+    if (autoClearSearchValue_ && searchEnabled_) {
       setSearchText(QString());
       if (lineEdit_) {
         suppressLineEditChange_ = true;
@@ -5783,7 +5813,9 @@ void AdSelect::setOpenInternal(bool value, bool emitSignal) {
   if (emitSignal) {
     emit popupVisibleChanged(open_);
   }
-  syncTopLevelPopupTooltipRoute();
+  if (lifetime) {
+    syncTopLevelPopupTooltipRoute();
+  }
 }
 
 QObject* AdSelect::popupOwnerObject() const { return const_cast<AdSelect*>(this); }

@@ -1,5 +1,6 @@
 #include "snow_shot/presentation/screenshotocrtextlayout.h"
 
+#include "snow_shot/presentation/screenshotocrtranslationspace.h"
 #include <QGuiApplication>
 #include <QFontDatabase>
 #include <QFontMetricsF>
@@ -88,7 +89,7 @@ void smartMergeReflowsMoreRowsAtTheAverageInkHeight() {
         require(layout.cursorPositionAt(last.rect.center()) >= last.range.start,
                 "clicking visible ink in the last row finds its text");
     }
-    line.translationStreaming = true;
+    line.textState = ScreenshotOcrTextState::StreamingTranslation;
     require(configureScreenshotOcrTextLayout(layout, line, {}, font, Qt::black, {}, &transform) &&
                 paint(layout, transform) == preview,
             "equal Smart Merge preview and final text paint identically");
@@ -212,8 +213,9 @@ void smartMergeMatchesPaintedSourceTypeAcrossScripts() {
                 std::abs(size - fittingSize) < 0.01,
             "a shorter translation starts on the same row and leaves empty space below");
     line.text = QStringLiteral("使用 8K 图像时，选择“压缩”即可。应用此设置后，仍可调整输出质量。");
-    for (const bool streaming : {false, true}) {
-        line.translationStreaming = streaming;
+    for (const auto state :
+         {ScreenshotOcrTextState::Translated, ScreenshotOcrTextState::StreamingTranslation}) {
+        line.textState = state;
         for (const qreal zoom : {1.0, 2.0}) {
             const auto output = QTransform::fromScale(zoom, zoom);
             require(
@@ -228,7 +230,7 @@ void smartMergeMatchesPaintedSourceTypeAcrossScripts() {
                     "mixed-script text wraps within the original paragraph");
         }
     }
-    line.translationStreaming = false;
+    line.textState = ScreenshotOcrTextState::Translated;
     line.text = (mixed + u'\n').repeated(7) + mixed;
     const auto overflow = render();
     require(overflow.size() == 8 && size < fittingSize && overflow.front().top() >= 17 &&
@@ -543,8 +545,9 @@ void originalBoxAllowsTheBaselineToMoveBeforeShrinking() {
     QTransform transform;
     qreal size = 0;
     const qreal sourceSize = line.fontSizeCapRatio.value_or(0) * 32;
-    for (const bool streaming : {false, true}) {
-        line.translationStreaming = streaming;
+    for (const auto state :
+         {ScreenshotOcrTextState::Translated, ScreenshotOcrTextState::StreamingTranslation}) {
+        line.textState = state;
         require(configureScreenshotOcrTextLayout(layout, line, {}, font, Qt::black, {}, &transform,
                                                  &size) &&
                     sourceSize > 0 && std::abs(size - sourceSize) < 0.01,
@@ -572,8 +575,9 @@ void longSingleLineTranslationWrapsAtEveryZoom() {
     line.text = QStringLiteral("Long translation ").repeated(6).trimmed();
     const auto length = static_cast<int>(line.text.size());
     ScreenshotOcrTextLayout layout;
-    for (const bool streaming : {false, true}) {
-        line.translationStreaming = streaming;
+    for (const auto state :
+         {ScreenshotOcrTextState::Translated, ScreenshotOcrTextState::StreamingTranslation}) {
+        line.textState = state;
         for (const qreal zoom : {0.5, 1.0, 2.0}) {
             QTransform transform;
             qreal size = 0;
@@ -610,8 +614,9 @@ void originalBoxUsesAvailableHeightBeforeShrinking(QFont font) {
     ScreenshotOcrTextLayout layout;
     QTransform transform;
     qreal size = 0;
-    for (const bool streaming : {true, false}) {
-        line.translationStreaming = streaming;
+    for (const auto state :
+         {ScreenshotOcrTextState::StreamingTranslation, ScreenshotOcrTextState::Translated}) {
+        line.textState = state;
         require(configureScreenshotOcrTextLayout(layout, line, {}, font, Qt::black, {}, &transform,
                                                  &size) &&
                     std::abs(size - line.fontSizeCapRatio.value_or(0) * height) < 0.01 &&
@@ -678,8 +683,9 @@ void originalVerticalBoxUsesAvailableWidthBeforeShrinking() {
     ScreenshotOcrTextLayout layout;
     QTransform transform;
     qreal size = 0;
-    for (const bool streaming : {true, false}) {
-        line.translationStreaming = streaming;
+    for (const auto state :
+         {ScreenshotOcrTextState::StreamingTranslation, ScreenshotOcrTextState::Translated}) {
+        line.textState = state;
         require(configureScreenshotOcrTextLayout(layout, line, {}, font, Qt::black, {}, &transform,
                                                  &size) &&
                     std::abs(size - *line.fontSizeCapRatio * 100) < 0.01,
@@ -862,6 +868,71 @@ void sourceColorsPaintWithoutChangingSelectionOrShaping() {
             "uncertain text must retain the existing dark-background fallback");
 }
 
+void lowContrastInkFallsBackAgainstTheRenderedFill() {
+    ScreenshotOcrLine line;
+    line.text = QStringLiteral("Readable caption");
+    line.quad = quad(QRectF(20, 20, 360, 40));
+    line.sourceTextColor = Qt::white;
+    line.backgroundFillColor = QColor(253, 253, 253);
+    line.smartMergeTranslation = true;
+    ScreenshotOcrTextLayout layout;
+    QTransform transform;
+    const auto paints = [&](const QColor& expected) {
+        if (!configureScreenshotOcrTextLayout(layout, line, {}, QGuiApplication::font(), Qt::red,
+                                              {}, &transform))
+            return false;
+        const auto image = paint(layout, transform);
+        return coloredPixels(image, expected, image.rect()) > 30;
+    };
+    require(paints(Qt::black), "near-white fills must not hide white merged translations");
+    line.smartMergeTranslation = false;
+    line.sourceTextColor = QColor(27, 32, 40);
+    line.backgroundFillColor = line.sourceTextColor;
+    require(paints(Qt::white), "dark ink matching the fill must render white");
+    line.backgroundFillColor = QColor(238, 240, 245);
+    require(paints(line.sourceTextColor), "a fill change must restore readable source ink");
+    line.backgroundFillColor = Qt::white;
+    line.sourceTextColor = QColor(148, 148, 148);
+    require(paints(line.sourceTextColor), "ink just above 3:1 must retain its source color");
+    line.sourceTextColor = QColor(149, 149, 149);
+    require(paints(Qt::black), "ink just below 3:1 must fall back to black on white");
+    line.backgroundFillColor = QColor();
+    require(paints(line.sourceTextColor), "an unknown background must preserve source ink");
+    line.blurredBackground = {0.25, 0.8};
+    line.sourceTextColor = Qt::blue;
+    require(paints(Qt::black), "contrast must be sufficient even on the darker side of the blur");
+    line.blurredBackground = {0.4, 0.8};
+    require(paints(Qt::blue), "a readable colored caption must keep its original ink on blur");
+    line.sourceTextColor = QColor();
+    require(paints(Qt::black), "a low-contrast theme color must also adapt to a light blur");
+}
+
+void wordColorsCanArriveAfterSourceRowFitting() {
+    ScreenshotOcrLine line;
+    line.text = QStringLiteral("Colored text Colored text Colored text Colored text");
+    line.paragraph = true;
+    line.quad = quad(QRectF(20, 20, 800, 80));
+    line.sourceLineQuads = {quad(QRectF(20, 70, 800, 30)), quad(QRectF(20, 20, 300, 30)),
+                            quad(QRectF(330, 20, 490, 30))};
+    ScreenshotOcrTextLayout layout;
+    QTransform transform;
+    require(configureScreenshotOcrTextLayout(layout, line, {}, QGuiApplication::font(), Qt::black,
+                                             {}, &transform) &&
+                layout.usesSourceRows(),
+            "word grouping must not require ink estimates");
+    line.sourceLineTextColors = {Qt::blue, Qt::red, QColor()};
+    require(layout.updateColors(line, Qt::black) &&
+                coloredPixels(paint(layout, transform), Qt::red, QRect(0, 0, 1000, 60)) > 30,
+            "the smaller word must supply the row ink while the larger is unknown");
+    line.sourceLineTextColors[2] = Qt::green;
+    require(layout.updateColors(line, Qt::black) &&
+                coloredPixels(paint(layout, transform), Qt::green, QRect(0, 0, 1000, 60)) > 30,
+            "the larger word must take precedence when its ink becomes known");
+    line.sourceLineTextColors[1] = Qt::blue;
+    require(!layout.updateColors(line, Qt::black),
+            "an unused word color must not invalidate glyphs");
+}
+
 void sourceRowsKeepTheirColorsAfterSorting() {
     ScreenshotOcrLine line;
     line.text = QStringLiteral("Colored text Colored text Colored text Colored text");
@@ -887,6 +958,26 @@ void sourceRowsKeepTheirColorsAfterSorting() {
     require(coloredPixels(image, Qt::red, QRect(0, 0, 1000, 60)) > 30 &&
                 coloredPixels(image, Qt::green, QRect(0, 60, 1000, 120)) > 30,
             "cached source rows must paint updated colors");
+    const auto bounds = layout.boundingRect();
+    line.blurredBackground = {0.01, 0.05};
+    require(layout.updateColors(line, Qt::black) && !layout.updateColors(line, Qt::black) &&
+                layout.boundingRect() == bounds,
+            "a source-row contrast change must update paint once without reshaping");
+    const auto recolored = paint(layout, transform);
+    require(configureScreenshotOcrTextLayout(layout, line, {}, font, Qt::black, {}, &transform),
+            "source rows over blur must configure");
+    image = paint(layout, transform);
+    require(image == recolored, "a color-only update must match full row configuration");
+    require(coloredPixels(image, Qt::white, QRect(0, 0, 1000, 60)) > 30 &&
+                coloredPixels(image, Qt::green, QRect(0, 60, 1000, 120)) > 30,
+            "dark blur must only replace the low-contrast source row");
+    line.backgroundFillColor = Qt::white;
+    require(configureScreenshotOcrTextLayout(layout, line, {}, font, Qt::black, {}, &transform),
+            "source rows with a shared fill must configure");
+    image = paint(layout, transform);
+    require(coloredPixels(image, Qt::red, QRect(0, 0, 1000, 60)) > 30 &&
+                coloredPixels(image, Qt::black, QRect(0, 60, 1000, 120)) > 30,
+            "only the low-contrast row must switch to black on a light fill");
     line.fontSizeCapRatio = 0.8;
     require(configureScreenshotOcrTextLayout(layout, line, {}, font, Qt::black, {}, &transform),
             "translated paragraphs must configure with source color");
@@ -896,10 +987,395 @@ void sourceRowsKeepTheirColorsAfterSorting() {
                 coloredPixels(image, Qt::green, image.rect()) == 0,
             "reflowed translations must use the representative color, not stale row mappings");
 }
+
+using snow_shot::presentation::analyzeTranslationSpace;
+using snow_shot::presentation::TranslationFitter;
+
+ScreenshotOcrLine label(QRectF rect, const QString& text, bool merge = false) {
+    ScreenshotOcrLine line;
+    line.text = text;
+    line.quad = quad(rect);
+    line.smartMergeTranslation = merge;
+    line.fontSizeCapRatio = 0.8;
+    line.sourceTextColor = Qt::black;
+    line.textState = ScreenshotOcrTextState::Translated;
+    return line;
+}
+
+qreal fitted(const ScreenshotOcrLine& line) {
+    QTransform transform;
+    ScreenshotOcrTextLayout layout;
+    qreal size = 0;
+    require(configureScreenshotOcrTextLayout(layout, line, {}, QGuiApplication::font(), Qt::black,
+                                             {}, &transform, &size),
+            "measure the translated label");
+    return size;
+}
+
+ScreenshotOcrPresentation expanded(const QImage& image, QVector<ScreenshotOcrLine> lines,
+                                   QRectF canvas = {}) {
+    ScreenshotOcrPresentation result;
+    result.lines = std::move(lines);
+    result.prepareForRendering();
+    if (canvas.isEmpty())
+        canvas = image.rect();
+    result.translationSpace = analyzeTranslationSpace(image, canvas, result.lines);
+    (void)result.applyTranslationRects(TranslationFitter(result.translationSpace)
+                                           .fit(result.lines, QGuiApplication::font(), Qt::black));
+    return result;
+}
+
+void expandAgainstDivider() {
+    QImage image(312, 32, QImage::Format_RGB32);
+    image.fill(Qt::white);
+    QPainter painter(&image);
+    painter.fillRect(28, 0, 1, 32, QColor(135, 135, 135));
+    painter.fillRect(230, 0, 1, 32, Qt::black);
+    painter.fillRect(184, 9, 20, 14, Qt::black);
+    painter.end();
+    for (bool merge : {false, true}) {
+        auto line = label(QRectF(180, 4, 44, 24), QStringLiteral("Einstellungen"), merge);
+        auto result = expanded(image, {line});
+        const auto& displayed = result.lines.first();
+        const auto bounds = displayed.displayQuad().boundingRect();
+        require(
+            displayed.quad == line.quad && bounds.left() < 165 && bounds.right() < 230 &&
+                bounds.left() > 28 && bounds.top() >= 0 && bounds.bottom() <= 32,
+            "borrow space to the left without moving the OCR quad or crossing a one-pixel divider");
+        require(fitted(displayed) > fitted(line) + 1 && fitted(displayed) <= 19.201,
+                "a longer label uses its original font cap in both modes");
+        const auto hit = QPointF(bounds.left() + 3, bounds.center().y());
+        require(result.lineAt(hit) == 0 && result.lineAt({25, 15}) == -1,
+                "selection follows the new position without claiming unused space");
+        result.beginLineBoxSelection(hit);
+        result.updateLineBoxSelection(QRectF(hit, QSizeF(3, 4)));
+        result.finishLineBoxSelection();
+        require(result.selectedText() == line.text, "select the complete label from its extension");
+        result.setLineText(0, QStringLiteral("I"), ScreenshotOcrTextState::Translated);
+        (void)result.applyTranslationRects(
+            TranslationFitter(result.translationSpace)
+                .fit(result.lines, QGuiApplication::font(), Qt::black));
+        require(result.lines[0].translationRect.isEmpty() && result.lineAt(hit) == -1 &&
+                    result.selectedText() == QStringLiteral("I"),
+                "a short replacement returns to the original geometry and retains selection");
+    }
+}
+
+void wrappedPlacementReleasesUnusedSpace() {
+    QImage image(242, 310, QImage::Format_RGB32);
+    image.fill(Qt::white);
+    ScreenshotOcrLine source;
+    source.text = QStringLiteral("Label");
+    source.quad = quad({70, 145, 60, 24});
+    source.sourceTextColor = Qt::black;
+    QVector<ScreenshotOcrLine> lines{source};
+    prepareScreenshotOcrTranslationLayout(lines, {source}, {{0}}, QGuiApplication::font(), false);
+    lines[0].text = QStringLiteral("Show more information about this");
+    lines[0].textState = ScreenshotOcrTextState::Translated;
+    const auto result = expanded(image, lines);
+    const auto& displayed = result.lines.first();
+    ScreenshotOcrTextLayout layout;
+    QTransform transform;
+    qreal size = 0;
+    require(configureScreenshotOcrTextLayout(layout, displayed, {}, QGuiApplication::font(),
+                                             Qt::black, {}, &transform, &size),
+            "measure the rewrapped translation");
+    const auto used = layout.translationExtent() * (size / layout.fontPixelSize());
+    const auto bounds = displayed.displayQuad().boundingRect();
+    auto tighter = displayed;
+    tighter.translationRect = {0, 0, std::max(1.0, (used.width() + 0.25) / 60),
+                               std::max(1.0, (used.height() + 0.25) / 24)};
+    require(!displayed.translationRect.isEmpty() && size > fitted(lines.first()),
+            "the wrapped label benefits from borrowing space");
+    if (fitted(tighter) >= size - 0.001) {
+        require(bounds.width() <= std::max(60.0, used.width() + 0.5),
+                "rewrapping releases horizontal slack without losing font size");
+        require(result.lineAt({bounds.left() + std::max(60.0, used.width()) + 1, 160}) == -1,
+                "unused space beside the wrapped label is not selectable");
+    }
+}
+
+void placementDuringBoxSelection() {
+    QImage image(400, 36, QImage::Format_RGB32);
+    image.fill(Qt::white);
+    const auto text = QStringLiteral("Show all information");
+    auto overlay = expanded(image, {label({16, 6, 64, 24}, text, true)});
+    const auto extended = overlay.lines[0].translationRect;
+    const QRectF drag(105, 2, 8, 17);
+    require(overlay.lineAt(drag.center()) == 0 && overlay.lineAt(drag.topLeft()) == -1,
+            "the stationary drag starts outside and intersects only the extension");
+    overlay.beginLineBoxSelection(drag.topLeft());
+    overlay.updateLineBoxSelection(drag);
+    (void)overlay.clearTranslationRects({0});
+    require(overlay.lineSelectionPreview(0) == ScreenshotOcrLineSelectionPreview::None,
+            "a shrinking translation immediately leaves the selection preview");
+    overlay.updateLineBoxSelection(drag);
+    overlay.finishLineBoxSelection();
+    require(!overlay.hasTextSelection(), "releasing a stationary drag cannot select a stale box");
+
+    overlay.beginLineBoxSelection(drag.topLeft());
+    overlay.updateLineBoxSelection(drag);
+    const auto moved = overlay.applyTranslationRects({extended});
+    require(moved == QVector<int>{0}, "the placement batch reports the changed text box");
+    overlay.finishLineBoxSelection();
+    require(overlay.selectedText() == text, "a box that grows under the drag joins the selection");
+
+    ScreenshotOcrPresentation batch;
+    batch.lines = {label({16, 6, 64, 24}, text), label({16, 46, 64, 24}, text)};
+    batch.beginLineBoxSelection(drag.topLeft());
+    batch.updateLineBoxSelection({105, 2, 8, 60});
+    const auto revision = batch.selectionRevision();
+    const auto indices = batch.applyTranslationRects({extended, extended});
+    const auto* changes = batch.selectionChangesSince(revision);
+    require(indices == QVector<int>{0, 1} && changes && *changes == indices,
+            "all moves in a batch share one incremental selection revision");
+    ScreenshotOcrPresentation mapped;
+    mapped.lines = {label({36, 6, 64, 24}, text), label({36, 46, 64, 24}, text)};
+    mapped.prepareForRendering();
+    mapped.beginLineBoxSelection({125, 2});
+    mapped.updateLineBoxSelection({125, 2, 8, 60});
+    const auto mappedRevision = mapped.selectionRevision();
+    mapped.copyTranslationRects(batch, indices);
+    const auto* mappedChanges = mapped.selectionChangesSince(mappedRevision);
+    require(mappedChanges && *mappedChanges == indices && mapped.lineAt({125, 15}) == 0 &&
+                mapped.lineAt({125, 55}) == 1,
+            "mapped placements update both hit boxes in one selection revision");
+    const auto clearRevision = mapped.selectionRevision();
+    require(mapped.clearTranslationRects(indices) == indices &&
+                mapped.selectionChangesSince(clearRevision) &&
+                mapped.lineSelectionPreview(0) == ScreenshotOcrLineSelectionPreview::None &&
+                mapped.lineSelectionPreview(1) == ScreenshotOcrLineSelectionPreview::None,
+            "clearing mapped placements refreshes the stationary drag once");
+    mapped.copyTranslationRects(batch, indices);
+    mapped.finishLineBoxSelection();
+    require(mapped.lineSelected(0) && mapped.lineSelected(1),
+            "mapped drag selects both translated extensions");
+    batch.finishLineBoxSelection();
+    require(batch.lineSelected(0) && batch.lineSelected(1),
+            "a stationary drag commits every newly covered line");
+}
+
+void contrastUsesOnlyTheExtension() {
+    QImage flat(430, 24, QImage::Format_RGB32);
+    flat.fill(Qt::white);
+    auto line = label({0, 0, 64, 24}, QStringLiteral("Settings panel"), true);
+    line.sourceTextColor = QColor(100, 100, 100);
+    line.backgroundFillColor = Qt::white;
+    const auto reference = expanded(flat, {line}).lines[0];
+    auto gradient = flat;
+    for (int y = 0; y < gradient.height(); ++y)
+        for (int x = 245; x < gradient.width(); ++x) {
+            const int v = 255 - (x - 245);
+            gradient.setPixel(x, y, qRgb(v, v, v));
+        }
+    const auto actual = expanded(gradient, {line}).lines[0];
+    require(fitted(reference) > fitted(line) &&
+                reference.displayQuad().boundingRect().right() < 245 &&
+                actual.translationRect == reference.translationRect,
+            "a distant gradient cannot reject a shorter readable extension");
+    line.text = QString(64, u'W');
+    const auto clipped = expanded(gradient, {line}).lines[0].displayQuad().boundingRect();
+    require(clipped.right() > 200 && clipped.right() < 320,
+            "a longer label stops where the gradient loses contrast with its actual ink");
+}
+
+void protectImageDetails() {
+    const auto line = label({6, 3, 50, 24}, QString(65, u'M'));
+    QImage image(320, 30, QImage::Format_ARGB32_Premultiplied);
+    for (int y = 0; y < image.height(); ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+            const int v = 240 - x / 5 + (x * 3 + y * 2) % 4;
+            image.setPixel(x, y, qRgb(v, v, v));
+        }
+    }
+    const auto right = [&](const QImage& pixels) {
+        return expanded(pixels, {line}).lines[0].displayQuad().boundingRect().right();
+    };
+    require(right(image) > 290, "a smooth gradient with mild noise admits growth");
+    for (auto color : {qRgb(130, 245, 150), qRgb(205, 205, 205), qRgba(0, 0, 0, 0)}) {
+        auto detail = image;
+        detail.setPixel(135, 15, color);
+        const auto limit = right(detail);
+        require(limit > 110 && limit < 135,
+                "a thin color edge or transparent pixel blocks the entire strip");
+    }
+    QImage detail(image.size(), QImage::Format_RGB32);
+    detail.fill(Qt::white);
+    QPainter(&detail).fillRect(140, 0, 1, image.height(), QColor(249, 249, 249));
+    require(right(detail) > 105 && right(detail) < 140,
+            "a faint connected rule is distinct from capture noise");
+    for (int y = 0; y < detail.height(); ++y)
+        for (int x = 95; x < detail.width(); ++x) {
+            const int v = 165 + (x * 17 + y * 31) % 80;
+            detail.setPixel(x, y, qRgb(v, v, v));
+        }
+    require(right(detail) < 95, "a textured patch must stop growth before the first detail");
+    auto dark = image;
+    for (int y = 0; y < dark.height(); ++y)
+        for (int x = 0; x < dark.width(); ++x) {
+            const int v = std::max(0, 245 - x);
+            dark.setPixel(x, y, qRgb(v, v, v));
+        }
+    require(right(dark) < 165, "a gradual transition to dark cannot hide black ink");
+    QImage icon(260, 125, QImage::Format_RGB32);
+    icon.fill(Qt::white);
+    QPainter(&icon).fillRect(125, 45, 22, 15, Qt::blue);
+    auto corner = expanded(icon, {line});
+    require(!corner.lines[0].displayQuad().boundingRect().intersects(QRectF(125, 45, 22, 15)) &&
+                fitted(corner.lines[0]) > fitted(line),
+            "combined growth checks corners as well as axes");
+    auto offset = line;
+    offset.quad = QTransform().translate(12, 9).scale(0.5, 0.5).map(line.quad);
+    const auto mapped = expanded(icon, {offset}, QRectF(12, 9, 130, 62.5));
+    require(!mapped.lines[0].displayQuad().boundingRect().intersects(QRectF(74.5, 31.5, 11, 7.5)) &&
+                !mapped.lines[0].translationRect.isEmpty(),
+            "image checks use the native pixel mapping");
+    require(!analyzeTranslationSpace(icon, icon.rect(), {line}, [] { return true; }),
+            "a cancelled scan cannot publish");
+}
+
+void adaptiveTranslationGap() {
+    QImage image(182, 26, QImage::Format_RGB32);
+    image.fill(Qt::white);
+    for (bool merge : {false, true}) {
+        const QFont font = QGuiApplication::font();
+        const auto left = label({0, 1, 60, 24}, QString(7, u'W'), merge);
+        const auto right = label({122, 1, 60, 24}, QStringLiteral("It"), merge);
+        auto layout = expanded(image, {left, right});
+        TranslationFitter fitter(layout.translationSpace);
+        const auto refit = [&](const QSet<int>& pending = {}) {
+            (void)layout.applyTranslationRects(fitter.fit(layout.lines, font, Qt::black, pending));
+        };
+        const auto finalRect = layout.lines[0].translationRect;
+        const auto finalSize = fitted(layout.lines[0]);
+        require(layout.lines[0].displayQuad().boundingRect().right() > 100 &&
+                    layout.lines[0].displayQuad().boundingRect().right() <= 120.001 &&
+                    layout.lines[1].translationRect.isEmpty(),
+                "an overflowing label borrows only unused room");
+        for (int first : {0, 1}) {
+            refit({1 - first});
+            require(layout.lines[0].displayQuad().boundingRect().right() <= 90.001 &&
+                        fitted(layout.lines[0]) < finalSize,
+                    "reserve an equal share while either translation is pending");
+            refit();
+            require(layout.lines[0].translationRect == finalRect,
+                    "either completion order gives identical placement");
+        }
+        layout.setLineText(1, QString(16, u'W'), ScreenshotOcrTextState::Translated);
+        refit();
+        require(layout.lines[0].displayQuad().boundingRect().right() + 1.99 <=
+                    layout.lines[1].displayQuad().boundingRect().left(),
+                "two long labels keep a visible gap");
+    }
+}
+
+void competingTranslationsAndContrast() {
+    QImage image(300, 32, QImage::Format_RGB32);
+    image.fill(Qt::white);
+    const auto a = label({0, 4, 48, 24}, QString(7, u'W'));
+    const auto b = label({125, 4, 48, 24}, QString(9, u'W'));
+    const auto c = label({252, 4, 48, 24}, QString(10, u'W'));
+    auto result = expanded(image, {a, b, c});
+    const auto font = QGuiApplication::font();
+    TranslationFitter fitter(result.translationSpace);
+    const auto refit = [&](const QSet<int>& pending = {}) {
+        const auto rects = fitter.fit(result.lines, font, Qt::black, pending);
+        require(rects == TranslationFitter(result.translationSpace)
+                             .fit(result.lines, font, Qt::black, pending),
+                "warm and fresh placement agree on every update");
+        (void)result.applyTranslationRects(rects);
+    };
+    const auto separated = [&] {
+        for (int i : {0, 1})
+            require(result.lines[i].displayQuad().boundingRect().right() + 1.99 <=
+                        result.lines[i + 1].displayQuad().boundingRect().left(),
+                    "competing neighbors retain padding");
+    };
+    separated();
+    const auto original = result.lines[0].translationRect;
+    result.setLineText(1, QStringLiteral("I"), ScreenshotOcrTextState::Translated);
+    refit({1});
+    const auto reserved = result.lines[0].translationRect;
+    separated();
+    refit();
+    separated();
+    require(result.lines[0].translationRect.width() > reserved.width(),
+            "the shorter middle label releases space");
+    refit({1});
+    require(result.lines[0].translationRect == reserved,
+            "a retry takes back an equal share before new text arrives");
+    result.setLineText(1, b.text, b.textState);
+    refit();
+    require(result.lines[0].translationRect == original,
+            "retrying the same translations is deterministic");
+    result.lines[0].sourceTextColor = Qt::white;
+    result.lines[0].backgroundFillColor = Qt::black;
+    refit();
+    require(result.lines[0].translationRect.isEmpty(),
+            "white text cannot borrow space from a white background");
+    result.lines[0].backgroundFillColor = Qt::white;
+    refit();
+    require(result.lines[0].translationRect == original,
+            "contrast changes reuse the image analysis");
+    result.lines[0].sourceTextColor = QColor{};
+    result.lines[0].backgroundFillColor = QColor{};
+    require(fitter.fit(result.lines, font, Qt::white).first().isEmpty() &&
+                fitter.fit(result.lines, font, Qt::black).first() == original,
+            "a theme fallback change must invalidate the fit when OCR ink is unknown");
+    using snow_shot::presentation::matchesTranslationSpace;
+    const auto& space = *result.translationSpace;
+    require(matchesTranslationSpace(space, image, image.rect(), result.lines) &&
+                !matchesTranslationSpace(space, image.copy(), image.rect(), result.lines) &&
+                !matchesTranslationSpace(space, image, QRectF(1, 0, 300, 32), result.lines),
+            "cached geometry belongs only to its source pixels and canvas mapping");
+    auto changed = result.lines;
+    changed[1].quad.translate(1, 0);
+    require(!matchesTranslationSpace(space, image, image.rect(), changed) &&
+                fitter.fit(changed, font, Qt::black).isEmpty(),
+            "same-size geometry changes cannot reuse occupied regions");
+    changed = result.lines;
+    changed[0].sourceLineQuads = {changed[0].quad};
+    require(!matchesTranslationSpace(space, image, image.rect(), changed),
+            "a different source grouping requires a new scan");
+    require(fitter.fit(result.lines, font, Qt::black, {}, [] { return true; }).isEmpty(),
+            "a cancelled fit cannot publish partial placement");
+}
+
+void expandRowsColumnsAndRotatedText() {
+    QImage image(210, 210, QImage::Format_RGB32);
+    image.fill(Qt::white);
+    for (bool merge : {false, true}) {
+        auto vertical = label({110, 12, 22, 28}, QString(12, QChar(0x7530)), merge);
+        vertical.direction = ScreenshotOcrTextDirection::Vertical;
+        const auto column = expanded(image, {vertical}).lines[0];
+        require(fitted(column) > fitted(vertical) &&
+                    column.displayQuad().boundingRect().height() > 50 &&
+                    column.displayQuad().boundingRect().width() > 22,
+                "vertical writing adds height and new columns");
+        auto row = label({40, 10, 72, 20}, QStringLiteral("One\nTwo\nThree"), merge);
+        const auto paragraph = expanded(image, {row}).lines[0];
+        require(paragraph.displayQuad().boundingRect().height() > 40 &&
+                    fitted(paragraph) > fitted(row) && paragraph.text == row.text,
+                "explicit breaks can use height outside the original row");
+        row.quad = QTransform().translate(35, 12).rotate(25).map(row.quad);
+        const auto rotated = expanded(image, {row}).lines[0];
+        require(fitted(rotated) > fitted(row) &&
+                    QRectF(image.rect()).contains(rotated.displayQuad().boundingRect()),
+                "rotated text grows in its own axes within the image");
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
     QGuiApplication application(argc, argv);
+    wrappedPlacementReleasesUnusedSpace();
+    placementDuringBoxSelection();
+    contrastUsesOnlyTheExtension();
+    expandAgainstDivider();
+    protectImageDetails();
+    adaptiveTranslationGap();
+    competingTranslationsAndContrast();
+    expandRowsColumnsAndRotatedText();
     sourceTextFillsWideQuadsAtFullHeight();
     sourceTextFillsModeratelyWiderQuads();
     sourceRowsKeepTheirBoxesAndSelection();
@@ -923,6 +1399,8 @@ int main(int argc, char** argv) {
     smartMergeKeepsVerticalSourceFontSize();
     invisibleRunsDoNotIncreaseOcrInkHeight();
     sourceColorsPaintWithoutChangingSelectionOrShaping();
+    lowContrastInkFallsBackAgainstTheRenderedFill();
+    wordColorsCanArriveAfterSourceRowFitting();
     sourceRowsKeepTheirColorsAfterSorting();
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

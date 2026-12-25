@@ -2,10 +2,12 @@
 #define SNOW_SHOT_PRESENTATION_SCREENSHOTTOOLPALETTE_H
 
 #include "snow_shot/presentation/screenshotselectiondisplayunit.h"
+#include "snow_shot/presentation/imageeditingmode.h"
 #include "snow_shot/presentation/screenshotrecognitionmodel.h"
+#include "snow_shot/presentation/screenshotrecognitiontoolbarstate.h"
 #include "icon_core.h"
 #include "widgets/control_scale.h"
-#include "snow_draw_engine_qt/snow_canvas_style_edit.h"
+#include "snow_draw_qt/snow_canvas_style_edit.h"
 #include "snow_shot/presentation/screenshotdefaultstyles.h"
 #include "snow_shot/image/screenshotregiongeometry.h"
 #include "snow_shot/image/screenshotlayoutcompaction.h"
@@ -27,6 +29,7 @@
 #include <QVector>
 #include <QWidget>
 
+#include <array>
 #include <memory>
 #include <functional>
 #include <initializer_list>
@@ -60,12 +63,15 @@ class AdSlider;
 
 namespace snow_shot::presentation {
 class ScreenshotToolPaletteColorPresets;
-}
+class ScreenshotToolPaletteColorEditor;
+} // namespace snow_shot::presentation
 
 class RecordingAudioGainPopover;
 class ScreenshotToolPaletteStyleControls;
+struct ScreenshotToolPaletteStyleFamilyHost;
 class ScreenshotToolbarMainPanel;
 class IconNumericValuePreviewButton;
+struct ScreenshotToolPaletteNumericSliderConfig;
 
 class ScreenshotToolPalette final : public QWidget,
                                     public adqt::widgets::AdControlScaleParticipant {
@@ -107,7 +113,13 @@ class ScreenshotToolPalette final : public QWidget,
         SpeechBubble,
         Bracket,
         Document,
+        SmartEraser,
     };
+
+    [[nodiscard]] static constexpr bool isEraserVariant(Tool tool) {
+        return tool == Tool::Eraser || tool == Tool::RectangleEraser || tool == Tool::BrushEraser ||
+               tool == Tool::SmartEraser;
+    }
 
     enum class MoveToolPresentation {
         EditSelection,
@@ -260,11 +272,12 @@ class ScreenshotToolPalette final : public QWidget,
         bool preserveParentBackground = false;
         bool showDragHandle = false;
         bool showHistoryActions = false;
+        // The host confirms tool requests through setActiveTool() after dispatch.
+        bool hostSelectsTool = false;
         bool showMoveTool = false;
         bool enableMoveOptionsToolbar = false;
         MoveToolPresentation moveToolPresentation = MoveToolPresentation::EditSelection;
         bool showSelectTool = true;
-        bool showCropTools = false;
         bool showShapeTool = true;
         bool showSpeechBubbleTool = true;
         bool showArrowTool = true;
@@ -284,6 +297,7 @@ class ScreenshotToolPalette final : public QWidget,
         bool showTextTool = false;
         bool showSequenceNumberTool = false;
         bool showOcrTool = false;
+        bool showCopyAfterRecognition = false;
         bool showTextTranslationTool = false;
         bool showTableTool = false;
         bool showQrTool = false;
@@ -291,6 +305,7 @@ class ScreenshotToolPalette final : public QWidget,
         bool showScrollingScreenshotTool = false;
         bool showGlobalCanvasActions = false;
         bool showSaveButton = false;
+        bool showImageEditingAction = false;
         bool showAirDropButton = false;
         bool saveButtonWithResultActions = false;
         bool copyButtonWithNeutralIcon = false;
@@ -342,6 +357,10 @@ class ScreenshotToolPalette final : public QWidget,
     void rememberTextAndArrowCreationStyles(const SnowCanvasStyleDefaults& defaults);
     void rememberStyleEdit(const SnowCanvasStyleEdit& edit);
     void setStyleEditHandler(std::function<bool(const SnowCanvasStyleEdit&)> handler);
+    void setStylePreviewHandlers(std::function<bool(const SnowCanvasStyleEdit&)> preview,
+                                 std::function<bool()> finish, std::function<void()> cancel);
+    void cancelStylePreviews();
+    void releaseCapturePopups();
     bool setShadowMargins(const QMargins& margins);
     bool setPhysicalScale(qreal scale);
     bool setScaleContext(const adqt::widgets::AdControlScaleContext& context);
@@ -381,11 +400,12 @@ class ScreenshotToolPalette final : public QWidget,
     [[nodiscard]] bool activateRememberedDrawingTool();
     void setScrollingAutoScrollIntervalMs(int milliseconds);
     [[nodiscard]] int scrollingAutoScrollIntervalMs() const;
-    void setScrollingSettingsOwnerWindow(QWidget* owner);
+    void setScrollingCaptureInterface(bool enabled);
     void setCursorVisible(bool enabled);
     void setCursorAvailable(bool available);
     void setScreenshotRegionType(ScreenshotRegionType type);
     void setSelectionBackgroundOpacityState(int percent, bool available);
+    void setSelectionBackgroundBlurPercent(int percent);
     void setLayoutCompactionState(ScreenshotLayoutCompaction options, bool available,
                                   bool canvasUsesPoints);
     [[nodiscard]] ScreenshotLayoutCompaction layoutCompaction() const {
@@ -402,9 +422,10 @@ class ScreenshotToolPalette final : public QWidget,
     void clearActiveTool();
     [[nodiscard]] std::optional<Tool> activeTool() const;
     void setHistoryState(const SnowCanvasHistoryState& state);
-    void setCropToolsState(bool rowsActive, bool columnsActive);
+    void setImageEditingMode(snow_shot::presentation::ImageEditingMode mode);
     void setScrollingScreenshotMode(bool enabled);
     [[nodiscard]] bool scrollingScreenshotMode() const;
+    void setImageAvailability(ScreenshotImageAvailability availability);
     void setScrollingRecognitionMode(ScreenshotScrollingRecognitionMode mode);
     [[nodiscard]] ScreenshotScrollingRecognitionMode scrollingRecognitionMode() const;
     SnowCanvasShapeStyle rectangleStyle() const;
@@ -441,10 +462,14 @@ class ScreenshotToolPalette final : public QWidget,
     [[nodiscard]] bool recordingPostProcessingEnabled() const;
     void setRecordingPostProcessingEffect(const QString& effect);
     [[nodiscard]] QString recordingPostProcessingEffect() const;
+    void setRecordingProgressBarSize(int size);
+    [[nodiscard]] int recordingProgressBarSize() const;
     void setRecordingProgressBarColor(const QColor& color);
     [[nodiscard]] QColor recordingProgressBarColor() const;
     void setRecordingMouseTrailDurationMs(int value);
     [[nodiscard]] int recordingMouseTrailDurationMs() const;
+    void setRecordingMouseEffectsFrameRate(int fps);
+    [[nodiscard]] int recordingMouseEffectsFrameRate() const;
     void setRecordingStartDelaySeconds(int seconds);
     [[nodiscard]] int recordingStartDelaySeconds() const;
     void setRecordingSettingsOwnerWindow(QWidget* owner);
@@ -452,12 +477,15 @@ class ScreenshotToolPalette final : public QWidget,
     [[nodiscard]] int recordingKeyboardSize() const;
     void setRecordingFollowMouseEnabled(bool enabled);
     [[nodiscard]] bool recordingFollowMouseEnabled() const;
-    void setRecordingFollowMouseOptions(bool smoothMovement, bool reduceJitter);
+    void setRecordingFollowMouseOptions(bool smoothMovement, bool reduceJitter,
+                                        bool optimizeFullScreen);
     [[nodiscard]] adqt::widgets::AdPopover* recordingFollowMousePopover() const;
     void setRecordingWebcamEnabled(bool enabled);
     [[nodiscard]] bool recordingWebcamEnabled() const;
     void setRecordingWebcamSize(int size);
     [[nodiscard]] int recordingWebcamSize() const;
+    void setRecordingWebcamFrameRate(int fps);
+    [[nodiscard]] int recordingWebcamFrameRate() const;
     void setRecordingWebcamShape(const QString& shape);
     [[nodiscard]] QString recordingWebcamShape() const;
     void setRecordingKeyboardBackgroundColor(const QColor& value);
@@ -491,28 +519,21 @@ class ScreenshotToolPalette final : public QWidget,
     void setRecordingKeyboardVisible(bool visible);
     [[nodiscard]] bool recordingKeyboardVisible() const;
     [[nodiscard]] bool recordingCursorVisible() const;
+    void resetRecognitionState();
     void setOcrEnabled(bool enabled);
-    void setOcrBusy(bool busy);
     void setTableEnabled(bool enabled);
-    void setTableBusy(bool busy);
     void setQrEnabled(bool enabled);
-    void setQrBusy(bool busy);
     void setImageConversionEnabled(bool enabled);
-    void setLatexState(bool enabled, bool busy);
+    void setLatexEnabled(bool enabled);
+    void setRecognitionProgress(const ScreenshotRecognitionProgress& progress);
     void setRecognitionModelState(Tool tool, const ScreenshotRecognitionModelState& state);
-    void setLatexEditingState(bool available, bool canUndo, bool canRedo);
-    void setImageConversionBusy(bool markdownBusy, bool htmlBusy);
-    void setTableEditingState(bool available, bool canUndo, bool canRedo, bool canMerge,
-                              bool canSplit, bool canReset);
+    void setLatexEditingState(const ScreenshotRecognitionLatexState& state);
+    void setTableEditingState(const ScreenshotRecognitionTableState& state);
     void setShowOriginalImage(bool show);
     void setOriginalImageToggleEnabled(bool enabled);
-    void setTextEditingState(bool available, bool editing, bool canUndo = false,
-                             bool canRedo = false);
-    void setTextTranslationState(bool available, bool translating, bool streaming,
-                                 bool canUndo = false, bool canRedo = false, bool canReset = false,
-                                 bool originalImage = false);
+    void setRecognitionTextState(const ScreenshotRecognitionTextState& state);
+    void setCopyAfterRecognitionState(Qt::CheckState state);
     void setJumpToTranslationPageVisible(bool visible);
-    void setTextTransformSelections(const QString& formatting, const QString& punctuation);
     void setTextTargetLanguage(const QString& language);
     void setTextTranslationServices(const QVector<SnowShotChatModel>& models,
                                     const QString& selection, bool loading);
@@ -548,14 +569,16 @@ class ScreenshotToolPalette final : public QWidget,
     void undoRequested();
     void redoRequested();
     void moveRequested();
-    void cropRowsRequested();
-    void cropColumnsRequested();
+    void imageEditingStripToolRequested(snow_shot::presentation::ImageEditingMode mode);
     void cursorVisibilityToggled(bool enabled);
     void recaptureRequested();
     void qrCodeVisibilityRequested(bool visible);
     void screenshotRegionTypeRequested(int type);
     void layoutCompactionChanged(bool enabled, int spacing);
     void selectionBackgroundOpacityChanged(int percent);
+    void selectionBackgroundOpacityPreviewChanged(std::optional<int> percent);
+    void selectionBackgroundBlurChanged(int percent);
+    void selectionBackgroundBlurPreviewChanged(std::optional<int> percent);
     void selectionBackgroundOpacityWheelAdjusted(int delta);
     void selectionBackgroundPreviewVisibleChanged(bool visible);
     void addScreenshotRegionRequested();
@@ -581,6 +604,7 @@ class ScreenshotToolPalette final : public QWidget,
     void eraserRequested();
     void rectangleEraserRequested();
     void brushEraserRequested();
+    void smartEraserRequested();
     void filterRequested();
     void rectangleFilterRequested();
     void autoFilterRequested();
@@ -608,29 +632,32 @@ class ScreenshotToolPalette final : public QWidget,
     void textEditRequested();
     void textTranslateRequested();
     void jumpToTranslationPageRequested();
+    void copyAfterRecognitionClicked(bool checked);
     void textResetRequested();
     void textSettingsRequested();
     void textFormattingRequested(const QString& value);
     void textPunctuationRequested(const QString& value);
+    void textRecognitionModelRequested(const QString& value, bool translate);
     void textTargetLanguageRequested(const QString& language);
     void textTranslationServicesRequested();
     void textTranslationServiceRequested(const QString& service);
     void scrollingScreenshotRequested();
     void scrollingImageSplittingRequested();
-    void scrollingImageEditingRequested();
     void printRequested();
     void airDropRequested();
     void saveRequested();
+    void imageEditingRequested();
     void cloudUploadRequested();
     void quickSaveRequested();
     void scrollingRecognitionModeChanged(ScreenshotScrollingRecognitionMode mode);
     void scrollingSelectionMoveStarted(ScreenshotScrollingRecognitionMode axis,
-                                       QPoint globalPosition);
-    void scrollingSelectionMoveUpdated(QPoint globalPosition);
+                                       QPointF globalPosition);
+    void scrollingSelectionMoveUpdated(QPointF globalPosition);
     void scrollingSelectionMoveFinished();
     void scrollingAutoScrollChanged(bool enabled);
+    void scrollingAutoScrollReversedChanged(bool reversed);
     void scrollingAutoScrollIntervalMsChanged(int milliseconds);
-    void scrollingCaptureSettingsChanged();
+    void scrollingCaptureInterfaceChanged(bool enabled);
     void screenRecordRequested();
     void sequenceNumberDecrementRequested();
     void sequenceNumberIncrementRequested();
@@ -679,15 +706,19 @@ class ScreenshotToolPalette final : public QWidget,
     void recordingOutputFormatChanged(const QString& format);
     void recordingPostProcessingEnabledChanged(bool enabled);
     void recordingPostProcessingEffectChanged(const QString& effect);
+    void recordingProgressBarSizeChanged(int size);
     void recordingProgressBarColorChanged(const QColor& color);
     void recordingStartDelaySecondsChanged(int seconds);
     void recordingMouseTrailDurationMsChanged(int value);
+    void recordingMouseEffectsFrameRateChanged(int fps);
     void recordingKeyboardSizeChanged(int value);
     void recordingFollowMouseEnabledChanged(bool enabled);
     void recordingFollowMouseSmoothMovementChanged(bool enabled);
     void recordingFollowMouseReduceJitterChanged(bool enabled);
+    void recordingFollowMouseOptimizeFullScreenChanged(bool enabled);
     void recordingWebcamEnabledChanged(bool enabled);
     void recordingWebcamSizeChanged(int size);
+    void recordingWebcamFrameRateChanged(int fps);
     void recordingWebcamShapeChanged(const QString& shape);
     void recordingKeyboardBackgroundColorChanged(const QColor& value);
     void recordingKeyboardForegroundColorChanged(const QColor& value);
@@ -708,11 +739,23 @@ class ScreenshotToolPalette final : public QWidget,
 
   private:
     std::function<bool(const SnowCanvasStyleEdit&)> m_styleEditHandler;
+    std::function<bool(const SnowCanvasStyleEdit&)> m_stylePreviewHandler;
+    std::function<bool()> m_finishStylePreview;
+    std::function<void()> m_cancelStylePreview;
+    QPointer<adqt::widgets::AdColorPicker> m_filterColorPreviewPicker;
+    bool routeNumericSliderWheel(QWidget* trigger, QWheelEvent* event);
+    ScreenshotToolPaletteNumericSliderConfig numericSliderConfig(const char* label, int minimum,
+                                                                 int maximum,
+                                                                 std::function<void(int)> commit);
+    void setSelectionBackgroundOpacityPreview(std::optional<int> percent);
     [[nodiscard]] bool submitStyleEdit(const SnowCanvasStyleEdit& edit);
+    [[nodiscard]] SnowCanvasFilterEdit filterStyleEdit(const SnowCanvasFilterStyle& style,
+                                                       quint32 properties) const;
     void notifyFilterStyleChanged(const SnowCanvasFilterStyle& style, quint32 properties);
     void setFilterStrength(double strength);
     void setBrushFilterStrokeWidth(double width);
     void setBrushEraserStrokeWidth(double width);
+    bool event(QEvent* event) override;
     void changeEvent(QEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
@@ -735,6 +778,7 @@ class ScreenshotToolPalette final : public QWidget,
     void retranslateDrawTemplateUi();
     void createShowOriginalImageButton();
     void createTextRecognitionActionFamily();
+    void syncTextRecognitionModelSelection();
 #if SNOW_SHOT_ENABLE_TABLE_RECOGNITION
     void createTableRecognitionActionFamily();
 #endif
@@ -743,13 +787,14 @@ class ScreenshotToolPalette final : public QWidget,
     void refreshRecognitionModelSelect();
     void refreshTextTranslationServiceSelect();
     void createScrollingRecognitionActionFamily();
-    void openScrollingSettings();
-    void closeScrollingSettings();
+    void updateActionCheckboxMetrics();
     void createStyleFamily(Tool tool);
     void registerStyleFamily(QWidget* controls, std::initializer_list<Tool> tools);
     void replayMaterializedState(Tool tool);
     void clearSecondaryResourceBindings();
-    bool evictSecondaryToolbarContents();
+    enum class SecondaryToolbarEviction { ToolChange, CaptureEnd };
+    bool evictSecondaryToolbarContents(
+        SecondaryToolbarEviction reason = SecondaryToolbarEviction::ToolChange);
     bool evictStyleToolbarContentsExcept(QWidget* retainedControls, Tool retainedTool,
                                          bool finishReconcile = true);
     bool prepareStyleControlsForActivation(Tool destinationTool);
@@ -773,7 +818,7 @@ class ScreenshotToolPalette final : public QWidget,
     void releaseDrawingToolGroupPopover(adqt::widgets::AdButton* trigger);
     bool activateToolFromToolbar(Tool tool, bool toggleVisibleButton = true);
     void activateDefaultToolbarTool();
-    void activateDrawingTool(Tool tool);
+    void requestToolActivation(Tool tool);
     void selectDrawingToolGroupEntry(Tool tool);
     void selectDrawingItemGroupEntry(const QString& itemId);
     bool activateDrawingItem(const QString& itemId, bool toggleVisibleButton = true);
@@ -791,19 +836,25 @@ class ScreenshotToolPalette final : public QWidget,
     [[nodiscard]] bool ensureRecordingEffectSettingsModal();
     void setRecordingExportSettingsVisible(bool visible);
     void updateRecordingExportSettingsControls();
+    [[nodiscard]] bool recordingDrawingBlocked() const;
     void updateRecordingDrawingControls();
     void refreshRecordingExportSettingsText();
+    void updateRecordingFormatMetrics();
     void refreshRecordingEffectSettingsModalText();
+    void refreshRecordingMouseEffectIcons();
     void refreshRecordingMouseOptions();
     void refreshRecordingKeyboardOptions();
     void refreshRecordingFollowMouseOptions();
+    void refreshRecordingWebcamOptions();
     void refreshRecordingPostProcessingOptions();
+    void refreshRecordingOptionRadio(adqt::widgets::AdRadio* radio, const QString& label);
     void refreshRecordingHighlightSwatch();
-    bool activateTableQrTool(Tool tool, bool toggleVisibleButton = true);
     void setTableQrEntryTool(Tool tool);
     void refreshTableQrTrigger();
     void selectDynamicEntryTool(Tool tool);
-    void updateTableQrBusy();
+    void refreshRecognitionProgress();
+    void refreshTableEditingControls();
+    void refreshTextEditingControls();
     void updateTableQrEnabled();
     void updateToolbarGeometry();
     void updateStyleToolbarGeometryOnly();
@@ -829,6 +880,7 @@ class ScreenshotToolPalette final : public QWidget,
     void updateHistoryActionAvailability();
     void updateTextRecognitionBusy();
     void updateScrollingRecognitionButtons();
+    void updateScrollingAutoScrollDirection();
     void updateSelectionOpacityIcon();
     void refreshThemeDependentIcons();
     void synchronizeFilterModeGroups(Tool tool);
@@ -852,8 +904,9 @@ class ScreenshotToolPalette final : public QWidget,
                                 int baseContentHeight) const;
     void addMainToolbarSpacing(int baseSpacing);
     void addMainToolbarSeparator();
-    QSpacerItem* addStyleToolbarSpacing(QBoxLayout* layout, int baseSpacing);
-    QSpacerItem* insertStyleToolbarSpacing(QBoxLayout* layout, int index, int baseSpacing);
+    QSpacerItem* addStyleToolbarSpacing(QBoxLayout* layout, int baseSpacing,
+                                        QWidget* separator = nullptr);
+    QFrame* addStyleToolbarGroupSeparator(QBoxLayout* layout);
     void setStyleToolbarSpacingVisible(QSpacerItem* spacer, bool visible);
     QFrame* createStyleToolbarSeparator(QWidget* parent);
     void applyScaledToolbarMetrics();
@@ -868,6 +921,11 @@ class ScreenshotToolPalette final : public QWidget,
         QWidget* owner = nullptr;
         int baseSpacing = 0;
         bool visible = true;
+        QPointer<QWidget> separator{};
+
+        bool isVisible() const {
+            return visible && (!separator || !separator->isHidden());
+        }
     };
 
     struct StyleLayoutSegment {
@@ -887,25 +945,22 @@ class ScreenshotToolPalette final : public QWidget,
     struct FilterEditor {
         QWidget* controls = nullptr;
         adqt::widgets::AdSelect* typeSelect = nullptr;
+        adqt::widgets::AdSelect* fillRegionsSelect = nullptr;
         QLabel* intensityIcon = nullptr;
         adqt::widgets::AdSlider* intensitySlider = nullptr;
+        snow_shot::presentation::ScreenshotToolPaletteColorEditor* colorEditor = nullptr;
         Tool tool = Tool::RectangleFilter;
     };
 
     void updateFilterIntensityIcon(FilterEditor& editor);
+    void updateFilterValueEditor(FilterEditor& editor);
 
-    struct FilterEditorConfig {
-        Tool tool = Tool::RectangleFilter;
-        QString controlsObjectName;
-        QString typeSelectObjectName;
-        QString intensityIconObjectName;
-        QString intensitySliderObjectName;
-        bool includeStrokeWidth = false;
-    };
-
-    FilterEditor createFilterEditor(const FilterEditorConfig& config);
+    FilterEditor& filterEditorForTool(Tool tool);
+    void createFilterEditor(Tool tool, const ScreenshotToolPaletteStyleFamilyHost& host);
     void refreshFilterEditorMetrics(FilterEditor& editor);
-    void refreshFilterEditorState(FilterEditor& editor, bool refreshWidth);
+    void refreshFilterIntensityMetrics(FilterEditor& editor);
+    void refreshFilterEditors();
+    void refreshFilterEditorState(FilterEditor& editor);
     SnowCanvasFilterStyle& filterStyleForEditor(const FilterEditor& editor);
 
     struct StyleModeOption {
@@ -961,6 +1016,7 @@ class ScreenshotToolPalette final : public QWidget,
     [[nodiscard]] ActionToolState actionToolState(const QString& itemId) const;
     [[nodiscard]] bool canActivateActionTool(const QString& itemId) const;
     bool activateActionTool(const QString& itemId, bool toggleVisibleButton = true);
+    void bindImageEditingAction(adqt::widgets::AdButton* button);
     void selectActionToolGroupEntry(const QString& itemId);
     adqt::widgets::AdButton* createActionToolGroup(const QStringList& itemIds);
     void refreshActionToolGroup(int groupIndex);
@@ -992,9 +1048,6 @@ class ScreenshotToolPalette final : public QWidget,
     QWidget* m_spotlightStyleControlsWidget = nullptr;
     QWidget* m_textStyleControlsWidget = nullptr;
     QWidget* m_sequenceNumberStyleControlsWidget = nullptr;
-    QWidget* m_filterStyleControlsWidget = nullptr;
-    QWidget* m_autoFilterStyleControlsWidget = nullptr;
-    QWidget* m_brushFilterStyleControlsWidget = nullptr;
     QWidget* m_eraserStyleControlsWidget = nullptr;
     QWidget* m_brushEraserStyleControlsWidget = nullptr;
     QWidget* m_watermarkStyleControlsWidget = nullptr;
@@ -1005,8 +1058,8 @@ class ScreenshotToolPalette final : public QWidget,
     QSpacerItem* m_shapeStyleGroupSeparatorLeadingSpacing = nullptr;
     QSpacerItem* m_shapeStyleGroupSeparatorTrailingSpacing = nullptr;
     adqt::widgets::AdButton* m_moveButton = nullptr;
-    adqt::widgets::AdButton* m_cropRowsButton = nullptr;
-    adqt::widgets::AdButton* m_cropColumnsButton = nullptr;
+    std::array<adqt::widgets::AdButton*, 4> m_imageEditingStripButtons{};
+    QString m_activeImageEditingStripId;
     adqt::widgets::AdButton* m_cursorButton = nullptr;
     adqt::widgets::AdButton* m_hideSelectionToolbarButton = nullptr;
     adqt::widgets::AdButton* m_recaptureButton = nullptr;
@@ -1051,7 +1104,6 @@ class ScreenshotToolPalette final : public QWidget,
     QVector<adqt::widgets::AdButton*> m_tableQrOptionButtons;
     QVector<int> m_tableQrOptionValues;
     Tool m_tableQrEntryTool = Tool::Table;
-    bool m_showOriginalImage = false;
     bool m_originalImageToggleEnabled = true;
     adqt::widgets::AdButton* m_showOriginalImageButton = nullptr;
     QSpacerItem* m_showOriginalImageSpacing = nullptr;
@@ -1059,6 +1111,8 @@ class ScreenshotToolPalette final : public QWidget,
     adqt::widgets::AdButton* m_textTranslateButton = nullptr;
     adqt::widgets::AdButton* m_jumpToTranslationPageButton = nullptr;
     QSpacerItem* m_jumpToTranslationPageLeadingSpacer = nullptr;
+    adqt::widgets::AdCheckbox* m_copyAfterRecognitionCheckbox = nullptr;
+    QSpacerItem* m_copyAfterRecognitionSpacer = nullptr;
     adqt::widgets::AdButton* m_textResetButton = nullptr;
     adqt::widgets::AdButton* m_textSettingsButton = nullptr;
     adqt::widgets::AdButton* m_tableMergeButton = nullptr;
@@ -1073,6 +1127,7 @@ class ScreenshotToolPalette final : public QWidget,
     ScreenshotRecognitionModelState m_conversionModelState;
     adqt::widgets::AdSelect* m_textFormattingSelect = nullptr;
     adqt::widgets::AdSelect* m_textPunctuationSelect = nullptr;
+    adqt::widgets::AdSelect* m_textRecognitionModelSelect = nullptr;
     adqt::widgets::AdSelect* m_textTargetLanguageSelect = nullptr;
     QSpacerItem* m_textTargetLanguageSpacer = nullptr;
     adqt::widgets::AdSelect* m_textTranslationServiceSelect = nullptr;
@@ -1081,6 +1136,7 @@ class ScreenshotToolPalette final : public QWidget,
     adqt::widgets::AdButton* m_printButton = nullptr;
     adqt::widgets::AdButton* m_airDropButton = nullptr;
     adqt::widgets::AdButton* m_saveButton = nullptr;
+    adqt::widgets::AdButton* m_imageEditingButton = nullptr;
     adqt::widgets::AdButton* m_cloudUploadButton = nullptr;
     bool m_cloudUploadBusy = false;
     adqt::widgets::AdButton* m_quickSaveButton = nullptr;
@@ -1089,12 +1145,11 @@ class ScreenshotToolPalette final : public QWidget,
     adqt::widgets::AdButton* m_scrollingMoveVerticalButton = nullptr;
     QPointer<adqt::widgets::AdButton> m_scrollingMoveButton;
     QWidget* m_scrollingRecognitionControls = nullptr;
-    adqt::widgets::AdModal* m_scrollingSettingsModal = nullptr;
-    int m_scrollingSettingsSurfaceCount = 0;
-    bool m_scrollingSettingsRecapturePending = false;
-    QPointer<QWidget> m_scrollingSettingsOwnerWindow;
+    adqt::widgets::AdCheckbox* m_scrollingCaptureInterfaceCheckbox = nullptr;
     adqt::widgets::AdButton* m_scrollingVerticalButton = nullptr;
     adqt::widgets::AdButton* m_scrollingHorizontalButton = nullptr;
+    adqt::widgets::AdButton* m_scrollingSplitButton = nullptr;
+    adqt::widgets::AdButton* m_scrollingEditButton = nullptr;
     adqt::widgets::AdButton* m_screenRecordButton = nullptr;
     adqt::widgets::AdButton* m_recordStartButton = nullptr;
     adqt::widgets::AdButton* m_recordExportSettingsButton = nullptr;
@@ -1131,23 +1186,31 @@ class ScreenshotToolPalette final : public QWidget,
     adqt::widgets::AdPopover* m_recordFollowMousePopover = nullptr;
     QPointer<adqt::widgets::AdCheckbox> m_recordFollowMouseSmoothMovementCheckbox;
     QPointer<adqt::widgets::AdCheckbox> m_recordFollowMouseReduceJitterCheckbox;
+    QPointer<adqt::widgets::AdCheckbox> m_recordFollowMouseOptimizeFullScreenCheckbox;
     bool m_recordingFollowMouseEnabled = false;
     bool m_recordingFollowMouseSmoothMovement = true;
     bool m_recordingFollowMouseReduceJitter = true;
+    bool m_recordingFollowMouseOptimizeFullScreen = true;
     adqt::widgets::AdButton* m_recordWebcamButton = nullptr;
+    adqt::widgets::AdPopover* m_recordWebcamPopover = nullptr;
+    QPointer<adqt::widgets::AdRadio> m_recordWebcamSquareRadio;
+    QPointer<adqt::widgets::AdRadio> m_recordWebcamCircleRadio;
     adqt::widgets::AdInputNumber* m_recordWebcamSizeInput = nullptr;
-    adqt::widgets::AdSelect* m_recordWebcamShapeSelect = nullptr;
+    adqt::widgets::AdInputNumber* m_recordWebcamFrameRateInput = nullptr;
     bool m_recordingWebcamEnabled = false;
     int m_recordingWebcamSize = 150;
+    int m_recordingWebcamFrameRate = 30;
     QString m_recordingWebcamShape = QStringLiteral("square");
     adqt::widgets::AdButton* m_recordPostProcessingButton = nullptr;
     adqt::widgets::AdPopover* m_recordPostProcessingPopover = nullptr;
     QPointer<adqt::widgets::AdRadio> m_recordProgressBarRadio;
     QPointer<adqt::widgets::AdRadio> m_recordPlaybackTimeRadio;
+    adqt::widgets::AdInputNumber* m_recordProgressBarSizeInput = nullptr;
     adqt::widgets::AdColorPicker* m_recordProgressBarColorPicker = nullptr;
     // The controller reconciles palette state with recording preferences.
     bool m_recordPlaybackTimeSelected = false;
     bool m_recordPostProcessingEnabled = false;
+    int m_recordProgressBarSize = 12;
     QColor m_recordProgressBarColor{22, 119, 255};
     adqt::widgets::AdButton* m_recordSettingsButton = nullptr;
     adqt::widgets::AdButton* m_recordPreferencesButton = nullptr;
@@ -1155,6 +1218,7 @@ class ScreenshotToolPalette final : public QWidget,
     adqt::widgets::AdModal* m_recordSettingsModal = nullptr;
     adqt::widgets::AdForm* m_recordSettingsForm = nullptr;
     adqt::widgets::AdInputNumber* m_recordTrailDurationInput = nullptr;
+    adqt::widgets::AdInputNumber* m_recordMouseEffectsFrameRateInput = nullptr;
     QPointer<QWidget> m_recordSettingsOwnerWindow;
     adqt::widgets::AdInputNumber* m_recordKeyboardSizeInput = nullptr;
     int m_recordingKeyboardSize = 64;
@@ -1225,6 +1289,7 @@ class ScreenshotToolPalette final : public QWidget,
     adqt::widgets::AdControlScaleScope* m_scaleScope = nullptr;
     bool m_scaleCommitActive = false;
     qreal m_physicalScale = 1.0;
+    qreal m_toolGroupPopoverScale = 1.0;
     qreal m_selectionOpacity = 1.0;
     bool m_selectionOpacityMixed = false;
     bool m_selectionOpacityInitialized = false;
@@ -1236,8 +1301,12 @@ class ScreenshotToolPalette final : public QWidget,
     bool m_selectionOpacityAvailable = false;
     bool m_selectionActionAvailabilityInitialized = false;
     bool m_scrollingScreenshotMode = false;
+    ScreenshotImageAvailability m_imageAvailability = ScreenshotImageAvailability::Interactive;
+    bool m_scrollingCaptureInterface = true;
     int m_scrollingAutoScrollIntervalMs = kScreenshotScrollingAutoScrollIntervalDefault;
     IconNumericValuePreviewButton* m_scrollingAutoScrollIntervalEditor = nullptr;
+    QPointer<adqt::widgets::AdCheckbox> m_scrollingReverseDirectionCheckbox;
+    bool m_scrollingAutoScrollReversed = false;
     bool m_scrollingAutoScroll = false;
     adqt::widgets::AdButton* m_scrollingAutoScrollButton = nullptr;
     ScreenshotScrollingRecognitionMode m_scrollingRecognitionMode =
@@ -1253,6 +1322,7 @@ class ScreenshotToolPalette final : public QWidget,
     QString m_recordingOutputFormat = QStringLiteral("mp4");
     int m_recordingStartDelaySeconds = 0;
     int m_recordingMouseTrailDurationMs = 500;
+    int m_recordingMouseEffectsFrameRate = 60;
     QColor m_recordingKeyboardBackgroundColor = QColor(0, 0, 0, 204);
     QColor m_recordingKeyboardForegroundColor = QColor(Qt::white);
     QColor m_recordingMouseTrailColor = QColor(0, 0, 0, 0);
@@ -1262,6 +1332,8 @@ class ScreenshotToolPalette final : public QWidget,
     bool m_cursorVisible = false;
     bool m_cursorAvailable = true;
     int m_backgroundOpacityPercent = 0;
+    int m_backgroundBlurPercent = 0;
+    std::optional<int> m_backgroundOpacityPreviewPercent;
     bool m_backgroundOpacityAvailable = false;
     IconNumericValuePreviewButton* m_backgroundOpacityEditor = nullptr;
     ScreenshotLayoutCompaction m_layoutCompaction;
@@ -1278,39 +1350,31 @@ class ScreenshotToolPalette final : public QWidget,
     QString m_qrCodeError;
     adqt::widgets::AdButton* m_showQrCodeButton = nullptr;
     bool m_ocrEnabled = true;
-    bool m_ocrBusy = false;
     bool m_tableEnabled = true;
     bool m_qrEnabled = true;
-    bool m_tableBusy = false;
-    bool m_qrBusy = false;
-    bool m_tableEditingAvailable = false;
-    bool m_tableCanUndo = false;
-    bool m_tableCanRedo = false;
-    bool m_textEditingAvailable = false;
-    bool m_textEditing = false;
-    bool m_textResultAvailable = false;
-    bool m_textTranslating = false;
-    bool m_textTranslationStreaming = false;
-    bool m_textTranslationInImage = false;
     bool m_jumpToTranslationPageVisible = false;
-    bool m_textCanUndo = false;
-    bool m_textCanRedo = false;
-    bool m_latexEditingAvailable = false;
-    bool m_latexCanUndo = false;
-    bool m_latexCanRedo = false;
-    bool m_textCanReset = false;
-    bool m_tableCanMerge = false;
-    bool m_tableCanSplit = false;
-    bool m_tableCanReset = false;
-    QString m_textFormattingSelection;
-    QString m_textPunctuationSelection;
+    Qt::CheckState m_copyAfterRecognitionState = Qt::Unchecked;
+
+    // Only capture-scoped state belongs here. Provider capabilities and user choices
+    // outlive a capture and are refreshed independently by the host.
+    struct RecognitionState {
+        ScreenshotRecognitionProgress progress;
+        ScreenshotRecognitionTextState text;
+        ScreenshotRecognitionTableState table;
+        ScreenshotRecognitionLatexState latex;
+        bool showOriginalImage = false;
+        bool servicesLoading = false;
+
+        [[nodiscard]] bool operator==(const RecognitionState&) const = default;
+    };
+    RecognitionState m_recognition;
     QString m_textTargetLanguageSelection = QStringLiteral("en");
     QVector<SnowShotChatModel> m_textTranslationServices;
     QString m_textTranslationServiceSelection;
-    bool m_textTranslationServicesLoading = false;
     qint64 m_recordingDurationMilliseconds = 0;
     bool m_replayingMaterializedState = false;
     bool m_releasingSecondaryResources = false;
+    bool m_releasingCapturePopups = false;
     bool m_destroying = false;
     bool m_styleReconcilePending = false;
     std::optional<Tool> m_styleReconcileSource;
@@ -1329,7 +1393,6 @@ class ScreenshotToolPalette final : public QWidget,
     FilterEditor m_filterEditor;
     FilterEditor m_brushFilterEditor;
     FilterEditor m_autoFilterEditor;
-    QPointer<adqt::widgets::AdSelect> m_fillRegionsSelect;
     bool m_autoFilterAvailable = false;
     QPointer<QLabel> m_spotlightOpacityIcon;
     QPointer<adqt::widgets::AdSlider> m_spotlightOpacitySlider;

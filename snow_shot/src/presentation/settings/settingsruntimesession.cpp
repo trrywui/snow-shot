@@ -30,6 +30,8 @@ SettingsCustomRenderer toolbarRenderer(storage::ScreenshotToolbarLayoutKind kind
         return SettingsCustomRenderer::FloatingToolbarEditor;
     case storage::ScreenshotToolbarLayoutKind::PinnedActionTools:
         return SettingsCustomRenderer::PinnedToolbarEditor;
+    case storage::ScreenshotToolbarLayoutKind::ImageEditingActionTools:
+        return SettingsCustomRenderer::ImageEditingToolbarEditor;
     case storage::ScreenshotToolbarLayoutKind::RecordingActionTools:
         return SettingsCustomRenderer::RecordingToolbarEditor;
     }
@@ -71,7 +73,7 @@ bool sameStoredColor(const QColor& first, const QColor& second) {
 }
 
 bool sameStorageStatus(const storage::StorageStatus& first, const storage::StorageStatus& second) {
-    return first.directoryChanging == second.directoryChanging &&
+    return first.paths == second.paths && first.directoryChanging == second.directoryChanging &&
            first.requestedDirectory == second.requestedDirectory &&
            first.effectiveDirectory == second.effectiveDirectory &&
            first.fallbackReason == second.fallbackReason &&
@@ -785,13 +787,6 @@ void SettingsRuntimeSession::refreshField(const QString& fieldId,
         if (const auto* select =
                 std::get_if<SettingsSelectDefinition>(&descriptor->definition->payload))
             next.enabled = next.enabled && m_backend.selectEnabled(select->binding);
-        if (const auto* select =
-                std::get_if<SettingsSelectDefinition>(&descriptor->definition->payload);
-            select != nullptr &&
-            select->binding == SettingsSelectBinding::TranslationLayoutProcessing) {
-            next.enabled = next.enabled &&
-                           m_backend.switchValue(SettingsSwitchBinding::OriginalImageTranslation);
-        }
         if (descriptor->configurationKey == QStringLiteral("network/http_proxy"))
             next.enabled =
                 next.enabled && m_backend.selectValue(SettingsSelectBinding::Proxy).toString() ==
@@ -1037,6 +1032,9 @@ QVariant SettingsRuntimeSession::readValue(const SettingsFieldDescriptor& descri
                 case SettingsCustomRenderer::PinnedToolbarEditor:
                     return QVariant::fromValue(m_backend.toolbarLayout(
                         storage::ScreenshotToolbarLayoutKind::PinnedActionTools));
+                case SettingsCustomRenderer::ImageEditingToolbarEditor:
+                    return QVariant::fromValue(m_backend.toolbarLayout(
+                        storage::ScreenshotToolbarLayoutKind::ImageEditingActionTools));
                 case SettingsCustomRenderer::RecordingToolbarEditor:
                     return QVariant::fromValue(m_backend.toolbarLayout(
                         storage::ScreenshotToolbarLayoutKind::RecordingActionTools));
@@ -1135,6 +1133,11 @@ bool SettingsRuntimeSession::writeValue(const SettingsFieldDescriptor& descripto
                     return value.canConvert<storage::ScreenshotToolbarLayout>() &&
                            m_backend.applyToolbarLayout(
                                storage::ScreenshotToolbarLayoutKind::PinnedActionTools,
+                               value.value<storage::ScreenshotToolbarLayout>());
+                case SettingsCustomRenderer::ImageEditingToolbarEditor:
+                    return value.canConvert<storage::ScreenshotToolbarLayout>() &&
+                           m_backend.applyToolbarLayout(
+                               storage::ScreenshotToolbarLayoutKind::ImageEditingActionTools,
                                value.value<storage::ScreenshotToolbarLayout>());
                 case SettingsCustomRenderer::RecordingToolbarEditor:
                     return value.canConvert<storage::ScreenshotToolbarLayout>() &&
@@ -1284,6 +1287,7 @@ bool SettingsRuntimeSession::valuesEqual(const SettingsFieldDescriptor& descript
         if (custom.renderer == SettingsCustomRenderer::DrawingToolbarEditor ||
             custom.renderer == SettingsCustomRenderer::ScreenshotToolbarEditor ||
             custom.renderer == SettingsCustomRenderer::PinnedToolbarEditor ||
+            custom.renderer == SettingsCustomRenderer::ImageEditingToolbarEditor ||
             custom.renderer == SettingsCustomRenderer::RecordingToolbarEditor ||
             custom.renderer == SettingsCustomRenderer::FloatingToolbarEditor) {
             return first.value<storage::ScreenshotToolbarLayout>() ==

@@ -137,7 +137,7 @@ void UpdateService::check(bool manual) {
             m_impl->status.state = UpdateState::Failed;
             m_impl->status.error = QCoreApplication::translate(
                 "UpdateService", "This build uses manual updates. Download new versions from "
-                                 "https://github.com/trrywui/snow-shot/releases.");
+                                 "https://github.com/trrywui/snow-shot/releases");
             emit statusChanged();
             emit operationFinished(QStringLiteral("check"), QStringLiteral("failed"));
         }

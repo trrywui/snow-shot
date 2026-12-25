@@ -1,4 +1,5 @@
 #include "export_dialog_test_support.h"
+#include "image_form_scroll_test_support.h"
 #include "physical_key_test_support.h"
 #include "snow_shot/presentation/screenshotsaveasfiledialog.h"
 #include "snow_shot/presentation/screenshotsavepreviewcanvas.h"
@@ -23,6 +24,7 @@
 #include "widgets/input_line_edit.h"
 #include "widgets/input_number.h"
 #include "widgets/modal.h"
+#include "widgets/window_caption.h"
 #include "widgets/detail/window_modality.h"
 #include "widgets/select.h"
 #include "widgets/segmented.h"
@@ -109,10 +111,21 @@ void flush() {
     QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 }
 
+void pressEnter(Qt::Key key, Qt::KeyboardModifiers modifiers = Qt::NoModifier) {
+    for (auto type : {QEvent::KeyPress, QEvent::KeyRelease}) {
+        auto* window = QGuiApplication::focusWindow();
+        require(window != nullptr, "Enter needs an active export dialog");
+        PhysicalKeyEvent event(type, key, modifiers);
+        QApplication::sendEvent(window, &event);
+    }
+}
+
 void requireJoinedPathControl(DirectoryPathInput* control) {
     require(control != nullptr, "path input component is missing");
-    control->setFixedWidth(320);
-    control->show();
+    if (control->isWindow()) {
+        control->setFixedWidth(320);
+        control->show();
+    }
     flush();
     auto* group = control->fieldGroup();
     require(group != nullptr && group->controlCount() == 2,
@@ -213,6 +226,9 @@ AdModal* openDialog(QWidget& owner, const QImage& image,
                                              std::move(finished), stackingOwner),
             "image dialog should open");
     auto* modal = child<AdModal>(&owner, "screenshotSaveAsFileModal");
+    auto* caption = modal->contentWidget()->window()->findChild<adqt::widgets::WindowCaption*>();
+    require(caption && caption->titleLabel()->text() == modal->windowTitle(),
+            "Save as file displays its name in the shared caption");
     require(modal->mode() == AdModal::Mode::Window &&
                 modal->windowModality() == Qt::ApplicationModal && !modal->maskVisible() &&
                 modal->closePolicy() == AdModal::ClosePolicy::Manual,
@@ -708,7 +724,20 @@ void rememberedManualFormat(QWidget& owner, const QTemporaryDir& temp) {
     auto* format = child<AdSelect>(content, "saveFormatSelect");
     require(format->currentValue().toString() == QStringLiteral("jpeg"),
             "reopened dialog must select the remembered JPEG format");
+    requireImageFormSpacing(*content, "imageExportOptionsScroll", "saveDirectoryPathInput",
+                            require);
+    requireImageFormSpacing(*content, "imageExportOptionsScroll", "saveDimensionsForm", require);
+    auto* scroll = child<AdScrollArea>(content, "imageExportOptionsScroll");
+    const auto formatPosition = [&] { return format->mapTo(scroll->contentWidget(), QPoint()); };
+    const auto initialPosition = formatPosition();
     format->setCurrentValue(QStringLiteral("bmp"));
+    flush();
+    require(formatPosition() == initialPosition,
+            "hiding encoding options must leave the preceding fields in place");
+    content->setFixedHeight(content->minimumHeight());
+    flush();
+    require(scroll->verticalScrollBar()->maximum() > 0 && formatPosition() == initialPosition,
+            "a short options panel must scroll without changing the field spacing");
     modal->reject();
     flush();
     require(settings.lastManualSaveFormat() == QStringLiteral("jpeg"),
@@ -817,8 +846,13 @@ void stateRules(const QTemporaryDir& temp) {
     state.output.size = QSize(0, 100);
     require(!state.validationError().isEmpty(), "zero dimensions must fail");
     state.output.format = Format::Webp;
-    state.output.size = QSize(pipeline::encoderLimits(Format::Webp).width() + 1, 100);
+    state.output.size = QSize(16'384, 100);
     require(!state.imageValidationError().isEmpty(), "encoder-limit dimensions must fail");
+    require(ScreenshotImageFileService::supportsSize(QSize(32'768, 32'767), Format::Bmp) &&
+                !ScreenshotImageFileService::supportsSize(QSize(32'768, 32'768), Format::Bmp) &&
+                ScreenshotImageFileService::supportsSize(QSize(65'500, 128), Format::Jpeg) &&
+                !ScreenshotImageFileService::supportsSize(QSize(65'501, 128), Format::Jpeg),
+            "save validation uses the codec's BMP file-size and JPEG axis limits");
     state.output.size = QSize(160, 100);
     state.filename = QStringLiteral("CON.png");
     require(!state.validationError().isEmpty() && state.imageValidationError().isEmpty(),
@@ -1313,8 +1347,8 @@ void canvasZoomHint() {
                 "the export toolbar shares the image editor bottom inset and centering");
         for (auto* action : {fit, actual}) {
             require(action->text().isEmpty() && action->iconRef().isValid() &&
-                        action->size() == QSize(26, 26) && action->isEnabled() &&
-                        action->focusPolicy() == Qt::StrongFocus &&
+                        action->size() == QSize(32, 32) && action->iconSize() == QSize(18, 18) &&
+                        action->isEnabled() && action->focusPolicy() == Qt::StrongFocus &&
                         action->accessibleName() == action->toolTip() &&
                         canvas.childAt(action->mapTo(&canvas, action->rect().center())) == action,
                     "both export zoom actions must be accessible above the comparison canvas");
@@ -1995,8 +2029,8 @@ void previewAndSave(QWidget& owner, const QTemporaryDir& temp) {
     auto* compression = child<AdSelect>(content, "saveCompressionLevelSelect");
     auto* form = content->findChild<AdForm*>();
     require(form != nullptr, "save form is missing");
-    auto* qualityRow = form->itemForName(QStringLiteral("quality"));
-    auto* compressionRow = form->itemForName(QStringLiteral("compression-level"));
+    auto* qualityRow = form->field(QStringLiteral("quality"));
+    auto* compressionRow = form->field(QStringLiteral("compression-level"));
     require(qualityRow != nullptr && compressionRow != nullptr,
             "image encoding option rows are missing");
     auto* filename = child<AdLineEdit>(content, "saveFilenameInput");
@@ -2140,7 +2174,9 @@ void previewAndSave(QWidget& owner, const QTemporaryDir& temp) {
                              if (key == QStringLiteral("screenshot/last_manual_save_directory"))
                                  ++changes;
                          });
-    modal->acceptButton()->click();
+    modal->acceptButton()->setFocus(Qt::TabFocusReason);
+    require(modal->acceptButton()->hasFocus(), "Save must receive keyboard focus");
+    pressEnter(Qt::Key_Return);
     processUntil([&] { return !savedPath.isEmpty(); });
     QObject::disconnect(connection);
     require(finished == 1 && changes == 1 &&
@@ -2455,11 +2491,15 @@ void shortcutWrappingAndLanguageChange(QWidget& owner, const QTemporaryDir& temp
             "custom path buttons must wrap onto multiple rows");
     require(first->width() <= 230 && first->parentWidget()->width() <= 254,
             "long shortcut names must not expand the form");
-    const auto* host = first->parentWidget()->parentWidget();
-    for (auto* button : host->findChildren<AdButton*>()) {
-        const QRect bounds(button->mapTo(host, QPoint()), button->size());
-        require(host->rect().contains(bounds), "wrapped shortcut buttons must not be clipped");
-    }
+    const auto requireShortcutsFit = [content] {
+        const auto* host = child<AdButton>(content, "savePathAddButton")->parentWidget();
+        for (auto* button : host->findChildren<AdButton*>()) {
+            const QRect bounds(button->mapTo(host, QPoint()), button->size());
+            require(button->isVisible() && host->rect().contains(bounds),
+                    "wrapped shortcut buttons must stay visible without clipping");
+        }
+    };
+    requireShortcutsFit();
     for (auto* input : content->findChildren<AdLineEdit*>())
         require(input->width() > 100, "form inputs must retain usable width");
     captureExportTestWindow(modal, QStringLiteral("export-wrapped-shortcuts"));
@@ -2489,13 +2529,15 @@ void shortcutWrappingAndLanguageChange(QWidget& owner, const QTemporaryDir& temp
                 zoomHint->isHidden(),
             "zoom hint must retranslate without becoming visible");
     const auto* form = qobject_cast<AdForm*>(editor->contentWidget());
-    require(form->itemForName(QStringLiteral("name"))
+    require(form->field(QStringLiteral("name"))
                 ->errorMessages()
                 .contains(QStringLiteral("Translated Please enter a name")),
             "visible validation must retranslate with its dialog");
     QApplication::removeTranslator(&translator);
     flush();
     editor->rejectButton()->click();
+    flush();
+    requireShortcutsFit();
     modal->rejectButton()->click();
     flush();
     require(settings.setSavePathShortcuts({}), "wrapping cleanup failed");
@@ -2511,7 +2553,7 @@ void duplicateFilenameWarning(QWidget& owner, const QTemporaryDir& temp) {
     auto* directory = child<AdLineEdit>(content, "saveDirectoryInput");
     auto* filename = child<AdLineEdit>(content, "saveFilenameInput");
     auto* format = child<AdSelect>(content, "saveFormatSelect");
-    auto* item = content->findChild<AdForm*>()->itemForName(QStringLiteral("filename"));
+    auto* item = content->findChild<AdForm*>()->field(QStringLiteral("filename"));
     auto* message = child<QLabel>(item, "ad-form-item-explain");
     directory->setText(temp.path());
     format->setCurrentValue(QStringLiteral("png"));
@@ -2578,10 +2620,33 @@ void overwriteRequiresConfirmation(QWidget& owner, const QTemporaryDir& temp) {
         storage::ScreenshotSettings().manualSaveFormatOptions();
     child<AdSelect>(content, "saveCompressionLevelSelect")->setCurrentValue(QStringLiteral("high"));
     child<AdLineEdit>(content, "saveDirectoryInput")->setText(temp.path());
-    child<AdLineEdit>(content, "saveFilenameInput")->setText(QStringLiteral("existing.jpg"));
-    modal->acceptButton()->click();
+    auto* filename = child<AdLineEdit>(content, "saveFilenameInput");
+    filename->setText(QStringLiteral("existing.jpg"));
+    require(modal->acceptButton()->isDefault() && modal->acceptButton()->isEnabled(),
+            "the ready save dialog must offer Save as its default action");
+    pressEnter(Qt::Key_Return);
     auto* confirmation = child<AdModal>(content, "saveOverwriteModal");
-    require(confirmation->isOpen(), "normalized destination must trigger overwrite confirmation");
+    require(confirmation->isOpen() && confirmation->preset() == AdModal::Preset::Confirm &&
+                confirmation->mode() == AdModal::Mode::Window &&
+                confirmation->windowModality() == Qt::WindowModal &&
+                confirmation->ownerWindow() == content->window() &&
+                confirmation->text() ==
+                    QStringLiteral("Replace the existing file \"existing.png\"?"),
+            "Save must confirm the normalized destination in a modal owned by the save window");
+    modal->acceptButton()->click();
+    require(content->findChildren<AdModal*>(QStringLiteral("saveOverwriteModal")).size() == 1,
+            "repeated Save must not open a second overwrite confirmation");
+    ExportTestTranslator translator;
+    require(QApplication::installTranslator(&translator), "test translator unavailable");
+    flush();
+    require(confirmation->windowTitle() == QStringLiteral("Translated Replace file") &&
+                confirmation->text() ==
+                    QStringLiteral("Translated Replace the existing file \"existing.png\"?") &&
+                confirmation->acceptText() == QStringLiteral("Translated Replace") &&
+                confirmation->rejectText() == QStringLiteral("Translated Cancel"),
+            "the open overwrite confirmation must retranslate without losing the filename");
+    QApplication::removeTranslator(&translator);
+    flush();
     confirmation->rejectButton()->click();
     flush();
     require(modal->isOpen() && saved.isEmpty() &&
@@ -2591,8 +2656,12 @@ void overwriteRequiresConfirmation(QWidget& owner, const QTemporaryDir& temp) {
             "canceling overwrite must retain the form without persisting format options");
     require(existing.readAll() == QByteArray("existing"), "canceling overwrite modified the file");
     existing.close();
-    modal->acceptButton()->click();
-    child<AdModal>(content, "saveOverwriteModal")->acceptButton()->click();
+    require(filename->hasFocus(), "canceling overwrite must return focus to the file name field");
+    pressEnter(Qt::Key_Enter, Qt::KeypadModifier);
+    flush();
+    auto* replace = child<AdModal>(content, "saveOverwriteModal")->acceptButton();
+    require(replace->hasFocus(), "overwrite confirmation must focus Replace");
+    pressEnter(Qt::Key_Return);
     processUntil([&] { return !saved.isEmpty(); });
     require(saved == destination && snow_shot::image_codec::inspectFile(
                                         saved, snow::image::Format::png, QSize(160, 100)),
@@ -3275,6 +3344,152 @@ void oversizedManualPngStreamsWithoutPopulatingCache(QWidget& owner, const QTemp
     flush();
 }
 
+void largeInputsDeferPreviewAndEncoding(QWidget& owner, const QTemporaryDir& temp) {
+    const storage::ScreenshotSettings settings;
+    require(settings.setLastManualSaveState(QStringLiteral("png"), {}) &&
+                settings.setShowSaveResult(false),
+            "large save dialog settings could not be set");
+    auto reads = std::make_shared<std::atomic_int>();
+    const auto rejectReads = std::make_shared<std::atomic_bool>();
+    const auto open = [&](QSize size, ScreenshotSaveAsFileDialog::Saved saved = {}) {
+        ScreenshotImageRowSource rows;
+        rows.size = size;
+        rows.isKnownOpaque = true;
+        rows.previewImage = fixture();
+        rows.readRows = [size, reads, rejectReads](int, int count, qsizetype stride,
+                                                   uchar* destination, qsizetype) {
+            ++*reads;
+            if (rejectReads->load())
+                return false;
+            for (int y = 0; y < count; ++y)
+                std::memset(destination + y * stride, 0xff, size_t(size.width()) * 4);
+            return true;
+        };
+        auto artifact = std::make_shared<ScreenshotExportArtifact>(
+            ScreenshotExportSource::fromProducer({}, [rows](std::function<bool()> cancelled) {
+                auto result = rows;
+                result.cancellationRequested = std::move(cancelled);
+                return result;
+            }));
+        require(ScreenshotSaveAsFileDialog::open(&owner, &owner, artifact, std::move(saved)),
+                "large row-backed dialog could not open");
+        return child<AdModal>(&owner, "screenshotSaveAsFileModal");
+    };
+    const auto dialogGeometry = [](AdModal* dialog) {
+        auto* content = dialog->contentWidget();
+        auto* window = content->window();
+        const auto bounds = [window](QWidget* widget) {
+            return QRect(widget->mapTo(window, QPoint()), widget->size());
+        };
+        auto* canvas = child<QWidget>(content, "savePreviewCanvas");
+        auto* message = child<QWidget>(content, "savePreviewDisabled");
+        require(canvas->isVisible() != message->isVisible(),
+                "the preview area must show exactly one of the canvas and disabled message");
+        return std::array{window->rect(), bounds(content),
+                          bounds(canvas->isVisible() ? canvas : message),
+                          bounds(child<QWidget>(content, "imageExportOptionsScroll")),
+                          bounds(dialog->footerWidget())};
+    };
+
+    auto* modal = open({7680, 4320});
+    processUntil([&] { return modal->contentWidget()->property("previewGeneration").isValid(); });
+    require(reads->load() > 0 &&
+                child<QLabel>(modal->contentWidget(), "savePreviewDisabled")->isHidden(),
+            "exactly 8K must still render and encode the preview");
+    const auto liveGeometry = dialogGeometry(modal);
+    modal->reject();
+    flush();
+    reads = std::make_shared<std::atomic_int>();
+
+    constexpr QSize captureCap(3840, 2160 * 512);
+    modal = open(captureCap);
+    auto* content = modal->contentWidget();
+    processUntil([&] { return !child<QLabel>(content, "savePreviewDisabled")->isHidden(); });
+    flush();
+    require(dialogGeometry(modal) == liveGeometry,
+            "opening an oversized source must keep the full editor area and footer spacing");
+    require(child<AdInputNumber>(content, "saveHeightInput")->value() == captureCap.height() &&
+                modal->acceptButton()->isEnabled() && reads->load() == 0,
+            "the stitcher cap must be a valid full-size PNG without reading source rows");
+    modal->reject();
+    flush();
+    require(reads->load() == 0, "cancelling a large export must not read any rows");
+
+    modal = open({320, 180});
+    content = modal->contentWidget();
+    processUntil([&] { return content->property("previewGeneration").isValid(); });
+    const auto generation = content->property("previewGeneration").toULongLong();
+    const int initialReads = reads->load();
+    auto* width = child<AdInputNumber>(content, "saveWidthInput");
+    auto* previewDisabled = child<QLabel>(content, "savePreviewDisabled");
+    modal->setPreferredWidth(680);
+    flush();
+    const auto narrowGeometry = dialogGeometry(modal);
+    width->setValue(30'000);
+    flush();
+    require(dialogGeometry(modal) == narrowGeometry,
+            "disabling preview in a narrow dialog must preserve the editor layout");
+    require(!previewDisabled->isHidden() && modal->acceptButton()->isEnabled() &&
+                reads->load() == initialReads,
+            "an oversized output defers encoding even for a small source");
+    width->setValue(640);
+    processUntil([&] { return content->property("previewGeneration").toULongLong() > generation; });
+    require(previewDisabled->isHidden(), "reducing the output restores live preview");
+    require(dialogGeometry(modal) == narrowGeometry,
+            "restoring live preview must preserve the editor layout");
+    modal->reject();
+    flush();
+    reads = std::make_shared<std::atomic_int>();
+
+    QString savedPath;
+    modal = open({7680, 4321}, [&](const QString& path) { savedPath = path; });
+    content = modal->contentWidget();
+    processUntil([&] { return !child<QLabel>(content, "savePreviewDisabled")->isHidden(); });
+    child<AdLineEdit>(content, "saveDirectoryInput")->setText(temp.path());
+    child<AdLineEdit>(content, "saveFilenameInput")->setText(QStringLiteral("deferred-save"));
+    child<AdInputNumber>(content, "saveWidthInput")->setValue(64);
+    child<AdSelect>(content, "saveFormatSelect")->setCurrentValue(QStringLiteral("bmp"));
+    const QString destination = temp.filePath(QStringLiteral("deferred-save.bmp"));
+    QFile existing(destination);
+    require(existing.open(QIODevice::WriteOnly) && existing.write("original") == 8,
+            "overwrite fixture must be writable");
+    existing.close();
+
+    const auto confirmOverwrite = [&](bool replace) {
+        modal->acceptButton()->click();
+        auto* confirmation = child<AdModal>(content, "saveOverwriteModal");
+        if (replace)
+            confirmation->acceptButton()->click();
+        else
+            confirmation->rejectButton()->click();
+        flush();
+    };
+    confirmOverwrite(false);
+    require(reads->load() == 0 && !content->property("encodedGeneration").isValid() &&
+                !content->property("previewGeneration").isValid() &&
+                QFileInfo(destination).size() == 8,
+            "editing a large export and declining overwrite must leave the source and file alone");
+
+    rejectReads->store(true);
+    const auto beforeSave = dialogGeometry(modal);
+    confirmOverwrite(true);
+    processUntil([&] { return reads->load() > 0 && modal->acceptButton()->isEnabled(); });
+    require(dialogGeometry(modal) == beforeSave,
+            "saving with preview disabled must not resize the dialog or redistribute its space");
+    require(!child<QLabel>(content, "saveErrorLabel")->text().isEmpty() &&
+                QFileInfo(destination).size() == 8 && savedPath.isEmpty(),
+            "a failed deferred save must report the failure and preserve the existing file");
+
+    rejectReads->store(false);
+    confirmOverwrite(true);
+    processUntil([&] { return !savedPath.isEmpty(); });
+    const QImage saved(savedPath);
+    require(savedPath == destination && saved.size() == QSize(64, 36) &&
+                saved.pixelColor(0, 0) == QColor(Qt::white),
+            "a retry must save the latest dimensions and format using the source pixels");
+    flush();
+}
+
 void obsoleteSharedPngDoesNotBlockCurrentPreview(QWidget& owner) {
     const storage::ScreenshotSettings settings;
     require(
@@ -3824,6 +4039,7 @@ int main(int argc, char* argv[]) {
             debouncedPreviewEdits(owner);
             boundedCanvasNativeDetail(owner);
             oversizedManualPngStreamsWithoutPopulatingCache(owner, temp);
+            largeInputsDeferPreviewAndEncoding(owner, temp);
             obsoleteSharedPngDoesNotBlockCurrentPreview(owner);
             optimizedPipelineBehavior(owner);
             unbackedExactPreviewRetainsPixels(owner);
@@ -3906,6 +4122,7 @@ int main(int argc, char* argv[]) {
         shortcutWrappingAndLanguageChange(owner, temp);
         rowBackedDialogAndStalePreview(owner, temp);
         oversizedManualPngStreamsWithoutPopulatingCache(owner, temp);
+        largeInputsDeferPreviewAndEncoding(owner, temp);
         obsoleteSharedPngDoesNotBlockCurrentPreview(owner);
         optimizedPipelineBehavior(owner);
         unbackedExactPreviewRetainsPixels(owner);

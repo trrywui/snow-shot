@@ -6,12 +6,13 @@
 #include "widgets/select.h"
 
 #include <QKeyEvent>
+#include <QKeySequence>
 
 #include "snow_shot/presentation/screenrecordingareawindow.h"
 #include "snow_shot/presentation/screenrecordingtoolbarwindow.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/settingsadapters.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
 
 #include <utility>
 
@@ -23,6 +24,16 @@ ScreenRecordingShortcutController::ScreenRecordingShortcutController(
     m_shortcutManager.addScopeWindow(toolbar.autoHideControlWindow());
     connect(toolbar.palette(), &ScreenshotToolPalette::materializedScope, this,
             [this](QWidget* scope) { m_shortcutManager.addScopeWindow(scope); });
+
+    ShortcutManager::Binding selectScreen;
+    selectScreen.id = QStringLiteral("recording.select_current_screen");
+    selectScreen.shortcuts = snow_shot::shortcuts::standardShortcuts(QKeySequence::SelectAll);
+    selectScreen.priority = ShortcutManager::StandardPriority::WindowCommand;
+    selectScreen.canActivate = [this](const auto& context) {
+        return m_selectCurrentScreen && canChangeArea(context);
+    };
+    selectScreen.activate = [this](const auto&) { return m_selectCurrentScreen(); };
+    static_cast<void>(m_shortcutManager.addBinding(this, std::move(selectScreen)));
 
     const auto drawingShortcuts = snow_shot::storage::DrawingShortcutSettings().allShortcuts();
     for (auto tool = drawingShortcuts.cbegin(); tool != drawingShortcuts.cend(); ++tool) {
@@ -59,14 +70,10 @@ ScreenRecordingShortcutController::ScreenRecordingShortcutController(
         }
         binding.priority = ShortcutManager::StandardPriority::WindowCommand;
         binding.canActivate = [this, actionId = action.key(), areaHistory](const auto& context) {
-            if (!canActivate(context))
-                return false;
-            if (areaHistory) {
-                return m_area->canRestoreRecordingRegion() &&
-                       m_toolbar->palette()->recordingExportSettingsVisible() &&
-                       m_canNavigateAreaHistory && m_canNavigateAreaHistory();
-            }
-            return m_toolbar->palette()->canActivateRecordingShortcut(actionId);
+            if (areaHistory)
+                return canChangeArea(context);
+            return canActivate(context) &&
+                   m_toolbar->palette()->canActivateRecordingShortcut(actionId);
         };
         binding.activate = [this, actionId = action.key(), areaHistory](const auto&) {
             if (areaHistory) {
@@ -97,10 +104,19 @@ ScreenRecordingShortcutController::ScreenRecordingShortcutController(
             });
 }
 
-void ScreenRecordingShortcutController::setAreaHistoryActions(std::function<bool()> canNavigate,
-                                                              std::function<void(bool)> navigate) {
-    m_canNavigateAreaHistory = std::move(canNavigate);
-    m_navigateAreaHistory = std::move(navigate);
+void ScreenRecordingShortcutController::setAreaActions(std::function<bool()> canChange,
+                                                       std::function<void(bool)> navigateHistory,
+                                                       std::function<bool()> selectCurrentScreen) {
+    m_canChangeArea = std::move(canChange);
+    m_navigateAreaHistory = std::move(navigateHistory);
+    m_selectCurrentScreen = std::move(selectCurrentScreen);
+}
+
+bool ScreenRecordingShortcutController::canChangeArea(
+    const ShortcutManager::ActivationContext& context) const {
+    return canActivate(context) && m_area->canRestoreRecordingRegion() &&
+           m_toolbar->palette()->recordingExportSettingsVisible() && m_canChangeArea &&
+           m_canChangeArea();
 }
 
 bool ScreenRecordingShortcutController::canActivate(
@@ -108,31 +124,41 @@ bool ScreenRecordingShortcutController::canActivate(
     const auto* receiver = qobject_cast<QWidget*>(context.receiver);
     if (m_toolbar && receiver) {
         auto* trim = m_toolbar->palette()->recordingTrimPanel();
-        if (auto* speed = trim ? trim->findChild<adqt::widgets::AdSelect*>(
-                                     QStringLiteral("screenRecordingTrimSpeed"))
-                               : nullptr;
-            speed) {
-            if (speed->popupVisible())
+        if (trim) {
+            if (ShortcutManager::inputTargetsPopup(context))
                 return false;
-            const bool speedFocused =
-                context.focusWidget == speed ||
-                (context.focusWidget && speed->isAncestorOf(context.focusWidget));
-            if (speedFocused && context.event) {
-                switch (context.event->key()) {
-                case Qt::Key_Up:
-                case Qt::Key_Down:
-                case Qt::Key_Home:
-                case Qt::Key_End:
-                case Qt::Key_PageUp:
-                case Qt::Key_PageDown:
-                case Qt::Key_Enter:
-                case Qt::Key_Return:
-                case Qt::Key_Space:
-                case Qt::Key_F4:
+            for (auto* select :
+                 trim->findChildren<adqt::widgets::AdSelect*>(Qt::FindDirectChildrenOnly)) {
+                if (select->popupVisible())
                     return false;
-                default:
-                    break;
+                const bool focused =
+                    context.focusWidget == select ||
+                    (context.focusWidget && select->isAncestorOf(context.focusWidget));
+                if (focused && context.event) {
+                    switch (context.event->key()) {
+                    case Qt::Key_Up:
+                    case Qt::Key_Down:
+                    case Qt::Key_Home:
+                    case Qt::Key_End:
+                    case Qt::Key_PageUp:
+                    case Qt::Key_PageDown:
+                    case Qt::Key_Enter:
+                    case Qt::Key_Return:
+                    case Qt::Key_Space:
+                    case Qt::Key_F4:
+                        return false;
+                    default:
+                        break;
+                    }
                 }
+            }
+            if (auto* volume = trim->findChild<adqt::widgets::AdPopover*>(
+                    QStringLiteral("screenRecordingTrimVolumePopover"));
+                volume && context.event) {
+                const int key = context.event->key();
+                if ((volume->isVisible() && key == Qt::Key_Escape) ||
+                    (receiver == volume->sourceWidget() && key == Qt::Key_Space))
+                    return false;
             }
         }
         for (bool microphone : {false, true}) {

@@ -36,6 +36,7 @@ struct ScreenshotExportTaskResult final {
     QByteArray encodedSha256;
     qint64 encodedByteCount = -1;
     std::shared_ptr<QFile> reader{};
+    quint64 nextFilenameSuffix = 0;
 
     [[nodiscard]] bool succeeded() const {
         return failureStage == ScreenshotExportFailureStage::None && error.isEmpty();
@@ -48,11 +49,17 @@ struct ScreenshotExportTaskResult final {
 class ScreenshotExportCancellation final {
   public:
     [[nodiscard]] bool isCancellationRequested() const;
+    // For work whose size is discovered during loading. On false, return before publishing
+    // output. If bytes were unavailable, the coordinator retries from the beginning with that
+    // admission. Work using this check must keep its inputs intact across attempts.
+    [[nodiscard]] bool reserveWorkingBytes(qint64 bytes) const;
 
   private:
     friend class ScreenshotExportCoordinator;
-    explicit ScreenshotExportCancellation(std::shared_ptr<std::atomic_bool> cancelled);
+    ScreenshotExportCancellation(std::shared_ptr<std::atomic_bool> cancelled,
+                                 std::function<bool(qint64)> reserve);
     std::shared_ptr<std::atomic_bool> m_cancelled;
+    std::function<bool(qint64)> m_reserve;
 };
 
 class ScreenshotExportJobHandle final {

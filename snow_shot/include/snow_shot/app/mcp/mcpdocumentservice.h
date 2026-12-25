@@ -2,14 +2,16 @@
 
 #include "snow_shot/app/mcp/screenshotmcpserver.h"
 #include "snow_shot/presentation/screenshotselectionparams.h"
+#include "snow_shot/presentation/screenshotcursorpatch.h"
 #include "snow_shot/presentation/screenshotclipboardcontent.h"
 #include "snow_shot/presentation/screenshotclipboardservice.h"
 #include "snow_shot/presentation/screenshotrecognitionresults.h"
-#include "snow_draw_engine_qt/snow_canvas_export_types.h"
-#include "snow_draw_engine_qt/snow_canvas_types.h"
+#include "snow_draw_qt/snow_canvas_export_types.h"
+#include "snow_draw_qt/snow_canvas_types.h"
 #include <QImage>
 #include <memory>
 
+struct ScreenshotPinnedSelectionRequest;
 class ScreenshotOcrRecognitionPort;
 class ScreenshotQrRecognitionPort;
 class SnowShotApiClient;
@@ -32,9 +34,15 @@ class McpDocumentService final : public QObject {
         virtual Cancel publishMimeData(QObject* receiver, std::unique_ptr<QMimeData> data,
                                        Completion completion) = 0;
     };
+    struct Image {
+        QImage image;
+        QRectF canvasRect;
+        ScreenshotCursorPatch cursor{};
+    };
     struct Source {
         QImage image;
-        QList<CanvasExportSource> images;
+        QList<Image> images;
+        bool cursorVisible = false;
         QRectF canvasBounds;
         QByteArray documentSession;
         QByteArray documentHistory;
@@ -58,9 +66,11 @@ class McpDocumentService final : public QObject {
         std::function<void(const ScreenshotMcpRequest&, SourceCompletion, SourceBudget)>
             resolveSource;
         std::function<void(quint64, const QString&)> cancelSource;
-        std::function<bool(QImage, std::function<void(bool)>)> pin;
         std::function<bool(Source, std::function<void(bool)>)> present;
-        std::function<bool(Source, QImage, std::function<void(bool)>)> pinDocument;
+        // Pin only the rendered selection. The source document owns clipboard originals
+        // and full-resolution input layers for subsequent edits and presentation.
+        std::function<bool(ScreenshotPinnedSelectionRequest, QImage, std::function<void(bool)>)>
+            pinDocument;
         std::function<void(QImage, std::function<void(QList<SnowCanvasAutoFilterRegion>, QString)>)>
             autoFilter;
         std::function<qint64()> clock;

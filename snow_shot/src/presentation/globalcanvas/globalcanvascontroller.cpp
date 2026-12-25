@@ -20,9 +20,9 @@
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/configurationstore.h"
 #include "snow_shot/storage/settingsadapters.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
-#include "snow_draw_engine_qt/snow_canvas_custom_renderer.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_custom_renderer.h"
 #include "widgets/color_picker.h"
 #include <QApplication>
 #include <QCloseEvent>
@@ -103,7 +103,6 @@ class GlobalCanvasController::Session final : public QWidget, public SnowCanvasC
         drawing->setAttribute(Qt::WA_OpaquePaintEvent, false);
         drawing->setClearBackgroundEnabled(false);
         drawing->setCustomRenderer(this);
-        drawing->setWheelZoomEnabled(false);
         drawing->installEventFilter(this);
         tools->setObjectName(QStringLiteral("globalCanvasToolbar"));
         tools->setTransientOwnerWindow(this);
@@ -615,6 +614,7 @@ class GlobalCanvasController::Session final : public QWidget, public SnowCanvasC
         if (!panning)
             return;
         panning = false;
+        drawing->finishViewportGesture();
         drawing->clearCursorForLayer(SnowCanvasCursorLayer::Host);
         if (QWidget::mouseGrabber() == drawing.get())
             drawing->releaseMouse();
@@ -691,8 +691,7 @@ class GlobalCanvasController::Session final : public QWidget, public SnowCanvasC
 #ifdef Q_OS_MACOS
         WindowShortcutManager::Binding closeBinding;
         closeBinding.id = QStringLiteral("global-canvas.close");
-        for (const auto& sequence : QKeySequence::keyBindings(QKeySequence::Close))
-            closeBinding.keyCombinations.append(sequence[0]);
+        closeBinding.shortcuts = snow_shot::shortcuts::standardShortcuts(QKeySequence::Close);
         closeBinding.priority = WindowShortcutManager::StandardPriority::WindowCommand;
         closeBinding.activationTrigger = WindowShortcutManager::Binding::ActivationTrigger::Release;
         closeBinding.activate = [this](const auto&) {
@@ -703,7 +702,7 @@ class GlobalCanvasController::Session final : public QWidget, public SnowCanvasC
 #endif
         WindowShortcutManager::Binding exit;
         exit.id = QStringLiteral("global-canvas.exit");
-        exit.keyCombinations = {QKeyCombination(Qt::Key_Escape)};
+        exit.shortcuts = {snow_shot::shortcuts::resolveShortcut(QKeyCombination(Qt::Key_Escape))};
         exit.priority = WindowShortcutManager::StandardPriority::WindowCommand;
         exit.canActivate = [this](const auto&) {
             return !colorSampling.active() && !drawing->hasActiveTextEditing();
@@ -723,7 +722,7 @@ class GlobalCanvasController::Session final : public QWidget, public SnowCanvasC
         for (auto it = bindings.cbegin(); it != bindings.cend(); ++it) {
             WindowShortcutManager::Binding binding;
             binding.id = QStringLiteral("global-canvas.drawing.") + it.key();
-            binding.shortcutBindings = it.value();
+            binding.shortcuts = snow_shot::shortcuts::resolveShortcuts(it.value());
             binding.priority = WindowShortcutManager::StandardPriority::DrawingShortcut;
             binding.canActivate = [this, id = it.key()](const auto& context) {
                 return !transparent && !colorSampling.active() &&

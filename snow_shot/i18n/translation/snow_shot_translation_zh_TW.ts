@@ -31,10 +31,6 @@
             <translation>確定</translation>
         </message>
         <message>
-            <source>Original image translation</source>
-            <translation>原圖翻譯</translation>
-        </message>
-        <message>
             <source>Primary target language</source>
             <translation>主要目標語言</translation>
         </message>
@@ -45,6 +41,10 @@
         <message>
             <source>Secondary target language</source>
             <translation>次要目標語言</translation>
+        </message>
+        <message>
+            <source>Show translation on the original image by default</source>
+            <translation>預設在原圖上顯示翻譯結果</translation>
         </message>
         <message>
             <source>Source language</source>
@@ -203,6 +203,10 @@
         <message>
             <source>Translation service</source>
             <translation>翻譯服務</translation>
+        </message>
+        <message>
+            <source>Zoom text (%1+Mouse wheel)</source>
+            <translation>縮放文字（%1+滑鼠滾輪）</translation>
         </message>
     </context>
     <context>

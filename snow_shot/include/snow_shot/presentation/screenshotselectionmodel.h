@@ -5,7 +5,7 @@
 #include "snow_shot/presentation/screenshotselectiongeometry.h"
 #include "snow_shot/presentation/screenshotselectionparams.h"
 #include "snow_shot/presentation/screenshotresultcompositor.h"
-#include "snow_draw_engine_qt/snow_canvas_snapping.h"
+#include "snow_draw_qt/snow_canvas_snapping.h"
 
 #include <QColor>
 #include <QPointF>
@@ -148,6 +148,10 @@ class ScreenshotSelectionModel final {
         return m_backgroundOpacityPercent;
     }
     bool setBackgroundOpacityPercent(int percent);
+    [[nodiscard]] int backgroundBlurPercent() const {
+        return m_backgroundBlurPercent;
+    }
+    bool setBackgroundBlurPercent(int percent);
     [[nodiscard]] int cornerRadius() const;
     [[nodiscard]] int shadowWidth() const;
     [[nodiscard]] QColor shadowColor() const;
@@ -160,6 +164,17 @@ class ScreenshotSelectionModel final {
     [[nodiscard]] QColor borderColor() const {
         return m_borderColor;
     }
+    [[nodiscard]] QPoint shadowOffset() const {
+        return m_shadowOffset;
+    }
+    [[nodiscard]] QPoint borderOffset() const {
+        return m_borderOffset;
+    }
+    [[nodiscard]] QPoint effectOffset() const {
+        return m_borderType == ScreenshotSelectionBorderType::Border ? m_borderOffset
+                                                                     : m_shadowOffset;
+    }
+    void setEffectOffsets(QPoint shadowOffset, QPoint borderOffset);
     [[nodiscard]] int effectWidth() const {
         return m_borderType == ScreenshotSelectionBorderType::Border ? m_borderWidth
                                                                      : m_shadowWidth;
@@ -252,8 +267,11 @@ class ScreenshotSelectionModel final {
     mutable std::optional<ScreenshotRegionGeometry> m_componentGeometry;
     mutable bool m_multipleComponents = false;
     int m_backgroundOpacityPercent = 0;
+    int m_backgroundBlurPercent = 0;
     int m_cornerRadius = 0;
     ScreenshotSelectionBorderType m_borderType = ScreenshotSelectionBorderType::Shadow;
+    QPoint m_shadowOffset;
+    QPoint m_borderOffset;
     int m_borderWidth = 0;
     QColor m_borderColor = QColor(Qt::white);
     int m_shadowWidth = 0;

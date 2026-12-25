@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "snow_shot/mouseoperations.h"
+#include "snow_shot/app/edition.h"
+#include "snow_shot/shortcuts/shortcutdisplayservice.h"
 #include <QCoreApplication>
 #include <QJsonArray>
 #include <QSet>
@@ -8,6 +10,10 @@
 
 namespace snow_shot::mouse {
 namespace {
+constexpr Action kPinnedDoubleClick =
+    app::edition::isMacOS14Personal ? Action::Thumbnail : Action::Close;
+constexpr Binding kLeftDoubleClick{Kind::DoubleClick, Qt::LeftButton, Qt::NoModifier};
+
 constexpr Definition actions[] = {
     {Action::ShotCopy,
      Category::Screenshot,
@@ -111,12 +117,9 @@ constexpr Definition actions[] = {
      QT_TRANSLATE_NOOP("MouseOperations", "Reset zoom"),
      Kind::Click,
      {Kind::Click, Qt::MiddleButton, Qt::NoModifier}},
-    {Action::Thumbnail,
-     Category::Pinned,
-     "thumbnail_mode",
-     QT_TRANSLATE_NOOP("MouseOperations", "Thumbnail mode"),
-     Kind::Click,
-     {Kind::DoubleClick, Qt::LeftButton, Qt::NoModifier}},
+    {Action::Thumbnail, Category::Pinned, "thumbnail_mode",
+     QT_TRANSLATE_NOOP("MouseOperations", "Thumbnail mode"), Kind::Click,
+     kPinnedDoubleClick == Action::Thumbnail ? kLeftDoubleClick : Binding{}},
     {Action::HideAtTop,
      Category::Pinned,
      "hide_to_top",
@@ -129,12 +132,8 @@ constexpr Definition actions[] = {
      QT_TRANSLATE_NOOP("MouseOperations", "Show text recognition results"),
      Kind::Click,
      {}},
-    {Action::Close,
-     Category::Pinned,
-     "close",
-     QT_TRANSLATE_NOOP("MouseOperations", "Close"),
-     Kind::Click,
-     {}},
+    {Action::Close, Category::Pinned, "close", QT_TRANSLATE_NOOP("MouseOperations", "Close window"),
+     Kind::Click, kPinnedDoubleClick == Action::Close ? kLeftDoubleClick : Binding{}},
     {Action::Destroy,
      Category::Pinned,
      "destroy",
@@ -144,7 +143,7 @@ constexpr Definition actions[] = {
     {Action::Menu,
      Category::Pinned,
      "menu",
-     QT_TRANSLATE_NOOP("MouseOperations", "Menu"),
+     QT_TRANSLATE_NOOP("MouseOperations", "Open window menu"),
      Kind::Click,
      {Kind::Click, Qt::RightButton, Qt::NoModifier}},
     {Action::Annotation,
@@ -207,6 +206,18 @@ constexpr Definition actions[] = {
      QT_TRANSLATE_NOOP("MouseOperations", "Pan within crop"),
      Kind::Drag,
      {Kind::Drag, Qt::LeftButton, Qt::ShiftModifier}},
+    {Action::ApplyCrop,
+     Category::Pinned,
+     "apply_crop",
+     QT_TRANSLATE_NOOP("MouseOperations", "Apply crop"),
+     Kind::Click,
+     {}},
+    {Action::CancelCrop,
+     Category::Pinned,
+     "cancel_crop",
+     QT_TRANSLATE_NOOP("MouseOperations", "Cancel crop"),
+     Kind::Click,
+     {}},
     {Action::Move,
      Category::Pinned,
      "move_resize",
@@ -278,7 +289,7 @@ constexpr Modifier keys[] = {
     {Qt::MetaModifier, "control", QT_TRANSLATE_NOOP("MouseOperations", "Control")},
     {Qt::AltModifier, "option", QT_TRANSLATE_NOOP("MouseOperations", "Option")},
 #else
-    {Qt::MetaModifier, "windows", QT_TRANSLATE_NOOP("MouseOperations", "Windows")},
+    {Qt::MetaModifier, "windows", QT_TRANSLATE_NOOP("MouseOperations", "Win")},
     {Qt::ControlModifier, "ctrl", QT_TRANSLATE_NOOP("MouseOperations", "Ctrl")},
     {Qt::AltModifier, "alt", QT_TRANSLATE_NOOP("MouseOperations", "Alt")},
 #endif
@@ -334,26 +345,38 @@ QString operationLabel(Binding binding) {
     return translated(op(binding).label);
 }
 QString modifierLabel(Qt::KeyboardModifier modifier) {
-    for (const auto& key : keys)
-        if (key.flag == modifier)
-            return translated(key.label);
+    for (const auto& key : keys) {
+        if (key.flag != modifier)
+            continue;
+#ifdef Q_OS_MACOS
+        return shortcuts::ShortcutDisplayService::instance().modifierText(modifier) + u' ' +
+               translated(key.label);
+#else
+        return translated(key.label);
+#endif
+    }
     return {};
 }
-QString modifierLabel(const QString& id) {
+Qt::KeyboardModifier modifierFlag(const QString& id) {
     for (const auto& key : keys)
         if (id == QLatin1StringView(key.id))
-            return translated(key.label);
-    return id;
+            return key.flag;
+    return Qt::NoModifier;
 }
 QString bindingLabel(Binding binding) {
     if (binding.kind == Kind::None)
-        return QCoreApplication::translate("MouseOperations", "Unset");
+        return QCoreApplication::translate("MouseOperations", "Not set");
+#ifdef Q_OS_MACOS
+    return shortcuts::ShortcutDisplayService::instance().modifierText(binding.modifiers) +
+           operationLabel(binding);
+#else
     QStringList parts;
     for (const auto& key : keys)
         if (binding.modifiers.testFlag(key.flag))
             parts.append(translated(key.label));
     parts.append(operationLabel(binding));
     return parts.join(u'+');
+#endif
 }
 QList<Binding> choices(Kind kind) {
     QList<Binding> result;
@@ -383,12 +406,10 @@ std::optional<Binding> decode(const QJsonValue& raw) {
         return {};
     Qt::KeyboardModifiers flags;
     for (const auto& entry : mods.toArray()) {
-        const auto token = entry.toString();
-        auto found = std::find_if(std::begin(keys), std::end(keys),
-                                  [&](const auto& k) { return token == QLatin1StringView(k.id); });
-        if (found == std::end(keys) || flags.testFlag(found->flag))
+        const auto flag = modifierFlag(entry.toString());
+        if (flag == Qt::NoModifier || flags.testFlag(flag))
             return {};
-        flags |= found->flag;
+        flags |= flag;
     }
     const auto id = obj.value(QStringLiteral("operation")).toString();
     for (const auto& item : operations)
@@ -467,15 +488,16 @@ void migrate(Values& values) {
                     return a.key();
             return definition(fallback).key();
         };
-        const auto first = shot ? Action::ShotCopy : Action::Thumbnail;
+        const auto leftDefault = shot ? Action::ShotCopy : kPinnedDoubleClick;
         const auto middle = shot ? Action::ShotPin : Action::ResetZoom;
-        const auto leftTarget = effective(doubleKey, first);
+        // Legacy pinned settings used Thumbnail when the double-click action was omitted.
+        const auto leftTarget = effective(doubleKey, shot ? Action::ShotCopy : Action::Thumbnail);
         const auto middleTarget = effective(middleKey, middle);
         values.insert(defaults);
-        values[definition(first).key()] = QJsonObject{};
+        values[definition(leftDefault).key()] = QJsonObject{};
         values[definition(middle).key()] = QJsonObject{};
         if (!leftTarget.isEmpty())
-            values[leftTarget] = encode(definition(first).factory);
+            values[leftTarget] = encode(definition(leftDefault).factory);
         if (!middleTarget.isEmpty() && middleTarget != leftTarget)
             values[middleTarget] = encode(definition(middle).factory);
     }

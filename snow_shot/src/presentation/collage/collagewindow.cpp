@@ -15,7 +15,7 @@
 #include "snow_shot/presentation/windowcloseshortcut.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/capturehistoryrepository.h"
-#include "snow_draw_engine_qt/snow_canvas_image.h"
+#include "snow_draw_qt/snow_canvas_image.h"
 #include "../services/imageimportsourcereader_p.h"
 #include "icon_renderer.h"
 #include "widgets/button.h"
@@ -157,6 +157,7 @@ struct ImportItem {
     std::shared_ptr<const ImageSplitSnapshot> split = {};
     qint64 splitIndex = 0;
     std::shared_ptr<bool> explorerBatchPresented = {};
+    std::shared_ptr<const ScreenshotPinnedRenderPreparation> pinnedPreparation = {};
 };
 
 struct ImportedImage {
@@ -226,7 +227,6 @@ struct ImageStitchingWindow::Impl {
     qint64 importStarted = 0;
     qint64 importTotal = 0;
     quint64 generation = 0;
-    bool importing = false;
     bool exporting = false;
     QVector<ImportItem> deferredFiles;
     bool closing = false;
@@ -258,8 +258,8 @@ struct ImageStitchingWindow::Impl {
             if (pdfExporting && !pendingPdfExport && !pdfCancelRequested)
                 showStatus(Status::PdfSaving);
         });
-        QObject::connect(document, &ImageStitchingDocument::customGridAdjusted, &q,
-                         [this](const QStringList& fields) { persistSettings(fields); });
+        QObject::connect(document, &ImageStitchingDocument::customCountInitialized, &q,
+                         [this] { persistSettings({QStringLiteral("custom_count")}); });
         QObject::connect(qApp, &QCoreApplication::aboutToQuit, &q, &ImageStitchingWindow::shutdown);
     }
 
@@ -267,7 +267,7 @@ struct ImageStitchingWindow::Impl {
         if (modal)
             return;
         editor = new components::ImageStitchingEditorWidget(document);
-        modal = new AdModal(&q);
+        modal = new AdModal(&q, AdModal::WindowTitleBar::Platform);
         modal->setObjectName(QStringLiteral("collageModal"));
         modal->setMode(AdModal::Mode::Window);
         modal->setCentered(true);
@@ -335,10 +335,7 @@ struct ImageStitchingWindow::Impl {
         pasteShortcuts = new WindowShortcutManager(&q);
         WindowShortcutManager::Binding binding;
         binding.id = QStringLiteral("collagePaste");
-        for (const auto& sequence : QKeySequence::keyBindings(QKeySequence::Paste)) {
-            if (sequence.count() == 1)
-                binding.keyCombinations.append(sequence[0]);
-        }
+        binding.shortcuts = snow_shot::shortcuts::standardShortcuts(QKeySequence::Paste);
         binding.priority = WindowShortcutManager::StandardPriority::WindowCommand;
         binding.canActivate = [this](const auto& context) {
             const auto* receiver = qobject_cast<QWidget*>(context.receiver);
@@ -530,7 +527,8 @@ struct ImageStitchingWindow::Impl {
             pdf ? !document->items().isEmpty() &&
                       validateImageStitchingPdfSettings(document->pdfSettings()).isEmpty()
                 : document->layout().isValid();
-        const bool ready = !closing && !importing && !exporting && !confirmationPending && valid;
+        const bool ready = !closing && !document->importInProgress() && !exporting &&
+                           !confirmationPending && valid;
         editButton->setVisible(!pdf);
         editButton->setEnabled(!pdf && ready && services.openImageEditing);
         copyButton->setVisible(!pdf);
@@ -539,7 +537,7 @@ struct ImageStitchingWindow::Impl {
         copyButton->setBusy(exporting && copying);
         saveButton->setBusy(exporting && !copying);
         cancelButton->setEnabled(!pdfCancelRequested);
-        editor->setLoading(importing);
+        editor->setLoading(document->importInProgress());
         editor->setExportBusy(exporting);
     }
 
@@ -556,8 +554,8 @@ struct ImageStitchingWindow::Impl {
     }
 
     bool canPaste() const {
-        return q.isOpen() && !closing && !importing && !exporting && !confirmationPending &&
-               !fileDialog;
+        return q.isOpen() && !closing && !document->importInProgress() && !exporting &&
+               !confirmationPending && !fileDialog;
     }
 
     void cancelWork() {
@@ -583,7 +581,7 @@ struct ImageStitchingWindow::Impl {
             importArtifact->cancel();
         importArtifact.reset();
         clipboardReservation.reset();
-        importing = false;
+        document->endImportBatch(true);
         exporting = false;
         imports.clear();
         deferredFiles.clear();
@@ -660,7 +658,7 @@ struct ImageStitchingWindow::Impl {
     }
 
     void chooseFiles(quint64 replacement) {
-        if (closing || exporting || importing || fileDialog)
+        if (closing || exporting || document->importInProgress() || fileDialog)
             return;
         auto* dialog = new QFileDialog(editor->window());
         fileDialog = dialog;
@@ -688,7 +686,7 @@ struct ImageStitchingWindow::Impl {
         qint64 requestedCount = 0;
         for (const auto& item : requested)
             requestedCount += item.split ? item.split->layout.outputCount() : 1;
-        if (importing) {
+        if (document->importInProgress()) {
             importTotal += requestedCount;
             imports.append(std::move(requested));
             showStatus(status == Status::ReadingSelection ? Status::ReadingSelection
@@ -701,7 +699,7 @@ struct ImageStitchingWindow::Impl {
         importIndex = 0;
         importStarted = 0;
         importTotal = requestedCount;
-        importing = true;
+        document->beginImportBatch();
         ++generation;
         updateActions();
         nextImport();
@@ -872,14 +870,14 @@ struct ImageStitchingWindow::Impl {
     }
 
     void nextImport() {
-        if (closing || !importing)
+        if (closing || !document->importInProgress())
             return;
         if (importIndex >= imports.size()) {
-            importing = false;
             imports.clear();
             job = {};
-            updateActions();
             const auto errors = importFailures();
+            document->endImportBatch();
+            updateActions();
             showStatus(errors.isEmpty() ? Status::None : Status::ImportFailures);
             emit q.importFinished(errors);
             return;
@@ -914,9 +912,11 @@ struct ImageStitchingWindow::Impl {
         if (!request.pinnedId.isEmpty() && services.requestPinnedSnapshot) {
             const QPointer<ImageStitchingWindow> guard(&q);
             const QString id = request.pinnedId;
+            const auto options = request.pinnedPreparation->exportOptions;
             services.requestPinnedSnapshot(
-                id, [guard, request = std::move(request), decoded,
-                     token](std::optional<ScreenshotPinnedImageSnapshot> snapshot) mutable {
+                id, options,
+                [guard, request = std::move(request), decoded,
+                 token](std::optional<ScreenshotPinnedImageSnapshot> snapshot) mutable {
                     if (!guard || guard->m_impl->closing || token != guard->m_impl->generation)
                         return;
                     if (snapshot) {
@@ -936,9 +936,7 @@ struct ImageStitchingWindow::Impl {
         const auto historyReader = services.readHistory;
         const bool queued = importQueue.enqueue(
             ScreenshotExportCoordinator::Priority::Background,
-            [request, decoded, historyReader,
-             preparation = captureScreenshotPinnedRenderPreparation()](
-                const ScreenshotExportCancellation& cancellation) {
+            [request, decoded, historyReader](const ScreenshotExportCancellation& cancellation) {
                 QString error;
                 decoded->reservation = request.reservation ? request.reservation
                                                            : reserveImageStitchingImport(0, &error);
@@ -990,7 +988,7 @@ struct ImageStitchingWindow::Impl {
                         [decoded, &error](qint64 bytes) {
                             return decoded->reservation->resize(bytes, &error);
                         },
-                        preparation);
+                        *request.pinnedPreparation);
                     image = std::move(source.image);
                     if (!source.error.isEmpty())
                         error = std::move(source.error);
@@ -1217,8 +1215,8 @@ struct ImageStitchingWindow::Impl {
     }
 
     void startPdfExport() {
-        if (closing || exporting || importing || confirmationPending || fileDialog ||
-            document->items().isEmpty() ||
+        if (closing || exporting || document->importInProgress() || confirmationPending ||
+            fileDialog || document->items().isEmpty() ||
             !validateImageStitchingPdfSettings(document->pdfSettings()).isEmpty())
             return;
         ensureUi();
@@ -1303,7 +1301,7 @@ struct ImageStitchingWindow::Impl {
                 startPdfExport();
             return;
         }
-        if (closing || exporting || importing || confirmationPending ||
+        if (closing || exporting || document->importInProgress() || confirmationPending ||
             !document->layout().isValid())
             return;
         ensureUi();
@@ -1391,7 +1389,7 @@ void ImageStitchingWindow::present(const QVector<storage::CaptureHistoryRecord>&
             screen = QGuiApplication::primaryScreen();
         m_impl->modal->setWindowScreen(screen);
         const QSize available = screen->availableGeometry().size() - QSize(40, 40);
-        m_impl->modal->setWindowPreferredSize(QSize(1200, 800).boundedTo(available));
+        m_impl->modal->setWindowPreferredSize(QSize(1100, 660).boundedTo(available));
         m_impl->modal->setWindowMinimumSize(QSize(900, 600).boundedTo(available));
     }
     m_impl->modal->present();
@@ -1410,8 +1408,13 @@ void ImageStitchingWindow::present(const QVector<storage::CaptureHistoryRecord>&
 void ImageStitchingWindow::presentPinnedRecords(const QStringList& recordIds) {
     present();
     QVector<ImportItem> requested;
-    for (const QString& id : recordIds)
-        requested.append({{}, id, {}, imageStitchingText("Pinned window %1").arg(id), 0});
+    const auto preparation = std::make_shared<const ScreenshotPinnedRenderPreparation>(
+        captureScreenshotPinnedRenderPreparation());
+    for (const QString& id : recordIds) {
+        ImportItem item{{}, id, {}, imageStitchingText("Pinned window %1").arg(id), 0};
+        item.pinnedPreparation = preparation;
+        requested.append(std::move(item));
+    }
     m_impl->beginImport(std::move(requested));
 }
 
@@ -1554,7 +1557,7 @@ bool ImageStitchingWindow::busy() const {
     return m_impl->exporting;
 }
 bool ImageStitchingWindow::loading() const {
-    return m_impl->importing;
+    return m_impl->document->importInProgress();
 }
 ImageStitchingDocument* ImageStitchingWindow::document() const {
     return m_impl->document;

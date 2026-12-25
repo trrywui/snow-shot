@@ -2,7 +2,7 @@
 //! discovery, startup, first-frame readiness and teardown never block encoding.
 use super::*;
 use crossbeam_channel::{Receiver, TryRecvError};
-use snow_media::follow_mouse::FollowMouseMotion;
+use snow_media::follow_mouse::{FollowMouseMotion, FollowSample, FollowViewport};
 
 pub(super) struct Prepared {
     pub display: DisplayInfo,
@@ -27,7 +27,7 @@ enum Flight {
 pub(super) struct FollowState {
     pub nominal: DesktopRect,
     pub display: DisplayInfo,
-    motion_options: FollowMouseOptions,
+    pub viewport: FollowViewport,
     motion: Option<FollowMouseMotion>,
     motion_cadence: super::follow_policy::MotionCadence,
     pub changed_at: Instant,
@@ -39,11 +39,7 @@ pub(super) struct FollowState {
     layout_topology: u64,
 }
 
-pub(super) fn cursor_position() -> Option<(f64, f64)> {
-    let event = objc2_core_graphics::CGEvent::new(None)?;
-    let point = objc2_core_graphics::CGEvent::location(Some(&event));
-    (point.x.is_finite() && point.y.is_finite()).then_some((point.x, point.y))
-}
+pub(super) use crate::cursor::position as cursor_position;
 
 pub(super) fn capture_config(config: &DesktopConfig, display: &DisplayInfo) -> CaptureConfig {
     CaptureConfig {
@@ -62,46 +58,72 @@ pub(super) fn capture_config(config: &DesktopConfig, display: &DisplayInfo) -> C
 }
 
 impl FollowState {
-    pub fn new(config: &DesktopConfig, plan: &Plan) -> MacResult<(Self, SharedSnapshot)> {
+    pub fn new(
+        config: &DesktopConfig,
+        nominal_output: PixelSize,
+        topology: u64,
+        content: &SCShareableContent,
+    ) -> MacResult<(Self, DesktopTransform)> {
         let DesktopTarget::Region(nominal) = config.target else {
             return Err(geometry("follow mouse requires a desktop region"));
         };
-        let layout_topology = super::topology()?;
-        let content = content::shareable_content_cancelable(config.timeout, &config.cancellation)?;
-        let displays = content::displays_from(&content)?;
+        let displays = content::displays_from(content)?;
         let point = cursor_position().unwrap_or((
             nominal.x + nominal.width * 0.5,
             nominal.y + nominal.height * 0.5,
         ));
+        Self::from_layout(config, nominal, nominal_output, displays, topology, point)
+    }
+
+    fn from_layout(
+        config: &DesktopConfig,
+        nominal: DesktopRect,
+        nominal_output: PixelSize,
+        displays: Vec<DisplayInfo>,
+        layout_topology: u64,
+        point: (f64, f64),
+    ) -> MacResult<(Self, DesktopTransform)> {
+        let viewport = if config.follow_mouse_optimize_full_screen {
+            FollowViewport::for_selection(
+                config.follow_mouse_options,
+                nominal,
+                displays.iter().map(|display| display.bounds),
+            )
+        } else {
+            FollowViewport::Region(config.follow_mouse_options)
+        };
         let display = displays
             .iter()
             .find(|display| super::follow_policy::contains(display.bounds, point))
             .cloned()
             .ok_or(MacError::TargetUnavailable)?;
-        // Validate before acquiring any native producer.
-        super::follow_policy::viewport(nominal, display.bounds, point).map_err(geometry)?;
-        plan.transform.output.byte_len(8).map_err(geometry)?;
-        Ok((
-            Self {
-                nominal,
-                display,
-                motion_options: config.follow_mouse_options,
-                motion: None,
-                motion_cadence: super::follow_policy::MotionCadence::new(config.fps),
-                changed_at: Instant::now(),
-                flight: None,
-                retry_at: Instant::now(),
-                recover: false,
-                published: false,
-                layout: displays,
-                layout_topology,
-            },
-            SharedSnapshot::new(content),
-        ))
+        let now = Instant::now();
+        let mut follow = Self {
+            nominal,
+            display,
+            viewport,
+            motion: None,
+            motion_cadence: super::follow_policy::MotionCadence::new(config.fps),
+            changed_at: now,
+            flight: None,
+            retry_at: now,
+            recover: false,
+            published: false,
+            layout: displays,
+            layout_topology,
+        };
+        let source = follow.initialize_viewport(point, now)?;
+        let output = follow.output_size(nominal_output);
+        output.byte_len(8).map_err(geometry)?;
+        let transform = DesktopTransform::new(source, output).map_err(geometry)?;
+        Ok((follow, transform))
     }
 
-    pub fn viewport(&self, cursor: (f64, f64)) -> MacResult<DesktopRect> {
-        super::follow_policy::viewport(self.nominal, self.display.bounds, cursor).map_err(geometry)
+    pub fn output_size(&self, nominal: PixelSize) -> PixelSize {
+        match self.viewport {
+            FollowViewport::FullDisplay => self.display.pixels,
+            FollowViewport::Region(_) => nominal,
+        }
     }
 
     pub fn advance_viewport(
@@ -109,21 +131,45 @@ impl FollowState {
         cursor: (f64, f64),
         now: Instant,
     ) -> MacResult<Option<DesktopRect>> {
+        let FollowViewport::Region(options) = self.viewport else {
+            return Ok(Some(self.display.bounds));
+        };
         let frame_due = self.motion_cadence.take_frame(now);
         if self.published
             && let Some(motion) = &mut self.motion
         {
-            let motion_enabled = self.motion_options != FollowMouseOptions::default();
+            let motion_enabled = options != FollowMouseOptions::default();
             return Ok((frame_due || !motion_enabled).then(|| motion.advance(cursor, now)));
         }
-        let viewport = self.viewport(cursor)?;
+        Ok(Some(self.initialize_viewport(cursor, now)?))
+    }
+
+    fn initialize_viewport(&mut self, cursor: (f64, f64), now: Instant) -> MacResult<DesktopRect> {
+        let FollowViewport::Region(options) = self.viewport else {
+            return Ok(self.display.bounds);
+        };
+        let viewport = super::follow_policy::viewport(self.nominal, self.display.bounds, cursor)
+            .map_err(geometry)?;
         self.motion = Some(FollowMouseMotion::new(
             viewport,
             self.display.bounds,
-            self.motion_options,
+            options,
             now,
         ));
-        Ok(Some(viewport))
+        Ok(viewport)
+    }
+
+    pub fn sample(&self) -> Option<FollowSample> {
+        if self.viewport == FollowViewport::FullDisplay {
+            return Some(FollowSample::for_display(
+                u64::from(self.display.id),
+                self.display.bounds,
+                self.changed_at,
+            ));
+        }
+        self.motion
+            .as_ref()
+            .map(|motion| motion.sample(u64::from(self.display.id)))
     }
 
     pub fn set_display(&mut self, display: DisplayInfo) {
@@ -254,8 +300,9 @@ impl FollowState {
                     if session_cancellation.is_canceled() {
                         return Err(MacError::Canceled);
                     }
+                    let deadline = crate::deadline::Deadline::new(worker_config.timeout)?;
                     let content = content::shareable_content_with_required_windows(
-                        worker_config.timeout,
+                        deadline.remaining()?,
                         &worker_config.cancellation,
                         &required,
                     )?;
@@ -265,11 +312,13 @@ impl FollowState {
                         .find(|display| super::follow_policy::contains(display.bounds, cursor))
                         .cloned()
                         .ok_or(MacError::TargetUnavailable)?;
-                    let stream = VideoStream::start_with(
+                    let stream = VideoStream::begin(
                         &capture_config(&worker_config, &display),
-                        Some(&content),
+                        &content,
+                        deadline,
+                        crate::startup::StartupTrace::new(),
                     )?;
-                    let frame = stream.next_frame(worker_config.timeout)?;
+                    let frame = stream.next_frame(deadline.remaining()?)?;
                     if session_cancellation.is_canceled()
                         || worker_config.cancellation.is_canceled()
                     {
@@ -367,5 +416,67 @@ impl FollowState {
 impl Drop for FollowState {
     fn drop(&mut self) {
         self.cancel_prepare();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_display_follow_starts_at_the_pointer_and_keeps_native_retina_pixels() {
+        let landscape = DisplayInfo {
+            id: 1,
+            primary: true,
+            bounds: DesktopRect {
+                space: DesktopSpace::Points,
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            pixels: PixelSize::new(800, 600).unwrap(),
+        };
+        let portrait = DisplayInfo {
+            id: 2,
+            primary: false,
+            bounds: DesktopRect {
+                space: DesktopSpace::Points,
+                x: -400.0,
+                y: -40.0,
+                width: 400.0,
+                height: 600.0,
+            },
+            pixels: PixelSize::new(800, 1200).unwrap(),
+        };
+        let mut config = DesktopConfig::new(DesktopTarget::Region(landscape.bounds));
+        config.follow_mouse = true;
+        config.follow_mouse_optimize_full_screen = true;
+        let (mut follow, transform) = FollowState::from_layout(
+            &config,
+            landscape.bounds,
+            landscape.pixels,
+            vec![landscape.clone(), portrait.clone()],
+            1,
+            (-2.0, 300.0),
+        )
+        .unwrap();
+        assert_eq!(
+            (transform.source, transform.output),
+            (portrait.bounds, portrait.pixels)
+        );
+        let now = Instant::now();
+        assert_eq!(
+            follow.advance_viewport((-399.0, -39.0), now).unwrap(),
+            Some(portrait.bounds)
+        );
+        assert_eq!(follow.sample().unwrap().display_id, 2);
+        follow.set_display(landscape.clone());
+        assert_eq!(
+            follow.advance_viewport((799.0, 599.0), now).unwrap(),
+            Some(landscape.bounds)
+        );
+        assert_eq!(follow.output_size(landscape.pixels), landscape.pixels);
+        assert_eq!(follow.sample().unwrap().display_id, 1);
     }
 }

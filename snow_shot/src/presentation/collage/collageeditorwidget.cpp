@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "snow_shot/presentation/components/collageeditorwidget.h"
 #include "collagepreviewrows_p.h"
+#include "snow_shot/shortcuts/shortcutresolver.h"
 #include "collageimageediting_p.h"
 #include "collagefreelayout_p.h"
-#include "snow_draw_engine_qt/snow_canvas_snapping.h"
+#include "snow_draw_qt/snow_canvas_snapping.h"
 #include <QPaintEvent>
 #include "collagethumbnailactions_p.h"
 #include "collageoriginalpreview_p.h"
 #include "snow_shot/presentation/components/collagepdfpagegrid.h"
 #include "snow_shot/presentation/components/collagepdfsettingswidget.h"
 #include "snow_shot/presentation/components/collagepdftemplatewidget.h"
+#include "snow_shot/presentation/components/colorswatchbutton.h"
 
+#include "snow_shot/presentation/screenshotcanvascolorsampler.h"
+#include "snow_shot/presentation/screenshotcanvascolorsamplerwindow.h"
 #include "snow_shot/presentation/screenshotwheelinput.h"
 #include "snow_shot/shortcuts/shortcutdisplayservice.h"
 #include "snow_shot/presentation/screenshotexportcoordinator.h"
@@ -21,6 +25,7 @@
 #include "snow_shot/presentation/components/canvascheckerboard.h"
 #include "snow_shot/presentation/components/imagedropsurface.h"
 #include "snow_shot/presentation/components/icons/snowshoticons.h"
+#include "snow_shot/presentation/styles/imageformscrollstyle.h"
 #include "snow_shot/presentation/styles/outputdescriptionstyle.h"
 #include "snow_shot/presentation/styles/thememanager.h"
 #include "antd_icons.h"
@@ -31,10 +36,9 @@
 #include "widgets/divider.h"
 #include "widgets/form.h"
 #include "widgets/input_number.h"
-#include "widgets/scroll_area.h"
 #include "widgets/segmented.h"
 #include "snowimageqtcodec.h"
-#include "snow_draw_engine_qt/snow_canvas_image.h"
+#include "snow_draw_qt/snow_canvas_image.h"
 
 #include <QApplication>
 #include <QCoreApplication>
@@ -91,11 +95,11 @@ using adqt::widgets::AdSegmented;
 namespace icons = adqt::icons::antd::outlined;
 // Match rectangle movement in the screenshot canvas (Command on macOS, Ctrl on Windows).
 constexpr QKeyCombination kFreeSnapKey(Qt::ControlModifier, Qt::Key_Control);
-constexpr int kSettingsFormWidth = 340;
-constexpr int kSettingsFormRightMargin = 12;
 constexpr auto kDragType = "application/x-snow-shot-collage-item";
 const QSize kThumbnailSize{108, 84};
 constexpr int kThumbnailMargin = 2;
+constexpr int kCanvasToolbarBottomInset = 12;
+constexpr int kCanvasToolbarClearance = 8;
 constexpr std::array<const char*, 8> kColorValues{"#FFFFFF", "#000000", "#8C8C8C", "#FFCCC7",
                                                   "#D9F7BE", "#BAE0FF", "#FFF1B8", "#EFDBFF"};
 // These strings also supply labels constructed dynamically by the form and toolbar.
@@ -139,6 +143,10 @@ constexpr std::array<const char*, 8> kColorValues{"#FFFFFF", "#000000", "#8C8C8C
     QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Columns"),
     QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Uniform size"),
     QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Original size"),
+    QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Layout type"),
+    QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Layout style"),
+    QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Grid"),
+    QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Masonry"),
     QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Layout direction"),
     QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Image type"),
     QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Static image"),
@@ -149,6 +157,7 @@ constexpr std::array<const char*, 8> kColorValues{"#FFFFFF", "#000000", "#8C8C8C
     QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Outer border"),
     QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Image spacing"),
     QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Background color"),
+    QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Pick color from preview"),
     QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Outer border in output pixels"),
     QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Image spacing in output pixels"),
     QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Outer border unit"),
@@ -159,7 +168,8 @@ constexpr std::array<const char*, 8> kColorValues{"#FFFFFF", "#000000", "#8C8C8C
     QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Percentage"),
     QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Percentage of the widest image after sizing"),
     QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Percentage of the tallest image after sizing"),
-    QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Percentage of the grid cell width"),
+    QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Percentage of the column width"),
+    QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "Percentage of the row height"),
     QT_TRANSLATE_NOOP("ImageStitchingEditorWidget",
                       "Choose a background color, including transparency"),
     QT_TRANSLATE_NOOP("ImageStitchingEditorWidget", "White"),
@@ -315,13 +325,25 @@ QStringList droppedImageFiles(const QMimeData* mime) {
     return paths;
 }
 
+QRectF alignedPreviewBounds(const QPainter& painter, const QRectF& bounds, QSizeF imagePixels) {
+    // Qt rounds the origin of an unscaled image away from zero at half pixels.
+    // Translating into the sampling raster can change the sign. Round ties in the
+    // same direction on both surfaces and preserve subpixel filtering at other scales.
+    const auto device = painter.deviceTransform();
+    const auto pixels = device.mapRect(bounds);
+    if (pixels.size() != imagePixels)
+        return bounds;
+    const QPointF origin(std::floor(pixels.x() + .5), std::floor(pixels.y() + .5));
+    return device.inverted().mapRect(QRectF(origin, imagePixels));
+}
+
 void drawTransformedPreview(QPainter& painter, const QRectF& target, const QImage& image,
                             const QTransform& transform) {
     if (image.isNull() || target.isEmpty())
         return;
     const auto transformed = transform.mapRect(QRectF(QPointF{}, image.size()));
     painter.save();
-    painter.translate(target.topLeft());
+    painter.translate(alignedPreviewBounds(painter, target, transformed.size()).topLeft());
     painter.scale(target.width() / transformed.width(), target.height() / transformed.height());
     painter.translate(-transformed.topLeft());
     painter.setTransform(transform, true);
@@ -547,6 +569,8 @@ class ImageStitchingThumbnail final : public QWidget {
 } // namespace
 
 struct ImageStitchingPreviewCanvas::Impl {
+    explicit Impl(ImageStitchingPreviewCanvas* canvas) : owner(canvas), sampling(*canvas) {}
+
     struct Detail {
         QImage image;
         QRectF transformedPixels;
@@ -557,6 +581,8 @@ struct ImageStitchingPreviewCanvas::Impl {
         std::shared_ptr<void> reservation;
     };
     ImageStitchingPreviewCanvas* owner;
+    ScreenshotCanvasColorSamplingSession sampling;
+    std::optional<QPointF> samplePosition;
     QPointer<ImageStitchingDocument> document;
     ImageStitchingLayout layout;
     ImageStitchingSettings cachedSettings;
@@ -614,7 +640,7 @@ struct ImageStitchingPreviewCanvas::Impl {
     std::array<AdButton*, 8> actions{};
 
     bool freeMode() const {
-        return cachedSettings.direction == ImageStitchingDirection::Free;
+        return cachedSettings.layoutType == ImageStitchingLayoutType::Free;
     }
     QRectF canvasBounds() const {
         return freeDrag && dragging ? freeDrag->canvas : QRectF(layout.origin, layout.size);
@@ -883,6 +909,8 @@ struct ImageStitchingPreviewCanvas::Impl {
                         detailCacheBytes += prepared->image.sizeInBytes();
                         details.insert(id, std::move(*prepared));
                         owner->update();
+                        if (samplePosition)
+                            updateSample(*samplePosition);
                     }
                     previewStatisticsChanged();
                     if (!accepted || result.succeeded())
@@ -898,6 +926,8 @@ struct ImageStitchingPreviewCanvas::Impl {
     }
 
     void cancelGesture() {
+        if (sampling.active())
+            cancelSampling();
         pressedId = 0;
         targetId = 0;
         dragging = false;
@@ -983,7 +1013,8 @@ struct ImageStitchingPreviewCanvas::Impl {
             return;
         const auto detail = details.constFind(id);
         if (detail != details.cend() && detail->revision == item->revision) {
-            const auto tileBounds = detailViewport(*detail, bounds);
+            const auto tileBounds = alignedPreviewBounds(painter, detailViewport(*detail, bounds),
+                                                         detail->image.size());
             QPainterPath imageArea;
             imageArea.addRect(bounds);
             QPainterPath tileArea;
@@ -997,15 +1028,97 @@ struct ImageStitchingPreviewCanvas::Impl {
             drawTransformedPreview(painter, bounds, item->preview, item->transform);
         }
     }
-    void geometryChanged(bool showZoomReadout = false) {
-        const QSize size = canvasBounds().size().toSize();
-        if (displayedSize != size) {
-            displayedSize = size;
-            emit owner->previewSizeChanged(size);
+    void paintContent(QPainter& painter, const QRectF& region, bool showOverflow) const {
+        painter.fillRect(mapped(canvasBounds()), document->settings().background);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        if (showOverflow && !freeMode()) {
+            for (const auto id : order)
+                image_stitching_detail::paintImageOverflow(
+                    painter, owner->rect(), viewportRect(id), clipViewportRect(id),
+                    id == document->selectedId(), [&] { paintImage(painter, id); });
         }
-        owner->setProperty("zoom", zoom);
-        owner->setProperty("viewportOffset", offset);
-        previewStatisticsChanged();
+        for (const auto id : order) {
+            const auto clip = clipViewportRect(id);
+            if (!clip.intersects(region))
+                continue;
+            painter.save();
+            painter.setClipRect(clip);
+            paintImage(painter, id);
+            painter.restore();
+        }
+    }
+
+    QImage sampleAt(QPointF position) const {
+        // Match the preview's physical pixel grid, including fractional display scales.
+        // Use the same clipped layers and detail tiles without painting any editor chrome.
+        const qreal scale = owner->devicePixelRatioF();
+        const QPointF windowOffset = owner->mapTo(owner->window(), QPointF{});
+        auto toPixels = QTransform::fromScale(scale, scale);
+        toPixels.translate(windowOffset.x(), windowOffset.y());
+        const QRectF output = mapped(canvasBounds()).intersected(owner->rect());
+        const QRect pixels(toPixels.map(output.topLeft()).toPoint(),
+                           toPixels.map(output.bottomRight()).toPoint() - QPoint(1, 1));
+        const auto cursor = toPixels.map(position);
+        const QPoint center(qFloor(cursor.x()), qFloor(cursor.y()));
+        if (!document || pixels.isEmpty() || !pixels.contains(center))
+            return {};
+
+        constexpr int side = ScreenshotCanvasColorSampler::PreviewSize;
+        const QPoint origin = center - QPoint(side / 2, side / 2);
+        QImage preview(side, side, QImage::Format_ARGB32_Premultiplied);
+        if (preview.isNull())
+            return {};
+        preview.fill(Qt::transparent);
+        {
+            QPainter painter(&preview);
+            painter.setTransform(toPixels * QTransform::fromTranslate(-origin.x(), -origin.y()));
+            const auto region = painter.transform().inverted().mapRect(QRectF(preview.rect()));
+            paintContent(painter, region, false);
+        }
+        // Repeat the nearest output pixel at the edges, just like the pinned magnifier.
+        const QRect valid = pixels.translated(-origin);
+        if (!valid.contains(preview.rect())) {
+            for (int y = 0; y < side; ++y) {
+                for (int x = 0; x < side; ++x) {
+                    const int sx = std::clamp(x, valid.left(), valid.right());
+                    const int sy = std::clamp(y, valid.top(), valid.bottom());
+                    preview.setPixel(x, y, preview.pixel(sx, sy));
+                }
+            }
+        }
+        return preview;
+    }
+
+    void hideSample() {
+        samplePosition.reset();
+        sampling.hidePreview();
+    }
+
+    void updateSample(QPointF position) {
+        const QImage preview = sampleAt(position);
+        if (preview.isNull()) {
+            hideSample();
+        } else {
+            samplePosition = position;
+            sampling.updatePreview(preview, owner->mapToGlobal(position).toPoint());
+        }
+    }
+
+    void restoreAfterSampling() {
+        samplePosition.reset();
+        owner->unsetCursor();
+        if (document)
+            updateToolbar();
+        owner->update();
+        emit owner->colorSamplingChanged();
+    }
+
+    void cancelSampling() {
+        sampling.end();
+        restoreAfterSampling();
+    }
+
+    void updateToolbar() {
         const auto selected = viewportRect(document->selectedId());
         const bool layoutRecovery = !layout.isValid() && indexById.contains(document->selectedId());
         const bool hasSelection = indexById.contains(document->selectedId());
@@ -1014,16 +1127,17 @@ struct ImageStitchingPreviewCanvas::Impl {
         actions[5]->setEnabled(hasSelection && editing && replacementAllowed);
         actions[6]->setEnabled(hasSelection);
         const bool showToolbar =
+            !sampling.active() &&
             (layoutRecovery || (!selected.isEmpty() && selected.intersects(owner->rect())));
         toolbar->setVisible(showToolbar);
         if (showToolbar) {
             toolbar->adjustSize();
             const int maximumX = std::max(8, owner->width() - toolbar->width() - 8);
-            const int maximumY = std::max(8, owner->height() - toolbar->height() - 8);
+            const int maximumY = std::max(8, owner->contentsRect().height() - toolbar->height() -
+                                                 kCanvasToolbarClearance);
             int x = layoutRecovery ? (owner->width() - toolbar->width()) / 2
                                    : qRound(selected.center().x() - toolbar->width() / 2.0);
-            int y = layoutRecovery ? owner->height() - toolbar->height() - 16
-                                   : qRound(selected.top() - toolbar->height() - 12);
+            int y = layoutRecovery ? maximumY : qRound(selected.top() - toolbar->height() - 12);
             // Keep the image's top edge unobscured when a fitted image leaves a
             // useful side margin but no room above its floating controls.
             if (!layoutRecovery && y < 8 && selected.left() >= toolbar->width() + 20) {
@@ -1039,6 +1153,17 @@ struct ImageStitchingPreviewCanvas::Impl {
             toolbar->move(x, y);
             toolbar->raise();
         }
+    }
+    void geometryChanged(bool showZoomReadout = false) {
+        const QSize size = canvasBounds().size().toSize();
+        if (displayedSize != size) {
+            displayedSize = size;
+            emit owner->previewSizeChanged(size);
+        }
+        owner->setProperty("zoom", zoom);
+        owner->setProperty("viewportOffset", offset);
+        previewStatisticsChanged();
+        updateToolbar();
         zoomReadout->setScale(zoom, showZoomReadout);
         owner->update();
         scheduleDetails();
@@ -1060,9 +1185,12 @@ struct ImageStitchingPreviewCanvas::Impl {
             geometryChanged();
             return;
         }
-        const bool directionChanged = cachedSettings.direction != nextSettings.direction;
+        const bool layoutTypeChanged = cachedSettings.layoutType != nextSettings.layoutType;
+        const bool refit =
+            layoutTypeChanged || (nextSettings.layoutType == ImageStitchingLayoutType::Custom &&
+                                  nextSettings.custom != cachedSettings.custom);
         cachedSettings = nextSettings;
-        if (directionChanged)
+        if (layoutTypeChanged)
             owner->retranslateUi();
         initialized = true;
         const bool wasEmpty = order.isEmpty();
@@ -1105,7 +1233,7 @@ struct ImageStitchingPreviewCanvas::Impl {
         if (wasEmpty && !order.isEmpty())
             automaticFit = true;
         if (!swappingImages) {
-            if (automaticFit && layoutChanged && layout.isValid()) {
+            if ((refit || (automaticFit && layoutChanged)) && layout.isValid()) {
                 owner->fitToCanvas();
                 return;
             }
@@ -1132,9 +1260,8 @@ struct ImageStitchingPreviewCanvas::Impl {
 
 ImageStitchingPreviewCanvas::ImageStitchingPreviewCanvas(ImageStitchingDocument* document,
                                                          QWidget* parent)
-    : QWidget(parent), m_impl(std::make_unique<Impl>()) {
+    : QWidget(parent), m_impl(std::make_unique<Impl>(this)) {
     auto& d = *m_impl;
-    d.owner = this;
     d.document = document;
     setObjectName(QStringLiteral("collagePreviewCanvas"));
     setMinimumSize(280, 220);
@@ -1146,7 +1273,7 @@ ImageStitchingPreviewCanvas::ImageStitchingPreviewCanvas(ImageStitchingDocument*
     d.detailTimer->setObjectName(QStringLiteral("collageDetailTimer"));
     d.detailTimer->setSingleShot(true);
     connect(d.detailTimer, &QTimer::timeout, this, [this] { m_impl->requestDetails(); });
-    d.toolbar = new CanvasActionToolbar(this);
+    d.toolbar = new CanvasActionToolbar(CanvasActionToolbar::Role::Contextual, this);
     d.toolbar->setObjectName(QStringLiteral("collageImageToolbar"));
     d.zoomReadout = new CanvasStatusReadout(this);
     d.zoomReadout->setObjectName(QStringLiteral("collagePreviewZoom"));
@@ -1230,12 +1357,15 @@ void ImageStitchingPreviewCanvas::fitToCanvas(bool showZoomReadout) {
     if (!d.layout.isValid())
         return;
     d.automaticFit = true;
-    d.zoom = std::min({1.0, qreal(std::max(1, width() - 48)) / d.layout.size.width(),
-                       qreal(std::max(1, height() - 48)) / d.layout.size.height()});
-    d.offset = (QPointF(width(), height()) -
-                QPointF(d.layout.size.width(), d.layout.size.height()) * d.zoom) /
-                   2 -
-               d.layout.origin * d.zoom;
+    constexpr int padding = 24;
+    const int bottomInset = std::max(padding, contentsMargins().bottom() + kCanvasToolbarClearance);
+    const QRectF area = QRectF(rect()).adjusted(padding, padding, -padding, -bottomInset);
+    d.zoom = std::min({1.0, std::max(1.0, area.width()) / d.layout.size.width(),
+                       std::max(1.0, area.height()) / d.layout.size.height()});
+    // Keep the collage centered unless its bottom edge would fall under the preview actions.
+    const auto scaled = QSizeF(d.layout.size) * d.zoom;
+    const qreal top = std::min((height() - scaled.height()) / 2, area.bottom() - scaled.height());
+    d.offset = QPointF((width() - scaled.width()) / 2, top) - d.layout.origin * d.zoom;
     d.geometryChanged(showZoomReadout);
 }
 void ImageStitchingPreviewCanvas::centerImage(quint64 id) {
@@ -1302,6 +1432,84 @@ void ImageStitchingPreviewCanvas::retranslateUi() {
     }
     update();
 }
+bool ImageStitchingPreviewCanvas::colorSamplingActive() const {
+    return m_impl->sampling.active();
+}
+
+void ImageStitchingPreviewCanvas::beginColorSampling(AdColorPicker* picker) {
+    auto& d = *m_impl;
+    if (!isVisible() || !d.editing || !d.rendering || !d.layout.isValid())
+        return;
+    d.cancelGesture();
+    setFocus(Qt::OtherFocusReason);
+    d.sampling.begin(picker, [this] { m_impl->cancelSampling(); });
+    setCursor(ScreenshotCanvasColorSamplerWindow::samplingCursor());
+    d.toolbar->hide();
+    d.zoomReadout->dismiss();
+    update();
+    emit colorSamplingChanged();
+    d.updateSample(mapFromGlobal(QCursor::pos()));
+}
+
+bool ImageStitchingPreviewCanvas::event(QEvent* event) {
+    auto& d = *m_impl;
+    if (d.sampling.active()) {
+        switch (event->type()) {
+        case QEvent::MouseMove:
+            d.updateSample(static_cast<QMouseEvent*>(event)->position());
+            event->accept();
+            return true;
+        case QEvent::MouseButtonPress:
+        case QEvent::MouseButtonDblClick: {
+            auto* mouse = static_cast<QMouseEvent*>(event);
+            mouse->accept();
+            if (mouse->button() == Qt::RightButton) {
+                d.cancelSampling();
+            } else if (mouse->button() == Qt::LeftButton) {
+                const QImage sample = d.sampleAt(mouse->position());
+                if (sample.isNull())
+                    d.hideSample();
+                else
+                    static_cast<void>(
+                        d.sampling.commit(sample, [&d] { d.restoreAfterSampling(); }));
+            }
+            return true;
+        }
+        case QEvent::KeyPress:
+            event->accept();
+            if (shortcuts::commandKey(*static_cast<QKeyEvent*>(event)) == Qt::Key_Escape)
+                d.cancelSampling();
+            return true;
+        case QEvent::ShortcutOverride: // Escape belongs to the sampler before the modal.
+        case QEvent::KeyRelease:
+        case QEvent::MouseButtonRelease:
+        case QEvent::Wheel:
+        case QEvent::ContextMenu:
+            event->accept();
+            return true;
+        case QEvent::Leave:
+            d.hideSample();
+            break;
+        case QEvent::WindowDeactivate:
+        case QEvent::FocusOut:
+            if (d.sampling.previewHasFocus()) {
+                // Some backends activate even a non-interactive tool. Let Qt finish
+                // the transfer and only reclaim focus from our own magnifier.
+                QTimer::singleShot(0, this, [this] {
+                    if (m_impl->sampling.previewHasFocus())
+                        window()->activateWindow();
+                });
+            } else {
+                d.cancelSampling();
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return QWidget::event(event);
+}
+
 void ImageStitchingPreviewCanvas::paintEvent(QPaintEvent* event) {
     const auto& d = *m_impl;
     const auto theme = adqt::theme::ThemeManager::instance().resolveTheme(this);
@@ -1316,22 +1524,11 @@ void ImageStitchingPreviewCanvas::paintEvent(QPaintEvent* event) {
                          d.layout.error);
         return;
     }
+    d.paintContent(painter, rect(), !d.sampling.active());
+    if (d.sampling.active())
+        return;
     const auto output = d.mapped(d.canvasBounds());
-    painter.fillRect(output, d.document->settings().background);
-    painter.setRenderHint(QPainter::SmoothPixmapTransform);
     const auto selectedId = d.document->selectedId();
-    if (!d.freeMode())
-        for (const auto id : d.order) {
-            image_stitching_detail::paintImageOverflow(painter, rect(), d.viewportRect(id),
-                                                       d.clipViewportRect(id), id == selectedId,
-                                                       [&] { d.paintImage(painter, id); });
-        }
-    for (const auto id : d.order) {
-        painter.save();
-        painter.setClipRect(d.clipViewportRect(id));
-        d.paintImage(painter, id);
-        painter.restore();
-    }
     image_stitching_detail::paintPreviewBorder(painter, output, theme.colorBorder);
     if (d.freeDrag && !d.freeDrag->guides.isEmpty()) {
         const qreal halfSpacing = d.cachedSettings.spacing / 2.0;
@@ -1514,22 +1711,23 @@ void ImageStitchingPreviewCanvas::wheelEvent(QWheelEvent* event) {
 }
 void ImageStitchingPreviewCanvas::keyPressEvent(QKeyEvent* event) {
     auto& d = *m_impl;
-    if (event->key() == kFreeSnapKey.key() && d.freeDrag && d.dragging && !event->isAutoRepeat()) {
+    const auto key = snow_shot::shortcuts::commandKey(*event);
+    if (key == kFreeSnapKey.key() && d.freeDrag && d.dragging && !event->isAutoRepeat()) {
         d.updateFreeDrag(d.freeDrag->pointer, true);
-    } else if (event->key() == Qt::Key_F || event->key() == Qt::Key_Home) {
+    } else if (key == Qt::Key_F || key == Qt::Key_Home) {
         fitToCanvas(true);
-    } else if ((event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace) && d.editing) {
+    } else if ((key == Qt::Key_Delete || key == Qt::Key_Backspace) && d.editing) {
         d.document->remove(d.document->selectedId());
-    } else if (event->key() == Qt::Key_Escape) {
+    } else if (key == Qt::Key_Escape) {
         const bool active = d.pressedId != 0;
         d.cancelGesture();
         if (!active)
             d.document->select(0);
         d.geometryChanged();
-    } else if (event->key() == Qt::Key_Left || event->key() == Qt::Key_Up ||
-               event->key() == Qt::Key_Right || event->key() == Qt::Key_Down) {
+    } else if (key == Qt::Key_Left || key == Qt::Key_Up || key == Qt::Key_Right ||
+               key == Qt::Key_Down) {
         const auto index = d.indexById.value(d.document->selectedId(), -1);
-        const int delta = event->key() == Qt::Key_Left || event->key() == Qt::Key_Up ? -1 : 1;
+        const int delta = key == Qt::Key_Left || key == Qt::Key_Up ? -1 : 1;
         if (!d.order.isEmpty())
             centerImage(d.order[qBound(qsizetype{0}, index + delta, d.order.size() - 1)]);
     } else {
@@ -1540,7 +1738,8 @@ void ImageStitchingPreviewCanvas::keyPressEvent(QKeyEvent* event) {
 }
 void ImageStitchingPreviewCanvas::keyReleaseEvent(QKeyEvent* event) {
     auto& d = *m_impl;
-    if (event->key() == kFreeSnapKey.key() && d.freeDrag && d.dragging && !event->isAutoRepeat()) {
+    if (snow_shot::shortcuts::commandKey(*event) == kFreeSnapKey.key() && d.freeDrag &&
+        d.dragging && !event->isAutoRepeat()) {
         d.updateFreeDrag(d.freeDrag->pointer, false);
         event->accept();
     } else {
@@ -1587,11 +1786,21 @@ void ImageStitchingPreviewCanvas::changeEvent(QEvent* event) {
 
 struct ImageStitchingEditorWidget::Impl {
     struct LengthEditor {
+        AdFormItem* field = nullptr;
         QLabel* label = nullptr;
         AdInputNumber* input = nullptr;
         AdSegmented* unit = nullptr;
         bool percentage = false;
+
+        void displayPixels(int pixels, int reference) const {
+            const QSignalBlocker blocker(input);
+            if (percentage && reference == 0)
+                input->clear();
+            else
+                input->setValue(percentage ? 100.0 * pixels / reference : pixels);
+        }
     };
+    enum class CountEdit { Idle, Incomplete, Acceptable };
     ImageStitchingEditorWidget* owner = nullptr;
     ImageStitchingDocument* document = nullptr;
     ImageStitchingPreviewCanvas* canvas = nullptr;
@@ -1621,17 +1830,21 @@ struct ImageStitchingEditorWidget::Impl {
     QHash<quint64, ImageStitchingThumbnail*> thumbnailById;
     quint64 selectedThumbnail = 0;
     AdForm* form = nullptr;
-    AdSegmented* direction = nullptr;
-    AdFormItem* gridField = nullptr;
-    QLabel* rowsLabel = nullptr;
-    QLabel* columnsLabel = nullptr;
-    AdInputNumber* rows = nullptr;
-    AdInputNumber* columns = nullptr;
+    AdSegmented* layoutType = nullptr;
+    AdSegmented* layoutStyle = nullptr;
+    AdSegmented* layoutDirection = nullptr;
+    AdInputNumber* layoutCount = nullptr;
+    CountEdit countEdit = CountEdit::Idle;
+    AdFormItem* typeField = nullptr;
+    AdFormItem* styleField = nullptr;
+    AdFormItem* directionField = nullptr;
+    AdFormItem* countField = nullptr;
+    AdFormItem* sizingField = nullptr;
+    AdFormItem* backgroundField = nullptr;
     AdSegmented* sizing = nullptr;
     LengthEditor border;
     LengthEditor spacing;
     AdColorPicker* color = nullptr;
-    std::array<AdFormItem*, 5> fields{};
     std::array<ImageStitchingColorPresetButton*, 8> presets{};
     ImageStitchingSettings cachedSettings;
     int referencePixels = 0;
@@ -1652,16 +1865,26 @@ struct ImageStitchingEditorWidget::Impl {
         dropHint->raise();
         positionCanvasToolbar();
     }
+    void updateSamplerButton() {
+        if (auto* sampler = color->previewContent()) {
+            const auto label = text("Pick color from preview");
+            sampler->setToolTip(label);
+            sampler->setAccessibleName(label);
+            sampler->setEnabled(canvas->isVisible() && canvas->canFitToCanvas() && !exporting);
+        }
+    }
     void positionCanvasToolbar() {
         const bool pdf = document->outputType() == ImageStitchingOutputType::PdfDocument;
-        canvasToolbar->setVisible(!pdf);
-        if (pdf)
+        const bool visible = !pdf && !canvas->colorSamplingActive();
+        canvasToolbar->setVisible(visible);
+        if (!visible)
             return;
         const auto* target = document->items().isEmpty() ? static_cast<QWidget*>(emptyState)
                                                          : static_cast<QWidget*>(canvas);
         canvasToolbar->adjustSize();
         canvasToolbar->move(target->x() + (target->width() - canvasToolbar->width()) / 2,
-                            target->y() + target->height() - canvasToolbar->height() - 12);
+                            target->y() + target->height() - canvasToolbar->height() -
+                                kCanvasToolbarBottomInset);
         canvasToolbar->raise();
     }
     bool acceptsImageDrop(const QMimeData* mime, Qt::DropActions actions) const {
@@ -1670,15 +1893,21 @@ struct ImageStitchingEditorWidget::Impl {
     }
     int lengthReference() const {
         const auto settings = document->settings();
+        const bool width = settings.usesColumnWidth();
+        // Automatic frames already carry the resolved column width or row height.
+        // Free uses original sizes. Keep percentage editing available even for oversized output.
+        if (settings.layoutType != ImageStitchingLayoutType::Free) {
+            const auto layout = document->layout();
+            if (layout.isValid()) {
+                const QRect& frame = layout.clipRects.front();
+                return width ? frame.width() : frame.height();
+            }
+        }
         int reference = 0;
         for (const auto& item : document->items()) {
             const auto size = transformedSize(item);
-            reference =
-                std::max(reference, settings.direction != ImageStitchingDirection::Horizontal &&
-                                            settings.direction != ImageStitchingDirection::Free
-                                        ? size.width()
-                                        : size.height());
-            if (settings.sizing == ImageStitchingSizing::Uniform)
+            reference = std::max(reference, width ? size.width() : size.height());
+            if (settings.usesFirstImageSize())
                 break;
         }
         return reference;
@@ -1686,13 +1915,14 @@ struct ImageStitchingEditorWidget::Impl {
     void syncLengthInputs(int reference) {
         const auto settings = document->settings();
         const auto description =
-            text(settings.direction == ImageStitchingDirection::Free
+            text(settings.layoutType == ImageStitchingLayoutType::Free
                      ? (settings.sizing == ImageStitchingSizing::Uniform
                             ? "Percentage of the first image’s original height after rotation"
                             : "Percentage of the greatest original image height after rotation")
-                 : settings.direction == ImageStitchingDirection::Custom
-                     ? "Percentage of the grid cell width"
-                 : settings.direction == ImageStitchingDirection::Vertical
+                 : settings.layoutType == ImageStitchingLayoutType::Custom
+                     ? (settings.usesColumnWidth() ? "Percentage of the column width"
+                                                   : "Percentage of the row height")
+                 : settings.layoutType == ImageStitchingLayoutType::Vertical
                      ? "Percentage of the widest image after sizing"
                      : "Percentage of the tallest image after sizing");
         const auto sync = [reference, &description](LengthEditor& editor, int pixels,
@@ -1707,10 +1937,7 @@ struct ImageStitchingEditorWidget::Impl {
             editor.input->setToolTip(editor.percentage ? description : text(pixelName));
             editor.unit->setToolTip(description);
             editor.input->setEnabled(!editor.percentage || reference > 0);
-            if (editor.percentage && reference == 0)
-                editor.input->clear();
-            else
-                editor.input->setValue(editor.percentage ? 100.0 * pixels / reference : pixels);
+            editor.displayPixels(pixels, reference);
         };
         // Unit and display rounding changes must never alter the stored output pixels.
         sync(border, settings.border, "Outer border in output pixels",
@@ -1727,9 +1954,35 @@ struct ImageStitchingEditorWidget::Impl {
         editor.percentage = value.toString() == QStringLiteral("percentage");
         syncLengthInputs(lengthReference());
     }
-    int lengthPixels(const LengthEditor& editor, double value) const {
-        const double pixels = editor.percentage ? value * lengthReference() / 100.0 : value;
-        return qRound(std::clamp(pixels, 0.0, double(std::numeric_limits<int>::max())));
+    void commitLength(const LengthEditor& editor, double value, const QString& field,
+                      int ImageStitchingSettings::* member) {
+        const double raw = editor.percentage ? value * referencePixels / 100.0 : value;
+        const int pixels = qRound(std::clamp(raw, 0.0, double(std::numeric_limits<int>::max())));
+        if (pixels == document->settings().*member) {
+            // Rounding can leave the document unchanged, so no refresh will follow.
+            editor.displayPixels(pixels, referencePixels);
+            return;
+        }
+        settingsChanged(field, [member, pixels](ImageStitchingSettings& settings) {
+            settings.*member = pixels;
+        });
+    }
+    void syncLayoutCount() {
+        countEdit = CountEdit::Idle;
+        const QSignalBlocker blocker(layoutCount);
+        layoutCount->setValue(document->settings().custom.count.value_or(1));
+    }
+    void commitLayoutCount() {
+        countEdit = CountEdit::Idle;
+        if (!layoutCount->hasValue()) {
+            syncLayoutCount();
+            return;
+        }
+        const int count = qRound(layoutCount->value());
+        if (document->settings().custom.count != count)
+            settingsChanged(
+                QStringLiteral("custom_count"),
+                [count](ImageStitchingSettings& settings) { settings.custom.count = count; });
     }
     void enabled() {
         if (loading || exporting)
@@ -1738,12 +1991,13 @@ struct ImageStitchingEditorWidget::Impl {
         add->setBusy(loading);
         clear->setEnabled(!exporting && !document->items().isEmpty());
         reverse->setEnabled(!loading && !exporting && document->items().size() > 1 &&
-                            document->settings().direction != ImageStitchingDirection::Free);
+                            document->settings().layoutType != ImageStitchingLayoutType::Free);
         fit->setEnabled(canvas->canFitToCanvas());
         form->setEnabled(!exporting);
         for (auto* thumbnail : thumbnailById)
             thumbnail->setEditingEnabled(!exporting, !loading);
         canvas->setEditingEnabled(!exporting, !loading);
+        updateSamplerButton();
         emptyAdd->setEnabled(!loading && !exporting);
         emptyAdd->setBusy(loading);
         pdfGrid->setLoading(loading);
@@ -1758,17 +2012,8 @@ struct ImageStitchingEditorWidget::Impl {
             return;
         canvas->preserveViewport();
         auto settings = document->settings();
-        const auto previousSettings = settings;
         edit(settings);
         document->setSettings(settings);
-        const auto current = document->settings();
-        // A too-small column count may normalize back to the existing settings without a signal.
-        if (current == previousSettings)
-            refresh(true);
-        if (current.direction != previousSettings.direction ||
-            (current.direction == ImageStitchingDirection::Custom &&
-             (field == QStringLiteral("rows") || field == QStringLiteral("columns"))))
-            canvas->fitToCanvas();
         emit owner->settingsEdited(field);
     }
     void showStaticDimensions(QSize size) {
@@ -1826,12 +2071,18 @@ struct ImageStitchingEditorWidget::Impl {
                                              ImageStitchingPdfStitchingMethod::TemplateBased;
         pdfGrid->setVisible(pdf && !templateMode);
         pdfTemplate->setVisible(templateMode);
-        for (auto* field : fields)
+        const auto nextSettings = document->settings();
+        const bool custom = !pdf && nextSettings.layoutType == ImageStitchingLayoutType::Custom;
+        for (auto* field : {typeField, border.field, spacing.field, backgroundField})
             field->setItemHidden(pdf);
-        gridField->setItemHidden(pdf ||
-                                 document->settings().direction != ImageStitchingDirection::Custom);
+        for (auto* field : {styleField, directionField, countField})
+            field->setItemHidden(!custom);
+        sizingField->setItemHidden(pdf || nextSettings.isMasonry());
         canvas->setRenderingEnabled(!pdf);
         if (pdf) {
+            // A language change can arrive while the static controls are hidden.
+            if (force)
+                initialized = false;
             canvas->hide();
             thumbnailRow->hide();
             if (pruneThumbnails())
@@ -1843,7 +2094,6 @@ struct ImageStitchingEditorWidget::Impl {
             enabled();
             return;
         }
-        const auto nextSettings = document->settings();
         force = force || !initialized;
         const bool backgroundOnly = !force &&
                                     nextSettings.background != cachedSettings.background &&
@@ -1860,21 +2110,34 @@ struct ImageStitchingEditorWidget::Impl {
             cachedSettings = nextSettings;
             return;
         }
-        const bool directionChanged = nextSettings.direction != cachedSettings.direction;
-        if (force || directionChanged) {
-            direction->setCurrentValue(imageStitchingDirectionKey(nextSettings.direction));
+        const bool layoutTypeChanged = nextSettings.layoutType != cachedSettings.layoutType;
+        if (force || layoutTypeChanged)
+            layoutType->setCurrentValue(imageStitchingLayoutTypeKey(nextSettings.layoutType));
+        if (force || nextSettings.custom.style != cachedSettings.custom.style)
+            layoutStyle->setCurrentValue(nextSettings.custom.style ==
+                                                 ImageStitchingLayoutStyle::Grid
+                                             ? QStringLiteral("grid")
+                                             : QStringLiteral("masonry"));
+        if (force || nextSettings.custom.direction != cachedSettings.custom.direction) {
+            const bool vertical =
+                nextSettings.custom.direction == ImageStitchingLayoutDirection::Vertical;
+            layoutDirection->setCurrentValue(vertical ? QStringLiteral("vertical")
+                                                      : QStringLiteral("horizontal"));
+            const auto label = text(vertical ? "Columns" : "Rows");
+            countField->setLabel(label);
+            layoutCount->setAccessibleName(label);
         }
-        if (force || nextSettings.rows != cachedSettings.rows)
-            rows->setValue(nextSettings.rows);
-        if (force || nextSettings.columns != cachedSettings.columns)
-            columns->setValue(nextSettings.columns);
+        // The first import may finish while the user is still typing.
+        if (countEdit == CountEdit::Idle &&
+            (force || nextSettings.custom.count != cachedSettings.custom.count))
+            syncLayoutCount();
         if (force || nextSettings.sizing != cachedSettings.sizing)
             sizing->setCurrentValue(nextSettings.sizing == ImageStitchingSizing::Uniform
                                         ? QStringLiteral("uniform")
                                         : QStringLiteral("original"));
         const int reference = lengthReference();
-        if (force || reference != referencePixels ||
-            nextSettings.direction != cachedSettings.direction ||
+        if (force || reference != referencePixels || layoutTypeChanged ||
+            nextSettings.custom.direction != cachedSettings.custom.direction ||
             nextSettings.sizing != cachedSettings.sizing ||
             nextSettings.border != cachedSettings.border ||
             nextSettings.spacing != cachedSettings.spacing)
@@ -1933,7 +2196,7 @@ struct ImageStitchingEditorWidget::Impl {
         fit->setEnabled(layout.isValid());
         showStaticDimensions(layout.isValid() ? layout.size : QSize{});
         total->setText(text("Total: %1 images").arg(document->items().size()));
-        if (countChanged || force || directionChanged)
+        if (countChanged || force || layoutTypeChanged)
             enabled();
     }
     void theme() {
@@ -1941,7 +2204,7 @@ struct ImageStitchingEditorWidget::Impl {
         auto labelFont = form->font();
         labelFont.setPixelSize(qMax(12, qRound(theme.fontSize)));
         labelFont.setWeight(QFont::Normal);
-        for (auto* label : {border.label, spacing.label, rowsLabel, columnsLabel}) {
+        for (auto* label : {border.label, spacing.label}) {
             label->setFont(labelFont);
             auto palette = label->palette();
             palette.setColor(QPalette::WindowText, theme.colorText);
@@ -2035,32 +2298,21 @@ ImageStitchingEditorWidget::ImageStitchingEditorWidget(ImageStitchingDocument* d
 
     auto* formScroll = new AdScrollArea(this);
     formScroll->setObjectName(QStringLiteral("collageSettingsScroll"));
-    formScroll->setFixedWidth(kSettingsFormWidth);
-    formScroll->setWidgetResizable(true);
-    formScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    formScroll->setFrameShape(QFrame::NoFrame);
-    formScroll->viewport()->setAutoFillBackground(false);
     d.form = new AdForm;
     d.form->setObjectName(QStringLiteral("collageSettingsForm"));
-    d.form->setFormLayout(AdForm::FormLayout::Vertical);
-    d.form->setLabelAlign(AdForm::LabelAlign::Left);
-    d.form->setColon(false);
-    d.form->setRequiredMark(AdForm::RequiredMark::Hidden);
-    d.form->setContentsMargins(0, 0, kSettingsFormRightMargin, 0);
-    formScroll->setContentWidget(d.form);
-    d.form->setAutoFillBackground(false);
+    styles::configureImageFormScrollArea(*formScroll, *d.form);
     body->addWidget(formScroll);
     outer->addLayout(body, 1);
 
     const auto segmented = [&d](const char* name, const char* first, const char* second,
-                                std::size_t index) {
+                                AdFormItem*& field) {
         auto* control = new AdSegmented(d.form);
         control->setObjectName(QString::fromLatin1(name));
         control->setDistribution(AdSegmented::Distribution::Fill);
         control->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         control->addOption({}, QString::fromLatin1(first));
         control->addOption({}, QString::fromLatin1(second));
-        d.fields[index] = d.form->addField({}, control, QString::fromLatin1(name));
+        field = d.form->addField({}, control, QString::fromLatin1(name));
         return control;
     };
     d.outputType = new AdSegmented(d.form);
@@ -2069,43 +2321,24 @@ ImageStitchingEditorWidget::ImageStitchingEditorWidget(ImageStitchingDocument* d
     d.outputType->addOption({}, QStringLiteral("static"));
     d.outputType->addOption({}, QStringLiteral("pdf"));
     d.outputTypeField = d.form->addField({}, d.outputType, QStringLiteral("output_type"));
-    d.direction = segmented("collageDirection", "vertical", "horizontal", 0);
-    d.direction->addOption({}, QStringLiteral("free"));
-    d.direction->addOption({}, QStringLiteral("custom"));
-    auto* grid = new QWidget(d.form);
-    grid->setObjectName(QStringLiteral("collageCustomGrid"));
-    grid->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    auto* gridLayout = new QHBoxLayout(grid);
-    gridLayout->setContentsMargins(0, 0, 0, 0);
-    gridLayout->setSpacing(theme.marginSM);
-    const auto gridNumber = [grid, gridLayout](QLabel*& label, const char* name) {
-        auto* field = new QWidget(grid);
-        auto* layout = new QVBoxLayout(field);
-        layout->setContentsMargins(0, 0, 0, 0);
-        layout->setSpacing(8);
-        label = new QLabel(field);
-        label->setObjectName(QString::fromLatin1(name) + QStringLiteral("Label"));
-        label->setWordWrap(true);
-        layout->addWidget(label);
-        auto* input = new AdInputNumber(field);
-        input->setObjectName(QString::fromLatin1(name));
-        input->setDecimals(0);
-        input->setRange(1, std::numeric_limits<int>::max());
-        input->setSingleStep(1);
-        input->setStepButtonLayout(AdInputNumber::StepButtonLayout::Compact);
-        input->setKeyboardTracking(false);
-        input->setWheelStepEnabled(false);
-        input->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        label->setBuddy(input);
-        layout->addWidget(input);
-        gridLayout->addWidget(field, 1);
-        return input;
-    };
-    d.rows = gridNumber(d.rowsLabel, "collageGridRows");
-    d.columns = gridNumber(d.columnsLabel, "collageGridColumns");
-    d.gridField = d.form->addField({}, grid, QStringLiteral("collageCustomGrid"));
-    d.sizing = segmented("collageSizing", "uniform", "original", 1);
-    const auto number = [&d](Impl::LengthEditor& editor, const char* name, std::size_t index) {
+    d.layoutType = segmented("collageLayoutType", "vertical", "horizontal", d.typeField);
+    d.layoutType->addOption({}, QStringLiteral("free"));
+    d.layoutType->addOption({}, QStringLiteral("custom"));
+    d.layoutStyle = segmented("collageLayoutStyle", "grid", "masonry", d.styleField);
+    d.layoutDirection =
+        segmented("collageLayoutDirection", "vertical", "horizontal", d.directionField);
+    d.layoutCount = new AdInputNumber(d.form);
+    d.layoutCount->setObjectName(QStringLiteral("collageLayoutCount"));
+    d.layoutCount->setDecimals(0);
+    d.layoutCount->setRange(1, std::numeric_limits<int>::max());
+    d.layoutCount->setSingleStep(1);
+    d.layoutCount->setStepButtonLayout(AdInputNumber::StepButtonLayout::Compact);
+    d.layoutCount->setKeyboardTracking(false);
+    d.layoutCount->setWheelStepEnabled(false);
+    d.layoutCount->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    d.countField = d.form->addField({}, d.layoutCount, d.layoutCount->objectName());
+    d.sizing = segmented("collageSizing", "uniform", "original", d.sizingField);
+    const auto number = [&d](Impl::LengthEditor& editor, const char* name) {
         auto* field = new QWidget(d.form);
         field->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         auto* layout = new QVBoxLayout(field);
@@ -2137,11 +2370,11 @@ ImageStitchingEditorWidget::ImageStitchingEditorWidget(ImageStitchingDocument* d
         input->setWheelStepEnabled(false);
         input->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         layout->addWidget(input);
-        d.fields[index] = d.form->addField({}, field, QString::fromLatin1(name));
+        editor.field = d.form->addField({}, field, QString::fromLatin1(name));
         editor.input = input;
     };
-    number(d.border, "collageOuterBorder", 2);
-    number(d.spacing, "collageImageSpacing", 3);
+    number(d.border, "collageOuterBorder");
+    number(d.spacing, "collageImageSpacing");
     auto* colors = new QWidget(d.form);
     colors->setObjectName(QStringLiteral("collageBackgroundColors"));
     colors->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
@@ -2185,11 +2418,10 @@ ImageStitchingEditorWidget::ImageStitchingEditorWidget(ImageStitchingDocument* d
     colorLayout->addWidget(colorSeparator, 0, Qt::AlignVCenter);
     colorLayout->addWidget(d.color, 0, Qt::AlignVCenter);
     colorLayout->addStretch(1);
-    d.fields[4] = d.form->addField({}, colors, QStringLiteral("background"));
+    d.backgroundField = d.form->addField({}, colors, QStringLiteral("background"));
     d.pdfSettings = new ImageStitchingPdfSettingsWidget(document, d.form);
     d.pdfSettingsField = d.form->addField({}, d.pdfSettings, QStringLiteral("pdf_settings"));
     d.pdfSettingsField->setNoStyle(true);
-    d.form->layout()->setAlignment(Qt::AlignTop);
 
     d.thumbnailRow = new QWidget(this);
     d.thumbnailRow->setObjectName(QStringLiteral("collageThumbnailRow"));
@@ -2216,7 +2448,7 @@ ImageStitchingEditorWidget::ImageStitchingEditorWidget(ImageStitchingDocument* d
     // QScrollArea::setWidget enables background filling on the content widget.
     d.thumbnails->setAutoFillBackground(false);
     stripRow->addWidget(d.strip, 1);
-    d.canvasToolbar = new CanvasActionToolbar(this);
+    d.canvasToolbar = new CanvasActionToolbar(CanvasActionToolbar::Role::Preview, this);
     d.canvasToolbar->setObjectName(QStringLiteral("collageCanvasToolbar"));
     d.reverse = d.canvasToolbar->addAction(
         snow_shot::presentation::icons::custom::outlined::ReverseOrder(), "collageReverseImages");
@@ -2227,6 +2459,8 @@ ImageStitchingEditorWidget::ImageStitchingEditorWidget(ImageStitchingDocument* d
     connect(d.fit, &QAbstractButton::clicked, this, [this] { m_impl->canvas->fitToCanvas(true); });
     d.clear = d.canvasToolbar->addAction(icons::IconDelete(), "collageClearAll");
     d.clear->setAccentRole(AdButton::AccentRole::Danger);
+    d.canvas->setContentsMargins(0, 0, 0,
+                                 d.canvasToolbar->sizeHint().height() + kCanvasToolbarBottomInset);
     d.canvas->installEventFilter(this);
     d.emptyState->installEventFilter(this);
     previewColumn->addWidget(d.thumbnailRow);
@@ -2264,21 +2498,41 @@ ImageStitchingEditorWidget::ImageStitchingEditorWidget(ImageStitchingDocument* d
             &ImageStitchingEditorWidget::replaceImageRequested);
     connect(d.pdfTemplate, &ImageStitchingPdfTemplateWidget::clearRequested, this,
             &ImageStitchingEditorWidget::clearRequested);
-    connect(d.direction, &AdSegmented::currentValueChanged, this, [this](const QVariant& value) {
+    connect(d.layoutType, &AdSegmented::currentValueChanged, this, [this](const QVariant& value) {
         m_impl->settingsChanged(
             QStringLiteral("direction"), [&value](ImageStitchingSettings& settings) {
-                settings.direction = imageStitchingDirectionFromKey(value.toString());
+                settings.layoutType = imageStitchingLayoutTypeFromKey(value.toString());
             });
     });
-    connect(d.rows, &AdInputNumber::valueChanged, this, [this](double value) {
-        m_impl->settingsChanged(QStringLiteral("rows"), [value](ImageStitchingSettings& settings) {
-            settings.rows = qRound(value);
-        });
-    });
-    connect(d.columns, &AdInputNumber::valueChanged, this, [this](double value) {
+    connect(d.layoutStyle, &AdSegmented::currentValueChanged, this, [this](const QVariant& value) {
         m_impl->settingsChanged(
-            QStringLiteral("columns"),
-            [value](ImageStitchingSettings& settings) { settings.columns = qRound(value); });
+            QStringLiteral("custom_style"), [&value](ImageStitchingSettings& settings) {
+                settings.custom.style = value.toString() == QStringLiteral("masonry")
+                                            ? ImageStitchingLayoutStyle::Masonry
+                                            : ImageStitchingLayoutStyle::Grid;
+            });
+    });
+    connect(d.layoutDirection, &AdSegmented::currentValueChanged, this,
+            [this](const QVariant& value) {
+                m_impl->settingsChanged(
+                    QStringLiteral("custom_direction"), [&value](ImageStitchingSettings& settings) {
+                        settings.custom.direction = value.toString() == QStringLiteral("horizontal")
+                                                        ? ImageStitchingLayoutDirection::Horizontal
+                                                        : ImageStitchingLayoutDirection::Vertical;
+                    });
+            });
+    connect(d.layoutCount, &AdInputNumber::textEdited, this, [this] {
+        m_impl->countEdit = m_impl->layoutCount->hasAcceptableInput() ? Impl::CountEdit::Acceptable
+                                                                      : Impl::CountEdit::Incomplete;
+    });
+    connect(d.layoutCount, &AdInputNumber::valueChanged, this,
+            [this] { m_impl->commitLayoutCount(); });
+    connect(d.layoutCount, &AdInputNumber::editingFinished, this, [this] {
+        // Retyping the provisional 1 is an explicit choice but emits no valueChanged.
+        if (m_impl->countEdit == Impl::CountEdit::Acceptable)
+            m_impl->commitLayoutCount();
+        else if (m_impl->countEdit == Impl::CountEdit::Incomplete)
+            m_impl->syncLayoutCount();
     });
     connect(d.sizing, &AdSegmented::currentValueChanged, this, [this](const QVariant& value) {
         m_impl->settingsChanged(QStringLiteral("sizing_mode"),
@@ -2293,16 +2547,25 @@ ImageStitchingEditorWidget::ImageStitchingEditorWidget(ImageStitchingDocument* d
     connect(d.spacing.unit, &AdSegmented::currentValueChanged, this,
             [this](const QVariant& value) { m_impl->changeLengthUnit(m_impl->spacing, value); });
     connect(d.border.input, &AdInputNumber::valueChanged, this, [this](double value) {
-        const int pixels = m_impl->lengthPixels(m_impl->border, value);
-        m_impl->settingsChanged(
-            QStringLiteral("border_px"),
-            [pixels](ImageStitchingSettings& settings) { settings.border = pixels; });
+        m_impl->commitLength(m_impl->border, value, QStringLiteral("border_px"),
+                             &ImageStitchingSettings::border);
     });
     connect(d.spacing.input, &AdInputNumber::valueChanged, this, [this](double value) {
-        const int pixels = m_impl->lengthPixels(m_impl->spacing, value);
-        m_impl->settingsChanged(
-            QStringLiteral("spacing_px"),
-            [pixels](ImageStitchingSettings& settings) { settings.spacing = pixels; });
+        m_impl->commitLength(m_impl->spacing, value, QStringLiteral("spacing_px"),
+                             &ImageStitchingSettings::spacing);
+    });
+    connect(d.canvas, &ImageStitchingPreviewCanvas::colorSamplingChanged, this,
+            [this] { m_impl->positionCanvasToolbar(); });
+    connect(d.color, &AdColorPicker::popupOpening, this, [this] {
+        auto& state = *m_impl;
+        if (!state.color->previewContent()) {
+            auto* sampler = ColorPickerSamplerButton::install(
+                state.color, state.canvas, [canvas = state.canvas](AdColorPicker* picker) {
+                    canvas->beginColorSampling(picker);
+                });
+            sampler->setObjectName(QStringLiteral("collageBackgroundColorSampler"));
+        }
+        state.updateSamplerButton();
     });
     connect(d.color, &AdColorPicker::valueChanged, this, [this](const AdColorValue& value) {
         if (value.isGradient())
@@ -2327,8 +2590,8 @@ ImageStitchingEditorWidget::ImageStitchingEditorWidget(ImageStitchingDocument* d
     connect(&adqt::theme::ThemeManager::instance(), &adqt::theme::ThemeManager::themeChanged, this,
             [this] { m_impl->theme(); });
     connect(&styles::ThemeManager::instance(), &styles::ThemeManager::themeChanged, this,
-            [this, outer, body, previewColumn, colorLayout, presetLayout, stripRow,
-             gridLayout](const styles::ThemeColorScheme& scheme) {
+            [this, outer, body, previewColumn, colorLayout, presetLayout,
+             stripRow](const styles::ThemeColorScheme& scheme) {
                 const auto& metric = scheme.metricAlias;
                 outer->setSpacing(metric.marginSM);
                 body->setSpacing(metric.marginMD);
@@ -2336,7 +2599,6 @@ ImageStitchingEditorWidget::ImageStitchingEditorWidget(ImageStitchingDocument* d
                 colorLayout->setSpacing(metric.marginXS);
                 presetLayout->setSpacing(metric.marginXXS);
                 stripRow->setSpacing(metric.marginSM);
-                gridLayout->setSpacing(metric.marginSM);
                 m_impl->thumbnailLayout->setSpacing(metric.marginXS);
                 m_impl->theme();
             });
@@ -2344,7 +2606,11 @@ ImageStitchingEditorWidget::ImageStitchingEditorWidget(ImageStitchingDocument* d
     d.refresh(true);
     d.theme();
 }
-ImageStitchingEditorWidget::~ImageStitchingEditorWidget() = default;
+ImageStitchingEditorWidget::~ImageStitchingEditorWidget() {
+    // QWidget hides the canvas after m_impl is gone. Cancelling an active sample
+    // then still emits colorSamplingChanged, before QObject disconnects our slots.
+    disconnect(m_impl->canvas, nullptr, this, nullptr);
+}
 void ImageStitchingEditorWidget::setLoading(bool loading) {
     m_impl->loading = loading;
     m_impl->enabled();
@@ -2375,23 +2641,25 @@ void ImageStitchingEditorWidget::retranslateUi() {
     d.pdfSettings->retranslateUi();
     d.pdfGrid->retranslateUi();
     d.pdfTemplate->retranslateUi();
-    d.direction->setOptionLabel(0, text("Vertical"));
-    d.direction->setOptionLabel(1, text("Horizontal"));
-    d.direction->setOptionLabel(2, text("Free"));
-    d.direction->setOptionLabel(3, text("Custom"));
-    d.direction->setAccessibleName(text("Layout direction"));
-    d.rowsLabel->setText(text("Rows"));
-    d.columnsLabel->setText(text("Columns"));
-    d.rows->setAccessibleName(text("Rows"));
-    d.columns->setAccessibleName(text("Columns"));
+    d.layoutType->setOptionLabel(0, text("Vertical"));
+    d.layoutType->setOptionLabel(1, text("Horizontal"));
+    d.layoutType->setOptionLabel(2, text("Free"));
+    d.layoutType->setOptionLabel(3, text("Custom"));
+    d.typeField->setLabel(text("Layout type"));
+    d.layoutType->setAccessibleName(text("Layout type"));
+    d.styleField->setLabel(text("Layout style"));
+    d.layoutStyle->setAccessibleName(text("Layout style"));
+    d.layoutStyle->setOptionLabel(0, text("Grid"));
+    d.layoutStyle->setOptionLabel(1, text("Masonry"));
+    d.directionField->setLabel(text("Layout direction"));
+    d.layoutDirection->setAccessibleName(text("Layout direction"));
+    d.layoutDirection->setOptionLabel(0, text("Vertical"));
+    d.layoutDirection->setOptionLabel(1, text("Horizontal"));
+    d.sizingField->setLabel(text("Image sizing"));
     d.sizing->setOptionLabel(0, text("Uniform size"));
     d.sizing->setOptionLabel(1, text("Original size"));
     d.sizing->setAccessibleName(text("Image sizing"));
-    const std::array<const char*, 5> labels{"Layout direction", "Image sizing", "Outer border",
-                                            "Image spacing", "Background color"};
-    for (std::size_t i = 0; i < labels.size(); ++i)
-        if (i != 2 && i != 3)
-            d.fields[i]->setLabel(text(labels[i]));
+    d.backgroundField->setLabel(text("Background color"));
     d.border.label->setText(text("Outer border"));
     d.spacing.label->setText(text("Image spacing"));
     d.border.unit->setAccessibleName(text("Outer border unit"));
@@ -2401,6 +2669,7 @@ void ImageStitchingEditorWidget::retranslateUi() {
         unit->setOptionLabel(1, text("Percentage"));
     }
     d.color->setAccessibleName(text("Background color"));
+    d.updateSamplerButton();
     d.color->setToolTip(text("Choose a background color, including transparency"));
     constexpr std::array<const char*, 8> names{"White", "Black", "Gray",   "Red",
                                                "Green", "Blue",  "Yellow", "Purple"};

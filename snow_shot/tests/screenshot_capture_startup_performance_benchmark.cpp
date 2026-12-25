@@ -20,6 +20,7 @@
 #include <psapi.h>
 
 #include "screenshot_capture_desktop_probe.h"
+#include "screenshot_capture_reveal.h"
 
 #include <algorithm>
 #include <chrono>
@@ -289,11 +290,10 @@ class RevealProbeFixture final {
         return GetDpiForWindow(m_target);
     }
 
-    [[nodiscard]] ProbePoints points(bool smartSelection) const {
-        // Manual selection can show the picker below the cursor after the desktop presents.
-        const LONG secondTargetY = smartSelection ? 65 : -65;
+    [[nodiscard]] ProbePoints points() const {
+        // A manual or timed-out frame can show the picker below the cursor.
         return {{{m_center.x - 120, m_center.y - 65},
-                 {m_center.x + 120, m_center.y + secondTargetY},
+                 {m_center.x + 120, m_center.y - 65},
                  {m_center.x - 330, m_center.y - 45},
                  {m_center.x - 260, m_center.y + 45}}};
     }
@@ -404,20 +404,88 @@ ProbePixels expectedOverlayPixels(ProbePixels live, bool smartSelection) {
     return live;
 }
 
-ProbePixels desktopPixels(ProbePixels srgb, bool linear) {
+// DuplicateOutput may deliver linear values scaled by Windows' SDR white level
+// on an HDR monitor. Match the monitor by GDI source name, outside the timed path.
+double desktopWhiteScale(HMONITOR monitor) {
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    UINT32 paths = 0;
+    UINT32 modes = 0;
+    if (!GetMonitorInfoW(monitor, reinterpret_cast<LPMONITORINFO>(&info)) ||
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &paths, &modes) != ERROR_SUCCESS)
+        return 1.0;
+    std::vector<DISPLAYCONFIG_PATH_INFO> pathList(paths);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modeList(modes);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, pathList.data(), &modes, modeList.data(),
+                           nullptr) != ERROR_SUCCESS)
+        return 1.0;
+    for (UINT32 i = 0; i < paths; ++i) {
+        const auto& path = pathList[i];
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME name{};
+        name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(name),
+                       path.sourceInfo.adapterId, path.sourceInfo.id};
+        if (DisplayConfigGetDeviceInfo(&name.header) != ERROR_SUCCESS ||
+            std::wcscmp(name.viewGdiDeviceName, info.szDevice) != 0)
+            continue;
+        DISPLAYCONFIG_SDR_WHITE_LEVEL white{};
+        white.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof(white),
+                        path.targetInfo.adapterId, path.targetInfo.id};
+        if (DisplayConfigGetDeviceInfo(&white.header) == ERROR_SUCCESS && white.SDRWhiteLevel)
+            return white.SDRWhiteLevel / 1000.0;
+    }
+    return 1.0;
+}
+
+ProbePixels desktopPixels(ProbePixels srgb, bool linear, double scale = 1.0) {
     if (!linear)
         return srgb;
-    const auto channel = [](std::uint8_t byte) {
+    const auto channel = [scale](std::uint8_t byte) {
         const double value = byte / 255.0;
         const double linearValue =
             value <= 0.04045 ? value / 12.92 : std::pow((value + 0.055) / 1.055, 2.4);
-        return qRound(255.0 * linearValue);
+        return qRound(255.0 * std::min(1.0, scale * linearValue));
     };
     for (auto& pixel : srgb) {
         pixel =
             RGB(channel(GetRValue(pixel)), channel(GetGValue(pixel)), channel(GetBValue(pixel)));
     }
     return srgb;
+}
+
+struct RevealPixels {
+    ProbePixels masked;
+    ProbePixels selected;
+
+    [[nodiscard]] OverlayFrame classify(const ProbePixels& pixels) const {
+        if (pixelsNear(pixels, selected))
+            return OverlayFrame::Selected;
+        if (pixelsNear(pixels, masked))
+            return OverlayFrame::Masked;
+        return OverlayFrame::Invalid;
+    }
+};
+
+struct RevealResult {
+    OverlayFrame first;
+    bool frozen;
+    bool lateSelection;
+    bool firstFrameOk;
+};
+
+RevealResult checkReveal(const RevealExpectation& expectation, const RevealPixels& expected,
+                         const DesktopFrame& first, const ProbePixels& settled,
+                         const ProbePixels& settledSrgb, const RevealPixels& expectedSrgb,
+                         double scale) {
+    const auto initial = expected.classify(first.pixels);
+    const auto finalFrame = expected.classify(settled);
+    const bool lateSelection = expectation.allowsChange(initial, finalFrame);
+    // HDR output can clip highlights. Verify the unscaled colors of the observed final mask.
+    const bool colorsOk = scale <= 1.0 || expectedSrgb.classify(settledSrgb) == finalFrame;
+    const bool unchanged = initial != OverlayFrame::Invalid && initial == finalFrame &&
+                           pixelsNear(settled, first.pixels);
+    const bool frozen = colorsOk && (lateSelection || unchanged);
+    return {initial, frozen, lateSelection,
+            first.accumulatedFrames == 1 && expectation.acceptsFirst(initial) && frozen};
 }
 
 QJsonArray reportPixels(const ProbePixels& pixels) {
@@ -493,32 +561,10 @@ qint64 idleWorkingSet(ChildProcess& child) {
     return samples[1];
 }
 
-int traceLineCount(const QString& path) {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly))
-        return 0;
-    return file.readAll().count('\n');
-}
-
-QJsonObject readTraceLine(const QString& path, int expectedLine) {
-    QFile file(path);
-    require(file.open(QIODevice::ReadOnly), "could not open app trace");
-    const QList<QByteArray> lines = file.readAll().split('\n');
-    require(expectedLine > 0 && expectedLine <= lines.size(), "trace line was unavailable");
-    QJsonParseError error{};
-    const QJsonDocument document = QJsonDocument::fromJson(lines.at(expectedLine - 1), &error);
-    require(error.error == QJsonParseError::NoError && document.isObject(),
-            "trace JSON was invalid");
-    return document.object();
-}
-
-qint64 milestoneNs(const QJsonObject& record, const QString& name) {
-    return record.value(QStringLiteral("milestones_ns")).toObject().value(name).toInteger();
-}
-
 bool revealPaintOrderValid(const QJsonObject& record) {
     const qint64 displaysApplied = milestoneNs(record, QStringLiteral("capture.displays_applied"));
     const qint64 selectionReady = milestoneNs(record, QStringLiteral("selector.initial_resolved"));
+    const qint64 expired = milestoneNs(record, QStringLiteral("selector.initial_wait_expired"));
     const qint64 revealBegin = milestoneNs(record, QStringLiteral("presentation.reveal_begin"));
     const qint64 paintBegin =
         milestoneNs(record, QStringLiteral("presentation.window.canvas.paint_begin"));
@@ -528,8 +574,8 @@ bool revealPaintOrderValid(const QJsonObject& record) {
         milestoneNs(record, QStringLiteral("presentation.window.opacity_restored"));
     const qint64 composited = milestoneNs(record, QStringLiteral("presentation.composited"));
     return displaysApplied > 0 && displaysApplied <= revealBegin && selectionReady <= revealBegin &&
-           revealBegin <= paintBegin && paintBegin <= paintEnd && paintEnd <= opacityRestored &&
-           opacityRestored <= composited;
+           (expired == 0 || selectionWaitExpired(record)) && revealBegin <= paintBegin &&
+           paintBegin <= paintEnd && paintEnd <= opacityRestored && opacityRestored <= composited;
 }
 
 qint64 spanNs(const QJsonObject& record, const QString& name) {
@@ -674,7 +720,59 @@ QStringList collectKeys(const QVector<QJsonObject>& records, const char* contain
     return keys;
 }
 
+bool validSampleCounts(int launches, int captures) {
+    return launches > 0 && captures > 0;
+}
+
+void checkRevealPixels() {
+    const ProbePixels fixture{RGB(14, 205, 68), RGB(14, 205, 68), RGB(220, 46, 20),
+                              RGB(220, 46, 20)};
+    const RevealPixels expected{expectedOverlayPixels(fixture, false),
+                                expectedOverlayPixels(fixture, true)};
+    const RevealExpectation manual{false, false}, smart{true, false}, expired{true, true};
+    const auto check = [&](RevealExpectation expectation, const ProbePixels& first,
+                           const ProbePixels& settled, UINT frames = 1) {
+        return checkReveal(expectation, expected, DesktopFrame{1, frames, first}, settled, settled,
+                           expected, 1.0);
+    };
+    const auto& masked = expected.masked;
+    const auto& selected = expected.selected;
+    auto changed = selected;
+    changed.back() = RGB(104, 230, 20);
+    auto partial = masked;
+    partial.front() = selected.front();
+    const auto late = check(expired, masked, selected);
+    require(check(manual, masked, masked).firstFrameOk &&
+                !check(manual, masked, selected).firstFrameOk,
+            "manual captures must remain fully masked");
+    require(check(smart, selected, selected).firstFrameOk &&
+                !check(smart, masked, selected).firstFrameOk,
+            "a fast selector must be visible on the first frame");
+    require(check(expired, masked, masked).firstFrameOk &&
+                check(expired, selected, selected).firstFrameOk,
+            "a timed-out selector can finish before or after the probe interval");
+    require(late.firstFrameOk && late.lateSelection &&
+                !check(expired, selected, masked).firstFrameOk,
+            "only a fully masked frame may transition to the selected target");
+    require(!check(expired, masked, changed).firstFrameOk &&
+                !check(expired, partial, selected).firstFrameOk &&
+                !check(expired, fixture, fixture).firstFrameOk &&
+                !check(expired, masked, selected, 2).firstFrameOk,
+            "timeout must not admit changed, partial, live or skipped frames");
+
+    const RevealPixels hdr{desktopPixels(masked, true, 3.5), desktopPixels(selected, true, 3.5)};
+    const auto hdrCheck = [&](const ProbePixels& unscaled) {
+        return checkReveal(expired, hdr, DesktopFrame{1, 1, hdr.masked}, hdr.selected, unscaled,
+                           expected, 3.5)
+            .firstFrameOk;
+    };
+    require(hdrCheck(selected) && !hdrCheck(changed) && !hdrCheck(masked),
+            "HDR verification must match the unscaled pixels of the final selection");
+}
+
 bool runSelfTest() {
+    if (!validSampleCounts(1, 1) || validSampleCounts(1, 0) || validSampleCounts(0, 1))
+        return false;
     const QVector<double> values{1.0, 2.0, 3.0, 4.0, 5.0};
     if (!qFuzzyCompare(statistics(values).value(QStringLiteral("p50_ms")).toDouble() + 1.0, 4.0)) {
         return false;
@@ -711,6 +809,17 @@ bool runSelfTest() {
     if (!revealPaintOrderValid(record)) {
         return false;
     }
+    auto timeout = milestones;
+    timeout.remove(QStringLiteral("selector.initial_resolved"));
+    timeout.insert(QStringLiteral("selector.initial_wait_expired"), 11000000);
+    record.insert(QStringLiteral("milestones_ns"), timeout);
+    checkRevealPixels();
+    if (!selectionWaitExpired(record) || !revealPaintOrderValid(record))
+        return false;
+    timeout.insert(QStringLiteral("selector.initial_wait_expired"), 13000000);
+    record.insert(QStringLiteral("milestones_ns"), timeout);
+    if (selectionWaitExpired(record) || revealPaintOrderValid(record))
+        return false;
     for (const QString& key : milestones.keys()) {
         QJsonObject missing = milestones;
         missing.remove(key);
@@ -730,6 +839,10 @@ bool runSelfTest() {
     };
     const ProbePixels live{RGB(10, 200, 100), RGB(10, 200, 100), RGB(208, 50, 20),
                            RGB(208, 50, 20)};
+    const ProbePixels hdr = desktopPixels(live, true, 3.5);
+    if (hdr[0] != RGB(3, 255, 114) || hdr[2] != RGB(255, 28, 6) ||
+        desktopPixels(live, false, 3.5) != live || pixelsNear(desktopPixels(live, true), hdr))
+        return false;
     const ProbePixels selected = expectedOverlayPixels(live, true);
     const ProbePixels manual = expectedOverlayPixels(live, false);
     return selected == ProbePixels{live[0], live[1], RGB(104, 25, 10), RGB(104, 25, 10)} &&
@@ -738,6 +851,7 @@ bool runSelfTest() {
            rejects(QStringLiteral("presentation.window.canvas.paint_begin"), 9000000) &&
            rejects(QStringLiteral("presentation.window.canvas.paint_end"), 17000000) &&
            rejects(QStringLiteral("selector.initial_resolved"), 13500000) &&
+           rejects(QStringLiteral("selector.initial_wait_expired"), 11000000) &&
            rejects(QStringLiteral("presentation.window.opacity_restored"), 13000000);
 }
 
@@ -754,8 +868,8 @@ int run(const QCommandLineParser& parser) {
     const QString selectionMode = parser.value(QStringLiteral("selection-mode"));
     const bool smartSelection = selectionMode != QStringLiteral("disabled");
     const bool useShortcut = parser.isSet(QStringLiteral("global-shortcut"));
-    require(!appPath.isEmpty() && captures >= 2 && launches > 0 && settleMs >= 0 && idleMs >= 0 &&
-                timeout > 0,
+    require(!appPath.isEmpty() && validSampleCounts(launches, captures) && settleMs >= 0 &&
+                idleMs >= 0 && timeout > 0,
             "invalid benchmark arguments");
     require(!smartSelection || selectionMode == QStringLiteral("window") ||
                 selectionMode == QStringLiteral("window_sub_element"),
@@ -769,6 +883,7 @@ int run(const QCommandLineParser& parser) {
     const QVector<Monitor> displayList = monitors();
     require(screenIndex >= 0 && screenIndex < displayList.size(), "monitor index unavailable");
     const Monitor screen = displayList.at(screenIndex);
+    const double whiteScale = desktopWhiteScale(screen.handle);
 
     QDir().mkpath(output);
     const QString tracePath = QDir(output).filePath(QStringLiteral("app-trace.jsonl"));
@@ -782,7 +897,7 @@ int run(const QCommandLineParser& parser) {
     QVector<QJsonObject> records;
     RevealProbeFixture revealProbe(screen.workArea);
     const POINT cursor = revealProbe.cursor();
-    const ProbePoints points = revealProbe.points(smartSelection);
+    const ProbePoints points = revealProbe.points();
     DesktopProbe desktop(screen.handle, points);
     int line = 0;
     for (int launch = 1; launch <= launches; ++launch) {
@@ -808,15 +923,21 @@ int run(const QCommandLineParser& parser) {
             const ProbePixels srgb =
                 revealProbe.setCaptureColors((launch - 1) * captures + capture);
             const ProbePixels linear = desktopPixels(srgb, true);
+            const ProbePixels scaled = desktopPixels(srgb, true, whiteScale);
             const DesktopFrame fixture =
                 waitForDesktopFrame(desktop, 0, timeout, [&](const auto& pixels) {
-                    return pixelsNear(pixels, srgb) || pixelsNear(pixels, linear);
+                    return pixelsNear(pixels, srgb) || pixelsNear(pixels, linear) ||
+                           pixelsNear(pixels, scaled);
                 });
             // Desktop Duplication can expose linear samples on a color-managed output.
             // Calibrate against the known desktop colors before starting the clock.
-            const bool linearOutput = pixelsNear(fixture.pixels, linear);
-            const ProbePixels expected =
-                desktopPixels(expectedOverlayPixels(srgb, smartSelection), linearOutput);
+            const bool scaledOutput = pixelsNear(fixture.pixels, scaled);
+            const bool linearOutput = scaledOutput || pixelsNear(fixture.pixels, linear);
+            const double scale = scaledOutput ? whiteScale : 1.0;
+            const RevealPixels expectedSrgb{expectedOverlayPixels(srgb, false),
+                                            expectedOverlayPixels(srgb, true)};
+            const RevealPixels expected{desktopPixels(expectedSrgb.masked, linearOutput, scale),
+                                        desktopPixels(expectedSrgb.selected, linearOutput, scale)};
 
             auto screenshot = useShortcut ? ComPtr<IUIAutomationElement>{}
                                           : waitFor(quickScreenshotItem, timeout);
@@ -845,15 +966,21 @@ int run(const QCommandLineParser& parser) {
             // The captured image must stay frozen when both live markers change.
             const ProbePixels verification = revealProbe.setVerificationColors();
             require(SUCCEEDED(DwmFlush()), "reveal probe could not flush verification colors");
-            const ProbePixels settled = desktopPixels(screenPixels(points), linearOutput);
-            const bool frozen = pixelsNear(settled, first.pixels);
-            const bool framePixelsOk = pixelsNear(first.pixels, expected);
-            record.insert(QStringLiteral("reveal_first_frame_ok"),
-                          first.accumulatedFrames == 1 && framePixelsOk && frozen);
+            const ProbePixels settledSrgb = screenPixels(points);
+            const ProbePixels settled = desktopPixels(settledSrgb, linearOutput, scale);
+            const RevealExpectation expectation{smartSelection, selectionWaitExpired(record)};
+            const auto result = checkReveal(expectation, expected, first, settled, settledSrgb,
+                                            expectedSrgb, scale);
+            record.insert(QStringLiteral("reveal_first_frame_ok"), result.firstFrameOk);
             record.insert(QStringLiteral("reveal_paint_order_ok"), revealPaintOrderValid(record));
-            record.insert(QStringLiteral("reveal_settled_ok"), frozen);
+            record.insert(QStringLiteral("reveal_settled_ok"), result.frozen);
+            record.insert(QStringLiteral("reveal_late_selection"), result.lateSelection);
+            record.insert(QStringLiteral("post_recolor_srgb_pixels"), reportPixels(settledSrgb));
             record.insert(QStringLiteral("post_recolor_pixels"), reportPixels(settled));
-            record.insert(QStringLiteral("expected_first_frame_pixels"), reportPixels(expected));
+            const bool masked = !smartSelection ||
+                                (expectation.waitExpired && result.first == OverlayFrame::Masked);
+            record.insert(QStringLiteral("expected_first_frame_pixels"),
+                          reportPixels(masked ? expected.masked : expected.selected));
             record.insert(QStringLiteral("first_frame_pixels"), reportPixels(first.pixels));
             record.insert(QStringLiteral("pre_trigger_pixels"), reportPixels(fixture.pixels));
             record.insert(QStringLiteral("dxgi_accumulated_frames"),
@@ -871,7 +998,7 @@ int run(const QCommandLineParser& parser) {
 
             const auto dismissedAt = performanceCounter();
             dismissWithRightClick();
-            const ProbePixels liveAfterClose = desktopPixels(verification, linearOutput);
+            const ProbePixels liveAfterClose = desktopPixels(verification, linearOutput, scale);
             const DesktopFrame dismissed = waitForDesktopFrame(
                 desktop, dismissedAt, timeout, [&liveAfterClose](const auto& pixels) {
                     return pixelsNear(pixels, liveAfterClose);
@@ -998,6 +1125,7 @@ int run(const QCommandLineParser& parser) {
          useShortcut ? QStringLiteral("F22") : QStringLiteral("UI Automation")},
         {QStringLiteral("selection_mode"), selectionMode},
         {QStringLiteral("screen_index"), screenIndex},
+        {QStringLiteral("sdr_white_scale"), whiteScale},
         {QStringLiteral("settle_ms"), settleMs},
         {QStringLiteral("reveal_strategy"),
          revealStrategy.isEmpty() ? QStringLiteral("default") : revealStrategy},
@@ -1022,7 +1150,7 @@ int run(const QCommandLineParser& parser) {
     require(html.open(QIODevice::WriteOnly | QIODevice::Truncate), "could not write report.html");
     html.write(
         ("<!doctype html><meta charset=utf-8><title>Snow Shot capture startup "
-         "performance</title><h1>Capture startup performance (first and subsequent)</h1><pre>" +
+         "performance</title><h1>Capture startup performance</h1><pre>" +
          htmlEscape(QString::fromUtf8(QJsonDocument(report).toJson(QJsonDocument::Indented))) +
          "</pre>")
             .toUtf8());

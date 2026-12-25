@@ -95,15 +95,18 @@ enum class SettingsSelectBinding {
     PinMouseWheelZoomMode,
     PinTextSelectionOnRecognitionResults,
     PinDuplicateContentAction,
+    PinImageScalingEffect,
     FloatingToolbarDropBehavior,
     PinDoubleClickAction,
     PinMiddleClickAction,
     ScreenRecordingClarity,
+    ScreenRecordingAudioQuality,
     ScreenRecordingFrameRate,
     AnimatedImageClarity,
     AnimatedImageFrameRate,
     ScreenRecordingEncoder,
     ScreenRecordingEncodingPreset,
+    ScreenRecordingExportEncodingPreset,
     ScreenshotImageFormat,
     ScreenshotCompressionLevel,
     HistoryRetentionMode,
@@ -125,6 +128,7 @@ enum class SettingsSelectBinding {
     ToolbarSkinPosition,
     TrayMenuSkinPosition,
     FullscreenWindowFilter,
+    RadialMenuButtonSize,
 };
 
 struct SettingsSelectDefinition {
@@ -148,8 +152,9 @@ enum class SettingsSwitchBinding {
     TrayUseSystemIconColor,
     FloatingToolbarEnabled,
     ScreenshotQuickSelectionModification,
-    ScreenshotShowCursor,
     ScreenshotCaptureUiInScrollingScreenshot,
+    ScreenshotPlayShutterSoundOnExport,
+    SilentExecutionMinimalMode,
     ScreenshotConfirmBeforeExitingViaShortcut,
     ScreenshotAutoRecognizeQrCode,
     ScreenshotRestoreOriginalScreenColors,
@@ -160,6 +165,7 @@ enum class SettingsSwitchBinding {
     ShowOriginalImagePreview,
     ShowTextHighlighting,
     PinAutomaticTextRecognition,
+    PinRectangularTextSelectionWhenDisplayed,
     PinQuickAnnotationForSelectedText,
     PinAutoResizeWindow,
     PinShowWindowButtons,
@@ -183,6 +189,7 @@ enum class SettingsSwitchBinding {
     ScreenRecordingNotifyAfterExportCompletes,
     ScreenRecordingDeleteFilesOnRecordingClose,
     DisableShortcutsOnFocusedFullscreen,
+    ContextMenuMerge,
     McpEnabled,
     AutoStartAtBoot,
     LaunchAsAdministrator,
@@ -216,10 +223,14 @@ enum class SettingsMultiSelectBinding {
     TrayMenuOptions,
     ContextMenuOptions,
     FullscreenDisableScope,
+    ScreenshotShowCursor,
     ScreenshotShutterSoundNotification,
+    SilentExecutionScenarios,
+    SilentExecutionExcludedActions,
+    PinIgnoredExportImageProcessing,
     FirstExportTask,
-    LastExportTask =
-        static_cast<int>(FirstExportTask) + static_cast<int>(storage::exportTaskRows.size()) - 1,
+    LastExportTask = static_cast<int>(FirstExportTask) +
+        static_cast<int>(storage::exportTaskRows.size()) - 1,
 };
 
 constexpr SettingsMultiSelectBinding exportTaskBinding(storage::ExportTrigger trigger) {
@@ -240,6 +251,7 @@ struct SettingsMultiSelectDefinition {
         SettingsMultiSelectBinding::DrawingQuickSelectionDisabledTools;
     QVector<SettingsOptionDefinition> options;
     TranslatableText placeholder = {};
+    bool fitPopupToContents = false;
 };
 
 struct SettingsIntegerDefinition {
@@ -258,6 +270,7 @@ enum class SettingsSliderBinding {
     SkinMaskOpacity,
     PinMouseWheelOpacityStep,
     PinMouseWheelZoomStep,
+    PinBorderWidth,
 };
 
 struct SettingsSliderDefinition {
@@ -455,6 +468,7 @@ enum class SettingsCustomRenderer {
     ScreenshotToolbarEditor,
     RecordingToolbarEditor,
     PinnedToolbarEditor,
+    ImageEditingToolbarEditor,
     FloatingToolbarEditor,
     RadialMenuEditor,
     TrayMenuOptions,
@@ -556,12 +570,14 @@ enum class SettingsSectionReset {
     PinToScreen,
     PinToScreenBehavior,
     PinTextStyle,
+    PinImageRendering,
     Tray,
     FloatingToolbar,
     RadialMenu,
     ScreenRecording,
     ScreenRecordingOutput,
     GlobalShortcuts,
+    SilentExecution,
     SystemGeneral,
     ScreenshotCapture,
     ScreenRecordingCapture,
@@ -579,6 +595,7 @@ enum class SettingsSectionReset {
     ScreenRecordingEncoding,
     Language,
     PinToScreenToolbar,
+    ImageEditingActionToolbar,
     ScreenshotActionToolbar,
     ScreenRecordingActionToolbar,
     ScreenRecordingInteraction,

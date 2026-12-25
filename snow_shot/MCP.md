@@ -52,7 +52,7 @@ live authenticated endpoint. A later call discovers the endpoint again.
    and supported tool names.
 2. Call `snow_shot_screenshot_begin` with optional `presentation` (`visible`, the default,
    or `silent`), `target` (`all_displays`, `monitor`, `current_monitor`, or
-   `focused_window`), `monitor_id`, `capture_cursor`, and `smart_selection`.
+   `focused_window`), `monitor_id`, and `smart_selection`.
 3. Retain the returned `session_id` and `revision`. Every subsequent edit or
    output call requires both `session_id` and `expected_revision`. State and
    cancellation do not require a revision.
@@ -60,7 +60,10 @@ live authenticated endpoint. A later call discovers the endpoint again.
    `snow_shot_screenshot_set_tool_style`, `snow_shot_screenshot_edit_elements`, `snow_shot_screenshot_apply_annotations`,
    `snow_shot_screenshot_undo`, and `snow_shot_screenshot_redo`.
 5. Use `snow_shot_screenshot_scrolling` to start/stop scrolling, change axis, set automatic scrolling,
-   move the selection, or trim the stitched result. Use `snow_shot_screenshot_scroll_once` with `up`,
+   move the fixed-size viewport along the active axis, or trim the stitched result.
+   While scrolling, `scrolling.viewport_bounds` gives the visible `[x, y, width, height]` in canvas
+   coordinates. The editor's `selection` stays unchanged and cannot be edited until scrolling stops.
+   Recording and scrolling history use the current viewport. Use `snow_shot_screenshot_scroll_once` with `up`,
    `down`, `left`, or `right` for one native wheel notch. The call returns `direction` and
    `dispatch_status: "posted"` as soon as native input is posted. Capture and stitching continue
    asynchronously; this response does not guarantee changed or settled content. Query
@@ -68,7 +71,9 @@ live authenticated endpoint. A later call discovers the endpoint again.
 6. Use `snow_shot_screenshot_recognize`, `snow_shot_screenshot_translate`, or `snow_shot_screenshot_auto_filter`; each returns
    an operation ID. Poll `snow_shot_screenshot_operation` and use `snow_shot_screenshot_edit_recognition` or
    `snow_shot_screenshot_export_recognition` for results. These operations use configured providers and
-   also work in silent sessions.
+   also work in silent sessions. Screenshot recognition reads the entire bounding rectangle of
+   `selection`, including gaps between regions and pixels outside rounded corners. Switching out
+   of recognition restores the original selection on screen.
 7. Use `snow_shot_screenshot_render`, `snow_shot_screenshot_save`, `snow_shot_screenshot_copy`, or
    `snow_shot_screenshot_pin`. Continue with the new revision returned by each output.
 8. Call `snow_shot_screenshot_finish` to close the capture and release ownership. Set
@@ -78,9 +83,10 @@ live authenticated endpoint. A later call discovers the endpoint again.
 
 `snow_shot_screenshot_state` reports the current capture phase, region, canvas tool,
 undo/redo state, display mapping, revision, and pending operation. Normal screenshots
-always retain cursor data separately. `capture_cursor` selects initial cursor inclusion
-in the output; `show_cursor` reports current session visibility and `cursor_available`
-reports whether a captured cursor patch can be shown. Toolbar and shortcut changes
+retain the cursor separately when available. The **Normal screenshot** option in
+**Show cursor** sets initial visibility for every `screenshot_begin` session, even
+with a preselected target. State reports current visibility in `show_cursor` and
+whether a cursor can be shown in `cursor_available`. Toolbar and shortcut changes
 affect this screenshot only, including its exports. User edits in
 visible sessions increment the revision. A stale call returns `stale_revision`
 and the current state in `error.details.state`; refresh and decide what to do
@@ -88,8 +94,9 @@ before sending another edit.
 
 `snow_shot_screenshot_direct_capture` takes `target: current_monitor` or `focused_window`
 and `output: render`, `save`, or `copy`. It uses the existing direct native
-capture path, without an editor. It accepts the applicable output options and
-`capture_cursor`, and releases its temporary session when output completes.
+capture path, without an editor. The **Current monitor** and **Focused window**
+options in **Show cursor** control the corresponding output. The temporary session
+is released when output completes.
 Only one MCP session can own the screenshot editor globally. Another client
 receives `busy`; it cannot read or mutate another client's session.
 
@@ -115,6 +122,23 @@ also requires its separate `expected_recognition_revision`. Edits require
 `expected_revision`; refresh document
 state after `stale_revision` and decide whether to retry. Pass an
 `idempotency_key` when the relevant mutation schema provides it.
+
+Capture-backed documents use the direct capture setting for their target, including
+**Current monitor** for an explicit monitor ID. When opening or recapturing a
+document, `scale` sets the canvas size. The source and cursor retain their native
+resolution so later renders can sample both at the requested size.
+Opening full screenshot history
+restores the saved cursor visibility. Cloning preserves the separate cursor layer,
+and recapturing replaces it with the new source's cursor data. Presenting these
+documents in the screenshot editor lets users show or hide the cursor. Results-only
+history contains just the final pixels and opens in Image Editing.
+
+`snow_shot_document_pin` uses the same selection image as Pin to Screen. The image
+includes the mask, border, shadow and background. Drawings stay editable unless
+layout compaction moves parts of the selection. The pin keeps this image as its
+original. Use `snow_shot_document_original_content` on the source document to
+retrieve clipboard text, HTML or a file reference.
+
 Opening a pinned source preserves its rotation/flip, editable annotations and undo
 history, content bounds, selection decoration, and active tool. Window opacity is a
 presentation preference: it is applied by the normal pinned export, and excluded
@@ -173,11 +197,22 @@ permissions, and updates each have their own typed tools. Destructive mutations
 require the revision specified by their schema.
 
 For recording, read `snow_shot_recording_state`, start an explicit region and
-options, then retain the `recording_id` and revision for controls. Stop finalizes
-the file; a successful start does not mean a completed file exists. Recording
-supports pause/resume, annotation editing, undo/redo, copying and closing. Client
-disconnect finalizes owned recording work through the application's existing
-stop path.
+options, then retain the `recording_id` and revision for controls. Recording
+supports pause/resume, annotation editing, undo/redo, copying and closing.
+Stop finalizes the source and hands it to an export task. Once the capture state
+returns to `idle`, another recording can start while the previous export is busy.
+Disconnecting finalizes an owned capture through the application's existing stop path.
+
+An accepted export has a stable `task_id`. The recording state lists this connection's
+`export_tasks` across recordings. Pass a `task_id` to `snow_shot_recording_state`
+to read its progress, destination, error, available actions, and revision. To act on
+an older export, pass its `recording_id`, `task_id`, and task `expected_revision` to
+`snow_shot_recording_control`. When multiple exports accept the same action, the control
+call requires a task ID. Exports waiting for a worker report `render_phase: queued`
+and accept `cancel_render`. Retry uses the submitted settings and destination.
+Live tasks and tasks awaiting a decision remain addressable. Terminal records are
+available for 15 minutes or until disconnect. Submitted exports continue on disconnect.
+
 Finalized recordings report `artifact_status: pending|ready|unavailable`. A ready
 descriptor provides the owned immutable file snapshot; inspect `artifact_error`
 when snapshot admission or copying fails.
@@ -248,6 +283,11 @@ Paths close to form filled regions. The whole operand is validated before the
 live selection changes. Nonfinite/out-of-canvas coordinates, empty results,
 paths outside 3–8192 points, and excessive accumulated operands are rejected.
 Rectangle bounds align outward to captured pixels through the existing model.
+Adding a region creates a separate edit target. Subtraction cuts each affected
+region and keeps the surviving targets. Replacement clears the previous targets.
+A contained addition can advance the session or document revision even when the
+outline is unchanged. Screenshot state reports the editor's `selection_revision`
+separately from the session `revision` used for requests.
 
 ## Typed annotations
 
@@ -394,7 +434,7 @@ when reporting that the application is unavailable.
 ```powershell
 cd snow_shot/rust/snow-shot-mcp
 cargo test -p snow-shot-mcp
-cd ../../../snow_draw_engine_qt
+cd ../../../snow-draw-engine
 cargo test -p snow-draw-engine annotation_
 cargo test -p snow-draw-engine-c annotation_ffi
 cd ..

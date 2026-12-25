@@ -24,8 +24,8 @@
 #include "snow_shot/presentation/windowshortcutmanager.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/settingsadapters.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
 #include "widgets/popover.h"
 #include "widgets/select.h"
 #include "widgets/tooltip.h"
@@ -473,7 +473,7 @@ void secondaryRevealPreservesPreferredHeldKeyboardShortcuts() {
                                         Qt::KeyboardModifiers additional, HeldShortcut& held) {
             ShortcutManager::Binding binding;
             binding.id = id;
-            binding.keyCombinations = {key};
+            binding.shortcuts = {snow_shot::shortcuts::resolveShortcut(key)};
             binding.allowedAdditionalModifiers = additional;
             binding.canActivate = [&](const auto& context) {
                 return context.receiver == fixture.primary.canvas() &&
@@ -501,7 +501,8 @@ void secondaryRevealPreservesPreferredHeldKeyboardShortcuts() {
                        QKeyCombination(Qt::NoModifier, Qt::Key_Space), Qt::ShiftModifier, space);
         ShortcutManager::Binding escape;
         escape.id = QStringLiteral("reveal-escape");
-        escape.keyCombinations = {QKeyCombination(Qt::NoModifier, Qt::Key_Escape)};
+        escape.shortcuts = {
+            snow_shot::shortcuts::resolveShortcut(QKeyCombination(Qt::NoModifier, Qt::Key_Escape))};
         escape.activate = [&](const auto& context) {
             require(context.scopeWindow == &fixture.primary,
                     "Escape must remain in the preferred display's keyboard scope");
@@ -568,7 +569,13 @@ void supersededGroupActivationCannotFocusTheReopenedDisplay() {
         require(mode != ScreenshotOverlayShowMode::CapturedImageFramePaced ||
                     oldActivationTimers.size() == 1,
                 "the retired reveal group must have one delayed activation owner");
+        const auto primary = fixture.displays.displayAt(0);
+        const auto secondary = fixture.displays.displayAt(1);
         fixture.coordinator.hideOverlayWindowsImmediately(fixture.displays);
+        fixture.coordinator.releaseCaptureResources(fixture.displays);
+        fixture.coordinator.prewarmDisplayPool(fixture.displays, 2);
+        fixture.displays.displayAt(0) = primary;
+        fixture.displays.displayAt(1) = secondary;
         fixture.displays.startup->logicalPosition = fixture.primary.captureGeometry().center();
         fixture.coordinator.showOverlayWindows(fixture.displays, mode);
         const QSet<QObject*> newActivationTimers =
@@ -633,19 +640,25 @@ void terminalHideRetiresPresentationBeforeHidingAndAllowsReuse() {
             fixture.coordinator.hideOverlayWindowsImmediately(fixture.displays);
             require(fixture.primary.internalWinId() == nativeId,
                     "export's early hide must preserve the native surface until maintenance");
-            fixture.coordinator.hideOverlayWindowsImmediately(fixture.displays);
-            fixture.coordinator.hideOverlayWindows(fixture.displays);
+            fixture.coordinator.releaseCaptureResources(fixture.displays);
         } else {
-            fixture.primary.releaseNativeSurface();
+            fixture.primary.releasePresentationBuffers();
         }
         require(inspection.inspected && fixture.primary.isHidden() &&
-                    fixture.primary.internalWinId() == 0,
-                "completion must hide the retired presentation and destroy its native surface");
-        fixture.primary.releaseNativeSurface();
-        require(fixture.primary.internalWinId() == 0,
-                "repeated completion must not recreate a native surface");
+                    fixture.primary.internalWinId() == nativeId && fixture.primary.backingStore() &&
+                    fixture.primary.backingStore()->size().isEmpty(),
+                "completion must keep the hidden window without its frame");
+        fixture.primary.releasePresentationBuffers();
+        require(fixture.primary.internalWinId() == nativeId &&
+                    fixture.primary.presentationGeneration() == generation + 1,
+                "repeated completion must retire the generation once and keep the window");
         fixture.primary.removeEventFilter(&inspection);
         fixture.primary.restoreNativeSurface();
+        const auto restoredId = fixture.primary.internalWinId();
+        fixture.primary.restoreNativeSurface();
+        require(restoredId == nativeId && fixture.primary.internalWinId() == restoredId &&
+                    fixture.primary.presentationGeneration() == generation + 1,
+                "preparing an idle surface must preserve the handle and retired generation");
         require(fixture.primary.isHidden() && fixture.primary.updatesEnabled() &&
                     fixture.primary.canvas()->updatesEnabled(),
                 "the next capture must restore painting without revealing the overlay early");
@@ -656,7 +669,82 @@ void terminalHideRetiresPresentationBeforeHidingAndAllowsReuse() {
     }
 }
 
+void deferredReleaseDropsAllDisplaySourcesAndInput() {
+    // The display model, renderer and canvas can each keep the same pixels alive.
+    int releases = 0;
+    QImage pixels[] = {QImage(160, 100, QImage::Format_ARGB32),
+                       QImage(160, 100, QImage::Format_ARGB32)};
+    OverlayRevealFixture fixture;
+    for (qsizetype index = 0; index < fixture.displays.size(); ++index) {
+        auto& display = fixture.displays.displayAt(index);
+        display.canvasRect = display.physicalRect;
+        pixels[index].fill(Qt::white);
+        display.image = QImage(
+            pixels[index].bits(), 160, 100, QImage::Format_ARGB32,
+            [](void* data) { ++*static_cast<int*>(data); }, &releases);
+        auto* overlay = fixture.displays.overlayAt(index);
+        overlay->setScreenshotImage(display.image, display.canvasRect);
+        overlay->canvas()->setInteractionEnabled(true);
+        overlay->setCanvasClearBackgroundEnabled(true);
+        overlay->show();
+    }
+    fixture.secondary.setScrollingCaptureMode(true);
+    QApplication::processEvents();
+    const auto primaryId = fixture.primary.internalWinId();
+    const auto secondaryId = fixture.secondary.internalWinId();
+    fixture.coordinator.hideOverlayWindowsImmediately(fixture.displays);
+    require(releases == 0 && fixture.primary.isHidden() && fixture.secondary.isHidden(),
+            "concealment preserves both images while the export gets its first frame");
+    for (auto* overlay : {&fixture.primary, &fixture.secondary}) {
+        require(overlay->backingStore() && overlay->backingStore()->size() == overlay->size(),
+                "early hide must defer both backing-store releases until export completes");
+    }
+    fixture.coordinator.releaseCaptureResources(fixture.displays);
+    require(releases == 2 && !fixture.displays.hasActiveDisplays(),
+            "maintenance must drop all display and canvas references");
+    require(fixture.primary.internalWinId() == primaryId &&
+                fixture.secondary.internalWinId() == secondaryId,
+            "maintenance must preserve both reusable windows");
+    for (auto* overlay : {&fixture.primary, &fixture.secondary}) {
+        require(overlay->backingStore() && overlay->backingStore()->size() == QSize(0, 0) &&
+                    !overlay->canvas()->interactionEnabled() &&
+                    !overlay->canvas()->clearBackgroundEnabled(),
+                "releasing each overlay must discard its pixels and disable background and input");
+    }
+}
+
+#ifdef Q_OS_MACOS
+void freshCaptureDoesNotReorderTheJustShownWindow() {
+    class OrderObserver final : public QObject {
+      public:
+        bool shown = false;
+        int raises = 0;
+
+        bool eventFilter(QObject*, QEvent* event) override {
+            if (event->type() == QEvent::Show)
+                shown = true;
+            if (shown && event->type() == QEvent::ZOrderChange)
+                ++raises;
+            return false;
+        }
+    } observer;
+    OverlayRevealFixture fixture;
+    fixture.primary.installEventFilter(&observer);
+    fixture.coordinator.showOverlayWindows(fixture.displays,
+                                           ScreenshotOverlayShowMode::CapturedImage);
+    require(observer.shown && observer.raises == 0,
+            "a fresh Cocoa reveal must not order the tool window a second time");
+    fixture.coordinator.showOverlayWindows(fixture.displays,
+                                           ScreenshotOverlayShowMode::CapturedImage);
+    require(observer.raises == 1, "an existing visible window still needs to be raised");
+}
+#endif
+
 void overlayRevealGenerationAndFocusRegressions() {
+#ifdef Q_OS_MACOS
+    freshCaptureDoesNotReorderTheJustShownWindow();
+#endif
+    deferredReleaseDropsAllDisplaySourcesAndInput();
     terminalHideRetiresPresentationBeforeHidingAndAllowsReuse();
     retiredSecondaryRevealCannotShowThePooledOverlay();
     cancellationDuringFirstShowRetiresTheWholeRevealGroup();
@@ -784,7 +872,8 @@ void overlayPreparationCachesContentAndInvalidatesTranslations() {
             "initialize overlay preparation storage");
     {
         NoopOverlayEventSink sink;
-        ScreenshotOverlayWindow overlay(sink, new SnowCanvasWidget);
+        SnowCanvasRuntime overlayRuntime;
+        ScreenshotOverlayWindow overlay(sink, new SnowCanvasWidget(overlayRuntime));
         overlay.resize(900, 700);
         overlay.show();
         StyleToolbarCommands commands;
@@ -857,7 +946,8 @@ void overlayPreparationCachesContentAndInvalidatesTranslations() {
                 "standalone host mouse tracking must preserve unchanged hint visibility");
 
         {
-            ScreenshotOverlayWindow secondOverlay(sink, new SnowCanvasWidget);
+            SnowCanvasRuntime secondOverlayRuntime;
+            ScreenshotOverlayWindow secondOverlay(sink, new SnowCanvasWidget(secondOverlayRuntime));
             secondOverlay.resize(900, 700);
             secondOverlay.show();
             const QPoint secondOutside = secondOverlay.mapToGlobal(QPoint(800, 20));
@@ -908,7 +998,8 @@ void overlayPreparationCachesContentAndInvalidatesTranslations() {
             toolbarPaints.paints == 1,
             "a prepared child toolbar must reveal its current state with one synchronous paint");
         {
-            ScreenshotOverlayWindow secondOverlay(sink, new SnowCanvasWidget);
+            SnowCanvasRuntime secondOverlayRuntime;
+            ScreenshotOverlayWindow secondOverlay(sink, new SnowCanvasWidget(secondOverlayRuntime));
             secondOverlay.resize(900, 700);
             secondOverlay.show();
             QApplication::processEvents();
@@ -975,8 +1066,10 @@ void selectionToolbarVisibilitySurvivesCapturesAndRestarts() {
                 "selection toolbar visibility must default to shown and survive restarts");
         {
             NoopOverlayEventSink sink;
-            ScreenshotOverlayWindow first(sink, new SnowCanvasWidget);
-            ScreenshotOverlayWindow second(sink, new SnowCanvasWidget);
+            SnowCanvasRuntime firstRuntime;
+            ScreenshotOverlayWindow first(sink, new SnowCanvasWidget(firstRuntime));
+            SnowCanvasRuntime secondRuntime;
+            ScreenshotOverlayWindow second(sink, new SnowCanvasWidget(secondRuntime));
             first.setGeometry(0, 0, 1000, 700);
             second.setGeometry(1000, 0, 1000, 700);
             first.show();
@@ -1067,8 +1160,10 @@ void toolbarHoverKeepsScreenshotGuidesResponsive() {
         NoopOverlayEventSink sink;
         SnowCanvasRuntime canvas;
         snow_shot::presentation::WindowShortcutManager shortcuts;
-        ScreenshotOverlayWindow first(sink, new SnowCanvasWidget);
-        ScreenshotOverlayWindow second(sink, new SnowCanvasWidget);
+        SnowCanvasRuntime firstRuntime;
+        ScreenshotOverlayWindow first(sink, new SnowCanvasWidget(firstRuntime));
+        SnowCanvasRuntime secondRuntime;
+        ScreenshotOverlayWindow second(sink, new SnowCanvasWidget(secondRuntime));
         first.setCaptureGeometry(QRect(-1000, 80, 1000, 700));
         second.setCaptureGeometry(QRect(0, 80, 1000, 700));
         first.show();
@@ -1237,7 +1332,8 @@ void toolbarPopoversSuppressPickerAcrossWindowBoundaries() {
         NoopOverlayEventSink sink;
         SnowCanvasRuntime canvas;
         snow_shot::presentation::WindowShortcutManager shortcuts;
-        ScreenshotOverlayWindow overlay(sink, new SnowCanvasWidget);
+        SnowCanvasRuntime overlayRuntime;
+        ScreenshotOverlayWindow overlay(sink, new SnowCanvasWidget(overlayRuntime));
         overlay.setGeometry(0, 0, 1200, 800);
         overlay.show();
         CapturedDisplayModel display;
@@ -1269,9 +1365,7 @@ void toolbarPopoversSuppressPickerAcrossWindowBoundaries() {
         QCoreApplication::processEvents();
         ScreenshotColorPickerController controller(coordinator, geometry, displays, cursor);
         ScreenshotColorPickerContext context;
-        context.active = true;
-        context.moveToolActive = true;
-        context.manualSelecting = true;
+        context.policy = ScreenshotColorPickerPolicy::Preview;
 
         auto* trigger = toolbar->findChild<adqt::widgets::AdButton*>(
             QStringLiteral("screenshotArrowLineButton"));
@@ -1288,7 +1382,7 @@ void toolbarPopoversSuppressPickerAcrossWindowBoundaries() {
                               trigger->parentWidget()->mapToGlobal(QPoint()).y() - 2);
         require(!coordinator.screenshotUiContainsGlobalPoint(gapPoint),
                 "the blank gap must remain part of the screenshot canvas");
-        controller.updateAfterCursorMove(gapPoint, context);
+        controller.updateAtPhysicalPoint(gapPoint, context);
         require(coordinator.colorPicker()->isVisible(),
                 "crossing the canvas gap must be able to reveal the screenshot picker");
 
@@ -1307,9 +1401,20 @@ void toolbarPopoversSuppressPickerAcrossWindowBoundaries() {
         QApplication::sendEvent(surface, &pendingMove);
         require(!queuedPicker && coordinator.colorPicker()->isHidden(),
                 "popup input must cancel queued canvas samples while the picker is already hidden");
-        controller.updateAfterCursorMove(popupPoint, context);
+        controller.updateAtPhysicalPoint(popupPoint, context);
         require(!coordinator.colorPicker()->isVisible(),
                 "picker updates over a popover must keep it hidden");
+
+        ScreenshotColorPickerContext drawing;
+        drawing.policy = ScreenshotColorPickerPolicy::Preview;
+        controller.updateForOverlay(&overlay, overlay.canvasLocalPosition(gapPoint), drawing);
+        require(coordinator.colorPicker()->isVisible(),
+                "guides must reveal the annotation picker over the canvas gap");
+        for (const auto& point : {triggerPoint, popupPoint}) {
+            controller.updateForOverlay(&overlay, overlay.canvasLocalPosition(point), drawing);
+            require(coordinator.colorPicker()->isHidden(),
+                    "guides must not reveal the picker over a toolbar or its popover");
+        }
 
         bool coveredGapReported = false;
         const auto revealPickerOnCanvas = [&]() {
@@ -1340,7 +1445,7 @@ void toolbarPopoversSuppressPickerAcrossWindowBoundaries() {
             require(canvasWidget->rect().contains(canvasWidget->mapFromGlobal(revealPoint)) &&
                         !coordinator.screenshotUiContainsGlobalPoint(revealPoint),
                     "picker restoration must use canvas input outside every visible popup");
-            controller.updateAfterCursorMove(revealPoint, context);
+            controller.updateAtPhysicalPoint(revealPoint, context);
             require(coordinator.colorPicker()->isVisible(),
                     "returning to uncovered canvas input must restore the picker");
         };
@@ -1351,7 +1456,7 @@ void toolbarPopoversSuppressPickerAcrossWindowBoundaries() {
             QApplication::sendEvent(receiver, &event);
             require(!coordinator.colorPicker()->isVisible(),
                     "entering owned screenshot UI must hide the picker without a canvas move");
-            controller.updateAfterCursorMove(global, context);
+            controller.updateAtPhysicalPoint(global, context);
             require(!coordinator.colorPicker()->isVisible(),
                     "subsequent picker updates must respect owned screenshot UI");
         };
@@ -1381,7 +1486,7 @@ void toolbarPopoversSuppressPickerAcrossWindowBoundaries() {
         require(!popupSurface->containsInteractiveGlobalPos(shadow) &&
                     !coordinator.screenshotUiContainsGlobalPoint(shadow),
                 "popup shadows must remain outside screenshot UI");
-        controller.updateAfterCursorMove(shadow, context);
+        controller.updateAtPhysicalPoint(shadow, context);
         require(coordinator.colorPicker()->isVisible(),
                 "picker must remain available in the popup's transparent margin");
         QMouseEvent shadowMove(QEvent::MouseMove, QPoint(0, 0), QPoint(0, 0), shadow, Qt::NoButton,
@@ -1428,7 +1533,7 @@ void toolbarPopoversSuppressPickerAcrossWindowBoundaries() {
         popover->hide();
         require(!coordinator.screenshotUiContainsGlobalPoint(popupPoint),
                 "a closed group popup must release its interaction region");
-        controller.updateAfterCursorMove(popupPoint, context);
+        controller.updateAtPhysicalPoint(popupPoint, context);
         require(coordinator.colorPicker()->isVisible(),
                 "closing the group popup must restore canvas magnification there");
         enterWidget(trigger);
@@ -1466,7 +1571,7 @@ void toolbarPopoversSuppressPickerAcrossWindowBoundaries() {
         require(!coordinator.screenshotUiContainsGlobalPoint(triggerPoint) &&
                     !coordinator.screenshotUiContainsGlobalPoint(popupPoint),
                 "hidden screenshot toolbar must release its entire popup interaction surface");
-        controller.updateAfterCursorMove(triggerPoint, context);
+        controller.updateAtPhysicalPoint(triggerPoint, context);
         require(coordinator.colorPicker()->isVisible(),
                 "hidden toolbar must not suppress canvas magnification");
     }
@@ -1481,8 +1586,10 @@ void screenshotStyleBindingFollowsToolbarAttachment() {
             "initialize isolated style storage");
     {
         NoopOverlayEventSink sink;
-        ScreenshotOverlayWindow first(sink, new SnowCanvasWidget);
-        ScreenshotOverlayWindow second(sink, new SnowCanvasWidget);
+        SnowCanvasRuntime firstRuntime;
+        ScreenshotOverlayWindow first(sink, new SnowCanvasWidget(firstRuntime));
+        SnowCanvasRuntime secondRuntime;
+        ScreenshotOverlayWindow second(sink, new SnowCanvasWidget(secondRuntime));
         StyleToolbarCommands commands;
         ScreenshotOverlayUiHost host;
         host.setToolbarCommandSinks(commands, commands);
@@ -1524,8 +1631,10 @@ void pickerLifetimeFollowsExplicitSessionOperations() {
                 .success,
             "storage must initialize");
     NoopOverlayEventSink sink;
-    ScreenshotOverlayWindow first(sink, new SnowCanvasWidget);
-    ScreenshotOverlayWindow second(sink, new SnowCanvasWidget);
+    SnowCanvasRuntime firstRuntime;
+    ScreenshotOverlayWindow first(sink, new SnowCanvasWidget(firstRuntime));
+    SnowCanvasRuntime secondRuntime;
+    ScreenshotOverlayWindow second(sink, new SnowCanvasWidget(secondRuntime));
     first.setGeometry(0, 0, 800, 600);
     second.setGeometry(800, 0, 800, 600);
     if (QGuiApplication::platformName() == QStringLiteral("windows")) {
@@ -1621,7 +1730,6 @@ void pickerLifetimeFollowsExplicitSessionOperations() {
                 "session release must destroy the native Windows window");
 #endif
         host.releaseColorPicker();
-        host.resetColorPickerForNewCapture();
         host.updateColorPicker(
             &second, image, image.rect(), QPoint(8, 8), QPointF(8, 8),
             {QPointF(8, 8), ScreenshotSelectionDisplayUnit::PhysicalPixels, false});
@@ -1644,7 +1752,8 @@ void pickerLifetimeFollowsExplicitSessionOperations() {
     require(tracked.isNull(), "host destruction must release a detached picker");
     {
         ScreenshotOverlayUiHost host;
-        auto* owner = new ScreenshotOverlayWindow(sink, new SnowCanvasWidget);
+        SnowCanvasRuntime ownerRuntime;
+        auto* owner = new ScreenshotOverlayWindow(sink, new SnowCanvasWidget(ownerRuntime));
         host.createColorPicker();
         host.prepareColorPickerSurface(owner);
         tracked = host.colorPicker();
@@ -1660,7 +1769,8 @@ void visibleRecaptureWindowsIncludePicker() {
     NoopOverlayEventSink sink;
     SnowCanvasRuntime runtime;
     snow_shot::presentation::WindowShortcutManager shortcuts;
-    ScreenshotOverlayWindow overlay(sink, new SnowCanvasWidget);
+    SnowCanvasRuntime overlayRuntime;
+    ScreenshotOverlayWindow overlay(sink, new SnowCanvasWidget(overlayRuntime));
     overlay.setGeometry(0, 0, 320, 240);
     overlay.show();
     QApplication::processEvents();
@@ -1703,8 +1813,10 @@ void invocationMonitorOwnsThePreparedSurface() {
     // different from logical bounds to catch mixing coordinate systems.
     for (const QRect secondaryRect :
          {QRect(800, 0, 800, 600), QRect(-800, 0, 800, 600), QRect(0, -600, 800, 600)}) {
-        ScreenshotOverlayWindow primary(sink, new SnowCanvasWidget);
-        ScreenshotOverlayWindow secondary(sink, new SnowCanvasWidget);
+        SnowCanvasRuntime primaryRuntime;
+        ScreenshotOverlayWindow primary(sink, new SnowCanvasWidget(primaryRuntime));
+        SnowCanvasRuntime secondaryRuntime;
+        ScreenshotOverlayWindow secondary(sink, new SnowCanvasWidget(secondaryRuntime));
         primary.setGeometry(0, 0, 800, 600);
         secondary.setGeometry(secondaryRect);
         CapturedDisplayModel primaryDisplay;
@@ -1768,8 +1880,10 @@ void hiddenPickerSamplesWithoutPreparingPresentation() {
     NoopOverlayEventSink sink;
     SnowCanvasRuntime canvas;
     snow_shot::presentation::WindowShortcutManager shortcuts;
-    ScreenshotOverlayWindow first(sink, new SnowCanvasWidget);
-    ScreenshotOverlayWindow second(sink, new SnowCanvasWidget);
+    SnowCanvasRuntime firstRuntime;
+    ScreenshotOverlayWindow first(sink, new SnowCanvasWidget(firstRuntime));
+    SnowCanvasRuntime secondRuntime;
+    ScreenshotOverlayWindow second(sink, new SnowCanvasWidget(secondRuntime));
     first.setGeometry(0, 0, 80, 60);
     second.setGeometry(80, 0, 80, 60);
     first.show();
@@ -1811,10 +1925,7 @@ void hiddenPickerSamplesWithoutPreparingPresentation() {
     picker->resetWorkCounters();
     ScreenshotColorPickerController controller(coordinator, geometry, displays, cursor);
     ScreenshotColorPickerContext context;
-    context.active = true;
-    context.moveToolActive = true;
-    context.intelligentSelecting = true;
-    controller.setDisplayMode(ScreenshotColorPickerDisplayMode::AlwaysHide);
+    context.policy = ScreenshotColorPickerPolicy::SampleOnly;
     const auto* sampledDisplay = &displays.displayAt(1);
     controller.updateAtPhysicalPoint(QPoint(100, 20), context, sampledDisplay);
     require(controller.copyColorToClipboard(context) &&
@@ -1843,7 +1954,7 @@ void hiddenPickerSamplesWithoutPreparingPresentation() {
     controller.updateAtPhysicalPoint(QPoint(100, 20), context, sampledDisplay);
     require(picker->workCounters().samples == 0,
             "an unchanged hidden sample must reuse the clean capture when the cursor is disabled");
-    controller.setDisplayMode(ScreenshotColorPickerDisplayMode::AlwaysShow);
+    context.policy = ScreenshotColorPickerPolicy::Preview;
     picker->resetWorkCounters();
     controller.updateAtPhysicalPoint(QPoint(100, 20), context, sampledDisplay);
     counters = picker->workCounters();
@@ -1852,9 +1963,34 @@ void hiddenPickerSamplesWithoutPreparingPresentation() {
     require(counters.ownerChanges == 1 && picker->parentWidget() == &second,
             "revealing a hidden sample must attach the visible owner once");
     require(picker->isVisible(), "revealing a hidden sample must show the picker");
-    controller.setDisplayMode(ScreenshotColorPickerDisplayMode::HideOutsideSelection);
-    context.intelligentSelecting = false;
-    context.manualSelecting = true;
+
+    auto& scaled = displays.displayAt(1);
+    scaled.imageSourceCanvasRect = QRect(84, 2, 40, 30);
+    scaled.cursorPixelRect = QRect(31, 35, 3, 3);
+    scaled.image.setPixelColor(32, 36, Qt::red);
+    context.selectionDisplayUnit = ScreenshotSelectionDisplayUnit::PhysicalPixels;
+    context.policy = ScreenshotColorPickerPolicy::SampleOnly;
+    controller.updateAtPhysicalPoint(QPoint(100, 20), context, &scaled);
+    require(picker->isHidden() && controller.copyColorToClipboard(context) &&
+                QApplication::clipboard()->text() == QStringLiteral("FF0000"),
+            "hidden sampling must map the offset canvas to native image pixels");
+    displays.cursorVisible = true;
+    context.policy = ScreenshotColorPickerPolicy::Preview;
+    controller.updateAtPhysicalPoint(QPoint(100, 20), context, &scaled);
+    require(picker->isVisible() && picker->currentColorText() == QStringLiteral("00FF00") &&
+                picker->currentPositionText().simplified() == QStringLiteral("X: 100 Y: 20"),
+            "the magnifier must sample the scaled cursor and retain desktop coordinates");
+    picker->resetWorkCounters();
+    context.selectionPixels = QRect(90, 10, 30, 30);
+    require(controller.toggleCoordinateMode(context) &&
+                picker->currentPositionText() == QStringLiteral("X: 10 Y: 10") &&
+                controller.toggleCoordinateMode(context) &&
+                picker->currentPositionText() == QStringLiteral("X: 100 Y: 20") &&
+                picker->workCounters().samples == 0 && picker->workCounters().previews == 0 &&
+                picker->workCounters().moves == 0,
+            "a toggle before selection presentation must use the desktop pixel of a scaled image");
+
+    context.policy = ScreenshotColorPickerPolicy::PreviewInsideSelection;
     context.selectionPixels = QRect(80, 0, 10, 10);
     picker->resetWorkCounters();
     controller.updateAtPhysicalPoint(QPoint(110, 20), context, sampledDisplay);
@@ -1863,7 +1999,7 @@ void hiddenPickerSamplesWithoutPreparingPresentation() {
                 counters.ownerChanges == 0 && picker->isHidden() &&
                 controller.copyColorToClipboard(context),
             "hide-outside-selection must use the same accurate sample-only path");
-    controller.setSuppressed(true);
+    context.policy = ScreenshotColorPickerPolicy::Disabled;
     require(!controller.copyColorToClipboard(context),
             "suppression must continue to block copying hidden samples");
     coordinator.releaseColorPicker();
@@ -1883,8 +2019,10 @@ void startupPickerUsesResolvedOwnerWithoutSamplingNativeCursor() {
     NoopOverlayEventSink sink;
     SnowCanvasRuntime canvas;
     snow_shot::presentation::WindowShortcutManager shortcuts;
-    ScreenshotOverlayWindow first(sink, new SnowCanvasWidget);
-    ScreenshotOverlayWindow second(sink, new SnowCanvasWidget);
+    SnowCanvasRuntime firstRuntime;
+    ScreenshotOverlayWindow first(sink, new SnowCanvasWidget(firstRuntime));
+    SnowCanvasRuntime secondRuntime;
+    ScreenshotOverlayWindow second(sink, new SnowCanvasWidget(secondRuntime));
     first.setGeometry(0, 0, 80, 60);
     second.setGeometry(80, 0, 80, 60);
     CapturedDisplayModel left;
@@ -1929,9 +2067,7 @@ void startupPickerUsesResolvedOwnerWithoutSamplingNativeCursor() {
     coordinator.prepareColorPickerSurface(displays);
     ScreenshotColorPickerController controller(coordinator, geometry, displays, cursor);
     ScreenshotColorPickerContext context;
-    context.active = true;
-    context.moveToolActive = true;
-    context.intelligentSelecting = true;
+    context.policy = ScreenshotColorPickerPolicy::Preview;
     context.selectionDisplayUnit = ScreenshotSelectionDisplayUnit::PhysicalPixels;
     context.selectionPixels = QRect(90, 10, 30, 30);
     controller.updateAtCurrentCursor(context);
@@ -1941,25 +2077,21 @@ void startupPickerUsesResolvedOwnerWithoutSamplingNativeCursor() {
                 picker->currentPositionText().simplified() == QStringLiteral("X: 10 Y: 10"),
             "controller must deliver selection-relative positions and refresh on toggle");
     context.selectionPixels.translate(5, 5);
-    controller.updateAtCurrentCursor(context);
+    controller.refreshSelection(context);
     require(picker->currentPositionText().simplified() == QStringLiteral("X: 5 Y: 5"),
             "selection movement must refresh the origin with a stationary sample");
     context.selectionPixels = {};
-    controller.updateAtCurrentCursor(context);
+    controller.refreshSelection(context);
     require(picker->currentPositionText().simplified() == QStringLiteral("X: 100 Y: 20"),
             "empty selection must display global coordinates");
     context.selectionPixels = QRect(100, 20, 20, 20);
-    controller.updateAtCurrentCursor(context);
+    controller.refreshSelection(context);
     require(picker->currentPositionText().simplified() == QStringLiteral("X: 0 Y: 0"),
             "relative mode must resume when a selection appears");
-    controller.setSuppressed(true);
+    context.policy = ScreenshotColorPickerPolicy::Disabled;
     require(!controller.toggleCoordinateMode(context),
             "suppression must disable coordinate toggle");
-    controller.setSuppressed(false);
-    context.active = false;
-    require(!controller.toggleCoordinateMode(context),
-            "inactive capture must disable coordinate toggle");
-    context.active = true;
+    context.policy = ScreenshotColorPickerPolicy::Preview;
     require(controller.toggleCoordinateMode(context) &&
                 picker->currentPositionText().simplified() == QStringLiteral("X: 100 Y: 20"),
             "toggling back must restore desktop coordinates");
@@ -2134,6 +2266,12 @@ void exitConfirmationStacksAbovePicker() {
                 QStringLiteral("screenshotShortcutExitConfirmation"));
             require(modal && modal->isOpen(), "exit confirmation must open");
             QWidget* surface = modal->acceptButton()->window();
+            auto* title = surface->findChild<QLabel*>(QStringLiteral("ad-modal-confirm-title"));
+            auto* header = surface->findChild<QWidget*>(QStringLiteral("ad-modal-header"));
+            require(
+                title && title->isVisible() && title->text() == modal->windowTitle() && header &&
+                    header->isHidden(),
+                "exit confirmation shows its title beside the message icon with no caption row");
             require(surface != &owner && surface->isWindow() && surface->isVisible() &&
                         surface->windowFlags().testFlag(Qt::WindowStaysOnTopHint) &&
                         surface->windowHandle()->transientParent() == owner.windowHandle(),

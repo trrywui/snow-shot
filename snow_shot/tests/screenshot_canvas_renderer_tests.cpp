@@ -8,12 +8,14 @@
 #include "snow_shot/presentation/windowshortcutmanager.h"
 #include "close_release_native_test_support.h"
 #include "screenshot_guide_targets_test_support.h"
+#include "shortcut_layout_test_support.h"
 #include "snow_shot/presentation/screenshotcanvasrenderer.h"
 #include "snow_shot/presentation/crosshaircursor.h"
 #include "snow_shot/presentation/screenshotcursorimagesource.h"
 #include "snow_shot/presentation/directcapturehistory.h"
 #include "snow_shot/presentation/screenshothistoryservice.h"
 #include "snow_shot/presentation/screenshotinteractionstate.h"
+#include "snow_shot/presentation/screenshotpointerpolicy.h"
 #include "snow_shot/presentation/screenshotdisplaysession.h"
 #include "snow_shot/presentation/screenshotgeometry.h"
 #include "snow_shot/presentation/screenshotguidelinerendering.h"
@@ -22,6 +24,7 @@
 #include "snow_shot/presentation/screenshotocrtextlayer.h"
 #include "snow_shot/presentation/screenshotocrtextlayout.h"
 #include "snow_shot/presentation/screenshotocrvisuals.h"
+#include "snow_shot/presentation/screenshotselectionbackground.h"
 #include "snow_shot/presentation/screenshotselectionmodel.h"
 #include "snow_shot/presentation/screenshotselectionshadowrenderer.h"
 #include "snow_shot/presentation/screenshotoverlaycanvaspresenter.h"
@@ -35,8 +38,8 @@
 #include "snow_shot/presentation/windowshortcutmanager.h"
 #include "snow_shot/storage/applicationstorage.h"
 #include "snow_shot/storage/settingsadapters.h"
-#include "snow_draw_engine_qt/snow_canvas_widget.h"
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_widget.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
 #include "theme/theme_manager.h"
 #include "widgets/checkerboard.h"
 #include "widgets/message.h"
@@ -81,6 +84,7 @@
 #include <QTextBoundaryFinder>
 #include <QTranslator>
 #include <QWheelEvent>
+#include <QWindow>
 #include <private/qwindow_p.h>
 #include <private/qhighdpiscaling_p.h>
 #include <qpa/qplatformwindow.h>
@@ -90,6 +94,7 @@
 #endif
 #ifdef Q_OS_MACOS
 #include "macos_native_input.h"
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -185,7 +190,8 @@ void pointerPresentationRespectsOverlayInputGate() {
             return true;
         }
     } sink;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(sink, canvas);
     overlay.setCaptureGeometry(QRect(-320, -240, 320, 240));
     canvas->setInteractionEnabled(false);
@@ -242,7 +248,8 @@ void nativeTabletBarrelButtonsPreserveOverlayBrushOwnership() {
             return ScreenshotOverlayRightClickResult::CancelCapture;
         }
     } sink;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(sink, canvas);
     overlay.setCaptureGeometry(QRect(0, 0, 320, 240));
     overlay.show();
@@ -306,6 +313,7 @@ class CursorChangeCounter final : public QObject {
 
 class WheelTestCanvas final : public SnowCanvasWidget {
   public:
+    using SnowCanvasWidget::SnowCanvasWidget;
     void dispatchWheel(QWheelEvent* event) {
         wheelEvent(event);
     }
@@ -427,7 +435,7 @@ void directCaptureHistoryUsesTheEditorCoordinateSystem() {
             request.historyMode = snow_shot::storage::CaptureHistoryMode::Full;
             request.target = target;
             request.requestedAt = QDateTime::currentDateTimeUtc();
-            auto draft = directCaptureHistoryDraft(request, captured);
+            auto draft = directCaptureHistoryDraft({request, captured});
             if (storedFormat == 1) {
                 // Reproduce complete sessions written with absolute desktop coordinates.
                 draft.canvasBounds.translate(geometry.canvasOrigin());
@@ -534,7 +542,8 @@ void layeredImageSourceMatchesMaterializedOutput() {
     require(!materialized.isNull() && materialized.size() == QSize(100, 50),
             "layered screenshot source should materialize at selection size");
 
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     ScreenshotCanvasRenderer renderer(canvas);
     renderer.setImageSource(source);
     QImage direct(materialized.size(), QImage::Format_ARGB32_Premultiplied);
@@ -562,7 +571,8 @@ void physicalViewportRenderingPreservesEveryPixelAtFractionalDprs() {
         }
     }
 
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     ScreenshotCanvasRenderer renderer(canvas);
     renderer.setImage(source, QRectF(QPointF(), QSizeF(physicalSize)));
     renderer.setImageViewportPhysicalSize(physicalSize);
@@ -611,7 +621,8 @@ void overlayCanvasCoversDisplaySafeAreas() {
     };
 
     NoopOverlayEventSink eventSink;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(eventSink, canvas);
     const QRect displayGeometry(-640, -480, 640, 480);
     overlay.setCaptureGeometry(displayGeometry);
@@ -687,7 +698,8 @@ void overlayReceivesDisplayBoundaryInput(bool native) {
             lastMove = point;
         }
     } sink;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(sink, canvas);
     const QList<QRect> displays =
         native ? QList<QRect>{QGuiApplication::primaryScreen()->geometry()}
@@ -797,7 +809,8 @@ void overlayReceivesDisplayBoundaryInput(bool native) {
 }
 
 void overlayCameraPreservesDesktopPixels() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     ScreenshotCanvasRenderer renderer(canvas);
     ScreenshotGeometryMapper mapper;
     for (const QSize size : {QSize(2240, 1440), QSize(2560, 1600), QSize(2560, 1440),
@@ -856,11 +869,12 @@ void overlayCameraPreservesDesktopPixels() {
 
 QImage renderPinnedResult(const QImage& source, const QTransform& canvasToView,
                           qreal devicePixelRatio, bool ocrFiltered = false) {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     ScreenshotCanvasRenderer renderer(canvas);
     const QRectF canvasRect(QPointF(), QSizeF(source.size()));
     renderer.setImage(source, canvasRect);
-    renderer.setPinnedResultSurface(canvasRect, canvasRect, {});
+    renderer.setPinnedResultSurface(canvasRect);
     if (ocrFiltered) {
         QImage background(source.size(), source.format());
         background.fill(Qt::black);
@@ -929,7 +943,8 @@ void pinnedResultDownscaleUsesLinearFiltering() {
 
 void originalEraserSourceExcludesPresentationOverlays() {
     using Renderer = ScreenshotCanvasRenderer;
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     Renderer renderer(canvas);
     QImage original(64, 64, QImage::Format_ARGB32_Premultiplied);
     original.fill(QColor(30, 90, 160));
@@ -969,21 +984,22 @@ void originalEraserSourceExcludesPresentationOverlays() {
     require(paint(true) == original,
             "eraser source must use original image pixels while OCR preview is visible");
     renderer.setRenderMode(Renderer::RenderMode::ScrollingCapture);
-    renderer.setScrollingResultPreview(original, bounds, Qt::Horizontal);
+    renderer.setScrollingResultPreview(original, bounds, {Qt::Horizontal, {0.5}});
     require(paint(false) != original,
             "ordinary scrolling presentation must include its crop guide");
     require(paint(true) == original, "eraser source must exclude scrolling crop guides");
     const auto scrollingRevision = renderer.originalBackgroundRevision();
-    renderer.setScrollingResultPreview(original, bounds, Qt::Vertical);
+    renderer.setScrollingResultPreview(original, bounds, {Qt::Vertical, {0.25, 0.75}});
     require(renderer.originalBackgroundRevision() == scrollingRevision && paint(true) == original,
             "crop-guide changes must preserve pristine scrolling image tiles");
-    renderer.setScrollingResultPreview(filtered, bounds, Qt::Vertical);
+    renderer.setScrollingResultPreview(filtered, bounds, {Qt::Vertical, {0.25, 0.75}});
     require(renderer.originalBackgroundRevision() != scrollingRevision && paint(true) == filtered,
             "replacing the source image must invalidate pristine image tiles");
 }
 
 void magnifierSourcesTrackOriginalImageLayersAndCaptureModes() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     ScreenshotCanvasRenderer renderer(canvas);
     QImage original(160, 120, QImage::Format_ARGB32_Premultiplied);
     original.fill(QColor(30, 90, 160));
@@ -1014,11 +1030,11 @@ void magnifierSourcesTrackOriginalImageLayersAndCaptureModes() {
     renderer.setRenderMode(ScreenshotCanvasRenderer::RenderMode::ScrollingCapture);
     require(renderer.baseImageSources().isEmpty(),
             "scrolling mode must not sample the previous screenshot without a preview");
-    renderer.setScrollingResultPreview(replacement, bounds, Qt::Horizontal);
+    renderer.setScrollingResultPreview(replacement, bounds, {Qt::Horizontal, {0.5}});
     require(renderer.baseImageSources().size() == 1 &&
                 renderer.baseImageSources()[0].image.cacheKey() == replacement.cacheKey(),
             "scrolling magnifiers must sample the live preview excluding crop guides");
-    renderer.setScrollingResultPreview(replacement, bounds, Qt::Vertical);
+    renderer.setScrollingResultPreview(replacement, bounds, {Qt::Vertical, {0.5}});
     require(renderer.baseImageSources()[0].image.cacheKey() == replacement.cacheKey(),
             "changing a scrolling crop guide must keep original magnifier pixels shared");
     renderer.clearScrollingResultPreview();
@@ -1127,7 +1143,8 @@ void magnifiersSampleEveryCapturedDisplayWithoutChangingLocalBackgrounds() {
 }
 
 void materializedMagnifierBypassesPhysicalViewportPlacement() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(160, 120);
     canvas.show();
     QApplication::processEvents();
@@ -1162,7 +1179,8 @@ void materializedMagnifierBypassesPhysicalViewportPlacement() {
 }
 
 void originalImageDamageRepaintsDistantMagnifiers() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(200, 140);
     canvas.show();
     QApplication::processEvents();
@@ -1232,7 +1250,8 @@ void originalImageDamageRepaintsDistantMagnifiers() {
 }
 
 void mixedVisibleAndOffscreenOriginalDamageRepaintsMagnifiers() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(200, 140);
     canvas.show();
     QApplication::processEvents();
@@ -1247,13 +1266,15 @@ void mixedVisibleAndOffscreenOriginalDamageRepaintsMagnifiers() {
         ScreenshotImageSource::fromImage(samplingImage, QRectF(0, 0, 300, 140)));
     canvas.setCustomRenderer(&renderer);
     require(canvas.setCanvasTool(SnowCanvasTool::Magnifier), "activate offscreen source lens");
-    auto style = canvas.canvasMagnifierStyle();
+    auto style = canvas.canvasStyleToolbarState().magnifierStyle;
     style.factor = 2;
     style.strokeWidth = 0;
     style.cornerRadii = {};
     style.connectionType = SnowCanvasMagnifierConnectionType::None;
     style.sourceOutline = false;
-    require(canvas.setCanvasMagnifierStyle(style), "configure offscreen source lens");
+    require(canvas.applyStyleEdit(SnowCanvasMagnifierEdit{
+                style, SnowCanvasMagnifierStyleAllProperties, SnowCanvasStyleEditTarget::Creation}),
+            "configure offscreen source lens");
     const auto drag = [&](const QPointF& start, const QPointF& end) {
         for (const auto& [type, point, button, buttons] :
              {std::tuple{QEvent::MouseButtonPress, start, Qt::LeftButton,
@@ -1316,7 +1337,7 @@ void pinnedFiltersUseTheSourceResolution() {
     renderer.setImage(checkerboardFixture({160, 120}), bounds);
     require(!renderer.filterRenderReference().has_value(),
             "standard screenshots keep viewport-resolution filters");
-    renderer.setPinnedResultSurface(bounds, bounds, {});
+    renderer.setPinnedResultSurface(bounds);
     const auto reference = renderer.filterRenderReference();
     require(reference && reference->canvasRect == bounds && reference->pixelsPerCanvasUnit == 2,
             "pinned filters must use the original source density");
@@ -1365,7 +1386,8 @@ void pinnedFiltersUseTheSourceResolution() {
     const auto revision = renderer.contentRevision();
     ScreenshotResultStyle style;
     style.cornerRadius = 8;
-    renderer.setPinnedResultSurface(bounds, bounds, style);
+    renderer.setImage(ScreenshotResultCompositor::compose(checkerboardFixture({160, 120}), style),
+                      bounds);
     require(renderer.contentRevision() != revision,
             "pinned appearance changes must invalidate reference filter output");
     require(renderCanvas(canvas).pixelColor(0, 0).alpha() == 0,
@@ -1390,7 +1412,6 @@ void pinnedRegionKeepsCaptureAndAnnotationMasksSeparate() {
                 canvas.setCustomRenderer(&renderer);
                 QImage background(content.size(), QImage::Format_ARGB32_Premultiplied);
                 background.fill(Qt::blue);
-                renderer.setImage(background, content);
                 ScreenshotResultStyle style;
                 style.borderType = type;
                 style.borderWidth = 4;
@@ -1413,7 +1434,9 @@ void pinnedRegionKeepsCaptureAndAnnotationMasksSeparate() {
                 params.borderWidth = style.borderWidth;
                 params.shadowWidth = style.shadowWidth;
                 style = params.resultStyle();
-                renderer.setPinnedResultSurface(content, content.adjusted(-4, -4, 4, 4), style);
+                const auto surface = content.adjusted(-4, -4, 4, 4);
+                renderer.setImage(ScreenshotResultCompositor::compose(background, style), surface);
+                renderer.setPinnedResultSurface(surface);
                 const auto reference = renderCanvas(canvas, dpr);
                 require(
                     !runtime
@@ -1433,11 +1456,14 @@ void pinnedRegionKeepsCaptureAndAnnotationMasksSeparate() {
                             qAbs(annotation.green() - 30) <= 1 && qAbs(annotation.blue() - 70) <= 1,
                         "document pin must retain translucent annotations inside capture gaps");
                 require(pixel(actual, {60, 28}).alpha() == 0,
-                        "document pin must mask excluded capture pixels before annotations");
+                        "document pin must preserve transparent gaps in the composed bitmap");
                 require(pixel(actual, {20, 50}) == QColor(Qt::blue),
                         "offset document pins must retain selected capture pixels");
-                require(pixel(actual, {-2, 40}) == pixel(reference, {-2, 40}),
-                        "annotations must not extend into the added effect margin");
+                require(pixel(actual, {-2, 40}) != pixel(reference, {-2, 40}),
+                        "editable annotations can cover the composed border or shadow");
+                require(renderer.selectionBorderCacheBytes() == 0 &&
+                            renderer.selectionRegionHoverCacheBytes() == 0,
+                        "painting a composed pin must not allocate selection effect caches");
                 canvas.setCustomRenderer(nullptr);
             }
         }
@@ -1458,7 +1484,8 @@ void customFillRulesAgreeAcrossOverlayAndPin() {
             const auto region =
                 ScreenshotRegionGeometry::fromPath(path, ScreenshotRegionType::Curve);
             for (const qreal dpr : {1.0, 1.25, 2.0}) {
-                SnowCanvasWidget canvas;
+                SnowCanvasRuntime canvasRuntime;
+                SnowCanvasWidget canvas{canvasRuntime};
                 canvas.resize(200, 160);
                 canvas.setClearBackgroundEnabled(false);
                 require(canvas.setViewportCamera(100, 80, 1), "fill rule fixture camera");
@@ -1492,7 +1519,9 @@ void customFillRulesAgreeAcrossOverlayAndPin() {
                     ScreenshotResultStyle style;
                     style.region = region;
                     style.borderType = type;
-                    renderer.setPinnedResultSurface(background.rect(), background.rect(), style);
+                    renderer.setImage(ScreenshotResultCompositor::compose(background, style),
+                                      background.rect());
+                    renderer.setPinnedResultSurface(background.rect());
                     const auto pinned = renderCanvas(canvas, dpr);
                     require(pinned.pixelColor(center).alpha() == (selected ? 255 : 0),
                             "pin capture masking must retain winding interiors and true holes");
@@ -1536,7 +1565,8 @@ void pinnedResultUpscaleUsesLinearFiltering() {
 }
 
 void pinnedCheckerboardStaysBehindTransparentPixels() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     ScreenshotCanvasRenderer renderer(canvas);
     QImage source(24, 24, QImage::Format_ARGB32_Premultiplied);
     source.fill(QColor(42, 84, 126));
@@ -1547,7 +1577,7 @@ void pinnedCheckerboardStaysBehindTransparentPixels() {
     }
     const QRectF surface(source.rect());
     renderer.setImage(source, surface);
-    renderer.setPinnedResultSurface(surface, surface, {});
+    renderer.setPinnedResultSurface(surface);
     const SnowCanvasRenderContext context{source.rect(), QRegion(source.rect()), QTransform(), 1.0};
     const auto paint = [&]() {
         QImage output(source.size(), QImage::Format_ARGB32_Premultiplied);
@@ -1588,7 +1618,8 @@ void pinnedCheckerboardStaysBehindTransparentPixels() {
 QImage renderMaterializedImage(const QImage& source, const QSize& targetSize,
                                const QRegion& exposedRegion, const QColor& background,
                                bool smooth = false) {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     ScreenshotCanvasRenderer renderer(canvas);
     renderer.setImage(source, QRectF(QPointF(), QSizeF(targetSize)));
 
@@ -1771,7 +1802,8 @@ void ordinaryExposedImageRenderingRemainsPixelEquivalent() {
 void chunkedImagePaintersRenderPastTheRasterCoordinateLimit() {
     constexpr int kLargeDimension = 70000;
     const QImage source = verticalRasterPattern(QSize(4, kLargeDimension));
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(source.size());
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(source.width() / 2.0, source.height() / 2.0, 1.0),
@@ -1804,7 +1836,8 @@ void chunkedImagePaintersRenderPastTheRasterCoordinateLimit() {
 }
 
 void partialRoundedMaskMatchesFullViewportMaskAtFractionalDpr() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     ScreenshotCanvasRenderer renderer(canvas);
     renderer.setMaskVisible(true);
     renderer.setSelection(QRectF(25.0, 25.0, 30.0, 30.0), false, 12);
@@ -1835,7 +1868,8 @@ void partialRoundedMaskMatchesFullViewportMaskAtFractionalDpr() {
 }
 
 void rectangularMaskAndBorderMatchPathRasterizationAtFractionalDprs() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     ScreenshotCanvasRenderer renderer(canvas);
     renderer.setMaskVisible(true);
     const QColor mask(21, 78, 149, 137);
@@ -1843,12 +1877,16 @@ void rectangularMaskAndBorderMatchPathRasterizationAtFractionalDprs() {
     renderer.setMaskColor(mask);
     renderer.setSelectionBorderColor(border);
     const QRect viewport(0, 0, 96, 72);
-    const std::array selections{QRectF(12, 10, 50, 40),
-                                QRectF(12.25, 10.5, 40.75, 24.5),
-                                QRectF(12.25, 10.75, 0.4, 0.5),
-                                QRectF(-10, 20, 40, 30),
-                                QRectF(viewport),
-                                QRectF{}};
+    const std::array selections{
+        std::pair{QRectF(12, 10, 50, 40), 0},
+        std::pair{QRectF(12.25, 10.5, 40.75, 24.5), 0},
+        std::pair{QRectF(12.25, 10.75, 0.4, 0.5), 0},
+        std::pair{QRectF(-10, 20, 40, 30), 0},
+        std::pair{QRectF(viewport), 0},
+        std::pair{QRectF{}, 0},
+        std::pair{QRectF(12.25, 10.5, 40.75, 24.5), 8},
+        std::pair{QRectF(12, 10, 50, 40), 60},
+    };
     const std::array exposures{QRegion(viewport),
                                QRegion(QRect(9, 7, 34, 29)) + QRect(55, 32, 20, 23)};
     const std::array transforms{QTransform{}, QTransform(1.25, 0, 0, 0.75, 3.5, 2.25)};
@@ -1858,10 +1896,20 @@ void rectangularMaskAndBorderMatchPathRasterizationAtFractionalDprs() {
     shearedPainter.translate(48, 36).shear(0.18, -0.11).translate(-48, -36);
     const std::array painterTransforms{QTransform{}, rotatedPainter, shearedPainter};
     for (const qreal dpr : {1.0, 1.25, 1.5, 1.75, 2.0}) {
-        for (const auto& selection : selections) {
-            renderer.setSelection(selection, false);
-            for (const auto& exposure : exposures) {
-                for (const auto& transform : transforms) {
+        for (const auto& [selection, radius] : selections) {
+            renderer.setSelection(selection, false, radius);
+            QPainterPath boundary;
+            if (!selection.isEmpty()) {
+                const qreal r =
+                    std::min<qreal>(radius, std::min(selection.width(), selection.height()) / 2);
+                boundary.addRoundedRect(selection, r, r);
+            }
+            for (const auto& transform : transforms) {
+                const auto hole = transform.map(boundary);
+                QPainterPath exterior;
+                exterior.addRect(QRectF(viewport));
+                exterior.addPath(hole);
+                for (const auto& exposure : exposures) {
                     for (const auto& painterTransform : painterTransforms) {
                         for (const bool antialias : {false, true}) {
                             for (const bool borderVisible : {false, true}) {
@@ -1882,22 +1930,13 @@ void rectangularMaskAndBorderMatchPathRasterizationAtFractionalDprs() {
                                     painter.setRenderHint(QPainter::Antialiasing, antialias);
                                     painter.setClipRegion(exposure);
                                     if (reference) {
-                                        const QRectF hole =
-                                            transform.mapRect(selection.normalized());
-                                        QPainterPath path;
-                                        path.setFillRule(Qt::OddEvenFill);
-                                        path.addRect(QRectF(viewport));
-                                        if (!selection.isEmpty())
-                                            path.addRect(hole);
-                                        painter.fillPath(path, mask);
-                                        const QRectF outline = hole.adjusted(0.5, 0.5, -0.5, -0.5);
-                                        if (borderVisible && !selection.isEmpty() &&
-                                            outline.isValid() && !outline.isEmpty()) {
-                                            QPainterPath outlinePath;
-                                            outlinePath.addRect(outline);
+                                        if (radius > 0)
+                                            painter.setRenderHint(QPainter::Antialiasing);
+                                        painter.fillPath(exterior, mask);
+                                        if (borderVisible && !hole.isEmpty()) {
                                             painter.setPen(QPen(border, 2));
                                             painter.setBrush(Qt::NoBrush);
-                                            painter.drawPath(outlinePath);
+                                            painter.drawPath(hole);
                                         }
                                     } else {
                                         renderer.renderAfterCanvas(
@@ -1912,21 +1951,21 @@ void rectangularMaskAndBorderMatchPathRasterizationAtFractionalDprs() {
                                     std::cerr
                                         << "rectangle raster mismatch: DPR " << dpr << ", rect "
                                         << selection.x() << ',' << selection.y() << ' '
-                                        << selection.width() << 'x' << selection.height() << ", AA "
-                                        << antialias << ", border " << borderVisible
-                                        << ", transform " << transform.m11() << ','
-                                        << transform.m22() << ',' << transform.dx() << ','
-                                        << transform.dy() << ", painter transform "
-                                        << painterTransform.m11() << ',' << painterTransform.m12()
-                                        << ',' << painterTransform.m21() << ','
-                                        << painterTransform.m22() << ',' << painterTransform.dx()
-                                        << ',' << painterTransform.dy() << '\n';
+                                        << selection.width() << 'x' << selection.height()
+                                        << ", radius " << radius << ", AA " << antialias
+                                        << ", border " << borderVisible << ", transform "
+                                        << transform.m11() << ',' << transform.m22() << ','
+                                        << transform.dx() << ',' << transform.dy()
+                                        << ", painter transform " << painterTransform.m11() << ','
+                                        << painterTransform.m12() << ',' << painterTransform.m21()
+                                        << ',' << painterTransform.m22() << ','
+                                        << painterTransform.dx() << ',' << painterTransform.dy()
+                                        << '\n';
                                 }
                                 require(
                                     actual == expected,
-                                    "rectangular fast paths must preserve mask and border pixels "
-                                    "for fractional DPR, clipping, alpha, subpixel rectangles, "
-                                    "and non-axis painter transforms");
+                                    "the border must be centered on the mask opening for square "
+                                    "and rounded selections across scales and transforms");
                             }
                         }
                     }
@@ -1962,8 +2001,10 @@ void imageSourceOpacityMetadataIsSharedAndTracksPixelChanges() {
     image.fill(Qt::blue);
     image.setDevicePixelRatio(1.5);
     const ScreenshotImageSource source = ScreenshotImageSource::fromImage(image, bounds);
-    SnowCanvasWidget firstCanvas;
-    SnowCanvasWidget secondCanvas;
+    SnowCanvasRuntime firstCanvasRuntime;
+    SnowCanvasWidget firstCanvas{firstCanvasRuntime};
+    SnowCanvasRuntime secondCanvasRuntime;
+    SnowCanvasWidget secondCanvas{secondCanvasRuntime};
     ScreenshotCanvasRenderer first(firstCanvas);
     ScreenshotCanvasRenderer second(secondCanvas);
     first.setImageSource(source);
@@ -2062,74 +2103,80 @@ void screenshotUiPreferencesNormalizeAndApplyPickerVisibilityPolicies() {
     preferences.shortcutHintOpacity = -0.25;
     require(preferences.normalized().shortcutHintOpacity == 0.0,
             "shortcut hint opacity must normalize to its minimum");
-    require(screenshotColorPickerDisplayModeFromString(QStringLiteral("always_show")) ==
-                    ScreenshotColorPickerDisplayMode::AlwaysShow &&
-                screenshotColorPickerDisplayModeFromString(QStringLiteral("always_hide")) ==
-                    ScreenshotColorPickerDisplayMode::AlwaysHide &&
-                screenshotColorPickerDisplayModeFromString(QStringLiteral("unknown")) ==
-                    ScreenshotColorPickerDisplayMode::HideOutsideSelection,
-            "color picker display-mode strings must use the documented values and fallback");
-
-    ScreenshotColorPickerVisibilityState state;
-    state.manualSelecting = true;
-    state.hasSelection = true;
-    state.pointInsideSelection = false;
-    require(!screenshotColorPickerVisible(ScreenshotColorPickerDisplayMode::HideOutsideSelection,
-                                          state),
-            "hide-outside-selection mode must hide the picker outside the selection");
-    require(screenshotColorPickerVisible(ScreenshotColorPickerDisplayMode::AlwaysShow, state),
-            "always-show mode must keep the picker visible outside the selection");
-
-    state.manualSelecting = false;
-    state.intelligentSelecting = true;
     require(
-        screenshotColorPickerVisible(ScreenshotColorPickerDisplayMode::HideOutsideSelection, state),
-        "intelligent box selection must keep the magnifier visible outside the live box");
-    require(!screenshotColorPickerVisible(ScreenshotColorPickerDisplayMode::AlwaysHide, state),
-            "always-hide mode must keep the magnifier hidden during intelligent selection");
-    state.intelligentSelecting = false;
-    require(!screenshotColorPickerVisible(ScreenshotColorPickerDisplayMode::HideOutsideSelection,
-                                          state),
-            "confirmed selections must still hide the magnifier outside their bounds");
+        screenshotColorPickerDisplayModeFromString(QStringLiteral("always_show")) ==
+                ScreenshotColorPickerDisplayMode::AlwaysShow &&
+            screenshotColorPickerDisplayModeFromString(QStringLiteral("follow_guide_visibility")) ==
+                ScreenshotColorPickerDisplayMode::FollowGuideVisibility &&
+            screenshotColorPickerDisplayModeFromString(QStringLiteral("always_hide")) ==
+                ScreenshotColorPickerDisplayMode::AlwaysHide &&
+            screenshotColorPickerDisplayModeFromString(QStringLiteral("unknown")) ==
+                ScreenshotColorPickerDisplayMode::HideOutsideSelection,
+        "color picker display-mode strings must use the documented values and fallback");
 
-    state.dragging = true;
-    state.manualSelecting = true;
+    using Mode = ScreenshotColorPickerDisplayMode;
+    using Picker = ScreenshotColorPickerPolicy;
+    ScreenshotInteractionState interaction;
+    const auto policy = [&](Mode mode, bool guides = false) {
+        return screenshotPointerPolicy(
+                   interaction,
+                   {.displayMode = mode, .guidesRequested = guides, .hasSelection = true})
+            .picker;
+    };
+    require(policy(Mode::AlwaysShow, true) == Picker::Disabled,
+            "inactive sessions must never sample");
+    interaction.enterOverlayVisible(true);
+    require(policy(Mode::HideOutsideSelection) == Picker::Preview &&
+                policy(Mode::AlwaysHide) == Picker::SampleOnly,
+            "smart selection shows the preview outside the live box unless hidden");
+    interaction.confirmSelection();
+    require(policy(Mode::HideOutsideSelection) == Picker::PreviewInsideSelection &&
+                policy(Mode::AlwaysShow) == Picker::Preview &&
+                policy(Mode::AlwaysHide) == Picker::SampleOnly &&
+                policy(Mode::FollowGuideVisibility) == Picker::SampleOnly,
+            "Move must keep Copy available in all four display modes");
+    for (const auto mode : {Mode::HideOutsideSelection, Mode::FollowGuideVisibility,
+                            Mode::AlwaysShow, Mode::AlwaysHide}) {
+        require(policy(mode, true) ==
+                    (mode == Mode::AlwaysHide ? Picker::SampleOnly : Picker::Preview),
+                "guides override selection boundaries except for Always hide");
+    }
+    require(interaction.enterSelectionDrag(ScreenshotSelectionDragMode::Marquee) &&
+                policy(Mode::HideOutsideSelection) == Picker::Preview &&
+                policy(Mode::AlwaysHide) == Picker::SampleOnly &&
+                policy(Mode::FollowGuideVisibility) == Picker::SampleOnly,
+            "a marquee overrides only the selection boundary");
+    interaction.finishDrag();
     require(
-        screenshotColorPickerVisible(ScreenshotColorPickerDisplayMode::HideOutsideSelection, state),
-        "active selection drags must keep the picker visible outside the current selection");
-    state.hasSelection = false;
-    require(
-        screenshotColorPickerVisible(ScreenshotColorPickerDisplayMode::HideOutsideSelection, state),
-        "starting a marquee must keep the picker visible before a selection exists");
-    require(!screenshotColorPickerVisible(ScreenshotColorPickerDisplayMode::AlwaysHide, state),
-            "always-hide mode must override selection-drag picker visibility without changing "
-            "the underlying color-sampling feature");
-}
-
-void guideVisibilityResetsAtEachCaptureSession() {
-    ScreenshotUiPreferences preferences;
-    ScreenshotGuideVisibilityState visibility;
-    visibility.beginSession(preferences);
-    require(!visibility.visible(),
-            "new screenshot sessions must start with guides hidden by default");
-
-    visibility.toggle();
-    require(visibility.visible(), "a session shortcut must make both screenshot guides visible");
-    preferences.showGuidesByDefault = true;
-    require(visibility.visible(), "changing the default must not change the active session");
-
-    visibility.beginSession(preferences);
-    require(visibility.visible(), "the next session must use the updated visible default");
-    visibility.toggle();
-    require(!visibility.visible(), "the session shortcut must also hide visible guides");
-    visibility.beginSession(preferences);
-    require(visibility.visible(), "a later session must clear the previous session's toggle");
+        screenshotPointerPolicy(interaction, {.displayMode = Mode::HideOutsideSelection}).picker ==
+            Picker::Preview,
+        "a new marquee can preview before a selection exists");
+    interaction.setCanvasTool(ScreenshotActiveTool::Brush);
+    require(policy(Mode::AlwaysShow) == Picker::Disabled &&
+                policy(Mode::FollowGuideVisibility, true) == Picker::Preview &&
+                policy(Mode::AlwaysHide, true) == Picker::Disabled,
+            "annotation tools only sample for a visible guide-linked preview");
+    require(screenshotPointerPolicy(interaction, {.displayMode = Mode::AlwaysShow,
+                                                  .guidesRequested = true,
+                                                  .pickerSuppressed = true}) ==
+                ScreenshotPointerPolicy{true, Picker::Disabled},
+            "exclusive sampling and modal UI suppress only the screenshot picker");
+    interaction.setOcrTool();
+    require(screenshotPointerPolicy(interaction,
+                                    {.displayMode = Mode::AlwaysShow, .guidesRequested = true}) ==
+                ScreenshotPointerPolicy{},
+            "recognition suspends both guides and sampling");
+    interaction.enterScrollingCapture();
+    require(screenshotPointerPolicy(interaction,
+                                    {.displayMode = Mode::AlwaysShow, .guidesRequested = true}) ==
+                ScreenshotPointerPolicy{},
+            "scrolling suspends both guides and sampling");
 }
 
 void shortcutHintStagesUseTheExactRequiredLines() {
     const auto keyLine = [](const QString& label, const QStringList& keys) {
         return label + QStringLiteral(": ") +
-               snow_shot::shortcuts::formatShortcutListDisplayText(
+               snow_shot::presentation::formatShortcutListDisplayText(
                    snow_shot::shortcuts::bindingsFromPortableText(keys, true));
     };
     const QStringList cursorLines{
@@ -2140,7 +2187,7 @@ void shortcutHintStagesUseTheExactRequiredLines() {
                 {QStringLiteral("D"), QStringLiteral("Right")}),
     };
     const QStringList commonLines{
-        QStringLiteral("Copy color: C"),
+        keyLine(QStringLiteral("Copy color"), {QStringLiteral("C")}),
         keyLine(QStringLiteral("Toggle global/relative coordinates"), {QStringLiteral("Shift+P")}),
         keyLine(QStringLiteral("Toggle cursor visibility"), {QStringLiteral("`")}),
         QStringLiteral("Switch color format: %1")
@@ -2154,14 +2201,14 @@ void shortcutHintStagesUseTheExactRequiredLines() {
         keyLine(QStringLiteral("Move entire selection"), {QStringLiteral("Space")}),
         keyLine(QStringLiteral("Keep selection width and height consistent"),
                 {QStringLiteral("Shift")}),
-        QStringLiteral("Selection aspect ratio snap: Q"),
+        keyLine(QStringLiteral("Selection aspect ratio snap"), {QStringLiteral("Q")}),
     });
     selectionLines.append(commonLines);
     QStringList smartLines = cursorLines;
     smartLines.append({
         QStringLiteral("Switch element level: Mouse wheel"),
         keyLine(QStringLiteral("Select window/window sub-element"), {QStringLiteral("Tab")}),
-        QStringLiteral("Selection aspect ratio snap: Q"),
+        keyLine(QStringLiteral("Selection aspect ratio snap"), {QStringLiteral("Q")}),
     });
     smartLines.append(commonLines);
 
@@ -2199,7 +2246,8 @@ void shortcutHintStagesUseTheExactRequiredLines() {
 }
 
 void configurableSelectionMaskUsesRequestedPixels() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(40, 30);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0),
@@ -2215,6 +2263,17 @@ void configurableSelectionMaskUsesRequestedPixels() {
             "the screenshot renderer must retain a custom mask color");
     require(renderCanvas(canvas).pixelColor(4, 5) == maskColor,
             "the screenshot renderer must paint the exact custom mask pixels");
+
+    renderer.setSelection(QRectF(-6, -4, 12, 8), true);
+    renderer.setMaskVisible(false);
+    const auto undimmed = renderCanvas(canvas);
+    require(undimmed.pixelColor(0, 0).alpha() == 0 && renderer.hasSelection() &&
+                renderer.selectionBorderVisible() && renderer.selectionHandlesVisible(),
+            "an undimmed selection keeps its border and resize handles");
+    renderer.setSelectionBorderVisible(false);
+    renderer.setSelection(QRectF(-6, -4, 12, 8), false);
+    require(renderCanvas(canvas) != undimmed,
+            "selection controls are painted with the mask hidden");
 
     renderer.setMaskColor(QColor());
     require(renderer.maskColor() == QColor(0, 0, 0, 128),
@@ -2376,7 +2435,8 @@ void exposedGuideLinesMatchFullLengthRasterization() {
 
 void warmSelectionGeometryTracksEveryVisualDependency() {
     for (qreal devicePixelRatio : {1.25, 1.5, 1.75, 2.0}) {
-        SnowCanvasWidget canvas;
+        SnowCanvasRuntime canvasRuntime;
+        SnowCanvasWidget canvas{canvasRuntime};
         canvas.resize(132, 104);
         canvas.setClearBackgroundEnabled(false);
         require(canvas.setViewportCamera(0.0, 0.0, 1.0),
@@ -2502,7 +2562,8 @@ void incrementalGuideMovementMatchesFreshCompositedFrames() {
 
     for (qreal devicePixelRatio : {1.0, 1.25, 1.5, 1.75, 2.0}) {
         for (bool shaped : {false, true}) {
-            SnowCanvasWidget canvas;
+            SnowCanvasRuntime canvasRuntime;
+            SnowCanvasWidget canvas{canvasRuntime};
             ScreenshotCanvasRenderer renderer(canvas);
             const QSize physicalSize(qCeil(viewport.width() * devicePixelRatio),
                                      qCeil(viewport.height() * devicePixelRatio));
@@ -2684,7 +2745,8 @@ void selectionGridGuideDrawsClippedPhysicalPixels() {
 }
 
 void selectionGridGuideDamageMatchesFreshFrames() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(128, 104);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0), "grid damage needs a stable camera");
@@ -2749,7 +2811,8 @@ void selectionGridGuideDamageMatchesFreshFrames() {
 }
 
 void selectionCenterGuideTracksSelectionAndRemainsOverlayOnly() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(100, 80);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0),
@@ -2791,7 +2854,8 @@ void selectionCenterGuideTracksSelectionAndRemainsOverlayOnly() {
 void selectionCenterGuideDamageTracksOnlyVisualChanges() {
     constexpr std::array<qreal, 5> devicePixelRatios{1.0, 1.25, 1.5, 1.75, 2.0};
     for (const qreal devicePixelRatio : devicePixelRatios) {
-        SnowCanvasWidget canvas;
+        SnowCanvasRuntime canvasRuntime;
+        SnowCanvasWidget canvas{canvasRuntime};
         canvas.resize(240, 180);
         canvas.setClearBackgroundEnabled(false);
         require(canvas.setViewportCamera(0.0, 0.0, 1.0),
@@ -2864,7 +2928,8 @@ void selectionCenterGuideDamageTracksOnlyVisualChanges() {
 
 void cursorGuideFollowsCanvasPointerDuringDrawingInput() {
     NoopOverlayEventSink sink;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(sink, canvas);
     overlay.resize(80, 60);
     overlay.show();
@@ -2931,7 +2996,8 @@ void cursorGuideLineMovementInvalidatesOnlyChangedAxes() {
 }
 
 void hiddenAndSamePixelCursorMovementDoesNotRepaintGuideLines() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(640, 480);
     ScreenshotCanvasRenderer renderer(canvas);
     const QColor cursorColor(220, 30, 40);
@@ -2961,7 +3027,8 @@ void cursorGuideLineDamageCoversChangedPixelsAtFractionalDprs() {
     const QColor monitorColor(30, 80, 220);
 
     for (const qreal devicePixelRatio : devicePixelRatios) {
-        SnowCanvasWidget canvas;
+        SnowCanvasRuntime canvasRuntime;
+        SnowCanvasWidget canvas{canvasRuntime};
         canvas.resize(240, 180);
         canvas.setClearBackgroundEnabled(false);
         require(canvas.setViewportCamera(0.0, 0.0, 1.0),
@@ -3012,8 +3079,10 @@ void colorPickerCenterGuidesLeaveTheSampleUntouched() {
 
 void onlyTheInputOverlayOwnsGuideLines() {
     NoopOverlayEventSink eventSink;
-    auto* firstCanvas = new SnowCanvasWidget;
-    auto* secondCanvas = new SnowCanvasWidget;
+    SnowCanvasRuntime firstCanvasRuntime;
+    auto* firstCanvas = new SnowCanvasWidget(firstCanvasRuntime);
+    SnowCanvasRuntime secondCanvasRuntime;
+    auto* secondCanvas = new SnowCanvasWidget(secondCanvasRuntime);
     ScreenshotOverlayWindow firstOverlay(eventSink, firstCanvas);
     ScreenshotOverlayWindow secondOverlay(eventSink, secondCanvas);
 
@@ -3075,8 +3144,10 @@ void onlyTheInputOverlayOwnsGuideLines() {
 
 void guideLinesInitializeFromGlobalCursorPosition() {
     NoopOverlayEventSink eventSink;
-    auto* firstCanvas = new SnowCanvasWidget;
-    auto* secondCanvas = new SnowCanvasWidget;
+    SnowCanvasRuntime firstCanvasRuntime;
+    auto* firstCanvas = new SnowCanvasWidget(firstCanvasRuntime);
+    SnowCanvasRuntime secondCanvasRuntime;
+    auto* secondCanvas = new SnowCanvasWidget(secondCanvasRuntime);
     ScreenshotOverlayWindow firstOverlay(eventSink, firstCanvas);
     ScreenshotOverlayWindow secondOverlay(eventSink, secondCanvas);
 
@@ -3115,7 +3186,8 @@ void guideLinesInitializeFromGlobalCursorPosition() {
 }
 
 void rendererCoversTheWidgetRectOnceAScreenshotFillsTheViewport() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(96, 72);
     canvas.show();
     QApplication::processEvents();
@@ -3148,7 +3220,8 @@ void rendererCoversTheWidgetRectOnceAScreenshotFillsTheViewport() {
 }
 
 void rendererCoveragePreservesAlphaAndDisplayGaps() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(96, 72);
     canvas.show();
     QApplication::processEvents();
@@ -3219,7 +3292,8 @@ void rendererCoveragePreservesAlphaAndDisplayGaps() {
 
 void overlayPaintSkipsRedundantTransparentClearWhenRendererCoversTheRect() {
     NoopOverlayEventSink eventSink;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(eventSink, canvas);
     overlay.resize(96, 72);
     overlay.show();
@@ -3246,6 +3320,28 @@ void overlayPaintSkipsRedundantTransparentClearWhenRendererCoversTheRect() {
     require(rendered.pixelColor(8, 8) != QColor(255, 0, 255),
             "skipping the parent clear must still let the canvas cover the overlay");
 
+    // Model the extra input row used on Cocoa, including on the offscreen platform.
+    // Render just the parent so a later canvas blit cannot hide a redundant clear.
+    overlay.layout()->setContentsMargins(0, 1, 0, 0);
+    overlay.resize(96, 73);
+    overlay.layout()->activate();
+    require(canvas->geometry() == QRect(0, 1, 96, 72), "the input margin must surround the image");
+    const auto parentPixels = [&] {
+        QImage pixels(overlay.size(), QImage::Format_ARGB32_Premultiplied);
+        pixels.fill(Qt::magenta);
+        overlay.render(&pixels, {}, {}, QWidget::DrawWindowBackground);
+        return pixels;
+    };
+    const QImage covered = parentPixels();
+    require(covered.pixelColor(8, 0).alpha() == 0 && covered.pixelColor(8, 1) == Qt::magenta &&
+                covered.pixelColor(95, 72) == Qt::magenta,
+            "only the uncovered margin should be cleared around an opaque canvas");
+
+    overlay.setScreenshotImage(screenshot, QRectF(-48.0, -36.0, 80.0, 72.0));
+    const QImage partial = parentPixels();
+    require(partial.pixelColor(8, 0).alpha() == 0 && partial.pixelColor(95, 72).alpha() == 0,
+            "a gap beside the image and the input margin must both be transparent");
+
     overlay.resetScreenshotRendering();
     const quint64 uncoveredClearsBefore = overlay.transparentClearCountForTesting();
     overlay.repaint();
@@ -3254,7 +3350,8 @@ void overlayPaintSkipsRedundantTransparentClearWhenRendererCoversTheRect() {
 }
 
 void screenshotImageMaskAndSelectionRenderInTheirOwnedPasses() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(80, 80);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0), "camera should update");
@@ -3295,8 +3392,9 @@ void screenshotImageMaskAndSelectionRenderInTheirOwnedPasses() {
             "scrolling capture should retain only the dim mask outside the selection");
     require(scrollingOutput.pixelColor(40, 40).alpha() == 0,
             "scrolling capture should expose a transparent selection hole");
-    require(scrollingOutput.pixelColor(20, 40).blue() == 0,
-            "scrolling capture should hide the selection border");
+    require(scrollingOutput.pixelColor(19, 40) == QColor(0x40, 0x96, 0xff) &&
+                scrollingOutput.pixelColor(20, 40).alpha() == 0,
+            "the scrolling border must end at the first transparent pixel");
     require(renderer.hasSelection(), "scrolling capture should retain selection state");
 
     renderer.setRenderMode(ScreenshotCanvasRenderer::RenderMode::Standard);
@@ -3323,7 +3421,8 @@ void selectionBorderAndHandlesFollowTheConfiguredColor() {
     require(primary.isValid() && primary != borderColor && primary != QColor(0, 80, 240),
             "the configured selection test requires a distinctive theme primary color");
 
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(80, 80);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0),
@@ -3372,7 +3471,8 @@ void scrollingResultPreviewPreservesSourcePixelsAcrossDisplayDprs() {
     }
     QImage desktop(source.size(), QImage::Format_RGBA8888);
     desktop.fill(QColor(12, 34, 56));
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     ScreenshotCanvasRenderer renderer(canvas);
     renderer.setImage(desktop, selection);
     renderer.setRenderMode(ScreenshotCanvasRenderer::RenderMode::ScrollingCapture);
@@ -3420,7 +3520,7 @@ void scrollingResultPreviewPreservesSourcePixelsAcrossDisplayDprs() {
     require(!renderer.hasScrollingResultPreview(), "reset must discard the scrolling preview");
 }
 
-void scrollingCropGuideCentersAndClearsAcrossDisplayDprs() {
+void scrollingCropGuidesTrackTrimAcrossDisplayDprs() {
     const QRectF selection(-40, -30, 80, 60);
     QImage source(80, 60, QImage::Format_RGBA8888);
     source.fill(QColor(13, 57, 91));
@@ -3429,18 +3529,36 @@ void scrollingCropGuideCentersAndClearsAcrossDisplayDprs() {
             source.setPixelColor(x, y, Qt::black);
     }
     const QImage original = source;
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     ScreenshotCanvasRenderer renderer(canvas);
     renderer.setRenderMode(ScreenshotCanvasRenderer::RenderMode::ScrollingCapture);
-    for (const auto orientation : {Qt::Horizontal, Qt::Vertical}) {
+    for (const auto mode : {ScreenshotScrollingRecognitionMode::Vertical,
+                            ScreenshotScrollingRecognitionMode::Horizontal}) {
+        const bool horizontal = mode == ScreenshotScrollingRecognitionMode::Horizontal;
+        // Exercise an odd capture extent on each axis while keeping the display split fixed.
+        const QImage preview = source.copy(0, 0, horizontal ? 79 : 80, horizontal ? 60 : 59);
+        const QRectF target(selection.topLeft(), QSizeF(preview.size()));
+        const int extent = horizontal ? preview.width() : preview.height();
+        const QRect sourceViewport =
+            preview.rect().translated(horizontal ? QPoint(100, 0) : QPoint(0, 100));
+        const QSize resultSize =
+            horizontal ? QSize(400, preview.height()) : QSize(preview.width(), 400);
+        const auto cropGuides = [&](ScreenshotScrollingTrimRange trim,
+                                    std::optional<int> draggedBoundary = std::nullopt) {
+            return ScreenshotScrollingCropGuides::forPreview(mode, sourceViewport, resultSize, trim,
+                                                             draggedBoundary);
+        };
         for (const qreal dpr : {1.0, 1.25, 1.5, 1.75, 2.0}) {
             for (int display = 0; display < 2; ++display) {
-                const QRect viewport(0, 0, qCeil(40 / dpr), qCeil(60 / dpr));
-                const QTransform transform(1 / dpr, 0, 0, 1 / dpr, (display == 0 ? 40 : 0) / dpr,
-                                           30 / dpr);
+                const int offset = display * 40;
+                const QSize pixelSize(std::min(40, preview.width() - offset), preview.height());
+                const QRect viewport(0, 0, qCeil(pixelSize.width() / dpr),
+                                     qCeil(pixelSize.height() / dpr));
+                const QTransform transform(1 / dpr, 0, 0, 1 / dpr, (40 - offset) / dpr, 30 / dpr);
                 const SnowCanvasRenderContext context{viewport, QRegion(viewport), transform, dpr};
                 const auto paint = [&] {
-                    QImage output(40, 60, QImage::Format_RGBA8888);
+                    QImage output(pixelSize, QImage::Format_RGBA8888);
                     output.setDevicePixelRatio(dpr);
                     output.fill(Qt::transparent);
                     QPainter painter(&output);
@@ -3450,30 +3568,51 @@ void scrollingCropGuideCentersAndClearsAcrossDisplayDprs() {
                     output.setDevicePixelRatio(1.0);
                     return output;
                 };
-                renderer.setScrollingResultPreview(source, selection, orientation);
-                const QImage output = paint();
-                for (int y = 0; y < output.height(); ++y) {
-                    for (int x = 0; x < output.width(); ++x) {
-                        const int sourceX = x + display * 40;
-                        const bool onGuide =
-                            orientation == Qt::Horizontal ? y == 30 : sourceX == 40;
-                        require(output.pixelColor(x, y) ==
-                                    (onGuide ? QColor(Qt::red) : source.pixelColor(sourceX, y)),
-                                "crop guide must cross the selection center at one physical pixel");
+                const auto expectGuides = [&](const ScreenshotScrollingCropGuides& guides,
+                                              int first, int second = -1) {
+                    renderer.setScrollingResultPreview(preview, target, guides);
+                    const QImage output = paint();
+                    for (int y = 0; y < output.height(); ++y) {
+                        for (int x = 0; x < output.width(); ++x) {
+                            const int sourceX = x + offset;
+                            const int position = horizontal ? sourceX : y;
+                            const bool onGuide = position == first || position == second;
+                            const QColor expected =
+                                onGuide ? QColor(Qt::red) : preview.pixelColor(sourceX, y);
+                            if (output.pixelColor(x, y) != expected) {
+                                std::cerr << "Crop guide mismatch at " << sourceX << ", " << y
+                                          << " with DPR " << dpr << " and axis " << horizontal
+                                          << " (expected guide positions " << first << ", "
+                                          << second << ")\n";
+                                require(
+                                    false,
+                                    "crop guides must mark visible trim boundaries at one pixel");
+                            }
+                        }
                     }
-                }
-                renderer.setScrollingResultPreview(source, selection);
-                require(paint() == source.copy(display * 40, 0, 40, 60),
-                        "changing to hover with the same image must remove the crop guide");
-                renderer.setScrollingResultPreview(source, selection, orientation);
+                };
+                const int head = extent / 4 - 1;
+                const int tail = 3 * extent / 4 + 1;
+                const ScreenshotScrollingTrimRange trim{100 + head, 100 + tail};
+                const int draggedBoundary = 100 + extent / 2;
+                expectGuides(cropGuides({draggedBoundary, trim.bottom}, draggedBoundary),
+                             extent / 2);
+                expectGuides(cropGuides(trim), head, tail);
+                expectGuides(cropGuides({0, 100}), 0);
+                expectGuides(cropGuides({100 + extent, 400}), extent - 1);
+                expectGuides(cropGuides({1, 99}), -1);
+                expectGuides(ScreenshotScrollingCropGuides::forPreview(mode, preview.rect(),
+                                                                       preview.size(), {0, extent}),
+                             -1);
+                renderer.setScrollingResultPreview(preview, target, cropGuides(trim));
                 renderer.clearScrollingResultPreview();
                 require(paint().pixelColor(0, 30).alpha() == 0,
-                        "clearing crop preview must remove the center guide and padded pixels");
-                renderer.setScrollingResultPreview(source, selection, orientation);
+                        "clearing crop preview must remove its image and guides");
+                renderer.setScrollingResultPreview(preview, target, cropGuides(trim));
                 renderer.setRenderMode(ScreenshotCanvasRenderer::RenderMode::Standard);
                 renderer.setRenderMode(ScreenshotCanvasRenderer::RenderMode::ScrollingCapture);
-                renderer.setScrollingResultPreview(source, selection);
-                require(paint() == source.copy(display * 40, 0, 40, 60),
+                renderer.setScrollingResultPreview(preview, target);
+                require(paint() == preview.copy(QRect(QPoint(offset, 0), pixelSize)),
                         "leaving scrolling mode must discard the previous crop guide");
             }
         }
@@ -3483,7 +3622,8 @@ void scrollingCropGuideCentersAndClearsAcrossDisplayDprs() {
 
 void overlayWatermarkRendersOnlyInsideScreenshotSelection() {
     NoopOverlayEventSink eventSink;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(eventSink, canvas);
     overlay.resize(120, 100);
     overlay.show();
@@ -3503,7 +3643,7 @@ void overlayWatermarkRendersOnlyInsideScreenshotSelection() {
     const QRectF selection(-30.0, -20.0, 60.0, 40.0);
     overlay.setScreenshotSelection(selection, false, 0);
     overlay.setScreenshotSelectionBorderVisible(false);
-    require(canvas->hasWatermarkRenderArea() && canvas->watermarkRenderArea() == selection,
+    require(canvas->decorationRenderAreas().watermark == selection,
             "the screenshot overlay should bind the watermark area to its selection");
 
     const QImage selectedOutput = renderCanvas(*canvas);
@@ -3524,7 +3664,7 @@ void overlayWatermarkRendersOnlyInsideScreenshotSelection() {
             "the overlay watermark should remain visible inside the screenshot selection");
 
     overlay.clearScreenshotSelection();
-    require(canvas->hasWatermarkRenderArea() && canvas->watermarkRenderArea().isEmpty(),
+    require(canvas->decorationRenderAreas().watermark == QRectF(),
             "an overlay without a selection should retain an explicitly empty watermark area");
     const QImage clearedOutput = renderCanvas(*canvas);
     for (int y = 0; y < clearedOutput.height(); ++y) {
@@ -3536,7 +3676,8 @@ void overlayWatermarkRendersOnlyInsideScreenshotSelection() {
 }
 
 void reusedRendererReplacesScreenshotImage() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(80, 80);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0), "camera should update");
@@ -3590,7 +3731,8 @@ void bgraScreenshotImagesRenderWithCorrectColors() {
 }
 
 void borderPreviewUsesSolidExteriorAndInvalidatesTypeChanges() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(80, 80);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(40, 40, 1), "border preview camera");
@@ -3645,8 +3787,85 @@ void borderPreviewUsesSolidExteriorAndInvalidatesTypeChanges() {
     canvas.setCustomRenderer(nullptr);
 }
 
+void offsetPreviewMatchesExportAndRepaintsBothFootprints() {
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
+    canvas.resize(100, 100);
+    canvas.setClearBackgroundEnabled(false);
+    require(canvas.setViewportCamera(50, 50, 1), "offset preview camera");
+    ScreenshotCanvasRenderer renderer(canvas);
+    canvas.setCustomRenderer(&renderer);
+    QImage capture(canvas.size(), QImage::Format_ARGB32_Premultiplied);
+    capture.fill(QColor(0, 80, 240));
+    renderer.setImage(capture, capture.rect());
+    renderer.setMaskVisible(true);
+    const QRect selection(30, 30, 40, 40);
+    for (const auto type :
+         {ScreenshotSelectionBorderType::Shadow, ScreenshotSelectionBorderType::Border}) {
+        ScreenshotSelectionVisualState state;
+        state.present = true;
+        state.bounds = selection;
+        // The editor trigger can keep its selection outline and handles over the effect.
+        // Compare the underlying preview independently of those editing controls.
+        state.borderVisible = false;
+        state.handlesVisible = false;
+        state.borderType = type;
+        state.effectWidth = 4;
+        state.effectColor = Qt::red;
+        renderer.applySelectionState(state);
+        const auto idle = renderCanvas(canvas);
+        const auto hidden = state;
+        state.effectOffset = QPoint(12, -7);
+        renderer.applySelectionState(state);
+        require(planScreenshotSelectionDamage(hidden, state, canvas.rect(),
+                                              canvas.canvasToViewTransform(), true)
+                    .isEmpty(),
+                "editing an invisible effect offset requires no repaint");
+        require(renderCanvas(canvas) == idle, "an offset must not activate the preview");
+        for (bool hover : {true, false}) {
+            state.toolbarHovered = hover;
+            state.effectPreviewVisible = !hover;
+            renderer.applySelectionState(state);
+            const auto before = renderCanvas(canvas);
+            const auto previous = state;
+            state.effectOffset = -state.effectOffset;
+            renderer.applySelectionState(state);
+            const auto preview = renderCanvas(canvas);
+            const auto damage = planScreenshotSelectionDamage(previous, state, canvas.rect(),
+                                                              canvas.canvasToViewTransform(), true);
+            requireChangedPixelsCoveredByDirtyRegion(
+                before, preview, damage,
+                "changing offset must remove the previous effect and repaint the new one");
+
+            ScreenshotResultStyle style;
+            style.borderType = type;
+            style.shadowWidth = style.borderWidth = state.effectWidth;
+            style.shadowColor = style.borderColor = state.effectColor;
+            style.shadowOffset = style.borderOffset = state.effectOffset;
+            const auto exported =
+                ScreenshotResultCompositor::compose(capture.copy(selection), style);
+            const auto footprint = state.previewBounds().toRect();
+            require(footprint.size() == exported.size(), "preview and export use the same padding");
+            QImage expected(canvas.size(), exported.format());
+            expected.fill(Qt::transparent);
+            {
+                QPainter painter(&expected);
+                painter.drawImage(footprint.topLeft(), exported);
+                painter.setCompositionMode(QPainter::CompositionMode_DestinationOver);
+                painter.fillRect(canvas.rect(), adqt::widgets::themedCheckerboardBrush(&canvas));
+            }
+            require(
+                preview.copy(footprint).convertToFormat(expected.format()) ==
+                    expected.copy(footprint),
+                "both preview triggers must show the shifted export over the transparency grid");
+        }
+    }
+    canvas.setCustomRenderer(nullptr);
+}
+
 void hoveredSelectionToolbarHidesBorderAndRendersShadowPreview() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(80, 80);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0), "camera should update");
@@ -3706,7 +3925,8 @@ void hoveredSelectionToolbarHidesBorderAndRendersShadowPreview() {
 }
 
 void roundedSelectionPreviewKeepsTheSameContentBoundsWithAndWithoutShadow() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(120, 120);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0), "camera should update");
@@ -3771,7 +3991,8 @@ void roundedSelectionPreviewKeepsTheSameContentBoundsWithAndWithoutShadow() {
 }
 
 void changingRoundedSelectionShadowRepaintsCornerPixels() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(160, 140);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0), "camera should update");
@@ -3822,7 +4043,8 @@ void changingRoundedSelectionShadowRepaintsCornerPixels() {
 }
 
 void squareSelectionPreviewKeepsTheSameContentBoundsWithAndWithoutShadow() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(120, 120);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0), "camera should update");
@@ -3852,7 +4074,8 @@ void squareSelectionPreviewKeepsTheSameContentBoundsWithAndWithoutShadow() {
 }
 
 void hoveredSelectionToolbarInvalidatesOnlyPreviewRing() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(500, 400);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 2.0 / 3.0), "scaled camera should update");
@@ -3897,7 +4120,8 @@ void hoveredSelectionToolbarInvalidatesOnlyPreviewRing() {
 }
 
 void hiddenSelectionBorderRetainsSelectionAndMask() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(80, 80);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0), "camera should update");
@@ -3927,7 +4151,8 @@ void hiddenSelectionBorderRetainsSelectionAndMask() {
 }
 
 void changingSelectionCornerRadiusRepaintsRoundedMaskAndBorder() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(100, 100);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0), "camera should update");
@@ -3974,7 +4199,8 @@ void changingSelectionCornerRadiusRepaintsRoundedMaskAndBorder() {
 }
 
 void ocrPresentationSelectionBorderIgnoresRoundedCorners() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(100, 100);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0), "camera should update");
@@ -4015,7 +4241,8 @@ void roundedSelectionHidesCornerHandlesButKeepsEdgeHandles() {
     require(borderColor != QColor(0, 80, 240),
             "the rounded handle test requires a distinctive border color");
 
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(100, 100);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0), "camera should update");
@@ -4054,7 +4281,8 @@ void roundedSelectionHidesCornerHandlesButKeepsEdgeHandles() {
 }
 
 void movingSelectionInvalidatesOnlyChangedMaskAndDecorations() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(500, 400);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0), "camera should update");
@@ -4095,7 +4323,8 @@ void movingSelectionInvalidatesOnlyChangedMaskAndDecorations() {
 
 void overlaySelectionMoveDoesNotExpandForInactiveDecorations() {
     NoopOverlayEventSink eventSink;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(eventSink, canvas);
     overlay.resize(500, 400);
     overlay.show();
@@ -4129,7 +4358,8 @@ void overlaySelectionMoveDoesNotExpandForInactiveDecorations() {
 }
 
 void regionSnapGuidesRepaintIncrementally() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(400, 300);
     ScreenshotCanvasRenderer renderer(canvas);
     renderer.setMaskVisible(true);
@@ -4262,7 +4492,8 @@ void selectionDamagePlannerAvoidsFullCanvasFallback() {
 }
 
 void activeWatermarkAreaMovementUsesUnionDamage() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(320, 240);
     canvas.show();
     require(canvas.setViewportCamera(0.0, 0.0, 1.0), "camera should update");
@@ -4300,7 +4531,8 @@ void activeWatermarkAreaMovementUsesUnionDamage() {
 }
 
 void unchangedActiveWatermarkAreaDoesNotRepaint() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(320, 240);
     canvas.show();
     require(canvas.setViewportCamera(0.0, 0.0, 1.0), "camera should update");
@@ -4381,7 +4613,8 @@ void activeSpotlightAreaMovementUsesSymmetricDifferenceDamage() {
 void selectionTransitionsCoverChangedPixelsAtFractionalDprs() {
     constexpr std::array<qreal, 4> devicePixelRatios = {1.0, 1.25, 1.5, 2.0};
     for (const qreal devicePixelRatio : devicePixelRatios) {
-        SnowCanvasWidget canvas;
+        SnowCanvasRuntime canvasRuntime;
+        SnowCanvasWidget canvas{canvasRuntime};
         canvas.resize(240, 180);
         canvas.setClearBackgroundEnabled(false);
         require(canvas.setViewportCamera(0.0, 0.0, 1.0),
@@ -4526,7 +4759,8 @@ void sharedShadowPreviewMatchesExportAndCacheStaysBounded() {
 
 void unchangedOverlaySelectionDoesNotScheduleRepaint() {
     NoopOverlayEventSink eventSink;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(eventSink, canvas);
     overlay.resize(1920, 1080);
     overlay.show();
@@ -4549,7 +4783,8 @@ void unchangedOverlaySelectionDoesNotScheduleRepaint() {
 }
 
 void selectionTransitionDirtyRegionCoversEveryChangedPixel() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(500, 400);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 2.0 / 3.0), "scaled camera should update");
@@ -4617,6 +4852,47 @@ std::shared_ptr<ScreenshotOcrPresentation> ocrLineBoxRenderingPresentation() {
     presentation->updateTextSelection(ScreenshotOcrTextPosition{1, 5});
     presentation->finishTextSelection();
     return presentation;
+}
+
+void ocrColorPublicationReusesGeometryAndUnaffectedGlyphs() {
+    QWidget host;
+    host.resize(400, 310);
+    host.setAttribute(Qt::WA_DontShowOnScreen);
+    ScreenshotOcrTextLayer layer(&host);
+    auto presentation = ocrLineBoxRenderingPresentation();
+    for (auto& line : presentation->lines)
+        line.sourceTextColor = Qt::blue;
+    layer.setPresentation(presentation);
+    host.show();
+    layer.synchronize(QTransform(1.25, 0.0, 0.0, 1.25, 7.25, 9.5), host.rect());
+    QApplication::processEvents();
+    const auto before = renderOcrSelectionLayer(layer, 1.5);
+    const auto geometry = layer.geometrySynchronizationCount();
+    const auto builds = layer.glyphRasterBuildCount();
+    const auto selection = presentation->selectedText();
+    auto worker = *presentation;
+    worker.lines[2].sourceTextColor = Qt::red;
+    worker.lines[3].backgroundFillColor = Qt::white; // Blue remains readable.
+    QVector<int> changed;
+    require(presentation->applyPreparedColors(worker, &changed) && changed == QVector<int>{2, 3},
+            "color publication must identify only changed lines in display order");
+    layer.updateTextColors(changed);
+    const auto after = renderOcrSelectionLayer(layer, 1.5);
+    require(before != after, "the changed visible ink should be repainted");
+    require(layer.geometrySynchronizationCount() == geometry &&
+                selection == presentation->selectedText(),
+            "changing ink should preserve layout and selection");
+    if (layer.glyphRasterBuildCount() != builds + 1)
+        std::cerr << "glyph builds before=" << builds << " after=" << layer.glyphRasterBuildCount()
+                  << " hits=" << layer.glyphRasterHitCount()
+                  << " direct=" << layer.glyphDirectPaintCount() << '\n';
+    require(layer.glyphRasterBuildCount() == builds + 1,
+            "only the changed visible ink should rebuild a glyph raster");
+    require(!presentation->applyPreparedColors(worker, &changed) && changed.isEmpty(),
+            "a second identical publication should have no dirty lines");
+    layer.updateLineText(2);
+    require(renderOcrSelectionLayer(layer, 1.5) == after,
+            "color-only updates must paint the same pixels as full configuration");
 }
 
 void ocrLineBoxPreviewMatchesEngineVisuals() {
@@ -5190,7 +5466,8 @@ void ocrLineBoxDamageClampsHugeGeometryAndRejectsNonfiniteQuads() {
     layer.updateSelection();
     QApplication::processEvents();
     QApplication::processEvents();
-    require(observer.region().contains(QRect(0, 38, 300, 44)) &&
+    const QRegion visibleStrip(QRect(0, 38, 300, 44));
+    require(visibleStrip.subtracted(observer.region()).isEmpty() &&
                 !observer.region().contains(QPoint(150, 180)),
             "giant quad damage must clamp to the viewport before integer conversion");
     const QPainterPath path =
@@ -5201,11 +5478,21 @@ void ocrLineBoxDamageClampsHugeGeometryAndRejectsNonfiniteQuads() {
         require(std::isfinite(element.x) && std::isfinite(element.y),
                 "nonfinite OCR geometry must never enter prepared preview paths");
     }
+    observer.begin();
+    presentation->cancelLineBoxSelection();
+    layer.updateSelection();
+    QApplication::processEvents();
+    QApplication::processEvents();
+    require(visibleStrip.subtracted(observer.region()).isEmpty() &&
+                layer.selectionPreviewPathForTesting(ScreenshotOcrLineSelectionPreview::Select)
+                    .isEmpty(),
+            "cancelling a giant preview repaints the entire visible strip");
     layer.viewport()->removeEventFilter(&observer);
 }
 
 void ocrLineBoxSelectionPreservesRendererBackgroundCaches() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(400, 310);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(150.0, 110.0, 1.0),
@@ -6044,7 +6331,8 @@ void ocrBackgroundRastersPreserveSourceRowExposureAndDpi() {
 }
 
 void rendererResetReleasesOcrFilteredImages() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(64, 48);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0), "initialize OCR cleanup camera");
     ScreenshotCanvasRenderer renderer(canvas);
@@ -6112,7 +6400,8 @@ void originalImageVisibilityPreservesLatestOcrRendering() {
     for (const bool pinned : {false, true}) {
         for (const auto mode : {Renderer::OcrPresentationMode::BackgroundOnly,
                                 Renderer::OcrPresentationMode::BackgroundAndText}) {
-            SnowCanvasWidget canvas;
+            SnowCanvasRuntime canvasRuntime;
+            SnowCanvasWidget canvas{canvasRuntime};
             canvas.resize(100, 60);
             canvas.setClearBackgroundEnabled(false);
             require(canvas.setViewportCamera(0.0, 0.0, 1.0), "camera updates");
@@ -6125,7 +6414,7 @@ void originalImageVisibilityPreservesLatestOcrRendering() {
             original.fill(Qt::blue);
             renderer.setImage(original, rect);
             if (pinned) {
-                renderer.setPinnedResultSurface(rect, rect, {});
+                renderer.setPinnedResultSurface(rect);
             }
             const auto baseline = renderCanvas(canvas);
             auto presentation = std::make_shared<ScreenshotOcrPresentation>();
@@ -6156,7 +6445,8 @@ void originalImageVisibilityPreservesLatestOcrRendering() {
 }
 
 void ocrPresentationRendersWhileCanvasContentIsHidden() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(80, 80);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0), "camera should update");
@@ -6385,7 +6675,8 @@ void ocrBackgroundFillSamplesRobustlyAndChoosesContrastingText() {
 }
 
 void ocrSolidFillRendersAdaptiveTextPerBlock() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(160, 100);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0), "camera should update");
@@ -6542,7 +6833,8 @@ void ocrFilteredCropMatchesFullFrameReference() {
 }
 
 void ocrPresentationRendersTextInPinnedResultMode() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(100, 60);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0), "camera should update");
@@ -6556,7 +6848,7 @@ void ocrPresentationRendersTextInPinnedResultMode() {
     QImage screenshot(100, 60, QImage::Format_RGBA8888);
     screenshot.fill(QColor(0, 80, 240));
     renderer.setImage(std::move(screenshot), contentRect);
-    renderer.setPinnedResultSurface(contentRect, contentRect, {});
+    renderer.setPinnedResultSurface(contentRect);
 
     auto presentation = std::make_shared<ScreenshotOcrPresentation>();
     presentation->selection = contentRect.toAlignedRect();
@@ -6586,7 +6878,8 @@ void ocrPresentationRendersTextInPinnedResultMode() {
 }
 
 void ocrTextAspectFitUsesWidthConstraintWithoutVerticalStretch() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(100, 60);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0), "camera should update");
@@ -6623,7 +6916,8 @@ void ocrTextAspectFitUsesWidthConstraintWithoutVerticalStretch() {
 }
 
 void mergedParagraphUsesSourceRows() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(360, 160);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0, 0, 1), "set source row test camera");
@@ -6745,7 +7039,8 @@ void mergedParagraphUsesSourceRows() {
 }
 
 void mergedParagraphWrapsAndFillsAnalyzedRegion() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(240, 160);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0, 0, 1), "set paragraph test camera");
@@ -6831,7 +7126,8 @@ void mergedParagraphWrapsAndFillsAnalyzedRegion() {
 }
 
 void verticalOcrTextKeepsCjkGraphemesUprightAndSelectable() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(80, 100);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(0.0, 0.0, 1.0), "camera should update");
@@ -6893,9 +7189,133 @@ void verticalOcrTextKeepsCjkGraphemesUprightAndSelectable() {
     canvas.setCustomRenderer(nullptr);
 }
 
+void requireViewportMask(const QImage& image, const QRect& capturePixels, const QColor& border) {
+    const int solid = qFloor(image.devicePixelRatio());
+    const int extent = qCeil(image.devicePixelRatio());
+    const QRect solidBounds = capturePixels.adjusted(-solid, -solid, solid, solid);
+    const QRect outerBounds = capturePixels.adjusted(-extent, -extent, extent, extent);
+    for (int y = 0; y < image.height(); ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+            const auto pixel = image.pixel(x, y);
+            if (capturePixels.contains(x, y)) {
+                require(pixel == qRgba(0, 0, 0, 0), "every capture pixel must stay transparent");
+            } else if (solidBounds.contains(x, y)) {
+                require(pixel == border.rgba(), "the border must touch all four edges and corners");
+            } else if (outerBounds.contains(x, y)) {
+                require(qAlpha(pixel) > 128 && qAlpha(pixel) < 255,
+                        "fractional border widths must blend evenly into the mask");
+            } else {
+                require(pixel == qRgba(0, 0, 0, 128), "only the mask may extend beyond the border");
+            }
+        }
+    }
+}
+
+void captureViewportsSharePixelAlignedBorders() {
+    using Mode = ScreenshotCanvasRenderer::RenderMode;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
+    ScreenshotCanvasRenderer renderer(canvas);
+    const QRect viewport(0, 0, 80, 80);
+    const QRect bounds(9, 9, 62, 42);
+    const QColor border(184, 28, 136);
+    renderer.setMaskVisible(true);
+    renderer.setSelectionBorderColor(border);
+    renderer.setSelection(bounds, false);
+    renderer.applySelectionState(ScreenshotSelectionVisualState::rectangularViewport(bounds));
+    const auto render = [&](Mode mode, qreal dpr) {
+        renderer.setRenderMode(mode);
+        require(renderer.selectionBorderVisible() && !renderer.selectionHandlesVisible(),
+                "capture viewports keep a border without resize handles");
+        QImage image(viewport.size() * dpr, QImage::Format_ARGB32_Premultiplied);
+        image.setDevicePixelRatio(dpr);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        painter.setRenderHint(QPainter::Antialiasing);
+        renderer.renderAfterCanvas(painter, {viewport, viewport, {}, dpr});
+        painter.end();
+        return image;
+    };
+    for (const qreal dpr : {1.0, 1.25, 1.5, 1.75, 2.0}) {
+        const QImage recognition = render(Mode::Standard, dpr);
+        const auto pixels = QTransform::fromScale(dpr, dpr).mapRect(QRectF(bounds));
+        requireViewportMask(recognition, pixels.toAlignedRect(), border);
+        require(render(Mode::ScrollingCapture, dpr) == recognition,
+                "recognition and scrolling must expose the same physical pixels");
+    }
+
+    renderer.setMaskVisible(false);
+    const QColor translucent(255, 0, 255, 128);
+    renderer.setSelectionBorderColor(translucent);
+    for (const auto mode : {Mode::Standard, Mode::ScrollingCapture}) {
+        const QImage image = render(mode, 1.0);
+        require(image.pixelColor(0, 0).alpha() == 0 &&
+                    image.pixelColor(bounds.topLeft()).alpha() == 0 &&
+                    image.pixelColor(8, 20) == translucent && image.pixelColor(8, 8) == translucent,
+                "an undimmed viewport paints the border exactly once at edges and corners");
+    }
+}
+
+void captureBorderReachesAdjacentDisplay() {
+    NoopOverlayEventSink eventSink;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
+    ScreenshotOverlayWindow overlay(eventSink, canvas);
+    CapturedDisplayModel display;
+    display.canvasRect = QRect(160, 0, 160, 160);
+    display.logicalToPhysicalScale = 2.0;
+    display.active = true;
+    ScreenshotDisplaySession displays;
+    displays.appendDisplay(display, &overlay);
+    ScreenshotOverlayCanvasPresenter presenter({});
+    overlay.setCaptureGeometry(QRect(160, 0, 80, 80));
+    require(canvas->setViewportCamera(240, 80, 0.5), "set the adjacent display camera");
+    overlay.setScreenshotSelectionBorderColor(Qt::magenta);
+    const QRect capture(100, 20, 60, 80);
+    const auto state = ScreenshotSelectionVisualState::rectangularViewport(capture);
+    const auto crossing =
+        ScreenshotSelectionVisualState::rectangularViewport(capture.adjusted(0, 0, 1, 0));
+    const auto present = [&](const ScreenshotSelectionVisualState& selection) {
+        presenter.updateOverlayState(displays, selection, false, false, false);
+        presenter.updateGuideLines(displays, &overlay, {}, true, Qt::transparent, Qt::cyan,
+                                   Qt::green);
+    };
+    present(crossing);
+    overlay.show();
+    QApplication::processEvents();
+    const QImage spanning = renderCanvas(*canvas, 2.0);
+    require(overlay.selectionGuideCenter() == crossing.bounds.center() &&
+                imageRectContainsColor(spanning, spanning.rect(), Qt::green),
+            "one captured column on the adjacent display must retain the horizontal center guide");
+    CanvasPaintRegionObserver observer;
+    canvas->installEventFilter(&observer);
+    for (const bool scrolling : {false, true}) {
+        overlay.setScrollingCaptureMode(scrolling, capture);
+        observer.begin();
+        present(state);
+        QApplication::processEvents();
+        const QRegion damage = observer.region();
+        const QImage image = renderCanvas(*canvas, 2.0);
+        if (!scrolling)
+            requireChangedPixelsCoveredByDirtyRegion(
+                spanning, image, damage, "leaving the display must erase the entire center guide");
+        require(
+            overlay.screenshotSelection() == capture && image.pixelColor(0, 40) == Qt::magenta &&
+                image.pixelColor(1, 40) == Qt::magenta && image.pixelColor(2, 40) != Qt::magenta,
+            "an outside border may reach the next display without extending the capture");
+        require(!overlay.selectionGuideCenter() &&
+                    !imageRectContainsColor(image, image.rect(), Qt::green),
+                "a display touched only by the border must not show a selection center guide");
+        require(imageRectContainsColor(image, image.rect(), Qt::cyan) == !scrolling,
+                "the monitor guide remains independent of the capture border");
+    }
+    canvas->removeEventFilter(&observer);
+}
+
 void scrollingModeRendersTransparentSelectionWithoutWindowMask() {
     NoopOverlayEventSink eventSink;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(eventSink, canvas);
     overlay.setCaptureGeometry(QRect(0, 0, 80, 80));
     canvas->setViewportCamera(40, 40, 1.0);
@@ -6904,10 +7324,13 @@ void scrollingModeRendersTransparentSelectionWithoutWindowMask() {
     screenshot.fill(QColor(30, 90, 180));
     overlay.setScreenshotImage(screenshot, QRectF(0, 0, 80, 80));
     overlay.setScreenshotMaskVisible(true);
+    const QColor border(184, 28, 136);
+    overlay.setScreenshotSelectionBorderColor(border);
     overlay.show();
     QApplication::processEvents();
 
-    for (const QRect selection : {QRect(20, 20, 40, 40), QRect(0, 0, 80, 80)}) {
+    for (const QRectF selection : {QRectF(20, 20, 40, 40), QRectF(21, 19, 38, 42),
+                                   QRectF(21.75, 19.25, 36.5, 41.5), QRectF(0, 0, 80, 80)}) {
         overlay.setScreenshotSelection(selection, false, 0);
         const QImage standard = renderCanvas(*canvas);
         CanvasPaintObserver paintObserver(overlay);
@@ -6919,21 +7342,11 @@ void scrollingModeRendersTransparentSelectionWithoutWindowMask() {
                 "entering scrolling must repaint transparently without a native window mask");
         require(!canvas->interactionEnabled() && !canvas->canvasContentVisible(),
                 "scrolling must disable canvas interaction and annotation content");
-        for (const qreal dpr : {1.0, 1.25, 1.5, 2.0}) {
-            const QImage scrolling = renderCanvas(*canvas, dpr);
-            const QRect interior(qCeil(selection.x() * dpr), qCeil(selection.y() * dpr),
-                                 qFloor(selection.width() * dpr), qFloor(selection.height() * dpr));
-            for (int y = interior.top(); y <= interior.bottom(); ++y) {
-                for (int x = interior.left(); x <= interior.right(); ++x) {
-                    require(
-                        scrolling.pixelColor(x, y).alpha() == 0,
-                        "the entire scrolling selection must render transparently at every DPR");
-                }
-            }
-            if (selection != canvas->rect()) {
-                require(scrolling.pixelColor(5, 5) == QColor(0, 0, 0, 128),
-                        "scrolling must preserve the rendered dimming outside the selection");
-            }
+        const QRectF capture = ScreenshotHalfOpenRect::fromRectF(selection).toAlignedQRect();
+        for (const qreal dpr : {1.0, 1.25, 1.5, 1.75, 2.0}) {
+            const auto pixels = QTransform::fromScale(dpr, dpr).mapRect(capture);
+            requireViewportMask(renderCanvas(*canvas, dpr),
+                                ScreenshotHalfOpenRect::fromRectF(pixels).toAlignedQRect(), border);
         }
         paintObserver.begin();
         overlay.setScrollingCaptureMode(false);
@@ -6945,11 +7358,51 @@ void scrollingModeRendersTransparentSelectionWithoutWindowMask() {
                 "leaving scrolling must restore the screenshot and canvas interaction");
         canvas->removeEventFilter(&paintObserver);
     }
+
+    ScreenshotSelectionVisualState editor;
+    editor.bounds = QRect(10, 10, 60, 40);
+    editor.present = true;
+    editor.region = QRegion(QRect(10, 10, 20, 40)).united(QRect(50, 10, 20, 40));
+    editor.confirmedRegion = *editor.region;
+    editor.highlightedRegion = ScreenshotRegionGeometry(QRect(10, 10, 20, 40));
+    overlay.setScreenshotSelectionState(editor);
+    const auto standard = renderCanvas(*canvas);
+    const QRect capture(9, 9, 62, 42);
+    overlay.setScrollingCaptureMode(true, capture);
+    require(!overlay.screenshotSelectionHandlesVisible() &&
+                overlay.screenshotSelectionBorderVisible() &&
+                overlay.screenshotSelection() == capture,
+            "scrolling must outline the capture bounds without editor handles");
+    requireViewportMask(renderCanvas(*canvas), capture, border);
+    const auto moved = capture.translated(0, 20);
+    overlay.setScreenshotSelectionState(ScreenshotSelectionVisualState::rectangularViewport(moved));
+    requireViewportMask(renderCanvas(*canvas), moved, border);
+    overlay.setScrollingCaptureMode(false);
+    require(overlay.screenshotSelection() == editor.bounds && renderCanvas(*canvas) == standard,
+            "the first standard frame must retain the untouched editor mask and highlights");
+
+    // A pixel-based desktop keeps the capture size even when the display scale is fractional.
+    overlay.setCaptureGeometry(QRect(0, 0, 81, 80));
+    const QPoint origin(121, 1);
+    for (const qreal dpr : {1.25, 1.5, 1.75, 2.0, 2.25}) {
+        const QPointF center = QPointF(origin) + QPointF(40.5, 40) * dpr;
+        require(canvas->setViewportCamera(center.x(), center.y(), 1.0 / dpr),
+                "set the camera for the offset display");
+        for (const auto& local : {capture, capture.translated(-21, 0), capture.translated(-80, 0),
+                                  capture.adjusted(0, 0, 120, 0)}) {
+            overlay.setScrollingCaptureMode(true, local.translated(origin));
+            const int extent = qRound(80 * dpr);
+            requireViewportMask(renderCanvas(*canvas, dpr).copy(0, 0, extent, extent), local,
+                                border);
+            overlay.setScrollingCaptureMode(false);
+        }
+    }
 }
 
 void scrollingThumbnailHasAnIndependentInputWindow() {
     NoopOverlayEventSink eventSink;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(eventSink, canvas);
     require(overlay.scrollingThumbnailWindow() == nullptr,
             "ordinary screenshots should not create a scrolling thumbnail");
@@ -6971,17 +7424,14 @@ void scrollingThumbnailHasAnIndependentInputWindow() {
     require(overlay.scrollingThumbnailWindow() == thumbnail,
             "capture exclusion must use the active preview window");
 
-    auto trim = std::make_shared<ScreenshotScrollingTrimRange>();
-    overlay.setScrollingTrimModel(trim);
-
     QImage preview(128, 384, QImage::Format_RGBA8888);
     preview.fill(QColor(30, 90, 180));
-    overlay.updateScrollingThumbnail(preview, QSize(100, 300),
-                                     ScreenshotScrollingStitchChange::Initial, 300);
+    overlay.updateScrollingThumbnail({QSize(100, 300), 0, ScreenshotScrollingPreviewPatch{preview}},
+                                     {0, 300});
     QApplication::processEvents();
 
-    require(trim->top == 0 && trim->bottom == 300,
-            "the session thumbnail should update the shared trim model");
+    require(overlay.scrollingThumbnailTrim() == ScreenshotScrollingTrimRange{0, 300},
+            "the thumbnail should display the session trim range");
     require(thumbnail->isVisible(), "thumbnail should become visible after a frame");
     require(overlay.captureGeometry().contains(thumbnail->geometry()),
             "thumbnail should stay within the screenshot display");
@@ -6998,7 +7448,8 @@ void scrollingThumbnailHasAnIndependentInputWindow() {
     overlay.beginScrollingThumbnail(selection, ScreenshotScrollingRecognitionMode::Horizontal);
     require(overlay.scrollingThumbnailWindow() == thumbnail && thumbnail->winId() == thumbnailId,
             "direction changes should retain the session window and its capture exclusion");
-    require(!trim->isValid(), "direction changes should reset the shared trim model");
+    require(!overlay.scrollingThumbnailTrim().isValid(),
+            "direction changes should clear the displayed trim range");
 
     QPointer<QWidget> previousThumbnail(thumbnail);
     overlay.setScrollingCaptureMode(false);
@@ -7006,8 +7457,8 @@ void scrollingThumbnailHasAnIndependentInputWindow() {
             "leaving scrolling mode should destroy the thumbnail");
     require(!overlay.scrollingThumbnailTrim().isValid(),
             "leaving scrolling mode should clear thumbnail trim state");
-    overlay.updateScrollingThumbnail(preview, QSize(100, 300),
-                                     ScreenshotScrollingStitchChange::Initial, 300);
+    overlay.updateScrollingThumbnail({QSize(100, 300), 0, ScreenshotScrollingPreviewPatch{preview}},
+                                     {0, 300});
     require(overlay.scrollingThumbnailWindow() == nullptr,
             "late previews must not recreate a thumbnail after scrolling exits");
     overlay.setScrollingCaptureMode(true);
@@ -7024,7 +7475,8 @@ void scrollingThumbnailHasAnIndependentInputWindow() {
 
 void scrollingThumbnailKeepsOwnerAcrossPopupAndSurfaceLifecycles() {
     NoopOverlayEventSink eventSink;
-    ScreenshotOverlayWindow overlay(eventSink, new SnowCanvasWidget);
+    SnowCanvasRuntime overlayRuntime;
+    ScreenshotOverlayWindow overlay(eventSink, new SnowCanvasWidget(overlayRuntime));
     overlay.setCaptureGeometry(QRect(60, 70, 400, 400));
     QPushButton trigger(QStringLiteral("Tools"), &overlay);
     trigger.setGeometry(20, 320, 80, 30);
@@ -7043,8 +7495,8 @@ void scrollingThumbnailKeepsOwnerAcrossPopupAndSurfaceLifecycles() {
         trigger.show();
         overlay.setScrollingCaptureMode(true);
         overlay.beginScrollingThumbnail(QRect(20, 20, 180, 240));
-        overlay.updateScrollingThumbnail(preview, preview.size(),
-                                         ScreenshotScrollingStitchChange::Initial, 256);
+        overlay.updateScrollingThumbnail(
+            {preview.size(), 0, ScreenshotScrollingPreviewPatch{preview}}, {0, 256});
         auto* thumbnail = overlay.scrollingThumbnailWindow();
         const QPointer<QWidget> thumbnailGuard(thumbnail);
         const auto check = [&]() {
@@ -7090,7 +7542,7 @@ void scrollingThumbnailKeepsOwnerAcrossPopupAndSurfaceLifecycles() {
         require(thumbnail->isHidden(), "hiding the owner must hide its preview");
         overlay.show();
         check();
-        overlay.releaseNativeSurface();
+        overlay.releasePresentationBuffers();
         require(thumbnailGuard && thumbnail->internalWinId() == 0 &&
                     thumbnail->windowHandle() == nullptr,
                 "overlay teardown must release the owned preview surface as well");
@@ -7102,7 +7554,8 @@ void scrollingThumbnailKeepsOwnerAcrossPopupAndSurfaceLifecycles() {
 
 void scrollingThumbnailStaysWithinHostDisplayWhenNeitherSideFits() {
     NoopOverlayEventSink eventSink;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(eventSink, canvas);
     overlay.resize(180, 240);
     overlay.show();
@@ -7118,8 +7571,8 @@ void scrollingThumbnailStaysWithinHostDisplayWhenNeitherSideFits() {
 
     QImage preview(128, 384, QImage::Format_RGBA8888);
     preview.fill(QColor(30, 90, 180));
-    overlay.updateScrollingThumbnail(preview, QSize(100, 300),
-                                     ScreenshotScrollingStitchChange::Initial, 300);
+    overlay.updateScrollingThumbnail({QSize(100, 300), 0, ScreenshotScrollingPreviewPatch{preview}},
+                                     {0, 300});
     QApplication::processEvents();
 
     require(thumbnail->isVisible(), "thumbnail should become visible after a frame");
@@ -7145,7 +7598,8 @@ void scrollingThumbnailStaysWithinHostDisplayWhenNeitherSideFits() {
 
 void scrollingThumbnailAlignsWithTopEdgeSelection() {
     NoopOverlayEventSink eventSink;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(eventSink, canvas);
     overlay.resize(300, 240);
     overlay.show();
@@ -7161,8 +7615,8 @@ void scrollingThumbnailAlignsWithTopEdgeSelection() {
 
     QImage preview(128, 384, QImage::Format_RGBA8888);
     preview.fill(QColor(30, 90, 180));
-    overlay.updateScrollingThumbnail(preview, QSize(100, 300),
-                                     ScreenshotScrollingStitchChange::Initial, 300);
+    overlay.updateScrollingThumbnail({QSize(100, 300), 0, ScreenshotScrollingPreviewPatch{preview}},
+                                     {0, 300});
     QApplication::processEvents();
 
     require(thumbnail->geometry().top() == overlay.captureGeometry().top() + selection.top(),
@@ -7174,8 +7628,8 @@ void scrollingThumbnailCropHandlesUseVerticalResizeCursor() {
     ScreenshotScrollingThumbnailWidget thumbnail(parent);
     QImage preview(128, 100, QImage::Format_RGBA8888);
     preview.fill(QColor(30, 90, 180));
-    thumbnail.setStitchedImage(preview, QSize(100, 100), ScreenshotScrollingStitchChange::Initial,
-                               100);
+    thumbnail.applyPreview({QSize(100, 100), 0, ScreenshotScrollingPreviewPatch{preview}},
+                           {0, 100});
 
     const QPoint handlePosition(64, 0);
     QMouseEvent hoverHandle(QEvent::MouseMove, QPointF(handlePosition),
@@ -7199,8 +7653,8 @@ void scrollingThumbnailCropHandlesStayInsidePaintBounds() {
     ScreenshotScrollingThumbnailWidget thumbnail(parent);
     QImage preview(128, 100, QImage::Format_RGBA8888);
     preview.fill(QColor(30, 90, 180));
-    thumbnail.setStitchedImage(preview, QSize(100, 100), ScreenshotScrollingStitchChange::Initial,
-                               100);
+    thumbnail.applyPreview({QSize(100, 100), 0, ScreenshotScrollingPreviewPatch{preview}},
+                           {0, 100});
 
     QImage rendered(thumbnail.size(), QImage::Format_ARGB32_Premultiplied);
     rendered.fill(Qt::transparent);
@@ -7226,20 +7680,24 @@ void scrollingThumbnailHighlightUsesCaptureImageHeight() {
     ScreenshotScrollingThumbnailWidget thumbnail(parent);
     QImage initialPreview(128, 100, QImage::Format_RGBA8888);
     initialPreview.fill(QColor(30, 90, 180));
-    thumbnail.setStitchedImage(initialPreview, QSize(100, 100),
-                               ScreenshotScrollingStitchChange::Initial, 100);
+    thumbnail.applyPreview({QSize(100, 100), 0, ScreenshotScrollingPreviewPatch{initialPreview}},
+                           {0, 100});
 
     QImage appendedPreview(128, 50, QImage::Format_RGBA8888);
     appendedPreview.fill(QColor(30, 90, 180));
-    thumbnail.setStitchedImage(appendedPreview, QSize(100, 150),
-                               ScreenshotScrollingStitchChange::AppendedDown, 50);
+    thumbnail.applyPreview(
+        {QSize(100, 150), 50,
+         ScreenshotScrollingPreviewPatch{appendedPreview, ScreenshotScrollingStitchChange::Append}},
+        {0, 150});
     require(thumbnail.highlightedRowsForTesting() == QRect(0, 50, 100, 100),
             "downward scrolling should highlight a full captured image, not only added rows");
 
     QImage prependedPreview(128, 25, QImage::Format_RGBA8888);
     prependedPreview.fill(QColor(30, 90, 180));
-    thumbnail.setStitchedImage(prependedPreview, QSize(100, 175),
-                               ScreenshotScrollingStitchChange::PrependedUp, 25);
+    thumbnail.applyPreview({QSize(100, 175), 0,
+                            ScreenshotScrollingPreviewPatch{
+                                prependedPreview, ScreenshotScrollingStitchChange::Prepend}},
+                           {0, 175});
     require(thumbnail.highlightedRowsForTesting() == QRect(0, 0, 100, 100),
             "upward scrolling should highlight a full captured image at the top");
 }
@@ -7250,18 +7708,22 @@ void scrollingThumbnailTilesPreserveRowsAndBoundStorage() {
 
     QImage initial(128, 300, QImage::Format_RGBA8888);
     initial.fill(QColor(20, 40, 60));
-    thumbnail.setStitchedImage(initial, QSize(128, 300), ScreenshotScrollingStitchChange::Initial,
-                               300);
+    thumbnail.applyPreview({QSize(128, 300), 0, ScreenshotScrollingPreviewPatch{initial}},
+                           {0, 300});
 
     QImage appended(128, 300, QImage::Format_RGBA8888);
     appended.fill(QColor(80, 100, 120));
-    thumbnail.setStitchedImage(appended, QSize(128, 600),
-                               ScreenshotScrollingStitchChange::AppendedDown, 300);
+    thumbnail.applyPreview(
+        {QSize(128, 600), 300,
+         ScreenshotScrollingPreviewPatch{appended, ScreenshotScrollingStitchChange::Append}},
+        {0, 600});
 
     QImage prepended(128, 100, QImage::Format_RGBA8888);
     prepended.fill(QColor(140, 160, 180));
-    thumbnail.setStitchedImage(prepended, QSize(128, 700),
-                               ScreenshotScrollingStitchChange::PrependedUp, 100);
+    thumbnail.applyPreview(
+        {QSize(128, 700), 0,
+         ScreenshotScrollingPreviewPatch{prepended, ScreenshotScrollingStitchChange::Prepend}},
+        {0, 700});
 
     QImage expected(128, 700, QImage::Format_RGBA8888);
     QPainter painter(&expected);
@@ -7284,16 +7746,16 @@ void scrollingThumbnailReplacementDiscardsStaleTiles() {
 
     QImage initial(128, 520, QImage::Format_RGBA8888);
     initial.fill(QColor(20, 40, 60));
-    thumbnail.setStitchedImage(initial, QSize(640, 2600), ScreenshotScrollingStitchChange::Initial,
-                               2600);
+    thumbnail.applyPreview({QSize(640, 2600), 0, ScreenshotScrollingPreviewPatch{initial}},
+                           {0, 2600});
 
     QImage replacement(128, 650, QImage::Format_RGBA8888);
     for (int row = 0; row < replacement.height(); ++row) {
         std::fill(replacement.scanLine(row), replacement.scanLine(row) + replacement.bytesPerLine(),
                   static_cast<uchar>(row & 0xff));
     }
-    thumbnail.setStitchedImage(replacement, QSize(640, 3250),
-                               ScreenshotScrollingStitchChange::AppendedDown, 650, true);
+    thumbnail.applyPreview({QSize(640, 3250), 650, ScreenshotScrollingPreviewPatch{replacement}},
+                           {0, 3250});
 
     require(thumbnail.previewImageForTesting() == replacement,
             "a complete stitch snapshot should replace every stale preview tile");
@@ -7305,13 +7767,15 @@ void scrollingThumbnailEdgePatchesRefreshOverlap() {
 
     QImage initial(128, 520, QImage::Format_RGBA8888);
     initial.fill(QColor(20, 40, 60));
-    thumbnail.setStitchedImage(initial, QSize(128, 520), ScreenshotScrollingStitchChange::Initial,
-                               520);
+    thumbnail.applyPreview({QSize(128, 520), 0, ScreenshotScrollingPreviewPatch{initial}},
+                           {0, 520});
 
     QImage appendedPatch(128, 180, QImage::Format_RGBA8888);
     appendedPatch.fill(QColor(80, 100, 120));
-    thumbnail.setStitchedImage(appendedPatch, QSize(128, 600),
-                               ScreenshotScrollingStitchChange::AppendedDown, 80, false, 100);
+    thumbnail.applyPreview({QSize(128, 600), 80,
+                            ScreenshotScrollingPreviewPatch{
+                                appendedPatch, ScreenshotScrollingStitchChange::Append, 100}},
+                           {0, 600});
     QImage expected(128, 600, QImage::Format_RGBA8888);
     QPainter appendPainter(&expected);
     appendPainter.drawImage(QPoint(0, 0), initial, QRect(0, 0, 128, 420));
@@ -7322,8 +7786,10 @@ void scrollingThumbnailEdgePatchesRefreshOverlap() {
 
     QImage prependedPatch(128, 150, QImage::Format_RGBA8888);
     prependedPatch.fill(QColor(140, 160, 180));
-    thumbnail.setStitchedImage(prependedPatch, QSize(128, 660),
-                               ScreenshotScrollingStitchChange::PrependedUp, 60, false, 90);
+    thumbnail.applyPreview({QSize(128, 660), 0,
+                            ScreenshotScrollingPreviewPatch{
+                                prependedPatch, ScreenshotScrollingStitchChange::Prepend, 90}},
+                           {0, 660});
     QImage prependedExpected(128, 660, QImage::Format_RGBA8888);
     QPainter prependPainter(&prependedExpected);
     prependPainter.drawImage(QPoint(0, 0), prependedPatch);
@@ -7354,7 +7820,8 @@ void scrollingResultPreviewRestoresTransparencyAndReadout() {
         }
     } translator;
     NoopOverlayEventSink sink;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(sink, canvas);
     overlay.setCaptureGeometry(QRect(-300, -200, 300, 240));
     canvas->setViewportCamera(150, 120, 1.0);
@@ -7394,14 +7861,14 @@ void scrollingResultPreviewRestoresTransparencyAndReadout() {
             "result preview must paint the selected stitched image area");
     require(rendered.pixelColor(5, 5) == QColor(0, 0, 0, 128),
             "result preview must retain the mask outside the screenshot selection");
-    for (const auto orientation : {Qt::Horizontal, Qt::Vertical}) {
-        overlay.setScrollingResultPreview(preview, selection, true, orientation);
-        require(renderCanvas(*canvas).pixelColor(140, 110) == QColor(Qt::red),
-                "the overlay must forward the crop guide to the center of the selection");
-    }
+    overlay.setScrollingResultPreview(preview, selection, true, {Qt::Horizontal, {0.25, 0.75}});
+    const QImage withGuides = renderCanvas(*canvas);
+    require(withGuides.pixelColor(140, 65) == QColor(Qt::red) &&
+                withGuides.pixelColor(140, 155) == QColor(Qt::red),
+            "the overlay must forward both crop guides at their preview positions");
     overlay.setScrollingResultPreview(preview, selection);
-    require(renderCanvas(*canvas).pixelColor(140, 110) == QColor(90, 120, 180),
-            "ordinary result preview must remove the crop guide without changing the image");
+    require(renderCanvas(*canvas) == rendered,
+            "clearing the crop guides must restore the unmarked preview");
     qApp->installTranslator(&translator);
     QEvent language(QEvent::LanguageChange);
     QCoreApplication::sendEvent(label, &language);
@@ -7443,7 +7910,8 @@ void scrollingInputModeKeepsNativeSurfacesStable() {
         }
     };
     NoopOverlayEventSink eventSink;
-    ScreenshotOverlayWindow overlay(eventSink, new SnowCanvasWidget);
+    SnowCanvasRuntime overlayRuntime;
+    ScreenshotOverlayWindow overlay(eventSink, new SnowCanvasWidget(overlayRuntime));
     overlay.setCaptureGeometry(QRect(60, 70, 300, 300));
     overlay.show();
     QApplication::processEvents();
@@ -7460,16 +7928,16 @@ void scrollingInputModeKeepsNativeSurfacesStable() {
     overlay.beginScrollingThumbnail(selection);
     QImage preview(128, 128, QImage::Format_RGBA8888);
     preview.fill(Qt::blue);
-    overlay.updateScrollingThumbnail(preview, preview.size(),
-                                     ScreenshotScrollingStitchChange::Initial, 128);
+    overlay.updateScrollingThumbnail({preview.size(), 0, ScreenshotScrollingPreviewPatch{preview}},
+                                     {0, 128});
     QApplication::processEvents();
     QWidget* thumbnail = overlay.scrollingThumbnailWindow();
     const WId previewId = thumbnail->winId();
     SurfaceObserver previewObserver;
     thumbnail->installEventFilter(&previewObserver);
     for (int update = 0; update < 10; ++update) {
-        overlay.updateScrollingThumbnail(preview, preview.size(),
-                                         ScreenshotScrollingStitchChange::Replaced, 0);
+        overlay.updateScrollingThumbnail(
+            {preview.size(), 0, ScreenshotScrollingPreviewPatch{preview}}, {0, 128});
         QApplication::processEvents();
     }
     require(overlay.winId() == overlayId && thumbnail->winId() == previewId &&
@@ -7525,7 +7993,8 @@ void scrollingInputModeKeepsNativeSurfacesStable() {
 
 void historyLoadingMessageFollowsVisibility() {
     NoopOverlayEventSink eventSink;
-    auto* canvas = new SnowCanvasWidget();
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(eventSink, canvas);
     overlay.resize(420, 240);
     overlay.show();
@@ -7557,8 +8026,8 @@ void horizontalScrollingThumbnailUsesColumnTilesAndHorizontalInteraction() {
 
     QImage initial(300, 128, QImage::Format_RGBA8888);
     initial.fill(QColor(20, 40, 60));
-    thumbnail.setStitchedImage(initial, QSize(300, 128), ScreenshotScrollingStitchChange::Initial,
-                               300);
+    thumbnail.applyPreview({QSize(300, 128), 0, ScreenshotScrollingPreviewPatch{initial}},
+                           {0, 300});
     parent.show();
     thumbnail.show();
     QApplication::processEvents();
@@ -7571,12 +8040,16 @@ void horizontalScrollingThumbnailUsesColumnTilesAndHorizontalInteraction() {
 
     QImage appended(180, 128, QImage::Format_RGBA8888);
     appended.fill(QColor(80, 100, 120));
-    thumbnail.setStitchedImage(appended, QSize(480, 128),
-                               ScreenshotScrollingStitchChange::AppendedRight, 180);
+    thumbnail.applyPreview(
+        {QSize(480, 128), 260,
+         ScreenshotScrollingPreviewPatch{appended, ScreenshotScrollingStitchChange::Append}},
+        {0, 480});
     QImage prepended(90, 128, QImage::Format_RGBA8888);
     prepended.fill(QColor(140, 160, 180));
-    thumbnail.setStitchedImage(prepended, QSize(570, 128),
-                               ScreenshotScrollingStitchChange::PrependedLeft, 90);
+    thumbnail.applyPreview(
+        {QSize(570, 128), 0,
+         ScreenshotScrollingPreviewPatch{prepended, ScreenshotScrollingStitchChange::Prepend}},
+        {0, 570});
 
     QImage expected(570, 128, QImage::Format_RGBA8888);
     QPainter painter(&expected);
@@ -7611,7 +8084,8 @@ void horizontalScrollingThumbnailUsesColumnTilesAndHorizontalInteraction() {
 
 void horizontalScrollingThumbnailPrefersAboveThenBelowSelection() {
     NoopOverlayEventSink eventSink;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(eventSink, canvas);
     overlay.resize(520, 420);
     overlay.show();
@@ -7624,16 +8098,16 @@ void horizontalScrollingThumbnailPrefersAboveThenBelowSelection() {
     auto* thumbnail = dynamic_cast<ScreenshotScrollingThumbnailWidget*>(overlay.findChild<QWidget*>(
         QStringLiteral("screenshot-scrolling-thumbnail"), Qt::FindDirectChildrenOnly));
     require(thumbnail != nullptr, "overlay should own the horizontal scrolling preview");
-    overlay.updateScrollingThumbnail(preview, QSize(360, 128),
-                                     ScreenshotScrollingStitchChange::Initial, 360);
+    overlay.updateScrollingThumbnail({QSize(360, 128), 0, ScreenshotScrollingPreviewPatch{preview}},
+                                     {0, 360});
     QApplication::processEvents();
     require(thumbnail->geometry().top() > overlay.captureGeometry().top() + upperSelection.bottom(),
             "horizontal preview should fall below a selection when above does not fit");
 
     const QRect lowerSelection(40, 290, 320, 100);
     overlay.beginScrollingThumbnail(lowerSelection, ScreenshotScrollingRecognitionMode::Horizontal);
-    overlay.updateScrollingThumbnail(preview, QSize(360, 128),
-                                     ScreenshotScrollingStitchChange::Initial, 360);
+    overlay.updateScrollingThumbnail({QSize(360, 128), 0, ScreenshotScrollingPreviewPatch{preview}},
+                                     {0, 360});
     QApplication::processEvents();
     require(thumbnail->geometry().bottom() < overlay.captureGeometry().top() + lowerSelection.top(),
             "horizontal preview should move above a low selection when below does not fit");
@@ -7641,8 +8115,10 @@ void horizontalScrollingThumbnailPrefersAboveThenBelowSelection() {
 
 void screenshotMessagesFollowSelectionAndRememberTheirOwner() {
     NoopOverlayEventSink eventSink;
-    auto* firstCanvas = new SnowCanvasWidget;
-    auto* secondCanvas = new SnowCanvasWidget;
+    SnowCanvasRuntime firstCanvasRuntime;
+    auto* firstCanvas = new SnowCanvasWidget(firstCanvasRuntime);
+    SnowCanvasRuntime secondCanvasRuntime;
+    auto* secondCanvas = new SnowCanvasWidget(secondCanvasRuntime);
     ScreenshotOverlayWindow firstOverlay(eventSink, firstCanvas);
     ScreenshotOverlayWindow secondOverlay(eventSink, secondCanvas);
     firstOverlay.resize(320, 240);
@@ -7711,8 +8187,9 @@ void screenshotMessagesFallBackWhenNoOverlayIsAvailable() {
             "an explicit recognition window should take precedence over the fallback");
 }
 
-void canvasWheelZoomCanBeDisabled() {
-    WheelTestCanvas canvas;
+void canvasLeavesWheelZoomToHost() {
+    SnowCanvasRuntime canvasRuntime;
+    WheelTestCanvas canvas{canvasRuntime};
     canvas.resize(200, 200);
     canvas.show();
     QApplication::processEvents();
@@ -7733,12 +8210,9 @@ void canvasWheelZoomCanBeDisabled() {
         return event.isAccepted();
     };
 
-    require(canvas.wheelZoomEnabled(), "wheel zoom should remain enabled by default");
-    canvas.setWheelZoomEnabled(false);
-    require(!canvas.wheelZoomEnabled(), "wheel zoom should report its disabled state");
-    require(sendWheel(), "a disabled canvas should consume wheel zoom input");
+    require(sendWheel(), "the canvas should consume unclaimed wheel input");
     require(canvas.viewRectForCanvasRect(probe) == initialViewRect,
-            "a disabled canvas should ignore wheel zoom");
+            "wheel input must leave camera zoom to the host");
 }
 
 void regionEventsRemainOwnedByOverlay() {
@@ -7766,7 +8240,8 @@ void regionEventsRemainOwnedByOverlay() {
             lastAction = action;
         }
     } sink;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(sink, canvas);
     overlay.resize(320, 240);
     overlay.show();
@@ -7853,7 +8328,8 @@ void regionEventsRemainOwnedByOverlay() {
     const auto nextDefault = settings.shortcuts(nextId);
     const auto previousDefault = settings.shortcuts(previousId);
     const auto display = [](const auto& bindings) {
-        return snow_shot::shortcuts::formatShortcutListDisplayText(bindings);
+        return snow_shot::shortcuts::formatShortcutListDisplayText(
+            bindings, snow_shot::shortcuts::ShortcutPolicy::Application);
     };
     const auto nextHint = [&display](const auto& bindings) {
         return QStringLiteral("%1 to switch region type").arg(display(bindings));
@@ -7911,6 +8387,10 @@ void regionEventsRemainOwnedByOverlay() {
             "keyboard-layout display refresh must rebuild the cached next cycling hint");
     qApp->removeTranslator(&translator);
     QCoreApplication::sendEvent(control, &language);
+    require(settings.setShortcuts(nextId, {snow_shot::shortcuts::unavailableForeignShortcut()}) &&
+                !settings.shortcuts(nextId).isEmpty() && hintLabel->isHidden() &&
+                hintLabel->text().isEmpty(),
+            "an unavailable saved shortcut must hide the entire cycling hint");
     require(settings.setShortcuts(nextId, {}) && hintLabel->isHidden() &&
                 hintLabel->text().isEmpty(),
             "disabling next cycling must hide its hint even when previous cycling is enabled");
@@ -7932,6 +8412,7 @@ void regionEventsRemainOwnedByOverlay() {
 void canvasDragKeepsMouseEventsAcrossSelectionBorder() {
     class Canvas final : public SnowCanvasWidget {
       public:
+        using SnowCanvasWidget::SnowCanvasWidget;
         int moves = 0;
         int releases = 0;
 
@@ -7965,7 +8446,8 @@ void canvasDragKeepsMouseEventsAcrossSelectionBorder() {
             ++borderReleases;
         }
     } sink;
-    auto* canvas = new Canvas;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new Canvas(canvasRuntime);
     ScreenshotOverlayWindow overlay(sink, canvas);
     overlay.resize(320, 240);
     overlay.show();
@@ -8096,7 +8578,8 @@ void overlayTextWrapUsesScreenshotSelection() {
 void overlayPreservesWheelGestureMetadata() {
     NoopOverlayEventSink eventSink;
     eventSink.consumeWheel = true;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(eventSink, canvas);
     overlay.resize(300, 200);
     overlay.show();
@@ -8122,7 +8605,8 @@ void overlayPreservesWheelGestureMetadata() {
 void overlayPassesTextDraftWheelToCanvas() {
     NoopOverlayEventSink eventSink;
     eventSink.consumeWheel = true;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(eventSink, canvas);
     overlay.resize(300, 200);
     overlay.show();
@@ -8153,7 +8637,8 @@ void overlayPassesTextDraftWheelToCanvas() {
 }
 
 void disabledCanvasBlocksWidgetLevelToolInput() {
-    WheelTestCanvas canvas;
+    SnowCanvasRuntime canvasRuntime;
+    WheelTestCanvas canvas{canvasRuntime};
     canvas.resize(200, 160);
     canvas.show();
     require(canvas.setViewportCamera(0.0, 0.0, 1.0),
@@ -8183,8 +8668,10 @@ void disabledCanvasBlocksWidgetLevelToolInput() {
 
 void overlayCanvasesAreDisabledUntilCanvasInteractionIsEnabled() {
     NoopOverlayEventSink eventSink;
-    auto* activeCanvas = new SnowCanvasWidget;
-    auto* reusableCanvas = new SnowCanvasWidget;
+    SnowCanvasRuntime activeCanvasRuntime;
+    auto* activeCanvas = new SnowCanvasWidget(activeCanvasRuntime);
+    SnowCanvasRuntime reusableCanvasRuntime;
+    auto* reusableCanvas = new SnowCanvasWidget(reusableCanvasRuntime);
     ScreenshotOverlayWindow activeOverlay(eventSink, activeCanvas);
     ScreenshotOverlayWindow reusableOverlay(eventSink, reusableCanvas);
 
@@ -8211,7 +8698,8 @@ void overlayCanvasesAreDisabledUntilCanvasInteractionIsEnabled() {
 
 void overlayNativeSurfaceIsReleasedBeforeDeferredObjectDeletion() {
     NoopOverlayEventSink eventSink;
-    auto* overlay = new ScreenshotOverlayWindow(eventSink, new SnowCanvasWidget);
+    SnowCanvasRuntime overlayRuntime;
+    auto* overlay = new ScreenshotOverlayWindow(eventSink, new SnowCanvasWidget(overlayRuntime));
     overlay->resize(640, 360);
     overlay->show();
     QApplication::processEvents();
@@ -8234,7 +8722,8 @@ void overlayNativeSurfaceIsReleasedBeforeDeferredObjectDeletion() {
 
 void overlayNativeSurfaceRetirementPreservesReusableRenderState() {
     NoopOverlayEventSink eventSink;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(eventSink, canvas);
     overlay.resize(96, 72);
 
@@ -8298,22 +8787,75 @@ void overlayPoolPrewarmRestoresRetainedNativeSurfaces() {
     require(first->internalWinId() != 0 && second->internalWinId() != 0,
             "newly prewarmed overlays must own native surfaces");
 
-    first->releaseNativeSurface();
+    const auto firstId = first->internalWinId();
+    first->releasePresentationBuffers();
     second->releaseNativeSurface();
-    require(first->internalWinId() == 0 && second->internalWinId() == 0,
-            "the pool test must begin its second prewarm with retired native surfaces");
+    require(first->internalWinId() == firstId && second->internalWinId() == 0,
+            "the pool must handle retained and destroyed windows together");
 
-    pool.prewarmDisplayPool(displaySession, 2);
+    pool.prepareDisplayPoolForCapture(displaySession, 2);
 
     require(displaySession.overlayAt(0) == first && displaySession.overlayAt(1) == second,
-            "re-prewarming must retain the pooled overlay object graph");
-    require(first->internalWinId() != 0 && second->internalWinId() != 0,
-            "re-prewarming must restore native surfaces for retained overlays");
+            "capture must retain the pooled overlay objects");
+    require(first->internalWinId() == firstId && second->internalWinId() != 0,
+            "capture must synchronously recreate only missing windows");
     require(!first->isVisible() && !second->isVisible() && first->updatesEnabled() &&
                 second->updatesEnabled(),
-            "re-prewarmed overlays must remain hidden and update-ready");
+            "overlays acquired for capture must remain hidden and update-ready");
 
+    second->releaseNativeSurface();
+    pool.prewarmDisplayPool(displaySession, 2);
+    pool.prewarmDisplayPool(displaySession, 2);
+#ifdef Q_OS_MACOS
+    require(!second->internalWinId() && !second->backingStore(),
+            "prewarming on macOS must let close finish before replacing a retired window");
+#else
+    require(second->internalWinId(), "prewarming must restore the window synchronously");
+#endif
+    QCoreApplication::sendPostedEvents(second);
+    require(second->internalWinId() && second->isHidden() && second->updatesEnabled() &&
+                second->backingStore()->size().isEmpty(),
+            "prewarming must rebuild a hidden window without raster pixels");
+
+    // A queued reveal can reserve the whole group before the pool is replenished.
+    second->releaseNativeSurface();
+    second->prewarmNativeSurface();
+    quint64 reservation = 0;
+    QMetaObject::invokeMethod(
+        second,
+        [&] {
+            require(!second->internalWinId(), "capture work must outrank native prewarming");
+            reservation = second->beginPresentation();
+        },
+        Qt::QueuedConnection);
+    QCoreApplication::sendPostedEvents(second);
+    require(reservation && second->isPresentationCurrent(reservation) && !second->internalWinId(),
+            "a queued prewarm must yield to a pending reveal without touching the window");
+
+    second->releaseNativeSurface();
+    second->prewarmNativeSurface();
+    pool.prepareDisplayPoolForCapture(displaySession, 2);
+    const auto acquired = second->beginPresentation();
+    second->show();
+    const auto shown = second->presentationGeneration();
+    QCoreApplication::sendPostedEvents(second);
+    require(acquired && second->isVisible() && second->isPresentationCurrent(shown),
+            "a stale prewarm must not hide or retire the next capture");
+
+    second->releaseNativeSurface();
+    second->prewarmNativeSurface();
+    second->releasePresentationBuffers();
+    QCoreApplication::sendPostedEvents(second);
+    require(!second->internalWinId(), "a later retirement must cancel a pending restore");
+    second->prewarmNativeSurface();
+    first->releasePresentationBuffers();
     pool.destroyDisplayPool(displaySession);
+    require(first->internalWinId() == 0 && second->internalWinId() == 0,
+            "pool eviction must synchronously destroy even a retired window");
+    QPointer<ScreenshotOverlayWindow> retiring = second;
+    QCoreApplication::sendPostedEvents(second);
+    require(!retiring || !retiring->internalWinId(),
+            "pending work cannot recreate the window of an evicted overlay");
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 }
 
@@ -8341,9 +8883,264 @@ void finishHiddenBackingStorePreparation(ScreenshotOverlayWindow& overlay) {
             "bounded hidden backing-store preparation must eventually finish");
 }
 
+void overlaySurfaceHistorySurvivesPreparationCancellation() {
+    NoopOverlayEventSink sink;
+    SnowCanvasRuntime runtime;
+    ScreenshotOverlayWindow overlay(sink, new SnowCanvasWidget(runtime));
+    overlay.resize(720, 480);
+    overlay.restoreNativeSurface();
+    const QPointer<QWindow> original = overlay.windowHandle();
+    for (int slices : {0, 1, 2}) {
+        overlay.prepareBackingStore();
+        if (slices == 1) {
+            QCoreApplication::sendPostedEvents(&overlay);
+            require(overlay.isBackingStorePreparationPendingForTesting(),
+                    "the first slice must leave more work queued");
+            overlay.resize(721, 480);
+        } else if (slices == 2) {
+            finishHiddenBackingStorePreparation(overlay);
+        }
+        overlay.hideForCaptureEnd();
+        overlay.releasePresentationBuffers();
+        overlay.releasePresentationBuffers();
+        QCoreApplication::sendPostedEvents(&overlay);
+        require(original && original == overlay.windowHandle() && overlay.isHidden() &&
+                    !overlay.updatesEnabled() && overlay.backingStore()->size().isEmpty(),
+                "cancellation must release all hidden preparation without replacing the window");
+        overlay.restoreNativeSurface();
+    }
+
+    // A temporary hide and a fresh preparation do not remove old front or spare buffers.
+    overlay.showPreparedFrame();
+    QApplication::processEvents();
+    require(overlay.isVisible(), "a reused prepared surface must support a normal reveal");
+    overlay.hide();
+    overlay.prepareBackingStore();
+    finishHiddenBackingStorePreparation(overlay);
+    overlay.releasePresentationBuffers();
+    if (QGuiApplication::platformName() == QStringLiteral("cocoa"))
+        require(!original && !overlay.internalWinId() && !overlay.backingStore(),
+                "a previously shown Cocoa window must release the entire swap chain");
+
+    overlay.restoreNativeSurface();
+    const QPointer<QWindow> fresh = overlay.windowHandle();
+    overlay.releasePresentationBuffers();
+    require(fresh && fresh == overlay.windowHandle(),
+            "a new unpublished window must not inherit the retired surface's history");
+    overlay.releaseNativeSurface();
+    require(!fresh && !overlay.internalWinId(),
+            "terminal eviction must also destroy an unpublished window");
+}
+
+void cancelledShowDoesNotRecreateRetiredSurface() {
+    class RetireOnShow final : public QObject {
+      public:
+        bool prewarm = false;
+
+      protected:
+        bool eventFilter(QObject* watched, QEvent* event) override {
+            if (event->type() == QEvent::Show) {
+                watched->removeEventFilter(this);
+                auto& overlay = *static_cast<ScreenshotOverlayWindow*>(watched);
+                overlay.releaseNativeSurface();
+                if (prewarm)
+                    overlay.prewarmNativeSurface();
+            }
+            return false;
+        }
+    };
+
+    for (bool prewarm : {false, true}) {
+        NoopOverlayEventSink sink;
+        SnowCanvasRuntime runtime;
+        ScreenshotOverlayWindow overlay(sink, new SnowCanvasWidget(runtime));
+        overlay.setCaptureGeometry(QRect(32, 32, 160, 100));
+        overlay.restoreNativeSurface();
+        const QPointer<QWindow> original = overlay.windowHandle();
+        require(original, "the cancelled reveal must start with a native window");
+
+        RetireOnShow filter;
+        filter.prewarm = prewarm;
+        overlay.installEventFilter(&filter);
+        const auto generation = overlay.beginPresentation();
+        require(!overlay.showPreparedFrameForPresentation(generation, true) && !original &&
+                    overlay.isHidden() && !overlay.windowHandle() && !overlay.internalWinId(),
+                "a cancelled Show must not recreate a retired native surface");
+        QCoreApplication::sendPostedEvents(&overlay);
+        require(overlay.isHidden() && (overlay.internalWinId() != 0) == prewarm,
+                "only an explicit prewarm may restore the hidden window");
+    }
+}
+
+void cancelledRevealKeepsPooledWindowHidden() {
+    class CancelOnShow final : public QObject {
+      public:
+        explicit CancelOnShow(QEvent::Type trigger) : m_trigger(trigger) {}
+
+      protected:
+        bool eventFilter(QObject* watched, QEvent* event) override {
+            if (event->type() == m_trigger) {
+                watched->removeEventFilter(this);
+                auto& overlay = *static_cast<ScreenshotOverlayWindow*>(watched);
+                // A synchronous cancellation can finish cleanup and prewarm the
+                // same window before the original show() returns.
+                overlay.hideForCaptureEnd();
+                overlay.resetScreenshotRendering();
+                overlay.releasePresentationBuffers();
+                overlay.restoreNativeSurface();
+            }
+            return false;
+        }
+
+      private:
+        QEvent::Type m_trigger;
+    };
+
+    for (const auto trigger : {QEvent::ShowToParent, QEvent::Show}) {
+        for (const auto mode : {ScreenshotOverlayShowMode::CapturedImage,
+                                ScreenshotOverlayShowMode::CapturedImageFramePaced,
+                                ScreenshotOverlayShowMode::WarmSurface}) {
+            const bool warm = mode == ScreenshotOverlayShowMode::WarmSurface;
+            if (warm && QGuiApplication::platformName() != QStringLiteral("windows"))
+                continue;
+            NoopOverlayEventSink sink;
+            SnowCanvasRuntime runtime;
+            ScreenshotOverlayWindow overlay(sink, new SnowCanvasWidget(runtime));
+            overlay.setCaptureGeometry(QRect(32, 32, 160, 100));
+            overlay.restoreNativeSurface();
+            const auto id = overlay.internalWinId();
+            overlay.prepareBackingStore();
+            finishHiddenBackingStorePreparation(overlay);
+            CancelOnShow cancellation(trigger);
+            overlay.installEventFilter(&cancellation);
+            if (warm) {
+                overlay.warmPresentationSurface();
+            } else {
+                const bool paced = mode == ScreenshotOverlayShowMode::CapturedImageFramePaced;
+                const auto generation = overlay.beginPresentation();
+                require(!overlay.showPreparedFrameForPresentation(generation, paced),
+                        "a cancelled reveal must not publish the retired presentation");
+            }
+            const auto checkHidden = [&] {
+                require(id && overlay.internalWinId() == id && overlay.isHidden() &&
+                            !overlay.windowHandle()->isVisible(),
+                        "a cancelled show must leave both the widget and its pooled window hidden");
+#ifdef Q_OS_WIN
+                if (QGuiApplication::platformName() == QStringLiteral("windows"))
+                    require(!IsWindowVisible(reinterpret_cast<HWND>(id)),
+                            "restoring native redraw must not reveal a cancelled overlay");
+#endif
+            };
+            checkHidden();
+            QApplication::processEvents();
+            checkHidden();
+            require(overlay.updatesEnabled() && qFuzzyCompare(overlay.windowOpacity(), 1.0) &&
+                        overlay.backingStore()->size() == QSize(0, 0),
+                    "the cancelled show must leave the pool ready without a pending frame");
+
+            BackingStorePreparationPaintProbe paints;
+            overlay.canvas()->installEventFilter(&paints);
+            overlay.showPreparedFrame(true);
+            QApplication::processEvents();
+            require(overlay.isVisible() && overlay.internalWinId() == id && paints.paints > 0,
+                    "the next frame-paced reveal must still paint on the retained window");
+        }
+    }
+}
+
+void overlayReusesWindowWithFreshPixels() {
+    NoopOverlayEventSink sink;
+    SnowCanvasRuntime runtime;
+    ScreenshotOverlayWindow overlay(sink, new SnowCanvasWidget(runtime));
+    const QRect geometry(32, 32, 160, 100);
+    overlay.setCaptureGeometry(geometry);
+    overlay.restoreNativeSurface();
+    const auto id = overlay.internalWinId();
+    auto* store = overlay.backingStore();
+    require(id && store, "the pooled overlay must have a native window and backing store");
+    overlay.canvas()->setViewportCamera(80, 50, 1.0);
+    const auto present = [&](QColor color, bool deferFirstPaint, bool prepare) {
+        overlay.restoreNativeSurface();
+        if (prepare) {
+            overlay.prepareBackingStore();
+            finishHiddenBackingStorePreparation(overlay);
+        }
+        QImage frame(geometry.size() * overlay.devicePixelRatioF(), QImage::Format_ARGB32);
+        frame.fill(color);
+        overlay.setScreenshotImage(frame, QRectF(overlay.canvas()->rect()));
+        overlay.setScreenshotMaskVisible(false);
+        overlay.showPreparedFrame(deferFirstPaint);
+        QApplication::processEvents();
+        require(overlay.internalWinId() == id && overlay.backingStore() == store &&
+                    store->size() == overlay.size(),
+                "each reveal must repopulate the same backing store at full size");
+        store->beginPaint(QRegion());
+        const auto* image = dynamic_cast<const QImage*>(store->paintDevice());
+        const bool fresh = image && image->size() == overlay.size() * overlay.devicePixelRatioF() &&
+                           image->pixelColor(image->rect().center()) == color;
+        store->endPaint();
+        require(fresh, "the first repaint must contain the new capture at the current DPR");
+
+        overlay.hideForCaptureEnd();
+#ifdef Q_OS_WIN
+        const bool native = QGuiApplication::platformName() == QStringLiteral("windows");
+        const auto hwnd = reinterpret_cast<HWND>(id);
+        const auto style = native ? GetWindowLongPtrW(hwnd, GWL_EXSTYLE) : 0;
+#endif
+        overlay.resetScreenshotRendering();
+        overlay.releasePresentationBuffers();
+        overlay.releasePresentationBuffers();
+        const auto retiredGeneration = overlay.presentationGeneration();
+        overlay.showPreparedFrame();
+        overlay.show();
+        require(overlay.isHidden() && overlay.presentationGeneration() == retiredGeneration &&
+                    !overlay.isPresentationCurrent(retiredGeneration),
+                "a show request cannot reactivate a retired overlay before pool restoration");
+        overlay.prepareBackingStore();
+        QApplication::processEvents();
+        require(overlay.isHidden() && !overlay.updatesEnabled() &&
+                    overlay.captureGeometry() == geometry && overlay.internalWinId() == id &&
+                    overlay.backingStore() == store && store->size() == QSize(0, 0),
+                "idle overlays must retain geometry and identity without reallocating pixels");
+#ifdef Q_OS_WIN
+        if (native) {
+            require((style & WS_EX_LAYERED) && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) == style &&
+                        !IsWindowVisible(hwnd),
+                    "discarding a frame must restore the hidden HWND's complete extended style");
+        }
+#endif
+    };
+    present(Qt::red, false, false);
+    present(Qt::green, true, false);
+    present(Qt::blue, false, true);
+}
+
+#ifdef Q_OS_WIN
+void unsupportedOverlaySurfaceIsDestroyed() {
+    NoopOverlayEventSink sink;
+    SnowCanvasRuntime runtime;
+    ScreenshotOverlayWindow overlay(sink, new SnowCanvasWidget(runtime));
+    overlay.restoreNativeSurface();
+    overlay.prepareBackingStore();
+    finishHiddenBackingStorePreparation(overlay);
+    const auto hwnd = reinterpret_cast<HWND>(overlay.internalWinId());
+    const auto style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    require((style & WS_EX_LAYERED) &&
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & ~WS_EX_LAYERED) == style,
+            "create a hidden window without the required layering");
+    overlay.releasePresentationBuffers();
+    require(!overlay.internalWinId() && !overlay.backingStore() && !IsWindow(hwnd),
+            "a window that cannot discard its layered frame must be destroyed");
+    overlay.restoreNativeSurface();
+    require(overlay.internalWinId() && overlay.isHidden() && overlay.updatesEnabled(),
+            "failed reuse must permit normal recreation");
+}
+#endif
+
 void overlayBackingStorePreparationStaysHiddenAndBounded() {
     NoopOverlayEventSink eventSink;
-    ScreenshotOverlayWindow overlay(eventSink, new SnowCanvasWidget);
+    SnowCanvasRuntime overlayRuntime;
+    ScreenshotOverlayWindow overlay(eventSink, new SnowCanvasWidget(overlayRuntime));
     overlay.resize(1024, 769);
     overlay.restoreNativeSurface();
     BackingStorePreparationPaintProbe probe;
@@ -8378,9 +9175,15 @@ void overlayBackingStorePreparationStaysHiddenAndBounded() {
     store->endPaint();
     require(matchesNativePixelSize,
             "hidden preparation must allocate physical pixels at the overlay's current DPR");
-    require(prepared.completedPreparations == 1 && prepared.pageTouchSlices > 1 &&
+    require(overlay.hasValidFullPreparationSampleForTesting() && prepared.pageTouchSlices > 1 &&
                 prepared.touchedBytes == expectedBytes && prepared.maximumSliceBytes <= 1024 * 1024,
             "hidden preparation must cover the final partial page and stay bounded per slice");
+#ifdef Q_OS_MACOS
+    const auto pageBytes = static_cast<quint64>(getpagesize());
+    require(prepared.pageWrites ==
+                (expectedBytes + pageBytes - 1) / pageBytes + prepared.pageTouchSlices,
+            "each slice must touch one byte per system page and its last byte");
+#endif
     require(!overlay.isVisible() && probe.shows == 0 && probe.paints == 0 &&
                 overlay.screenshotRendererForTesting()->contentRevision() == initialRevision,
             "preparing pixels must neither show the overlay nor render screenshot content");
@@ -8396,7 +9199,8 @@ void overlayBackingStorePreparationStaysHiddenAndBounded() {
 
 void overlayBackingStorePreparationCancelsObsoleteWork() {
     NoopOverlayEventSink eventSink;
-    ScreenshotOverlayWindow overlay(eventSink, new SnowCanvasWidget);
+    SnowCanvasRuntime overlayRuntime;
+    ScreenshotOverlayWindow overlay(eventSink, new SnowCanvasWidget(overlayRuntime));
     overlay.resize(1024, 768);
     overlay.restoreNativeSurface();
     const auto startPartialPreparation = [&]() {
@@ -8448,10 +9252,16 @@ void overlayBackingStorePreparationCancelsObsoleteWork() {
     verifyCanceled();
 
     for (const auto type : {QEvent::DevicePixelRatioChange, QEvent::ScreenChangeInternal}) {
+        overlay.resetBackingStorePreparationCountersForTesting();
         startPartialPreparation();
         QEvent changed(type);
         QApplication::sendEvent(&overlay, &changed);
         verifyCanceled();
+        const auto canceled = overlay.backingStorePreparationCountersForTesting();
+        require(canceled.pageTouchSlices == 1 && canceled.canceledPreparations == 1 &&
+                    overlay.backingStore() && overlay.backingStore()->size() == overlay.size() &&
+                    !overlay.hasValidFullPreparationSampleForTesting(),
+                "a full-sized store canceled after one slice must not count as fully prepared");
     }
     startPartialPreparation();
     QImage screenshot(1025, 768, QImage::Format_ARGB32_Premultiplied);
@@ -8464,9 +9274,11 @@ void overlayBackingStorePreparationCancelsObsoleteWork() {
 
     startPartialPreparation();
     const auto beforeRelease = overlay.backingStorePreparationCountersForTesting();
-    overlay.releaseNativeSurface();
-    require(overlay.internalWinId() == 0 && overlay.backingStore() == nullptr,
-            "surface retirement must release the prepared pixels");
+    const auto id = overlay.internalWinId();
+    overlay.releasePresentationBuffers();
+    require(overlay.internalWinId() == id && overlay.backingStore() &&
+                overlay.backingStore()->size() == QSize(0, 0),
+            "canceling partial preparation must release pixels and keep the native window");
     verifyCanceled();
     overlay.restoreNativeSurface();
     overlay.prepareBackingStore();
@@ -8474,8 +9286,12 @@ void overlayBackingStorePreparationCancelsObsoleteWork() {
     require(overlay.backingStorePreparationCountersForTesting().allocationRequests ==
                 beforeRelease.allocationRequests + 1,
             "restored native surfaces must receive fresh backing-store preparation");
+    require(!overlay.hasValidFullPreparationSampleForTesting(),
+            "a successful retry must not erase cancellations in the same sample");
 
-    auto destroyed = std::make_unique<ScreenshotOverlayWindow>(eventSink, new SnowCanvasWidget);
+    SnowCanvasRuntime destroyedRuntime;
+    auto destroyed = std::make_unique<ScreenshotOverlayWindow>(
+        eventSink, new SnowCanvasWidget(destroyedRuntime));
     destroyed->resize(1024, 768);
     destroyed->restoreNativeSurface();
     destroyed->prepareBackingStore();
@@ -8485,7 +9301,8 @@ void overlayBackingStorePreparationCancelsObsoleteWork() {
 
 void overlayBackingStorePreparationModesUseTheSameSurface() {
     NoopOverlayEventSink eventSink;
-    ScreenshotOverlayWindow overlay(eventSink, new SnowCanvasWidget);
+    SnowCanvasRuntime overlayRuntime;
+    ScreenshotOverlayWindow overlay(eventSink, new SnowCanvasWidget(overlayRuntime));
     overlay.resize(320, 240);
     overlay.restoreNativeSurface();
     overlay.setBackingStorePreparationModeForTesting(
@@ -8500,8 +9317,10 @@ void overlayBackingStorePreparationModesUseTheSameSurface() {
     overlay.prepareBackingStore();
     finishHiddenBackingStorePreparation(overlay);
     const auto allocationOnly = overlay.backingStorePreparationCountersForTesting();
-    require(allocationOnly.allocationRequests == 1 && allocationOnly.completedPreparations == 1 &&
-                allocationOnly.pageTouchSlices == 0 && allocationOnly.touchedBytes == 0 &&
+    require(!overlay.hasValidFullPreparationSampleForTesting() &&
+                allocationOnly.allocationRequests == 1 &&
+                allocationOnly.completedPreparations == 1 && allocationOnly.pageTouchSlices == 0 &&
+                allocationOnly.touchedBytes == 0 &&
                 overlay.backingStore()->size() == overlay.size() && !overlay.isVisible(),
             "allocation-only comparison must prepare native storage without page writes");
 }
@@ -8563,7 +9382,7 @@ void sessionTeardownClearsThreadCachesWithoutOverlays() {
         if (destroy)
             pool.destroyDisplayPool(displaySession);
         else
-            pool.resetForNewCapture(displaySession);
+            pool.clearDisplays(displaySession);
         const auto cleared = ScreenshotSelectionShadowRenderer::diagnosticsForCurrentThread();
         require(cleared.regionCacheRetainedBytes == 0 && cleared.regionPathCacheElements == 0 &&
                     cleared.retainedBytes == 0,
@@ -8572,14 +9391,16 @@ void sessionTeardownClearsThreadCachesWithoutOverlays() {
 }
 
 void canvasCursorLayersKeepToolCursorAfterScreenshotSelection() {
-    SnowCanvasWidget toolCanvas;
+    SnowCanvasRuntime toolCanvasRuntime;
+    SnowCanvasWidget toolCanvas{toolCanvasRuntime};
     require(toolCanvas.setCanvasTool(SnowCanvasTool::Shape),
             "the shape cursor test should activate the shape tool");
     require(toolCanvas.cursor().shape() == Qt::CrossCursor,
             "the shape tool should publish a crosshair cursor immediately");
 
     NoopOverlayEventSink eventSink;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(eventSink, canvas);
     CapturedDisplayModel display;
     display.active = true;
@@ -8608,9 +9429,11 @@ void canvasCursorLayersKeepToolCursorAfterScreenshotSelection() {
 
 void overlaySelectionCursorUpdatesAreIdempotentWhileSelecting() {
     NoopOverlayEventSink eventSink;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(eventSink, canvas);
-    auto* inactiveCanvas = new SnowCanvasWidget;
+    SnowCanvasRuntime inactiveCanvasRuntime;
+    auto* inactiveCanvas = new SnowCanvasWidget(inactiveCanvasRuntime);
     ScreenshotOverlayWindow inactiveOverlay(eventSink, inactiveCanvas);
 
     CapturedDisplayModel display;
@@ -8656,8 +9479,10 @@ void initialNativeSelectionCursorBelongsToThePointerOverlay() {
         return;
 
     NoopOverlayEventSink eventSink;
-    ScreenshotOverlayWindow owner(eventSink, new SnowCanvasWidget);
-    ScreenshotOverlayWindow other(eventSink, new SnowCanvasWidget);
+    SnowCanvasRuntime ownerRuntime;
+    ScreenshotOverlayWindow owner(eventSink, new SnowCanvasWidget(ownerRuntime));
+    SnowCanvasRuntime otherRuntime;
+    ScreenshotOverlayWindow other(eventSink, new SnowCanvasWidget(otherRuntime));
     const QPoint pointer = QCursor::pos();
     owner.setScreen(QGuiApplication::screenAt(pointer));
     owner.setCaptureGeometry(QRect(pointer - QPoint(50, 50), QSize(100, 100)));
@@ -8692,7 +9517,8 @@ void initialNativeSelectionCursorBelongsToThePointerOverlay() {
 
 void overlayPresenterRespectsSelectionHandleVisibility() {
     NoopOverlayEventSink eventSink;
-    auto* canvas = new SnowCanvasWidget;
+    SnowCanvasRuntime canvasRuntime;
+    auto* canvas = new SnowCanvasWidget(canvasRuntime);
     ScreenshotOverlayWindow overlay(eventSink, canvas);
 
     CapturedDisplayModel display;
@@ -8720,8 +9546,10 @@ void overlayPresenterRespectsSelectionHandleVisibility() {
 
 void resettingDisplaySessionEditingStateResetsEveryCanvas() {
     NoopOverlayEventSink eventSink;
-    auto* activeCanvas = new SnowCanvasWidget;
-    auto* reusableCanvas = new SnowCanvasWidget;
+    SnowCanvasRuntime activeCanvasRuntime;
+    auto* activeCanvas = new SnowCanvasWidget(activeCanvasRuntime);
+    SnowCanvasRuntime reusableCanvasRuntime;
+    auto* reusableCanvas = new SnowCanvasWidget(reusableCanvasRuntime);
     ScreenshotOverlayWindow activeOverlay(eventSink, activeCanvas);
     ScreenshotOverlayWindow reusableOverlay(eventSink, reusableCanvas);
 
@@ -8738,7 +9566,7 @@ void resettingDisplaySessionEditingStateResetsEveryCanvas() {
     displays.appendDisplay(reusableDisplay, &reusableOverlay);
 
     ScreenshotOverlayCanvasPresenter presenter({});
-    require(presenter.resetEditingState(displays),
+    require(presenter.resetEditingState(displays, /*preserveTool=*/false),
             "resetting display editing state should succeed");
     require(activeCanvas->canvasTool() == SnowCanvasTool::Select &&
                 reusableCanvas->canvasTool() == SnowCanvasTool::Select,
@@ -8815,6 +9643,19 @@ void overlayRightQuickSelection() {
     activeCanvas = canvas;
     canvas->setInteractionEnabled(true);
     canvas_quick_selection_test::drawStroke(*canvas);
+    const auto before = runtime.documentCheckpoint();
+    for (const bool confirm : {false, true}) {
+        using canvas_quick_selection_test::mouse;
+        mouse(*canvas, QEvent::MouseButtonPress, {120, 100}, Qt::RightButton, Qt::RightButton);
+        if (confirm)
+            overlay.confirmPendingCanvasDrag();
+        mouse(*canvas, QEvent::MouseMove, {120, 101}, Qt::NoButton, Qt::RightButton);
+        mouse(*canvas, QEvent::MouseButtonRelease, {120, 101}, Qt::RightButton, Qt::NoButton);
+        require((runtime.documentCheckpoint() != before) == confirm,
+                "only a confirmed one-pixel movement edits the overlay annotation");
+    }
+    require(canvas->undo() && runtime.documentCheckpoint() == before,
+            "the confirmed overlay drag creates a single undoable edit");
     canvas_quick_selection_test::selectAndDragStroke(*canvas);
     require(fallbacks == 0, "eligible right hit precedes screenshot selection fallback");
     canvas_quick_selection_test::mouse(*canvas, QEvent::MouseButtonPress, {25, 40}, Qt::RightButton,
@@ -8970,7 +9811,7 @@ void overlayMagnifierWheelPreservesCreationStyle() {
                 "canvas wheel events must pass through the overlay event filter exactly once");
     };
     const auto factorIs = [&](double expected) {
-        return std::abs(canvas->canvasMagnifierStyle().factor - expected) < 1e-10;
+        return std::abs(canvas->canvasStyleToolbarState().magnifierStyle.factor - expected) < 1e-10;
     };
     for (int index = 0; index < 9; ++index)
         wheel(10, 120);
@@ -9180,7 +10021,8 @@ void overlayRightClickClosesOnRelease(bool native = false) {
     using namespace snow_shot::presentation;
     NoopOverlayEventSink sink;
     sink.rightClickResult = ScreenshotOverlayRightClickResult::CancelCapture;
-    ScreenshotOverlayWindow overlay(sink, new SnowCanvasWidget);
+    SnowCanvasRuntime overlayRuntime;
+    ScreenshotOverlayWindow overlay(sink, new SnowCanvasWidget(overlayRuntime));
     overlay.resize(500, 350);
     overlay.move(150, 150);
     QImage background(500, 350, QImage::Format_ARGB32_Premultiplied);
@@ -9200,7 +10042,8 @@ void overlayRightClickClosesOnRelease(bool native = false) {
         manager.addScopeWindow(&overlay);
         WindowShortcutManager::Binding cancel;
         cancel.id = QStringLiteral("overlay.cancel.native-test");
-        cancel.keyCombinations = {QKeyCombination(Qt::NoModifier, Qt::Key_Escape)};
+        cancel.shortcuts = {
+            snow_shot::shortcuts::resolveShortcut(QKeyCombination(Qt::NoModifier, Qt::Key_Escape))};
         cancel.activationTrigger = WindowShortcutManager::Binding::ActivationTrigger::Release;
         cancel.activate = [&](const auto&) {
             overlay.hide();
@@ -9261,7 +10104,8 @@ void runGuideRenderingTests() {
 } // namespace
 
 void compoundSelectionRendersUnifiedMaskAndOutline() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(120, 120);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(60, 60, 1), "compound camera");
@@ -9328,7 +10172,8 @@ void compoundSelectionRendersUnifiedMaskAndOutline() {
 }
 
 void addingShapedRegionRepaintsRectangleHandles() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(240, 240);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(120, 120, 1), "region transition camera");
@@ -9368,7 +10213,8 @@ void addingShapedRegionRepaintsRectangleHandles() {
 }
 
 void selectionBackgroundChangesPreserveDecorationDamage() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(220, 180);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(110, 90, 1), "background damage camera");
@@ -9414,7 +10260,8 @@ void selectionBackgroundChangesPreserveDecorationDamage() {
 }
 
 void compoundBackgroundPreviewDamageCoversTransitions() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(320, 240);
     canvas.setClearBackgroundEnabled(false);
     ScreenshotCanvasRenderer renderer(canvas);
@@ -9486,7 +10333,8 @@ void compoundBackgroundPreviewDamageCoversTransitions() {
 }
 
 void tiledBackgroundMatchesExportAtFractionalDpi() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(600, 400);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(300, 200, 1), "tiled background camera");
@@ -9562,8 +10410,376 @@ void tiledBackgroundMatchesExportAtFractionalDpi() {
     canvas.setCustomRenderer(nullptr);
 }
 
+void tiledBlurPreviewMatchesExportAtFractionalDpi() {
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
+    canvas.resize(640, 400);
+    canvas.setClearBackgroundEnabled(false);
+    require(canvas.setViewportCamera(320, 200, 1), "blur preview camera");
+    ScreenshotCanvasRenderer renderer(canvas);
+    canvas.setCustomRenderer(&renderer);
+    static_cast<void>(renderCanvas(canvas));
+    require(canvas.canvasToViewTransform().isIdentity(), "blur preview viewport");
+    for (const qreal dpr : {1.0, 1.25}) {
+        QImage capture(canvas.size() * dpr, QImage::Format_ARGB32_Premultiplied);
+        capture.setColorSpace(QColorSpace::SRgb);
+        for (int y = 0; y < capture.height(); ++y) {
+            for (int x = 0; x < capture.width(); ++x) {
+                const int alpha = x < capture.width() / 3 ? 128 : 255;
+                capture.setPixel(
+                    x, y,
+                    qPremultiply(qRgba((x * 5) % 256, (y * 7) % 256, (x + 2 * y) % 256, alpha)));
+            }
+        }
+        renderer.setImage(capture, QRectF(canvas.rect()));
+        const SnowCanvasRenderContext context{canvas.rect(), QRegion(canvas.rect()), {}, dpr};
+        const auto preview = [&] {
+            QImage result(capture.size(), QImage::Format_ARGB32_Premultiplied);
+            result.setDevicePixelRatio(dpr);
+            result.fill(Qt::transparent);
+            QPainter painter(&result);
+            renderer.renderBeforeCanvas(painter, context);
+            renderer.renderAfterCanvas(painter, context);
+            painter.end();
+            return result;
+        };
+        for (bool compound : {false, true}) {
+            ScreenshotSelectionVisualState state;
+            state.present = true;
+            state.bounds = QRectF(96, 64, 448, 272);
+            state.handlesVisible = false;
+            state.borderVisible = false;
+            state.effectPreviewVisible = true;
+            state.cornerRadius = 20;
+            state.effectWidth = compound ? 0 : 12;
+            if (compound)
+                state.region = QRegion(state.bounds.toRect()).subtracted(QRect(176, 124, 240, 152));
+            renderer.applySelectionState(state);
+            const auto hidden = preview();
+            const auto previous = state;
+            state.backgroundBlurPercent = 62;
+            renderer.applySelectionState(state);
+            resetSelectionRenderDiagnosticsForCurrentThread();
+            require(hidden == preview() &&
+                        selectionRenderDiagnosticsForCurrentThread().backgroundTileBuilds == 0 &&
+                        planScreenshotSelectionDamage(previous, state, canvas.rect(), {}, true)
+                            .isEmpty(),
+                    "blur at zero opacity causes no paint or filter work");
+            state.backgroundOpacityPercent = 76;
+            renderer.applySelectionState(state);
+            const auto blurred = preview();
+            require(blurred != hidden, "raising opacity reveals the configured blur");
+
+            ScreenshotResultStyle style{state.cornerRadius, state.effectWidth, state.effectColor};
+            style.backgroundBlurPercent = state.backgroundBlurPercent;
+            style.backgroundOpacityPercent = state.backgroundOpacityPercent;
+            if (state.region)
+                style.region = state.region->translated(-state.bounds.topLeft().toPoint());
+            const auto outputStyle = ScreenshotResultCompositor::scaledStyle(style, dpr);
+            const auto selected = QTransform::fromScale(dpr, dpr).mapRect(state.bounds).toRect();
+            const auto background = renderScreenshotSelectionBackground(
+                {{capture, QRectF(canvas.rect())}}, state.bounds, selected.size(), outputStyle);
+            auto result = ScreenshotResultCompositor::compose(capture.copy(selected), outputStyle,
+                                                              1.0, 1.0, background);
+            require(!result.isNull(), "reference export must have a blur result");
+            result.setDevicePixelRatio(dpr);
+            const int padding = state.effectWidth;
+            const auto previewBounds = state.bounds.adjusted(-padding, -padding, padding, padding);
+            QImage expected(capture.size(), blurred.format());
+            expected.setDevicePixelRatio(dpr);
+            expected.fill(Qt::transparent);
+            QPainter painter(&expected);
+            painter.fillRect(previewBounds, adqt::widgets::themedCheckerboardBrush(&canvas));
+            painter.drawImage(previewBounds.topLeft(), result);
+            painter.end();
+            const QRect output = QTransform::fromScale(dpr, dpr).mapRect(previewBounds).toRect();
+            int maximumDifference = 0;
+            QPoint mostDifferent;
+            for (int y = output.top(); y <= output.bottom(); ++y) {
+                for (int x = output.left(); x <= output.right(); ++x) {
+                    const QRgb actualPixel = blurred.pixel(x, y);
+                    const QRgb expectedPixel = expected.pixel(x, y);
+                    const int difference =
+                        std::max({std::abs(qRed(actualPixel) - qRed(expectedPixel)),
+                                  std::abs(qGreen(actualPixel) - qGreen(expectedPixel)),
+                                  std::abs(qBlue(actualPixel) - qBlue(expectedPixel))});
+                    if (difference > maximumDifference) {
+                        maximumDifference = difference;
+                        mostDifferent = QPoint(x, y);
+                    }
+                }
+            }
+            if (maximumDifference > 3)
+                std::cerr << "blur preview dpr=" << dpr << " compound=" << compound
+                          << " max pixel difference=" << maximumDifference << " at "
+                          << mostDifferent.x() << ',' << mostDifferent.y() << '\n';
+            require(maximumDifference <= 3,
+                    "preview blur must match export through corners, holes and tile joins");
+
+            state.backgroundBlurPercent = 63;
+            renderer.applySelectionState(state);
+            resetSelectionRenderDiagnosticsForCurrentThread();
+            require(preview() == blurred &&
+                        selectionRenderDiagnosticsForCurrentThread().backgroundTileBuilds == 0,
+                    "adjacent strengths with the same Gaussian kernel reuse preview tiles");
+
+            state.backgroundOpacityPercent -= 5;
+            renderer.applySelectionState(state);
+            resetSelectionRenderDiagnosticsForCurrentThread();
+            static_cast<void>(preview());
+            require(selectionRenderDiagnosticsForCurrentThread().backgroundTileBuilds == 0,
+                    "opacity-only changes reuse the blurred preview tiles");
+            const auto before = state;
+            const auto oldPreview = preview();
+            state.backgroundBlurPercent = 28;
+            renderer.applySelectionState(state);
+            const auto nextPreview = preview();
+            const QRegion damage =
+                planScreenshotSelectionDamage(before, state, canvas.rect(), {}, true);
+            require(nextPreview != oldPreview && !damage.contains(QPoint(132, 220)),
+                    "adjusting blur changes the exposed background and preserves sharp content");
+            requireChangedPixelsCoveredByDirtyRegion(oldPreview, nextPreview, damage,
+                                                     "blur damage must cover changed pixels");
+        }
+    }
+    canvas.setCustomRenderer(nullptr);
+}
+
+void blurRepaintsBeyondLocalCaptureChange() {
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
+    canvas.resize(360, 260);
+    canvas.setClearBackgroundEnabled(false);
+    require(canvas.setViewportCamera(180, 130, 1), "blur damage viewport");
+    ScreenshotCanvasRenderer renderer(canvas);
+    canvas.setCustomRenderer(&renderer);
+    QImage capture(canvas.size(), QImage::Format_ARGB32_Premultiplied);
+    capture.fill(QColor(40, 80, 120));
+    renderer.setImage(capture, QRectF(canvas.rect()));
+    ScreenshotSelectionVisualState state;
+    state.bounds = QRectF(30, 30, 300, 200);
+    state.present = true;
+    state.handlesVisible = false;
+    state.effectPreviewVisible = true;
+    state.region = QRegion(state.bounds.toRect()).subtracted(QRect(95, 55, 170, 150));
+    state.backgroundOpacityPercent = 100;
+    state.backgroundBlurPercent = 54;
+    renderer.applySelectionState(state);
+    canvas.show();
+    QApplication::processEvents();
+    const auto before = renderCanvas(canvas);
+    CanvasPaintRegionObserver observer;
+    canvas.installEventFilter(&observer);
+    observer.begin();
+    const QRect cursorRect(162, 122, 20, 20);
+    QImage cursor(cursorRect.size(), capture.format());
+    cursor.fill(Qt::red);
+    renderer.setImageSource(ScreenshotImageSource::fromLayers(
+                                {{capture, QRectF(capture.rect()), QRectF(capture.rect()), true},
+                                 {cursor, QRectF(cursorRect), QRectF(cursorRect), false}}),
+                            cursorRect);
+    QApplication::processEvents();
+    const auto damage = observer.region();
+    canvas.removeEventFilter(&observer);
+    const auto after = renderCanvas(canvas);
+    const QPoint haloPoint(190, 130);
+    require(before.pixel(haloPoint) != after.pixel(haloPoint) && damage.contains(haloPoint),
+            "cursor changes repaint the visible blur beyond the cursor footprint");
+    requireChangedPixelsCoveredByDirtyRegion(before, after, damage,
+                                             "capture damage includes the blur halo");
+    canvas.setCustomRenderer(nullptr);
+}
+
+void backdropEditsRepaintFilteredPixels() {
+    for (bool pinned : {false, true}) {
+        SnowCanvasRuntime runtime;
+        SnowCanvasWidget canvas(runtime);
+        const QRect bounds(0, 0, 180, 120);
+        const int zoom = pinned ? 3 : 1;
+        canvas.resize(bounds.size() * zoom);
+        canvas.setClearBackgroundEnabled(false);
+        canvas.show();
+        QApplication::processEvents();
+        require(canvas.setViewportCamera(90, 60, zoom), "configure the backdrop edit viewport");
+        ScreenshotCanvasRenderer renderer(canvas);
+        canvas.setCustomRenderer(&renderer);
+        QImage original(bounds.size(), QImage::Format_ARGB32_Premultiplied);
+        original.fill(Qt::white);
+        renderer.setImage(original, bounds);
+        if (pinned)
+            renderer.setPinnedResultSurface(bounds);
+        auto presentation = std::make_shared<ScreenshotOcrPresentation>();
+        presentation->selection = bounds;
+        renderer.setOcrPresentation(presentation,
+                                    ScreenshotCanvasRenderer::OcrPresentationMode::BackgroundOnly);
+        require(
+            !runtime
+                 .applyAnnotationTransaction(QByteArrayLiteral(
+                     R"({"version":1,"operations":[{"type":"rectangle_filter","bounds":[30,20,120,80],"style":{"filter":"gaussian_blur","strength":0.35}}]})"))
+                 .isEmpty(),
+            "blur the middle of the screenshot");
+        QApplication::processEvents();
+        const auto baseline = renderCanvas(canvas);
+        auto before = baseline;
+        CanvasPaintRegionObserver observer;
+        canvas.installEventFilter(&observer);
+        const auto checkEdit = [&](auto edit, const char* message) {
+            observer.begin();
+            edit();
+            QApplication::processEvents();
+            const auto damage = observer.region();
+            const auto after = renderCanvas(canvas);
+            require(after != before && !damage.contains(QPoint(5, 5)), message);
+            requireChangedPixelsCoveredByDirtyRegion(before, after, damage, message);
+            before = after;
+        };
+        const QRect patch(80, 50, 20, 20);
+        QPainterPath path;
+        path.addRect(patch);
+        ScreenshotTextAnnotationRenderSnapshot marks;
+        marks.items.append({path, Qt::black, true});
+        marks.bounds = patch;
+        checkEdit([&] { renderer.setTextAnnotations(marks); }, "a highlight affects nearby blur");
+        checkEdit([&] { renderer.setTextAnnotationsVisible(false); },
+                  "hiding highlights clears their blur");
+        QImage replacement(patch.size(), original.format());
+        replacement.fill(Qt::black);
+        checkEdit([&] { renderer.setOcrFilteredImage(replacement, patch); },
+                  "OCR replacement pixels affect nearby blur");
+        checkEdit([&] { renderer.clearOcrFilteredImage(); }, "clearing OCR clears its blur");
+        require(before == baseline, "clearing backdrop edits restores the original screenshot");
+        if (pinned) {
+            // The host renders these layers before annotations on whichever grid is active.
+            const QRect distant(5, 5, 12, 10);
+            QPainterPath highlight;
+            highlight.addRect(distant);
+            ScreenshotTextAnnotationRenderSnapshot snapshot;
+            snapshot.items.append({highlight, Qt::black, true});
+            snapshot.bounds = distant;
+            renderer.setTextAnnotations(snapshot);
+            for (const bool ocr : {false, true}) {
+                renderer.setTextAnnotationsVisible(!ocr);
+                if (ocr) {
+                    QImage tile(distant.size(), original.format());
+                    tile.fill(Qt::black);
+                    renderer.setOcrFilteredImage(tile, distant);
+                }
+                QApplication::processEvents();
+                auto previous = renderCanvas(canvas);
+                for (const bool undo : {true, false}) {
+                    observer.begin();
+                    require(undo ? canvas.undo() : canvas.redo(), "toggle the only filter");
+                    QApplication::processEvents();
+                    const auto damage = observer.region();
+                    const auto current = renderCanvas(canvas);
+                    require(previous != current, "the backdrop switches raster grids");
+                    requireChangedPixelsCoveredByDirtyRegion(
+                        previous, current, damage, "filter transitions must repaint host layers");
+                    previous = current;
+                }
+            }
+        } else {
+            renderer.setRenderMode(ScreenshotCanvasRenderer::RenderMode::ScrollingCapture);
+            // Keep the image identity stable so only the guide changes.
+            const auto preview = original.copy(patch);
+            renderer.setScrollingResultPreview(preview, patch, {});
+            QApplication::processEvents();
+            before = renderCanvas(canvas);
+            // Cross a sampled row of the reduced blur kernel.
+            checkEdit(
+                [&] {
+                    renderer.setScrollingResultPreview(preview, patch, {Qt::Horizontal, {0.55}});
+                },
+                "scrolling crop guides affect nearby blur");
+        }
+        canvas.setCustomRenderer(nullptr);
+    }
+}
+
+void compoundBackgroundBlurRepaintsAnnotationFilters() {
+    SnowCanvasRuntime runtime;
+    SnowCanvasWidget canvas(runtime);
+    canvas.resize(360, 260);
+    canvas.setClearBackgroundEnabled(false);
+    canvas.show();
+    QApplication::processEvents();
+    require(canvas.setViewportCamera(180, 130, 1), "compound blur filter viewport");
+    ScreenshotCanvasRenderer renderer(canvas);
+    canvas.setCustomRenderer(&renderer);
+
+    QImage capture(canvas.size(), QImage::Format_ARGB32_Premultiplied);
+    capture.fill(QColor(40, 80, 120));
+    QPainter capturePainter(&capture);
+    capturePainter.fillRect(QRect(130, 0, 230, 260), Qt::red);
+    capturePainter.end();
+    renderer.setImage(capture, QRectF(capture.rect()));
+
+    ScreenshotSelectionVisualState state;
+    state.bounds = QRectF(30, 30, 300, 200);
+    state.present = true;
+    state.handlesVisible = false;
+    state.borderVisible = false;
+    state.effectPreviewVisible = true;
+    state.region = QRegion(state.bounds.toRect()).subtracted(QRect(130, 55, 160, 150));
+    state.backgroundOpacityPercent = 100;
+    state.backgroundBlurPercent = 54;
+    renderer.applySelectionState(state);
+
+    canvas.setInteractionEnabled(true);
+    require(runtime.setQuickSelectionDisabledTools({SnowCanvasTool::RectangleFilter}),
+            "disable quick selection for the compound blur filter fixture");
+    require(canvas.setCanvasFilterStyle({SnowCanvasFilterType::GaussianBlur, 0.8, 1, 30},
+                                        SnowCanvasFilterStylePropertyType |
+                                            SnowCanvasFilterStylePropertyStrength |
+                                            SnowCanvasFilterStylePropertyOpacity),
+            "configure the annotation blur");
+    require(canvas.setCanvasTool(SnowCanvasTool::RectangleFilter), "activate the annotation blur");
+    using canvas_quick_selection_test::mouse;
+    require(mouse(canvas, QEvent::MouseButtonPress, {75, 65}, Qt::LeftButton, Qt::LeftButton),
+            "start an annotation blur inside the selection");
+    mouse(canvas, QEvent::MouseMove, {290, 194}, Qt::NoButton, Qt::LeftButton);
+    require(mouse(canvas, QEvent::MouseButtonRelease, {290, 194}, Qt::LeftButton, Qt::NoButton),
+            "finish the annotation blur across the gap");
+    require(canvas.resetEditingStatePreservingTool(), "clear the annotation editing state");
+    canvas.setInteractionEnabled(false);
+    QApplication::processEvents();
+
+    const auto before = renderCanvas(canvas);
+    CanvasPaintRegionObserver observer;
+    canvas.installEventFilter(&observer);
+    observer.begin();
+    state.backgroundBlurPercent = 100;
+    renderer.applySelectionState(state);
+    QApplication::processEvents();
+    const auto damage = observer.region();
+    canvas.removeEventFilter(&observer);
+    const auto after = renderCanvas(canvas);
+    require(before != after && !damage.contains(QPoint(10, 10)),
+            "background blur updates the annotation without repainting unrelated pixels");
+    requireChangedPixelsCoveredByDirtyRegion(before, after, damage,
+                                             "background blur damage reaches annotation filters");
+    const QRect patch(164, 100, 32, 40);
+    QImage edited = capture.copy();
+    QPainter painter(&edited);
+    painter.fillRect(patch, Qt::white);
+    painter.end();
+    observer.begin();
+    canvas.installEventFilter(&observer);
+    renderer.setImageSource(ScreenshotImageSource::fromImage(edited, canvas.rect()), patch);
+    QApplication::processEvents();
+    const auto captureDamage = observer.region();
+    canvas.removeEventFilter(&observer);
+    const auto changed = renderCanvas(canvas);
+    require(changed != after && !captureDamage.contains(QPoint(10, 10)),
+            "a capture edit beneath both blurs stays local");
+    requireChangedPixelsCoveredByDirtyRegion(after, changed, captureDamage,
+                                             "capture edits propagate through both blurs");
+    canvas.setCustomRenderer(nullptr);
+}
+
 void largeOpacityPreviewRetainsExposedTiles() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(3840, 2160);
     ScreenshotCanvasRenderer renderer(canvas);
     QImage capture(canvas.size(), QImage::Format_ARGB32_Premultiplied);
@@ -9632,7 +10848,8 @@ void largeCoveragePreviewRetainsOnlyBoundaryTiles() {
     for (const auto& fixture : {Fixture{{7680, 4320}, 1, false}, Fixture{{3840, 2160}, 1.5, false},
                                 Fixture{{3840, 2160}, 1.5, true}}) {
         const auto& [size, dpr, custom] = fixture;
-        SnowCanvasWidget canvas;
+        SnowCanvasRuntime canvasRuntime;
+        SnowCanvasWidget canvas{canvasRuntime};
         canvas.resize(size);
         ScreenshotCanvasRenderer renderer(canvas);
         ScreenshotSelectionVisualState state;
@@ -9767,7 +10984,8 @@ void largeCoveragePreviewRetainsOnlyBoundaryTiles() {
 }
 
 void effectPreviewCachesPreservePixelsAcrossStyleChanges() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(600, 400);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(300, 200, 1), "effect cache camera");
@@ -9851,7 +11069,8 @@ void effectPreviewCachesPreservePixelsAcrossStyleChanges() {
 }
 
 void selectionBackgroundPreviewMatchesComposition() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(160, 140);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(80, 70, 1), "background preview camera");
@@ -10010,7 +11229,8 @@ void compoundSelectionPreviewPreservesGapAnnotations() {
 }
 
 void hoveredCompoundSelectionShowsCheckerboardInTransparentGaps() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(120, 120);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(60, 60, 1), "compound preview camera");
@@ -10061,8 +11281,68 @@ void hoveredCompoundSelectionShowsCheckerboardInTransparentGaps() {
     canvas.setCustomRenderer(nullptr);
 }
 
+void offsetPreviewReleasesCachesOnStateChanges() {
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
+    canvas.resize(480, 400);
+    canvas.setClearBackgroundEnabled(false);
+    require(canvas.setViewportCamera(240, 200, 1), "region effect camera");
+    ScreenshotCanvasRenderer renderer(canvas);
+    canvas.setCustomRenderer(&renderer);
+    QImage background(canvas.size(), QImage::Format_ARGB32_Premultiplied);
+    background.fill(Qt::white);
+    renderer.setImage(background, background.rect());
+    renderer.setMaskVisible(true);
+    const QRegion region = QRegion(-55, 60, 350, 260) - QRect(60, 120, 130, 120);
+    ScreenshotSelectionVisualState state;
+    state.region = region;
+    state.confirmedRegion = region;
+    state.bounds = region.boundingRect();
+    state.present = state.toolbarHovered = true;
+    state.effectWidth = 12;
+    state.cornerRadius = 24;
+    state.effectColor = QColor(35, 100, 210);
+    for (auto type :
+         {ScreenshotSelectionBorderType::Shadow, ScreenshotSelectionBorderType::Border}) {
+        state.borderType = type;
+        state.effectOffset = {64, -5};
+        renderer.applySelectionState(state);
+        const auto before = renderCanvas(canvas);
+        const auto previous = state;
+        state.effectOffset = {-7, 39};
+        renderer.applySelectionState(state);
+        const auto after = renderCanvas(canvas);
+        requireChangedPixelsCoveredByDirtyRegion(
+            before, after,
+            planScreenshotSelectionDamage(previous, state, canvas.rect(),
+                                          canvas.canvasToViewTransform(), true),
+            "directional damage must cover holes and effects entering from another screen");
+        if (type == ScreenshotSelectionBorderType::Shadow)
+            require(renderer.selectionRegionHoverCacheBytes() > 0, "shadow preview caches tiles");
+        else
+            require(renderer.selectionRegionHoverCacheBytes() == 0 &&
+                        renderer.selectionBorderCacheBytes() > 0,
+                    "border preview replaces shadow storage");
+    }
+    state.toolbarHovered = false;
+    renderer.applySelectionState(state);
+    require(renderer.selectionBorderCacheBytes() == 0, "hiding the preview releases the border");
+
+    state.toolbarHovered = true;
+    renderer.applySelectionState(state);
+    static_cast<void>(renderCanvas(canvas));
+    require(renderer.selectionBorderCacheBytes() > 0, "reopening the preview caches the border");
+    renderer.setPinnedResultSurface(background.rect());
+    static_cast<void>(renderCanvas(canvas));
+    require(renderer.selectionBorderCacheBytes() == 0 &&
+                renderer.selectionRegionHoverCacheBytes() == 0,
+            "switching to a bitmap pin releases preview caches without rebuilding them");
+    canvas.setCustomRenderer(nullptr);
+}
+
 void compoundSelectionDamageCoversChangedPixels() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(480, 400);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(240, 200, 1), "compound damage camera");
@@ -10226,8 +11506,46 @@ void compoundSelectionDamageCoversChangedPixels() {
     canvas.setCustomRenderer(nullptr);
 }
 
+void rendererResetReleasesSharedGeometryWithoutCanvasNotifications() {
+    enum class Binding { Standalone, Installed, Detached };
+    for (const auto binding : {Binding::Standalone, Binding::Installed, Binding::Detached}) {
+        for (const bool withImage : {false, true}) {
+            auto runtime = std::make_unique<SnowCanvasRuntime>();
+            SnowCanvasWidget canvas{*runtime};
+            canvas.resize(320, 240);
+            ScreenshotCanvasRenderer renderer(canvas);
+            if (binding != Binding::Standalone)
+                canvas.setCustomRenderer(&renderer);
+            if (withImage) {
+                QImage image(canvas.size(), QImage::Format_RGB32);
+                image.fill(Qt::white);
+                renderer.setImage(image, image.rect());
+            }
+            if (binding == Binding::Detached)
+                runtime.reset();
+
+            QPainterPath ellipse;
+            ellipse.addEllipse(QRectF(20, 20, 180, 150));
+            const auto retainedGeometry =
+                ScreenshotRegionGeometry::fromPath(ellipse, ScreenshotRegionType::Curve)
+                    .subtracted(QRect(70, 60, 60, 50));
+            retainedGeometry.clearDerivedCache();
+            const auto coldBytes = retainedGeometry.retainedBytesEstimate();
+            renderer.setSelectionRegion(retainedGeometry, retainedGeometry, {}, false, Qt::red);
+            require(retainedGeometry.retainedBytesEstimate() > coldBytes,
+                    "the renderer must derive session geometry before reset");
+            renderer.reset();
+            require(retainedGeometry.retainedBytesEstimate() == coldBytes &&
+                        renderer.baseImageSources().isEmpty(),
+                    "reset must release derived contours and sources in every canvas binding");
+            canvas.setCustomRenderer(nullptr);
+        }
+    }
+}
+
 void translatedRasterCachesMatchDirectPainting() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(320, 240);
     canvas.setClearBackgroundEnabled(false);
     ScreenshotCanvasRenderer renderer(canvas);
@@ -10276,26 +11594,15 @@ void translatedRasterCachesMatchDirectPainting() {
                     "selection raster caches remain bounded");
         }
     }
-    QPainterPath ellipse;
-    ellipse.addEllipse(QRectF(20, 20, 180, 150));
-    const auto retainedGeometry =
-        ScreenshotRegionGeometry::fromPath(ellipse, ScreenshotRegionType::Curve)
-            .subtracted(QRect(70, 60, 60, 50));
-    retainedGeometry.clearDerivedCache();
-    const auto coldGeometryBytes = retainedGeometry.retainedBytesEstimate();
-    renderer.setSelectionRegion(retainedGeometry, retainedGeometry, {}, false, Qt::red);
-    require(retainedGeometry.retainedBytesEstimate() > coldGeometryBytes,
-            "renderer must have derived session geometry before reset");
     renderer.reset();
-    require(retainedGeometry.retainedBytesEstimate() == coldGeometryBytes,
-            "renderer reset releases derived contours retained by another snapshot");
     require(renderer.selectionOutlineCacheBytes() == 0 && renderer.selectionMaskCacheBytes() == 0,
             "reset releases selection raster caches");
     canvas.setCustomRenderer(nullptr);
 }
 
 void nonRectangularSelectionDraftLeavesInteriorUnchanged() {
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     canvas.resize(100, 100);
     canvas.setClearBackgroundEnabled(false);
     require(canvas.setViewportCamera(50, 50, 1), "draft selection camera");
@@ -10346,7 +11653,8 @@ void nonRectangularSelectionDraftLeavesInteriorUnchanged() {
 
 void overlayWindowHasNoNativeShadow() {
     NoopOverlayEventSink eventSink;
-    ScreenshotOverlayWindow overlay(eventSink, new SnowCanvasWidget);
+    SnowCanvasRuntime overlayRuntime;
+    ScreenshotOverlayWindow overlay(eventSink, new SnowCanvasWidget(overlayRuntime));
     overlay.resize(320, 240);
     QImage image(320, 240, QImage::Format_ARGB32_Premultiplied);
     image.fill(Qt::transparent);
@@ -10407,6 +11715,9 @@ int main(int argc, char** argv) {
     if (application.arguments().contains(QStringLiteral("--background-opacity-only"))) {
         compoundSelectionPreviewPreservesGapAnnotations();
         tiledBackgroundMatchesExportAtFractionalDpi();
+        tiledBlurPreviewMatchesExportAtFractionalDpi();
+        blurRepaintsBeyondLocalCaptureChange();
+        compoundBackgroundBlurRepaintsAnnotationFilters();
         largeOpacityPreviewRetainsExposedTiles();
         largeCoveragePreviewRetainsOnlyBoundaryTiles();
         effectPreviewCachesPreservePixelsAcrossStyleChanges();
@@ -10442,6 +11753,7 @@ int main(int argc, char** argv) {
                     0,
                 "the OCR preview test requires a system TrueType font");
 #endif
+        ocrColorPublicationReusesGeometryAndUnaffectedGlyphs();
         ocrLineBoxPreviewMatchesEngineVisuals();
         ocrLineBoxSelectionUpdatesOnlyChangedItemsAndDamage();
         ocrMarqueeDamageRetainsInteriorsAndMatchesFullPainting();
@@ -10485,16 +11797,20 @@ int main(int argc, char** argv) {
     if (application.arguments().contains(
             QStringLiteral("--rectangular-selection-rendering-only"))) {
         rectangularMaskAndBorderMatchPathRasterizationAtFractionalDprs();
+        captureViewportsSharePixelAlignedBorders();
+        captureBorderReachesAdjacentDisplay();
         partialRoundedMaskMatchesFullViewportMaskAtFractionalDpr();
+        ocrPresentationSelectionBorderIgnoresRoundedCorners();
         return 0;
     }
     if (application.arguments().contains(QStringLiteral("--guide-rendering-only"))) {
-        guideVisibilityResetsAtEachCaptureSession();
         runGuideRenderingTests();
         return 0;
     }
     if (application.arguments().contains(QStringLiteral("--shortcut-hints-only"))) {
-        shortcutHintStagesUseTheExactRequiredLines();
+        snow_shot::shortcuts::ShortcutDisplayServiceTestAccess::switchLayouts(
+            Qt::Key_Q, QStringLiteral("A"),
+            [](const QString&) { shortcutHintStagesUseTheExactRequiredLines(); });
         return 0;
     }
     if (application.arguments().contains(QStringLiteral("--eraser-source-only"))) {
@@ -10506,7 +11822,9 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (application.arguments().contains(QStringLiteral("--selection-effect-preview-only"))) {
+        offsetPreviewReleasesCachesOnStateChanges();
         borderPreviewUsesSolidExteriorAndInvalidatesTypeChanges();
+        offsetPreviewMatchesExportAndRepaintsBothFootprints();
         hoveredSelectionToolbarHidesBorderAndRendersShadowPreview();
         roundedSelectionPreviewKeepsTheSameContentBoundsWithAndWithoutShadow();
         changingRoundedSelectionShadowRepaintsCornerPixels();
@@ -10533,6 +11851,7 @@ int main(int argc, char** argv) {
     }
     if (application.arguments().contains(QStringLiteral("--pinned-filter-reference-only"))) {
         pinnedFiltersUseTheSourceResolution();
+        backdropEditsRepaintFilteredPixels();
         pinnedResultDownscaleUsesLinearFiltering();
         pinnedCheckerboardStaysBehindTransparentPixels();
         return 0;
@@ -10656,11 +11975,23 @@ int main(int argc, char** argv) {
     if (application.arguments().contains(QStringLiteral("--overlay-native-surface-retirement"))) {
         overlayNativeSurfaceIsReleasedBeforeDeferredObjectDeletion();
         overlayNativeSurfaceRetirementPreservesReusableRenderState();
+#ifdef Q_OS_MACOS
+        overlayPoolPrewarmRestoresRetainedNativeSurfaces();
+        overlaySurfaceHistorySurvivesPreparationCancellation();
+        cancelledShowDoesNotRecreateRetiredSurface();
+#endif
+#ifdef Q_OS_WIN
+        if (QGuiApplication::platformName() == QStringLiteral("windows")) {
+            cancelledRevealKeepsPooledWindowHidden();
+            overlayReusesWindowWithFreshPixels();
+            unsupportedOverlaySurfaceIsDestroyed();
+        }
+#endif
         return 0;
     }
     if (application.arguments().contains(QStringLiteral("--scrolling-overlay"))) {
         scrollingResultPreviewPreservesSourcePixelsAcrossDisplayDprs();
-        scrollingCropGuideCentersAndClearsAcrossDisplayDprs();
+        scrollingCropGuidesTrackTrimAcrossDisplayDprs();
         scrollingResultPreviewRestoresTransparencyAndReadout();
         scrollingThumbnailKeepsOwnerAcrossPopupAndSurfaceLifecycles();
         scrollingModeRendersTransparentSelectionWithoutWindowMask();
@@ -10674,9 +12005,14 @@ int main(int argc, char** argv) {
     if (application.arguments().contains(QStringLiteral("--overlay-pool-prewarm"))) {
         overlayPoolPrewarmRestoresRetainedNativeSurfaces();
         clearingDisplaysReleasesRestoredHistoryImages();
+        rendererResetReleasesSharedGeometryWithoutCanvasNotifications();
         return 0;
     }
     if (application.arguments().contains(QStringLiteral("--overlay-backing-store-only"))) {
+        overlaySurfaceHistorySurvivesPreparationCancellation();
+        cancelledShowDoesNotRecreateRetiredSurface();
+        cancelledRevealKeepsPooledWindowHidden();
+        overlayReusesWindowWithFreshPixels();
         overlayBackingStorePreparationStaysHiddenAndBounded();
         overlayBackingStorePreparationCancelsObsoleteWork();
         overlayBackingStorePreparationModesUseTheSameSurface();
@@ -10713,7 +12049,6 @@ int main(int argc, char** argv) {
     }
     if (application.arguments().contains(QStringLiteral("--screenshot-ui-preferences"))) {
         screenshotUiPreferencesNormalizeAndApplyPickerVisibilityPolicies();
-        guideVisibilityResetsAtEachCaptureSession();
         shortcutHintStagesUseTheExactRequiredLines();
         runGuideRenderingTests();
         return 0;
@@ -10725,6 +12060,7 @@ int main(int argc, char** argv) {
             "the vertical OCR renderer test requires a system CJK font");
 #endif
     if (application.arguments().contains(QStringLiteral("--ocr-presentation"))) {
+        ocrColorPublicationReusesGeometryAndUnaffectedGlyphs();
         ocrLineBoxPreviewMatchesEngineVisuals();
         ocrLineBoxSelectionUpdatesOnlyChangedItemsAndDamage();
         ocrMarqueeDamageRetainsInteriorsAndMatchesFullPainting();
@@ -10768,9 +12104,11 @@ int main(int argc, char** argv) {
     pointerPresentationRespectsOverlayInputGate();
     nativeTabletBarrelButtonsPreserveOverlayBrushOwnership();
     pinnedFiltersUseTheSourceResolution();
+    backdropEditsRepaintFilteredPixels();
     ocrBackgroundFillSamplesRobustlyAndChoosesContrastingText();
     ocrSolidFillRendersAdaptiveTextPerBlock();
     sessionTeardownClearsThreadCachesWithoutOverlays();
+    rendererResetReleasesSharedGeometryWithoutCanvasNotifications();
     translatedRasterCachesMatchDirectPainting();
     compoundSelectionRendersUnifiedMaskAndOutline();
     addingShapedRegionRepaintsRectangleHandles();
@@ -10800,6 +12138,8 @@ int main(int argc, char** argv) {
     chunkedImagePaintersRenderPastTheRasterCoordinateLimit();
     partialRoundedMaskMatchesFullViewportMaskAtFractionalDpr();
     rectangularMaskAndBorderMatchPathRasterizationAtFractionalDprs();
+    captureViewportsSharePixelAlignedBorders();
+    captureBorderReachesAdjacentDisplay();
     imageSourceOpacityMetadataIsSharedAndTracksPixelChanges();
     overlayWatermarkRendersOnlyInsideScreenshotSelection();
     overlayTextWrapUsesScreenshotSelection();
@@ -10846,7 +12186,7 @@ int main(int argc, char** argv) {
     historyLoadingMessageFollowsVisibility();
     screenshotMessagesFollowSelectionAndRememberTheirOwner();
     screenshotMessagesFallBackWhenNoOverlayIsAvailable();
-    canvasWheelZoomCanBeDisabled();
+    canvasLeavesWheelZoomToHost();
     overlayPreservesWheelGestureMetadata();
     overlayPassesTextDraftWheelToCanvas();
     disabledCanvasBlocksWidgetLevelToolInput();
@@ -10858,7 +12198,6 @@ int main(int argc, char** argv) {
     overlayPresenterRespectsSelectionHandleVisibility();
     resettingDisplaySessionEditingStateResetsEveryCanvas();
     screenshotUiPreferencesNormalizeAndApplyPickerVisibilityPolicies();
-    guideVisibilityResetsAtEachCaptureSession();
     shortcutHintStagesUseTheExactRequiredLines();
     runGuideRenderingTests();
     return 0;

@@ -35,13 +35,10 @@ void snow_capture_macos_cancellation_cancel(const SnowMacCancellation*) {
 void snow_capture_macos_cancellation_release(SnowMacCancellation* token) {
     delete token;
 }
-SnowMacStatus snow_capture_macos_live_window_stream_create(const SnowMacCaptureConfig* config,
+SnowMacStatus snow_capture_macos_live_window_stream_create(uint32_t windowId,
+                                                           const SnowMacCancellation* cancellation,
                                                            SnowMacStream** output) {
-    require(config->struct_size == sizeof(*config) && config->target_kind == 2 &&
-                config->target_id == 42 && config->fps == 30 && !config->cursor_mode &&
-                !config->dynamic_range && !config->output_width && !config->output_height &&
-                config->cancellation,
-            "The native adapter requests persistent window capture at native SDR resolution.");
+    require(windowId == 42 && cancellation, "Live pins pass the window ID and cancellation token.");
     ++creates;
     *output = new SnowMacStream;
     return SNOW_MAC_OK;
@@ -88,9 +85,7 @@ void snow_capture_macos_frame_release(SnowMacFrame* frame) {
         delete frame;
     }
 }
-SnowMacStatus snow_capture_macos_frame_map_format(const SnowMacFrame* frame, uint32_t format,
-                                                  uint32_t plane, SnowMacPlane* output) {
-    require(format == 0 && plane == 0, "Image actions explicitly request RGBA pixels.");
+SnowMacStatus snow_capture_macos_frame_map_rgba(const SnowMacFrame* frame, SnowMacPlane* output) {
     ++readbacks;
     *output = {frame->pixels.data(), frame->pixels.size(), 2, 1, 8};
     return SNOW_MAC_OK;
@@ -123,9 +118,12 @@ int main() {
         require(!first.isNull() && second == first && readbacks == 1 &&
                     first.pixelColor(0, 0) == QColor(128, 64, 32, 128),
                 "Image actions share one readback and convert premultiplied pixels correctly.");
-        nextStatus = SNOW_MAC_TARGET_UNAVAILABLE;
-        NativeCaptureFrame missing;
-        require(!capture->receive(&missing), "A missing source remains a real capture failure.");
+        for (const auto status :
+             {SNOW_MAC_TARGET_UNAVAILABLE, SNOW_MAC_STREAM_STOPPED, SNOW_MAC_STARTUP_TIMEOUT}) {
+            nextStatus = status;
+            NativeCaptureFrame missing;
+            require(!capture->receive(&missing), "A terminal native error ends capture.");
+        }
         capture->cancel();
         capture.reset();
         require(cancellations == 1 && destroys == 1 && frames == 1,

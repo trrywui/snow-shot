@@ -1,4 +1,5 @@
 #include "snow_shot/presentation/screenshotocrassets.h"
+#include "../src/presentation/ocr/screenshotocrprotocol.h"
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
@@ -36,10 +37,12 @@ const QString kWindowsPlatform = QStringLiteral("windows-arm64");
 #else
 const QString kWindowsPlatform = QStringLiteral("windows-x64");
 #endif
+const QString kCurrentRuntimeVersion =
+    QString::fromLatin1(snow_shot::ocr::protocol::kRuntimeVersion);
 const QString kWindowsWorkerName =
-    QStringLiteral("snow-ocr-process-1.5.3-%1.exe").arg(kWindowsPlatform);
+    QStringLiteral("snow-ocr-process-%1-%2.exe").arg(kCurrentRuntimeVersion, kWindowsPlatform);
 const QString kWindowsArchiveName =
-    QStringLiteral("snow-ocr-runtime-1.5.3-%1.zip").arg(kWindowsPlatform);
+    QStringLiteral("snow-ocr-runtime-%1-%2.zip").arg(kCurrentRuntimeVersion, kWindowsPlatform);
 #ifdef Q_OS_MACOS
 const QString kWorkerName = QStringLiteral("snow-ocr-process");
 #if defined(Q_PROCESSOR_ARM_64)
@@ -128,24 +131,31 @@ void writeInstalledSmallModelFixture(const QString& root) {
                  R"({"schema":1,"component":"ppocrv6-small-463ea9f"})");
 }
 
-void writeAssetManifest(const QString& root, bool completePayload) {
+void writeAssetManifest(const QString& root, bool completePayload,
+                        const QString& version = kCurrentRuntimeVersion) {
     const QByteArray process("process");
     const QByteArray runtimeManifest("runtime");
     const QByteArray detector("detector");
     const QByteArray recognizer("recognizer");
     const QByteArray dictionary("dictionary");
+    const QString workerName =
+        QStringLiteral("snow-ocr-process-%1-%2.exe").arg(version, kWindowsPlatform);
+    const QString archiveName =
+        QStringLiteral("snow-ocr-runtime-%1-%2.zip").arg(version, kWindowsPlatform);
     const QString runtimeDirectory =
-        QDir(root).filePath(QStringLiteral("runtimes/1.5.3/%1").arg(kWindowsPlatform));
+        QDir(root).filePath(QStringLiteral("runtimes/%1/%2").arg(version, kWindowsPlatform));
     if (completePayload) {
-        writeFixture(QDir(runtimeDirectory).filePath(kWindowsWorkerName), process);
+        writeFixture(QDir(runtimeDirectory).filePath(workerName), process);
         writeFixture(QDir(runtimeDirectory).filePath(QStringLiteral("runtime-manifest.json")),
                      runtimeManifest);
         writeFixture(QDir(runtimeDirectory).filePath(QStringLiteral(".complete.json")),
-                     R"({"schema":1,"component":"1.5.3"})");
+                     QJsonDocument(QJsonObject{{QStringLiteral("schema"), 1},
+                                               {QStringLiteral("component"), version}})
+                         .toJson());
         writeInstalledSmallModelFixture(root);
     }
     const QJsonArray runtimeFiles{
-        assetFile(kWindowsWorkerName, process),
+        assetFile(workerName, process),
         assetFile(QStringLiteral("runtime-manifest.json"), runtimeManifest)};
     const auto model = [](const QString& type, const QString& id, const QString& detectorName,
                           const QByteArray& detectorContents, const QString& recognizerName,
@@ -173,12 +183,12 @@ void writeAssetManifest(const QString& root, bool completePayload) {
         {QStringLiteral("schema"), 2},
         {QStringLiteral("default_model"), QStringLiteral("small")},
         {QStringLiteral("runtime"),
-         QJsonObject{{QStringLiteral("version"), QStringLiteral("1.5.3")},
-                     {QStringLiteral("platform"), kWindowsPlatform},
-                     {QStringLiteral("archive"),
-                      assetFile(kWindowsArchiveName, archive,
-                                QStringLiteral("https://example.invalid/runtime"))},
-                     {QStringLiteral("files"), runtimeFiles}}},
+         QJsonObject{
+             {QStringLiteral("version"), version},
+             {QStringLiteral("platform"), kWindowsPlatform},
+             {QStringLiteral("archive"),
+              assetFile(archiveName, archive, QStringLiteral("https://example.invalid/runtime"))},
+             {QStringLiteral("files"), runtimeFiles}}},
         {QStringLiteral("models"),
          QJsonArray{
              model(QStringLiteral("extra_small"), QStringLiteral("ppocrv6-tiny-cd609a1"),
@@ -193,6 +203,15 @@ void writeAssetManifest(const QString& root, bool completePayload) {
                    QStringLiteral("PP-OCRv6_det_medium.onnx"), QByteArray("medium-detector"),
                    QStringLiteral("PP-OCRv6_rec_medium.onnx"), QByteArray("medium-recognizer"),
                    QStringLiteral("ppocrv6_dict.txt"), dictionary),
+             model(QStringLiteral("russian_v5"), QStringLiteral("ppocrv5-eslav-bdfaaff"),
+                   QStringLiteral("PP-OCRv6_det_small.onnx"), detector,
+                   QStringLiteral("eslav_PP-OCRv5_mobile_rec.onnx"), QByteArray("eslav-recognizer"),
+                   QStringLiteral("ppocrv5_eslav_dict.txt"), QByteArray("eslav-dictionary")),
+             model(QStringLiteral("korean_v5"), QStringLiteral("ppocrv5-korean-6ec2f5c"),
+                   QStringLiteral("PP-OCRv6_det_small.onnx"), detector,
+                   QStringLiteral("korean_PP-OCRv5_mobile_rec.onnx"),
+                   QByteArray("korean-recognizer"), QStringLiteral("ppocrv5_korean_dict.txt"),
+                   QByteArray("korean-dictionary")),
          }}};
 #ifdef Q_OS_MACOS
     const QByteArray macProcess = kMacHeader + process;
@@ -204,7 +223,7 @@ void writeAssetManifest(const QString& root, bool completePayload) {
     manifest.insert(QStringLiteral("schema"), 3);
     manifest.insert(
         QStringLiteral("runtime"),
-        QJsonObject{{QStringLiteral("version"), QStringLiteral("1.5.3")},
+        QJsonObject{{QStringLiteral("version"), version},
                     {QStringLiteral("platform"), kMacPlatform},
                     {QStringLiteral("delivery"), QStringLiteral("bundled")},
                     {QStringLiteral("protocol"), 8},
@@ -232,6 +251,14 @@ QByteArray modelFixtureContents(const QString& name) {
         return QByteArray("medium-recognizer");
     if (name == QStringLiteral("ppocrv6_dict.txt"))
         return QByteArray("dictionary");
+    if (name == QStringLiteral("eslav_PP-OCRv5_mobile_rec.onnx"))
+        return QByteArray("eslav-recognizer");
+    if (name == QStringLiteral("ppocrv5_eslav_dict.txt"))
+        return QByteArray("eslav-dictionary");
+    if (name == QStringLiteral("korean_PP-OCRv5_mobile_rec.onnx"))
+        return QByteArray("korean-recognizer");
+    if (name == QStringLiteral("ppocrv5_korean_dict.txt"))
+        return QByteArray("korean-dictionary");
     return {};
 }
 
@@ -433,9 +460,9 @@ void installedAssetsUseLightweightChecks() {
 #ifdef Q_OS_MACOS
             changeFixtureContentsWithoutResizing(QDir(offline.path()).filePath(kWorkerName));
 #else
-            const QDir runtime(
-                QDir(payloadRoot)
-                    .filePath(QStringLiteral("runtimes/1.5.3/%1").arg(kWindowsPlatform)));
+            const QDir runtime(QDir(payloadRoot)
+                                   .filePath(QStringLiteral("runtimes/%1/%2")
+                                                 .arg(kCurrentRuntimeVersion, kWindowsPlatform)));
             changeFixtureContentsWithoutResizing(runtime.filePath(kWindowsWorkerName));
             changeFixtureContentsWithoutResizing(
                 runtime.filePath(QStringLiteral("runtime-manifest.json")));
@@ -611,14 +638,13 @@ void acquiredRuntimeStillRequiresMatchingHashes() {
                 "runtime integrity must acquire only the runtime and reuse the installed model");
         require(!ready && failure.contains(QStringLiteral("invalid SHA-256")),
                 "runtime archives, extracted entries, and staged overrides must match SHA-256");
-        require(
-            !QDir(cache.path())
-                    .exists(
-                        QStringLiteral("runtimes/1.5.3/%1/.complete.json").arg(kWindowsPlatform)) &&
-                QDir(QDir(cache.path()).filePath(QStringLiteral(".staging")))
-                    .entryList(QDir::NoDotAndDotDot | QDir::AllEntries)
-                    .isEmpty(),
-            "corrupt runtimes must never be published or retain staging files");
+        require(!QDir(cache.path())
+                        .exists(QStringLiteral("runtimes/%1/%2/.complete.json")
+                                    .arg(kCurrentRuntimeVersion, kWindowsPlatform)) &&
+                    QDir(QDir(cache.path()).filePath(QStringLiteral(".staging")))
+                        .entryList(QDir::NoDotAndDotDot | QDir::AllEntries)
+                        .isEmpty(),
+                "corrupt runtimes must never be published or retain staging files");
     }
 #endif
 }
@@ -649,11 +675,11 @@ void incompleteOfflineAssetsFallBackToOnlineAcquisition() {
     require(downloads == 1, "incomplete offline assets must enter online acquisition once");
 }
 
-void everyModelMapsToItsOwnFilesAndCachesAreRetained() {
+void everyModelMapsToItsOwnFilesAndCachesAreRetained(const QString& version) {
     QTemporaryDir offline;
     QTemporaryDir cache;
     require(offline.isValid() && cache.isValid(), "temporary OCR model roots should be available");
-    writeAssetManifest(offline.path(), true);
+    writeAssetManifest(offline.path(), true, version);
     writeFixture(
         QDir(cache.path()).filePath(QStringLiteral("models/ppocrv5-small-7b2a75a/retained")),
         "old model");
@@ -735,9 +761,10 @@ void everyModelMapsToItsOwnFilesAndCachesAreRetained() {
                 downloads.isEmpty(),
             "Small must continue to resolve entirely offline without downloading");
     for (const auto type : {ScreenshotOcrModelType::ExtraSmall, ScreenshotOcrModelType::Small,
-                            ScreenshotOcrModelType::Medium}) {
+                            ScreenshotOcrModelType::Medium, ScreenshotOcrModelType::RussianV5,
+                            ScreenshotOcrModelType::KoreanV5}) {
         require(screenshotOcrModelTypeFromValue(screenshotOcrModelTypeValue(type)) == type,
-                "V6 identifiers round trip");
+                "all recognition model identifiers round trip");
     }
     for (const auto* value : {"small_v4", "medium_v4", "small_v5", "medium_v5"})
         require(screenshotOcrModelTypeFromValue(QString::fromLatin1(value)) ==
@@ -749,6 +776,70 @@ void everyModelMapsToItsOwnFilesAndCachesAreRetained() {
             QFileInfo::exists(
                 QDir(cache.path()).filePath(QStringLiteral("runtimes/1.0.10/retained"))),
         "migration must preserve previously cached files");
+
+    const auto checkLanguageModel = [&](ScreenshotOcrModelType type, const QString& id,
+                                        const QString& recognizer, const QString& dictionary) {
+        downloads.clear();
+        assets.setModelType(type);
+        const int failures = failureCount;
+        assets.prepare(false, true);
+        require(waitUntil([&] { return failureCount > failures; }, 5'000) && downloads.isEmpty(),
+                "an uncached language model does not fall back to the bundled V6 recognizer");
+        const int ready = readyCount;
+        assets.prepare();
+        require(waitUntil([&] { return readyCount > ready; }, 5'000), "acquire language model");
+        const QString detector = QStringLiteral("PP-OCRv6_det_small.onnx");
+        require(resolved.runtimeVersion == version && resolved.modelType == type &&
+                    resolved.modelId == id &&
+                    QFileInfo(resolved.detectorModelPath).fileName() == detector &&
+                    QFileInfo(resolved.recognizerModelPath).fileName() == recognizer &&
+                    QFileInfo(resolved.dictionaryPath).fileName() == dictionary &&
+                    downloads == QSet<QString>{detector, recognizer, dictionary},
+                "language-specific recognition pairs the Small V6 detector and its V5 recognizer");
+        downloads.clear();
+        assets.prepare(false);
+        require(waitUntil([&] { return readyCount == ready + 2; }, 5'000) && downloads.isEmpty(),
+                "a verified language-specific model is reusable from the cache");
+    };
+    checkLanguageModel(ScreenshotOcrModelType::RussianV5, QStringLiteral("ppocrv5-eslav-bdfaaff"),
+                       QStringLiteral("eslav_PP-OCRv5_mobile_rec.onnx"),
+                       QStringLiteral("ppocrv5_eslav_dict.txt"));
+    checkLanguageModel(ScreenshotOcrModelType::KoreanV5, QStringLiteral("ppocrv5-korean-6ec2f5c"),
+                       QStringLiteral("korean_PP-OCRv5_mobile_rec.onnx"),
+                       QStringLiteral("ppocrv5_korean_dict.txt"));
+}
+
+void previousWindowsRuntimeSupportsV6WhileNewModelsWaitForTheUpdate() {
+#ifdef Q_OS_WIN
+    QTemporaryDir offline;
+    QTemporaryDir cache;
+    require(offline.isValid() && cache.isValid(), "temporary OCR model roots should be available");
+    writeAssetManifest(offline.path(), true, QStringLiteral("1.5.4"));
+    ScreenshotOcrAssets::Options options;
+    options.offlineRoot = offline.path();
+    options.cacheRoot = cache.path();
+    int downloads = 0;
+    options.downloadOverride = [&](const QString&, const QString&, QString*) {
+        ++downloads;
+        return false;
+    };
+    ScreenshotOcrAssets assets(options);
+    ScreenshotOcrResolvedAssets resolved;
+    QString error;
+    QObject::connect(&assets, &ScreenshotOcrAssets::ready, &assets,
+                     [&](const auto& result) { resolved = result; });
+    QObject::connect(&assets, &ScreenshotOcrAssets::failed, &assets,
+                     [&](const auto& failure) { error = failure; });
+    assets.prepare();
+    require(waitUntil([&] { return resolved.valid(); }, 5000) && resolved.offline &&
+                resolved.runtimeVersion == QStringLiteral("1.5.4"),
+            "the published Windows worker still serves the bundled Small V6 model");
+    assets.setModelType(ScreenshotOcrModelType::RussianV5);
+    assets.prepare();
+    require(waitUntil([&] { return !error.isEmpty(); }, 5000) && downloads == 0 &&
+                error == QStringLiteral("ocr_model_requires_new_runtime"),
+            "the language model waits for a compatible worker before transferring assets");
+#endif
 }
 
 void selectedModelFailureNeverFallsBackToSmallAndCanRetry() {
@@ -1145,9 +1236,10 @@ void storeRuntimeNeverFallsBackToCachedCode() {
         QTemporaryDir cache;
         writeAssetManifest(offline.path(), true);
         writeAssetManifest(cache.path(), true);
-        const QString worker = QDir(offline.path())
-                                   .filePath(QStringLiteral("runtimes/1.5.3/%1/%2")
-                                                 .arg(kWindowsPlatform, kWindowsWorkerName));
+        const QString worker =
+            QDir(offline.path())
+                .filePath(QStringLiteral("runtimes/%1/%2/%3")
+                              .arg(kCurrentRuntimeVersion, kWindowsPlatform, kWindowsWorkerName));
         if (corrupt)
             changeFixtureContentsWithoutResizing(worker);
         else
@@ -1454,7 +1546,12 @@ int main(int argc, char** argv) {
     downloadedModelsStillRequireMatchingHashes();
     acquiredRuntimeStillRequiresMatchingHashes();
     incompleteOfflineAssetsFallBackToOnlineAcquisition();
-    everyModelMapsToItsOwnFilesAndCachesAreRetained();
+    everyModelMapsToItsOwnFilesAndCachesAreRetained(kCurrentRuntimeVersion);
+#ifdef Q_OS_WIN
+    everyModelMapsToItsOwnFilesAndCachesAreRetained(QStringLiteral("1.5.5"));
+    everyModelMapsToItsOwnFilesAndCachesAreRetained(QStringLiteral("1.5.6"));
+#endif
+    previousWindowsRuntimeSupportsV6WhileNewModelsWaitForTheUpdate();
     selectedModelFailureNeverFallsBackToSmallAndCanRetry();
     invalidSchemaTwoManifestsAreRejectedBeforeDownloading();
     modelSelectionDuringAcquisitionIsLastSelectionWins();

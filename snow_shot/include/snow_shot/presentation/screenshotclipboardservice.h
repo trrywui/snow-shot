@@ -15,11 +15,13 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <utility>
 
 class QClipboard;
 class QMimeData;
 class QObject;
+class QUrl;
 struct ScreenshotClipboardPayloadTestAccess;
 struct ScreenshotClipboardCommitState;
 struct ScreenshotClipboardCommitScopeState;
@@ -85,6 +87,8 @@ struct ScreenshotClipboardCommitResult final {
     int attempts = 0;
     // A newer request took precedence before this publication reached the clipboard.
     bool superseded = false;
+    // Valid for published() results, even when the platform's first revision is zero.
+    std::optional<quint64> publishedRevision = std::nullopt;
 
     // Supersession is a successful no-op; inspect superseded when actual publication matters.
     [[nodiscard]] bool succeeded() const {
@@ -95,6 +99,7 @@ struct ScreenshotClipboardCommitResult final {
         return succeeded() && !superseded;
     }
     [[nodiscard]] QString errorString() const;
+    [[nodiscard]] static QString writeFailureMessage();
 };
 
 class ScreenshotClipboardCommitHandle final {
@@ -127,7 +132,15 @@ class ScreenshotClipboardService final {
     }
     // On the GUI thread, also protect delayed work against writes by other clipboard users.
     [[nodiscard]] static PublicationId reservePublication(QClipboard* clipboard);
+    // Same GUI-thread revision used by guarded writes, without reading the clipboard payload.
+    [[nodiscard]] static quint64 clipboardRevision(QClipboard* clipboard);
     [[nodiscard]] static bool publicationCurrent(PublicationId id);
+    // A native/Qt write can synchronously notify observers before its baseline is updated.
+    [[nodiscard]] static bool publicationInProgress(PublicationId id);
+    // Queued on the receiver's thread when a newer reservation or a clipboard write
+    // retires this request. The receiver must also check before each irreversible step.
+    static void observePublication(PublicationId id, QObject* receiver,
+                                   std::function<void()> invalidated);
     // On the GUI thread, retire a reservation made with reservePublication(clipboard).
     static void cancelPublication(PublicationId id);
     // Order a clipboard follow-up at action time. It takes precedence over older requests
@@ -180,6 +193,12 @@ class ScreenshotClipboardService final {
     [[nodiscard]] static ScreenshotClipboardCommitHandle
     commitMimeData(QClipboard* clipboard, QObject* receiver, QMimeData* mimeData,
                    PublicationId publicationId, CommitCompletion completion);
+    // The transfer callback keeps staged files alive during attempts and runs if their URLs reach
+    // the clipboard or a synchronous reader, even if the receiver is destroyed during the write.
+    [[nodiscard]] static ScreenshotClipboardCommitHandle
+    commitFileUrls(QClipboard* clipboard, QObject* receiver, const QList<QUrl>& urls,
+                   PublicationId publicationId, CommitCompletion completion,
+                   std::function<void()> transferred);
     [[nodiscard]] static bool publish(QClipboard* clipboard, ScreenshotClipboardPayload payload);
     [[nodiscard]] static bool publishImage(QClipboard* clipboard, const QImage& image,
                                            ScreenshotImageEncodingOptions encoding = {});
@@ -187,15 +206,9 @@ class ScreenshotClipboardService final {
   private:
     static ScreenshotClipboardCommitHandle
     startMimeCommit(QClipboard* clipboard, QObject* receiver, std::unique_ptr<QMimeData> mime,
-                    PublicationId id, CommitCompletion completion, bool immediate);
-    static bool claimPublication(PublicationId id) {
-        auto latest = s_latestPublicationId.load(std::memory_order_acquire);
-        while (id > latest) {
-            if (s_latestPublicationId.compare_exchange_weak(latest, id, std::memory_order_acq_rel))
-                return true;
-        }
-        return id != 0 && id == latest;
-    }
+                    PublicationId id, CommitCompletion completion, bool immediate,
+                    std::function<void()> filesTransferred = {});
+    static bool claimPublication(PublicationId id);
 
     inline static std::atomic<PublicationId> s_publicationSequence{0};
     inline static std::atomic<PublicationId> s_latestPublicationId{0};

@@ -198,7 +198,8 @@ void removedRecognitionViewsRemainUnavailable() {
 }
 
 void legacyPinPayloadsRetainOnlySupportedRecognition() {
-    for (const quint8 translationVersion : {quint8(1), quint8(2), quint8(3), quint8(4)}) {
+    for (const quint8 translationVersion :
+         {quint8(1), quint8(2), quint8(3), quint8(4), quint8(5)}) {
         QByteArray bytes;
         QDataStream stream(&bytes, QIODevice::WriteOnly);
         stream.setVersion(QDataStream::Qt_6_11);
@@ -227,7 +228,7 @@ void legacyPinPayloadsRetainOnlySupportedRecognition() {
                << quint32(models.size());
         stream.writeRawData(models.constData(), static_cast<int>(models.size()));
         stream << quint32(0x53535452) << translationVersion;
-        if (translationVersion == 4)
+        if (translationVersion >= 4)
             stream << true;
         if (translationVersion == 1) {
             stream << QStringList{QStringLiteral("Unavailable translation")};
@@ -237,6 +238,8 @@ void legacyPinPayloadsRetainOnlySupportedRecognition() {
                    << line.sourceLineQuads;
             if (translationVersion >= 3)
                 stream << line.sourceLineIndices;
+            if (translationVersion >= 5)
+                stream << true;
         }
         require(stream.status() == QDataStream::Ok, "prepare a legacy Full recognition payload");
         const auto results = ScreenshotPinnedWindow::decodeRecognitionSnapshot(bytes);
@@ -262,7 +265,10 @@ void removedPaletteToolsCannotMaterializeControls() {
     ScreenshotToolPalette palette(options);
     using Tool = ScreenshotToolPalette::Tool;
     palette.setActiveTool(Tool::Ocr);
-    palette.setTextEditingState(true, true, true, true);
+    palette.setRecognitionTextState({.available = true,
+                                     .mode = ScreenshotRecognitionTextState::Mode::Editing,
+                                     .canUndo = true,
+                                     .canRedo = true});
     require(palette.activeTool() == Tool::Ocr &&
                 palette.findChild<QWidget*>(QStringLiteral("screenshotOcrTextEditButton")) &&
                 palette.findChild<QWidget*>(QStringLiteral("screenshotOcrTextFormattingSelect")),
@@ -273,9 +279,16 @@ void removedPaletteToolsCannotMaterializeControls() {
         require(palette.activeTool() == Tool::Ocr,
                 "removed recognition tools must not replace the active Mini OCR tool");
     }
-    palette.setTextTranslationState(true, true, true, true, true, true);
-    palette.setTableEditingState(true, true, true, true, true, true);
-    palette.setImageConversionBusy(true, true);
+    palette.setRecognitionTextState({.available = true,
+                                     .mode = ScreenshotRecognitionTextState::Mode::Translation,
+                                     .streaming = true});
+    palette.setTableEditingState({.available = true,
+                                  .canUndo = true,
+                                  .canRedo = true,
+                                  .canMerge = true,
+                                  .canSplit = true,
+                                  .canReset = true});
+    palette.setRecognitionProgress({.markdown = true, .html = true});
     require(!palette.ensureActionFamily(ScreenshotToolPalette::ActionFamily::TableRecognition) &&
                 !palette.ensureActionFamily(ScreenshotToolPalette::ActionFamily::ImageConversion),
             "Mini must reject direct requests to materialize removed recognition action families");

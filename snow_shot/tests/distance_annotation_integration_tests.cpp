@@ -3,7 +3,7 @@
 #include "snow_shot/presentation/screenshotdefaultstyles.h"
 #include "snow_shot/presentation/screenshottoolbarlayoutmodel.h"
 #include "snow_shot/storage/applicationstorage.h"
-#include "snow_draw_engine_qt/snow_canvas_runtime.h"
+#include "snow_draw_qt/snow_canvas_runtime.h"
 
 #include <QApplication>
 #include <QDir>
@@ -58,10 +58,11 @@ void persistedDefaultsMergeDistanceProperties() {
                     screenshotCanvasToolStyleDefaults().distance == changed,
                 "additional units persist without altering calibration or other settings");
     }
-    SnowCanvasWidget canvas;
+    SnowCanvasRuntime canvasRuntime;
+    SnowCanvasWidget canvas{canvasRuntime};
     applyScreenshotCanvasToolStyles(canvas, screenshotCanvasToolStyleDefaults());
     require(canvas.setCanvasTool(SnowCanvasTool::Distance) &&
-                canvas.canvasDistanceStyle() == changed,
+                canvas.canvasStyleToolbarState().distanceStyle == changed,
             "a new canvas restores distance creation defaults");
 }
 

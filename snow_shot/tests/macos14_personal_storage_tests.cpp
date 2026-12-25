@@ -7,6 +7,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QTemporaryDir>
 #include <cstdio>
@@ -79,5 +80,21 @@ int main(int argc, char** argv) {
     require(selection.effectiveDirectory == root &&
                 selection.mode == storage::StorageMode::ApplicationData,
             "startup resolves the removable personal data directory");
+    const auto portable = temporary.filePath(QStringLiteral("portable"));
+    QFile marker(temporary.filePath(snow_shot::app::edition::portableMarkerName()));
+    const auto target = portable.toUtf8();
+    require(marker.open(QIODevice::WriteOnly) && marker.write(target) == target.size(),
+            "write a portable marker next to the test executable");
+    marker.close();
+    const auto isolated = storage::ApplicationStorage::resolveDirectory(options);
+    require(isolated.effectiveDirectory == root && isolated.requestedDirectory == root &&
+                isolated.mode == storage::StorageMode::ApplicationData &&
+                !QFileInfo::exists(portable),
+            "a portable marker must not redirect or probe the isolated development launch");
+    qunsetenv("SNOW_SHOT_PERSONAL_DATA_DIR");
+    const auto ordinary = storage::ApplicationStorage::resolveDirectory(options);
+    require(ordinary.effectiveDirectory == portable &&
+                ordinary.mode == storage::StorageMode::Portable,
+            "ordinary launches still honor an explicit portable marker");
     std::puts("macOS 14 personal settings and storage tests passed");
 }

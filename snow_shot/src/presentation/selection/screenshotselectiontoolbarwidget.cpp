@@ -1,10 +1,16 @@
 #include "snow_shot/presentation/screenshotselectiontoolbarwidget.h"
 
+#include "antd_icons.h"
 #include "screenshotselectiontoolbarwidgets.h"
 #include "snow_shot/presentation/components/icons/snowshoticons.h"
+#include "snow_shot/presentation/components/overlayslider.h"
 #include "snow_shot/presentation/components/pointerhoverevents.h"
 #include "snow_shot/presentation/screenshotselectionlimits.h"
 #include "snow_shot/presentation/screenshottoolbarcommands.h"
+#include "snow_shot/presentation/wheeladjustmentcursor.h"
+#include "theme/theme_manager.h"
+#include "widgets/detail/popup_geometry.h"
+#include "widgets/popover.h"
 #include "widgets/select.h"
 
 #include <QCoreApplication>
@@ -33,12 +39,17 @@
 
 #include <algorithm>
 #include <array>
+#include <utility>
 
 namespace {
+namespace outlined_icons = adqt::icons::antd::outlined;
 namespace custom_outlined_icons = snow_shot::presentation::icons::custom::outlined;
 namespace toolbar_widgets = screenshot_selection_toolbar;
+using adqt::widgets::AdPopover;
+using adqt::widgets::AdSlider;
 using snow_shot::presentation::kScreenshotSelectionCornerRadiusMax;
 using snow_shot::presentation::kScreenshotSelectionShadowWidthMax;
+using snow_shot::presentation::components::OverlaySlider;
 
 constexpr auto kAlwaysMouseTransparentProperty = "selectionToolbarAlwaysMouseTransparent";
 constexpr auto kTranslationSourceProperty = "selectionToolbarTranslationSource";
@@ -51,9 +62,11 @@ constexpr std::array kAspectRatioPresets = {
     ScreenshotSelectionAspectRatioPreset::Landscape3x2,
     ScreenshotSelectionAspectRatioPreset::Landscape4x3,
     ScreenshotSelectionAspectRatioPreset::Landscape16x9,
+    ScreenshotSelectionAspectRatioPreset::Landscape16x10,
     ScreenshotSelectionAspectRatioPreset::Portrait2x3,
     ScreenshotSelectionAspectRatioPreset::Portrait3x4,
     ScreenshotSelectionAspectRatioPreset::Portrait9x16,
+    ScreenshotSelectionAspectRatioPreset::Portrait10x16,
 };
 constexpr std::array kAspectRatioLabelSources = {
     QT_TRANSLATE_NOOP("ScreenshotSelectionToolbarWidget", "Free"),
@@ -61,10 +74,13 @@ constexpr std::array kAspectRatioLabelSources = {
     QT_TRANSLATE_NOOP("ScreenshotSelectionToolbarWidget", "3:2"),
     QT_TRANSLATE_NOOP("ScreenshotSelectionToolbarWidget", "4:3"),
     QT_TRANSLATE_NOOP("ScreenshotSelectionToolbarWidget", "16:9"),
+    QT_TRANSLATE_NOOP("ScreenshotSelectionToolbarWidget", "16:10"),
     QT_TRANSLATE_NOOP("ScreenshotSelectionToolbarWidget", "2:3"),
     QT_TRANSLATE_NOOP("ScreenshotSelectionToolbarWidget", "3:4"),
     QT_TRANSLATE_NOOP("ScreenshotSelectionToolbarWidget", "9:16"),
+    QT_TRANSLATE_NOOP("ScreenshotSelectionToolbarWidget", "10:16"),
 };
+static_assert(kAspectRatioPresets.size() == kAspectRatioLabelSources.size());
 
 void setTranslationSource(QLabel* label, const char* source) {
     if (label != nullptr && source != nullptr && source[0] != '\0') {
@@ -101,18 +117,6 @@ bool updateLabelText(QLabel* label, const QString& text, bool refreshGeometry) {
     return geometryChanged;
 }
 
-int wheelVerticalDelta(const QWheelEvent* event) {
-    if (event == nullptr) {
-        return 0;
-    }
-
-    const QPoint pixelDelta = event->pixelDelta();
-    if (!pixelDelta.isNull()) {
-        return pixelDelta.y();
-    }
-    return event->angleDelta().y();
-}
-
 bool objectInsidePanel(QObject* object, const QWidget* panel) {
     if (object == nullptr || panel == nullptr) {
         return false;
@@ -129,6 +133,12 @@ bool objectInsidePanel(QObject* object, const QWidget* panel) {
         widget = widget->parentWidget();
     }
     return false;
+}
+
+void setCursorIfChanged(QWidget* widget, const QCursor& cursor) {
+    if (widget->cursor() != cursor) {
+        widget->setCursor(cursor);
+    }
 }
 
 void setMouseTransparentForWidget(QWidget* widget, bool transparent) {
@@ -150,20 +160,106 @@ void setMouseTransparentForWidget(QWidget* widget, bool transparent) {
 }
 } // namespace
 
-Qt::CursorShape ScreenshotSelectionToolbarWidget::cursorShapeForField(Field field) {
-    switch (field) {
-    case Field::PositionX:
-    case Field::Width:
-        return Qt::SplitHCursor;
-    case Field::PositionY:
-    case Field::Height:
-    case Field::Radius:
-    case Field::EffectWidth:
-        return Qt::SplitVCursor;
+struct ScreenshotSelectionToolbarWidget::EffectSliderPopover : QObject {
+    EffectSliderPopover(ScreenshotSelectionToolbarWidget& toolbar, FieldControl control)
+        : popup(control.label),
+          editor(new OverlaySlider(control.field == Field::Radius
+                                       ? outlined_icons::RadiusSetting()
+                                       : custom_outlined_icons::SelectionShadow())),
+          m_toolbar(toolbar), m_control(control) {
+        const bool radius = control.field == Field::Radius;
+        const QString name = radius ? QStringLiteral("screenshotSelectionCornerRadius")
+                                    : QStringLiteral("screenshotSelectionEffectWidth");
+        popup.setObjectName(name + QStringLiteral("Popover"));
+        popup.setSourceWidget(control.label);
+        popup.setPlacement(AdPopover::Placement::Top);
+        popup.setPopupLayerMode(AdPopover::PopupLayerMode::QtTool);
+        popup.setArrowVisible(false);
+        // Paint the capsule on the surface, outside the integer mask applied to its children.
+        const auto updateBackground = [this] {
+            popup.setBackgroundColor(OverlaySlider::capsuleColor(popup.sourceWidget()));
+        };
+        updateBackground();
+        QObject::connect(&adqt::theme::ThemeManager::instance(),
+                         &adqt::theme::ThemeManager::themeChanged, &popup, updateBackground);
+        popup.setBorderWidth(0);
+        popup.setCornerRadius(editor->height() / 2);
+        popup.setContentMargins({});
+        popup.setHoverCloseDelayMs(150);
+
+        auto* slider = editor->slider();
+        slider->setObjectName(name + QStringLiteral("Slider"));
+        slider->setRange(0, radius ? kScreenshotSelectionCornerRadiusMax
+                                   : kScreenshotSelectionShadowWidthMax);
+        setLabel(control.label->accessibleName());
+        popup.setContentWidget(editor);
+        slider->installEventFilter(this);
+        QObject::connect(slider, &AdSlider::sliderDownChanged, &popup, [this](bool down) {
+            popup.setHoverCloseHeld(down);
+            if (!down) {
+                popup.setAnchorGlobalRect(std::nullopt);
+            }
+        });
+        QObject::connect(&popup, &AdPopover::visibleChanged, slider, [this, slider](bool visible) {
+            if (!visible) {
+                popup.setAnchorGlobalRect(std::nullopt);
+                slider->cancelPointerDrag();
+            }
+        });
     }
 
-    return Qt::ArrowCursor;
-}
+    void setLabel(const QString& label) {
+        if (editor->accessibleName() == label) {
+            return;
+        }
+        editor->setAccessibleName(label);
+        editor->iconLabel()->setAccessibleName(label);
+        editor->slider()->setAccessibleName(label);
+        popup.refreshPopupLayout();
+    }
+
+    void setValue(int value) const {
+        auto* slider = editor->slider();
+        const QSignalBlocker blocker(slider);
+        slider->setValue(value);
+        slider->setAccessibleDescription(valueText(value));
+    }
+
+    AdPopover popup;
+    OverlaySlider* editor;
+
+  protected:
+    bool eventFilter(QObject*, QEvent* event) override {
+        if (!popup.isVisible()) {
+            return false;
+        }
+        switch (event->type()) {
+        case QEvent::MouseButtonPress:
+        case QEvent::MouseButtonDblClick:
+            if (static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
+                // A track press can update and resize the trigger before sliderDownChanged.
+                const auto anchor =
+                    adqt::widgets::detail::PopupWidgetRect::whole(popup.anchorWidget())
+                        .visible()
+                        .onScreen();
+                popup.setAnchorGlobalRect(anchor.rect);
+            }
+            break;
+        case QEvent::UngrabMouse:
+            editor->slider()->cancelPointerDrag();
+            break;
+        case QEvent::Wheel:
+            return m_toolbar.handleFieldWheel(m_control, static_cast<QWheelEvent*>(event));
+        default:
+            break;
+        }
+        return false;
+    }
+
+  private:
+    ScreenshotSelectionToolbarWidget& m_toolbar;
+    FieldControl m_control;
+};
 
 ScreenshotSelectionToolbarWidget::ScreenshotSelectionToolbarWidget(
     ScreenshotSelectionToolbarCommandSink& commands, QWidget* parent)
@@ -181,7 +277,6 @@ ScreenshotSelectionToolbarWidget::ScreenshotSelectionToolbarWidget(
     auto* panel = new SelectionToolbarPanel(this);
     m_panel = panel;
     panel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    panel->setCursor(Qt::PointingHandCursor);
     connect(panel, &SelectionToolbarPanel::hoverChanged, this,
             &ScreenshotSelectionToolbarWidget::setToolbarHovered);
     panel->installEventFilter(this);
@@ -211,7 +306,6 @@ ScreenshotSelectionToolbarWidget::ScreenshotSelectionToolbarWidget(
 
     m_lockIconLabel = addIconLabel(tr("Lock selection aspect ratio"));
     setTranslationSource(m_lockIconLabel, "Lock selection aspect ratio");
-    m_lockIconLabel->setCursor(Qt::PointingHandCursor);
     m_lockIconLabel->installEventFilter(this);
     panelLayout->addWidget(m_lockIconLabel);
 
@@ -266,7 +360,9 @@ ScreenshotSelectionToolbarWidget::ScreenshotSelectionToolbarWidget(
     ratioTokens.metrics.selectorFontSize = 14;
     ratioTokens.metrics.optionFontSize = 14;
     ratioTokens.metrics.optionHeight = 28;
-    ratioTokens.metrics.popupMaxHeight = 320;
+    // Fit the built-in ratios, Last selection and both group headers.
+    ratioTokens.metrics.popupMaxHeight =
+        *ratioTokens.metrics.optionHeight * (static_cast<int>(kAspectRatioPresets.size()) + 3);
     ratioTokens.colors.selectorText = toolbar_widgets::panelTextColor();
     ratioTokens.colors.placeholderText = toolbar_widgets::panelTextColor();
     ratioTokens.colors.suffix = toolbar_widgets::panelTextColor();
@@ -311,13 +407,14 @@ ScreenshotSelectionToolbarWidget::ScreenshotSelectionToolbarWidget(
                             m_commands.applySelectionParamsFromToolbar(
                                 m_savedQuickSets.at(index).params);
                         }
-                    } else if (m_selectionResizable) {
+                    } else if (canResizeSelection()) {
                         m_commands.setSelectionAspectRatioPresetFromToolbar(
                             screenshotSelectionAspectRatioPresetFromId(id));
                     }
                 }
             });
     connect(m_aspectRatioSelect, &adqt::widgets::AdSelect::popupOpening, this, [this]() {
+        closeEffectSliderPopovers();
         refreshSelectionQuickSets();
         prepareAspectRatioPopupInput();
         m_focusBeforeAspectRatioPopup = QApplication::focusWidget();
@@ -325,22 +422,21 @@ ScreenshotSelectionToolbarWidget::ScreenshotSelectionToolbarWidget(
     });
     connect(m_aspectRatioSelect, &adqt::widgets::AdSelect::popupVisibleChanged, this,
             [this](bool visible) {
-                m_commands.setSelectionToolbarPopupVisible(visible);
+                updatePopupInteraction();
                 if (!visible) {
                     m_aspectRatioHoverCloseTimer->stop();
                     m_aspectRatioPopupHovered = false;
                 }
                 updateAspectRatioSelectStyle();
-                const auto* panel = static_cast<SelectionToolbarPanel*>(m_panel);
-                setToolbarHovered(visible || panel->pointerHovered());
                 if (!visible) {
-                    scheduleToolbarHoverSync();
                     const QPointer<QWidget> previousFocus = m_focusBeforeAspectRatioPopup;
                     m_focusBeforeAspectRatioPopup = nullptr;
-                    QTimer::singleShot(0, this, [this, previousFocus]() {
-                        if (isVisible() && pointerInteractionEnabled() &&
-                            previousFocus != nullptr && previousFocus->isVisible() &&
-                            window()->isActiveWindow() && !m_aspectRatioSelect->popupVisible()) {
+                    const quint64 generation = m_popupGeneration;
+                    QTimer::singleShot(0, this, [this, previousFocus, generation]() {
+                        if (generation == m_popupGeneration && isVisible() &&
+                            pointerInteractionEnabled() && previousFocus != nullptr &&
+                            previousFocus->isVisible() && window()->isActiveWindow() &&
+                            !m_popupVisible) {
                             QWidget* currentFocus = QApplication::focusWidget();
                             const bool popupOwnsFocus =
                                 currentFocus != nullptr && m_aspectRatioPopupView != nullptr &&
@@ -391,11 +487,13 @@ ScreenshotSelectionToolbarWidget::ScreenshotSelectionToolbarWidget(
 }
 
 ScreenshotSelectionToolbarWidget::~ScreenshotSelectionToolbarWidget() {
+    closeEffectSliderPopovers();
     closeAspectRatioPopup();
     setToolbarHovered(false);
 }
 
 void ScreenshotSelectionToolbarWidget::resetForNewCapture() {
+    releaseEffectSliderPopovers();
     closeAspectRatioPopup();
     m_selection = QRect();
     m_displayValues = {};
@@ -415,6 +513,30 @@ void ScreenshotSelectionToolbarWidget::resetForNewCapture() {
     updateLockIconPixmap();
     updateDisplayMode();
     updateWindowSize();
+}
+
+void ScreenshotSelectionToolbarWidget::releaseCapturePopups() {
+    ++m_popupGeneration;
+    releaseEffectSliderPopovers();
+    m_focusBeforeAspectRatioPopup.clear();
+    m_aspectRatioValueBeforePopupActivation.clear();
+    m_aspectRatioSelectHovered = false;
+    m_aspectRatioPopupHovered = false;
+    m_aspectRatioHoverCloseTimer->stop();
+    if (m_aspectRatioPopupWindow) {
+        m_aspectRatioPopupWindow->removeEventFilter(this);
+        m_aspectRatioPopupWindow.clear();
+    }
+    if (m_aspectRatioPopupView) {
+        m_aspectRatioPopupView->removeEventFilter(this);
+        disconnect(m_aspectRatioPopupView, nullptr, this, nullptr);
+        m_aspectRatioPopupView.clear();
+    }
+    m_aspectRatioSelect->releasePopupResources();
+    // Invalidate hover synchronization queued by the popup's close signal as well.
+    ++m_popupGeneration;
+    setToolbarHovered(false);
+    updateAspectRatioSelectStyle();
 }
 
 void ScreenshotSelectionToolbarWidget::prepareForDisplay() {
@@ -487,6 +609,12 @@ void ScreenshotSelectionToolbarWidget::setSelectionState(
     m_effectWidth = clampedEffectWidth;
     m_displayMode = displayMode;
 
+    if (cornerRadiusChanged && m_radiusPopover) {
+        m_radiusPopover->setValue(m_cornerRadius);
+    }
+    if (effectWidthChanged && m_effectWidthPopover) {
+        m_effectWidthPopover->setValue(m_effectWidth);
+    }
     const bool fullMode = displayMode == DisplayMode::Full;
     bool labelGeometryChanged = false;
     if (displayModeChanged || unitSystemChanged || sizeChanged ||
@@ -518,6 +646,12 @@ bool ScreenshotSelectionToolbarWidget::containsInteractiveGlobalPoint(
     const QPoint& globalPosition) const {
     if (!pointerInteractionEnabled()) {
         return false;
+    }
+    for (auto* slider : {m_radiusPopover.get(), m_effectWidthPopover.get()}) {
+        if (slider && slider->popup.isVisible() &&
+            slider->editor->rect().contains(slider->editor->mapFromGlobal(globalPosition))) {
+            return true;
+        }
     }
     if (m_aspectRatioSelect->popupVisible()) {
         const auto* view = m_aspectRatioSelect->view();
@@ -562,7 +696,6 @@ bool ScreenshotSelectionToolbarWidget::eventFilter(QObject* watched, QEvent* eve
                 m_aspectRatioHoverCloseTimer->start();
             }
         }
-        // Select and its editor own input; only the other panel controls open the resize modal.
         return QWidget::eventFilter(watched, event);
     }
     if (watched == m_aspectRatioPopupWindow && event != nullptr) {
@@ -581,10 +714,10 @@ bool ScreenshotSelectionToolbarWidget::eventFilter(QObject* watched, QEvent* eve
         auto* keyEvent = static_cast<QKeyEvent*>(event);
         const bool confirmsOption =
             keyEvent->key() == Qt::Key_Return || keyEvent->key() == Qt::Key_Enter;
-        if (confirmsOption && selectionInputEnabled() && m_selectionResizable &&
+        if (confirmsOption && canResizeSelection() &&
             m_aspectRatioSelect->currentValue() == QStringLiteral("free") &&
-            m_aspectRatioPopupView->currentIndex().data(m_aspectRatioSelect->valueRole()) ==
-                QStringLiteral("free")) {
+            m_aspectRatioPopupView->currentIndex().data(
+                adqt::widgets::AdSelect::DefaultValueRole) == QStringLiteral("free")) {
             // Explicit Free also clears a remembered preset when the active value is already Free.
             m_commands.setSelectionAspectRatioPresetFromToolbar(
                 ScreenshotSelectionAspectRatioPreset::Free);
@@ -593,48 +726,57 @@ bool ScreenshotSelectionToolbarWidget::eventFilter(QObject* watched, QEvent* eve
             return true;
         }
     }
-    if (!pointerInteractionEnabled()) {
+    if (event == nullptr) {
         return QWidget::eventFilter(watched, event);
     }
-    if (watched == m_lockIconLabel && event != nullptr) {
-        if (event->type() == QEvent::MouseButtonPress) {
-            auto* mouseEvent = static_cast<QMouseEvent*>(event);
-            if (mouseEvent->button() == Qt::LeftButton && m_displayMode == DisplayMode::Full) {
+    const auto type = event->type();
+    const bool leftPress = type == QEvent::MouseButtonPress &&
+                           static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton;
+    const bool refreshField = type == QEvent::Show || type == QEvent::DevicePixelRatioChange ||
+                              type == QEvent::EnabledChange;
+    const bool effectTrigger = watched == m_radiusLabel || watched == m_effectLabel;
+    if (refreshField || type == QEvent::Wheel || effectTrigger) {
+        for (const auto& control : std::as_const(m_fieldControls)) {
+            if (watched != control.label) {
+                continue;
+            }
+            if (refreshField) {
+                updateFieldAvailability(control);
+                return false;
+            }
+            if (type == QEvent::Wheel) {
+                return handleFieldWheel(control, static_cast<QWheelEvent*>(event));
+            }
+            if (canAdjustField(control) && control.label->isVisible() &&
+                (leftPress ||
+                 snow_shot::presentation::pointerHoverPositionWithin(control.label, event))) {
+                showEffectSliderPopover(control);
+            }
+            if (leftPress) {
+                event->accept();
+            }
+            return leftPress;
+        }
+    }
+    if (leftPress && pointerInteractionEnabled() && objectInsidePanel(watched, m_panel)) {
+        if (watched == m_lockIconLabel) {
+            if (canResizeSelection()) {
                 m_commands.toggleSelectionAspectRatioLockFromToolbar();
-                mouseEvent->accept();
-                return true;
             }
-        }
-    }
-
-    if (event != nullptr && event->type() == QEvent::MouseButtonPress) {
-        auto* mouseEvent = static_cast<QMouseEvent*>(event);
-        if (mouseEvent->button() == Qt::LeftButton && m_displayMode == DisplayMode::Full &&
-            objectInsidePanel(watched, m_panel)) {
+        } else if (selectionInputEnabled()) {
             m_commands.openSelectionResizeModalFromToolbar();
-            mouseEvent->accept();
-            return true;
         }
-    }
-
-    if (event != nullptr && event->type() == QEvent::Wheel) {
-        Field field = Field::Width;
-        if (m_displayMode == DisplayMode::Full && fieldForObject(watched, &field)) {
-            auto* wheelEvent = static_cast<QWheelEvent*>(event);
-            const int deltaY = wheelVerticalDelta(wheelEvent);
-            if (deltaY != 0) {
-                handleFieldWheel(field, deltaY);
-                wheelEvent->accept();
-                return true;
-            }
-        }
+        event->accept();
+        return true;
     }
 
     return QWidget::eventFilter(watched, event);
 }
 
 void ScreenshotSelectionToolbarWidget::changeEvent(QEvent* event) {
-    if (event != nullptr && event->type() == QEvent::LanguageChange) {
+    if (event->type() == QEvent::EnabledChange) {
+        updateInputAvailability();
+    } else if (event->type() == QEvent::LanguageChange) {
         retranslateUi();
         m_radiusLabel->setToolTip(m_cornerRadiusApplicable
                                       ? tr("Corner radius")
@@ -650,6 +792,9 @@ void ScreenshotSelectionToolbarWidget::setBorderType(ScreenshotSelectionBorderTy
     m_effectLabel->setToolTip(label);
     m_effectLabel->setAccessibleName(label);
     m_effectLabel->setAccessibleDescription(label);
+    if (m_effectWidthPopover) {
+        m_effectWidthPopover->setLabel(label);
+    }
 }
 
 void ScreenshotSelectionToolbarWidget::retranslateUi() {
@@ -671,12 +816,19 @@ void ScreenshotSelectionToolbarWidget::retranslateUi() {
     for (QLabel* label : findChildren<QLabel*>()) {
         updateLabel(label);
     }
+    if (m_radiusPopover) {
+        m_radiusPopover->setLabel(m_radiusLabel->accessibleName());
+    }
+    if (m_effectWidthPopover) {
+        m_effectWidthPopover->setLabel(m_effectLabel->accessibleName());
+    }
     updateLabels(true);
     updateAspectRatioOptions();
     updateWindowSize();
 }
 
 void ScreenshotSelectionToolbarWidget::hideEvent(QHideEvent* event) {
+    closeEffectSliderPopovers();
     closeAspectRatioPopup();
     setToolbarHovered(false);
     QWidget::hideEvent(event);
@@ -684,10 +836,13 @@ void ScreenshotSelectionToolbarWidget::hideEvent(QHideEvent* event) {
 
 void ScreenshotSelectionToolbarWidget::showEvent(QShowEvent* event) {
     QWidget::showEvent(event);
-    // The toolbar is pooled with its overlay. Paint the prepared state during
-    // showEvent so a layered child surface cannot expose its previous frame
-    // while an asynchronous update is still pending.
-    repaint();
+    // A click-through drag toolbar shares the overlay's backing store. Repainting
+    // it here would also flush the canvas before this frame's geometry is ready.
+    // Keep the first-paint guard for pooled native surfaces and interactive shows.
+    if (!m_pointerInteractionEnabled && !isWindow() && !internalWinId())
+        update();
+    else
+        repaint();
     scheduleToolbarHoverSync();
 }
 
@@ -707,8 +862,7 @@ QLabel* ScreenshotSelectionToolbarWidget::addValueLabel(const QString& tooltip, 
     auto* label = new SelectionToolbarValueLabel(m_panel);
     label->setToolTip(tooltip);
     label->setAccessibleName(tooltip);
-    label->setProperty("selectionToolbarField", static_cast<int>(field));
-    label->setCursor(cursorShapeForField(field));
+    m_fieldControls.append({field, label});
     label->installEventFilter(this);
 
     QFont valueFont = label->font();
@@ -757,7 +911,7 @@ QWidget* ScreenshotSelectionToolbarWidget::addSeparator() {
 }
 
 void ScreenshotSelectionToolbarWidget::setToolbarHovered(bool hovered) {
-    hovered = hovered || (m_aspectRatioSelect != nullptr && m_aspectRatioSelect->popupVisible());
+    hovered = hovered || m_popupVisible;
     hovered = hovered && pointerInteractionEnabled();
     if (m_toolbarHovered == hovered) {
         return;
@@ -773,8 +927,9 @@ void ScreenshotSelectionToolbarWidget::setToolbarHovered(bool hovered) {
 }
 
 void ScreenshotSelectionToolbarWidget::scheduleToolbarHoverSync() {
-    QTimer::singleShot(0, this, [this]() {
-        if (isVisible()) {
+    const quint64 generation = m_popupGeneration;
+    QTimer::singleShot(0, this, [this, generation]() {
+        if (generation == m_popupGeneration && isVisible()) {
             if (auto* panel = qobject_cast<SelectionToolbarPanel*>(m_panel)) {
                 panel->synchronizePointerHover();
                 setToolbarHovered(panel->pointerHovered());
@@ -794,7 +949,7 @@ void ScreenshotSelectionToolbarWidget::updateAspectRatioOptions() {
     const QFontMetrics metrics(m_aspectRatioSelect->font());
     const QString selectionGroup = tr("Selection presets");
     const QString ratioGroup = tr("Aspect ratio presets");
-    const QString previousLabel = tr("Previous selection");
+    const QString previousLabel = tr("Last selection");
     options.push_back({QString::fromLatin1(kPreviousSelectionId), previousLabel,
                        !m_previousQuickSet.has_value(), selectionGroup});
     widestLabel =
@@ -843,8 +998,8 @@ void ScreenshotSelectionToolbarWidget::prepareAspectRatioPopupInput() {
         m_aspectRatioValueBeforePopupActivation = m_aspectRatioSelect->currentValue().toString();
     });
     connect(view, &QListView::clicked, this, [this](const QModelIndex& index) {
-        if (index.data(m_aspectRatioSelect->valueRole()) == QStringLiteral("free") &&
-            selectionInputEnabled() && m_selectionResizable &&
+        if (index.data(adqt::widgets::AdSelect::DefaultValueRole) == QStringLiteral("free") &&
+            canResizeSelection() &&
             m_aspectRatioValueBeforePopupActivation == QStringLiteral("free") &&
             m_aspectRatioSelect->currentValue() == QStringLiteral("free")) {
             m_commands.setSelectionAspectRatioPresetFromToolbar(
@@ -873,11 +1028,14 @@ void ScreenshotSelectionToolbarWidget::updateAspectRatioSelectStyle() {
     m_aspectRatioSelect->setSemanticStyles(styles);
 }
 
-void ScreenshotSelectionToolbarWidget::updateAspectRatioSelectAvailability() {
-    if (m_aspectRatioSelect == nullptr) {
-        return;
-    }
+void ScreenshotSelectionToolbarWidget::updateInputAvailability() {
     const bool enabled = selectionInputEnabled();
+    setCursorIfChanged(m_panel, enabled ? Qt::PointingHandCursor : Qt::ArrowCursor);
+    setCursorIfChanged(m_lockIconLabel,
+                       canResizeSelection() ? Qt::PointingHandCursor : Qt::ArrowCursor);
+    for (const auto& control : std::as_const(m_fieldControls)) {
+        updateFieldAvailability(control);
+    }
     if (!enabled) {
         closeAspectRatioPopup();
     }
@@ -896,24 +1054,81 @@ void ScreenshotSelectionToolbarWidget::closeAspectRatioPopup() {
     updateAspectRatioSelectStyle();
 }
 
-bool ScreenshotSelectionToolbarWidget::fieldForObject(QObject* object, Field* outField) const {
-    if (object == nullptr || outField == nullptr) {
+void ScreenshotSelectionToolbarWidget::showEffectSliderPopover(FieldControl control) {
+    const bool radius = control.field == Field::Radius;
+    auto& slider = radius ? m_radiusPopover : m_effectWidthPopover;
+    if (!slider) {
+        slider = std::make_unique<EffectSliderPopover>(*this, control);
+        auto* popup = &slider->popup;
+        connect(popup, &AdPopover::popupOpening, this, [this, radius, current = slider.get()] {
+            current->setValue(radius ? m_cornerRadius : m_effectWidth);
+            closeAspectRatioPopup();
+            const auto& other = radius ? m_effectWidthPopover : m_radiusPopover;
+            if (other) {
+                other->popup.hide();
+            }
+        });
+        connect(popup, &AdPopover::visibleChanged, this,
+                &ScreenshotSelectionToolbarWidget::updatePopupInteraction);
+        connect(slider->editor->slider(), &AdSlider::valueChanged, popup,
+                [this, popup, control](double value) {
+                    if (!popup->isVisible() || !canAdjustField(control)) {
+                        return;
+                    }
+                    if (control.field == Field::Radius) {
+                        m_commands.setSelectionCornerRadiusFromToolbar(qRound(value));
+                    } else {
+                        m_commands.setSelectionEffectWidthFromToolbar(qRound(value));
+                    }
+                });
+    }
+    if (!slider->popup.isVisible()) {
+        slider->popup.showForHover();
+    }
+}
+
+void ScreenshotSelectionToolbarWidget::closeEffectSliderPopovers() {
+    for (auto* slider : {m_radiusPopover.get(), m_effectWidthPopover.get()}) {
+        if (slider) {
+            slider->popup.hide();
+        }
+    }
+}
+
+void ScreenshotSelectionToolbarWidget::releaseEffectSliderPopovers() {
+    closeEffectSliderPopovers();
+    m_radiusPopover.reset();
+    m_effectWidthPopover.reset();
+}
+
+void ScreenshotSelectionToolbarWidget::updatePopupInteraction() {
+    const bool visible = m_aspectRatioSelect->popupVisible() ||
+                         (m_radiusPopover && m_radiusPopover->popup.isVisible()) ||
+                         (m_effectWidthPopover && m_effectWidthPopover->popup.isVisible());
+    if (m_popupVisible == visible) {
+        return;
+    }
+    m_popupVisible = visible;
+    m_commands.setSelectionToolbarPopupVisible(visible);
+    const auto* panel = static_cast<SelectionToolbarPanel*>(m_panel);
+    setToolbarHovered(visible || panel->pointerHovered());
+    if (!visible) {
+        scheduleToolbarHoverSync();
+    }
+}
+
+bool ScreenshotSelectionToolbarWidget::canResizeSelection() const {
+    return selectionInputEnabled() && m_selectionResizable;
+}
+
+bool ScreenshotSelectionToolbarWidget::canAdjustField(FieldControl control) const {
+    if (!control.label->isEnabled()) {
         return false;
     }
-
-    const QVariant rawField = object->property("selectionToolbarField");
-    if (!rawField.isValid()) {
-        return false;
+    if (control.field == Field::Width || control.field == Field::Height) {
+        return canResizeSelection();
     }
-
-    bool ok = false;
-    const int fieldValue = rawField.toInt(&ok);
-    if (!ok) {
-        return false;
-    }
-
-    *outField = static_cast<Field>(fieldValue);
-    return true;
+    return selectionInputEnabled();
 }
 
 void ScreenshotSelectionToolbarWidget::setPointerInteractionEnabled(bool enabled) {
@@ -921,7 +1136,7 @@ void ScreenshotSelectionToolbarWidget::setPointerInteractionEnabled(bool enabled
         return;
     }
     m_pointerInteractionEnabled = enabled;
-    updateAspectRatioSelectAvailability();
+    updateInputAvailability();
     // A selection drag owns the pointer even when this moving toolbar passes
     // underneath it. Clear preview hover before the next selection frame.
     updateMouseEventTransparency();
@@ -940,22 +1155,25 @@ void ScreenshotSelectionToolbarWidget::setSelectionEditCapabilities(bool editabl
     const bool resizableChanged = m_selectionResizable != resizable;
     m_selectionEditable = editable;
     m_selectionResizable = resizable;
-    updateAspectRatioSelectAvailability();
+    updateInputAvailability();
     if (resizableChanged) {
         updateAspectRatioOptions();
     }
-    for (auto* label : {m_widthLabel, m_heightLabel, m_lockIconLabel}) {
-        label->setCursor(resizable ? Qt::SizeHorCursor : Qt::ArrowCursor);
-    }
 }
 
-void ScreenshotSelectionToolbarWidget::handleFieldWheel(Field field, int deltaY) {
-    if (field == Field::Radius && !m_cornerRadiusApplicable)
-        return;
-    if (!m_selectionResizable && (field == Field::Width || field == Field::Height))
-        return;
+bool ScreenshotSelectionToolbarWidget::handleFieldWheel(FieldControl control, QWheelEvent* event) {
+    const QPoint pixels = event->pixelDelta();
+    const int deltaY = pixels.isNull() ? event->angleDelta().y() : pixels.y();
+    if (!pointerInteractionEnabled() || deltaY == 0) {
+        return false;
+    }
+    // Keep a wheel gesture over a read-only value from reaching the canvas.
+    event->accept();
+    if (!canAdjustField(control)) {
+        return true;
+    }
     const int direction = deltaY > 0 ? 1 : -1;
-    switch (field) {
+    switch (control.field) {
     case Field::PositionX:
         m_commands.adjustSelectionFromToolbar(direction, 0, direction, 0);
         break;
@@ -974,9 +1192,8 @@ void ScreenshotSelectionToolbarWidget::handleFieldWheel(Field field, int deltaY)
     case Field::EffectWidth:
         m_commands.adjustSelectionEffectsFromWheel(0, direction);
         break;
-    default:
-        break;
     }
+    return true;
 }
 
 bool ScreenshotSelectionToolbarWidget::isPointInInteractiveContent(
@@ -1068,8 +1285,7 @@ void ScreenshotSelectionToolbarWidget::updateIconPixmaps() {
     if (m_radiusLabel != nullptr) {
         auto* valueLabel = static_cast<SelectionToolbarValueLabel*>(m_radiusLabel);
         valueLabel->setLeadingIcon(toolbar_widgets::renderToolbarIcon(
-            m_radiusLabel, custom_outlined_icons::SelectionRadius(),
-            toolbar_widgets::panelTextColor()));
+            m_radiusLabel, outlined_icons::RadiusSetting(), toolbar_widgets::panelTextColor()));
         valueLabel->setFixedSize(valueLabel->sizeHint());
     }
 
@@ -1084,7 +1300,7 @@ void ScreenshotSelectionToolbarWidget::updateIconPixmaps() {
 
 void ScreenshotSelectionToolbarWidget::updateDisplayMode() {
     const bool fullMode = m_displayMode == DisplayMode::Full;
-    updateAspectRatioSelectAvailability();
+    updateInputAvailability();
     updateMouseEventTransparency();
     updateInputRegion();
     if (!fullMode) {
@@ -1106,13 +1322,19 @@ void ScreenshotSelectionToolbarWidget::updateDisplayMode() {
             widget->setVisible(fullMode);
         }
     }
-    // SizeOnly keeps dimensions visible as read-only click-through content, so they must not
-    // advertise the directional cursor used by the editable controls in Full mode.
-    if (m_widthLabel != nullptr) {
-        m_widthLabel->setCursor(fullMode ? cursorShapeForField(Field::Width) : Qt::ArrowCursor);
-    }
-    if (m_heightLabel != nullptr) {
-        m_heightLabel->setCursor(fullMode ? cursorShapeForField(Field::Height) : Qt::ArrowCursor);
+}
+
+void ScreenshotSelectionToolbarWidget::updateFieldAvailability(FieldControl control) {
+    const bool adjustable = canAdjustField(control);
+    const auto cursor =
+        adjustable
+            ? snow_shot::presentation::wheelAdjustmentCursor(control.label->devicePixelRatioF())
+            : QCursor(Qt::ArrowCursor);
+    setCursorIfChanged(control.label, cursor);
+    if (control.field == Field::Radius && m_radiusPopover) {
+        m_radiusPopover->popup.setEnabled(adjustable);
+    } else if (control.field == Field::EffectWidth && m_effectWidthPopover) {
+        m_effectWidthPopover->popup.setEnabled(adjustable);
     }
 }
 
@@ -1121,7 +1343,7 @@ bool ScreenshotSelectionToolbarWidget::pointerInteractionEnabled() const {
 }
 
 bool ScreenshotSelectionToolbarWidget::selectionInputEnabled() const {
-    return pointerInteractionEnabled() && m_selectionEditable;
+    return isEnabled() && pointerInteractionEnabled() && m_selectionEditable;
 }
 
 void ScreenshotSelectionToolbarWidget::updateMouseEventTransparency() {
