@@ -535,7 +535,7 @@ void recordDrags() {
     const auto firstImage = history.loadResultImagePreservingRecord(first);
     const auto secondImage = history.loadResultImagePreservingRecord(second);
     require(firstImage && secondImage, "read the stored final history images");
-    verifyDrag(QVector{second, first}, {*secondImage, *firstImage});
+    verifyDrag(QList{second, first}, {*secondImage, *firstImage});
 
     const auto verifySourceBudget = [&](auto request) {
         auto& coordinator = ScreenshotExportCoordinator::shared();
@@ -614,7 +614,7 @@ void recordDrags() {
     result.reset();
     QObject gesture;
     startHistoryImageDrag(
-        drag, QVector{first, second}, fixture.groups, complete,
+        drag, QList{first, second}, fixture.groups, complete,
         [&] {
             for (const auto& name : directories()) {
                 if (!retained.contains(name)) {

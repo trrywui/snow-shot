@@ -1193,7 +1193,12 @@ void aboutPageCentersProductAndVersion() {
                 link->iconSize() == QSize(metric.fontSize, metric.fontSize) &&
                 copy->iconSize() == link->iconSize(),
             "inline icons match the Ant Design body text and progress uses the small type scale");
-    require(qAbs(panel->width() - 32 * metric.fontSize) <= 1 &&
+    // Longer resource labels can set the minimum width of the aligned update strip.
+    int linkRowWidth = 3 * metric.paddingMD;
+    for (const char* name : {"aboutWebsite", "aboutSourceCode", "aboutFeedback", "aboutQqGroup4"}) {
+        linkRowWidth += child<QAbstractButton>(page, name)->sizeHint().width();
+    }
+    require(qAbs(panel->width() - qMax(32 * metric.fontSize, linkRowWidth)) <= 1 &&
                 panel->height() <= 2 * metric.controlHeight &&
                 child<QLabel>(page, "aboutUpdateIcon")->width() == metric.fontSize &&
                 qAbs(panel->geometry().center().x() - content->rect().center().x()) <= 1,

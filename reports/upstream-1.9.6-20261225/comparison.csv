@@ -1,0 +1,7 @@
+trial,position,build,display_hz,measured_ms,cpu_percent,footprint_mib,canvas_paints,picker_paints,wakeups,selection_requests,magnifier_requests
+1,1,old,60,10000.1,23.88,31.66,300,300,300,83,1250
+1,2,new,60,10000.1,25.88,31.91,300,300,300,83,1250
+1,3,display,60,9999.9,40.36,31.79,598,597,598,83,1250
+2,1,old,60,9999.1,29.87,31.61,300,300,300,83,1250
+2,2,display,60,10000.0,41.92,31.96,600,600,600,83,1250
+2,3,new,60,9999.9,28.17,32.06,300,300,300,83,1250

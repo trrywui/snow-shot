@@ -1066,7 +1066,7 @@ void openPayloadDoesNotPreventHistoryPublication() {
     repository.reset();
     auto reopened = storage::makeCaptureHistoryRepository(temporary.path());
     const auto image = reopened->loadResultImage(result.record);
-    require(reopened->records() == QVector{result.record} && image &&
+    require(reopened->records() == QList{result.record} && image &&
                 equalPixels(*image, *draft.resultImage),
             "history published with an open reader was not recoverable");
 }
@@ -1085,7 +1085,7 @@ void failedCommitPreservesPublishedHistory() {
     const auto revision = repository->recordsSnapshot().revision;
     const auto draft = draftAt(QDateTime::currentDateTimeUtc());
     const auto failed = repository->publish(draft).get();
-    require(!failed.storage.success && repository->records() == QVector{first.record} &&
+    require(!failed.storage.success && repository->records() == QList{first.record} &&
                 repository->load(first.record).has_value(),
             "failed commit evicted acknowledged history");
     require(failed.storage.error.contains(QStringLiteral("index.json")) &&
